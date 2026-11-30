@@ -1244,10 +1244,13 @@ def _save_if_finite(ckpt_mngr, step, eval_loss, **items):
     )
 
 
-def _log_and_checkpoint(ckpt_mngr, step, epoch, eval_params, eval_metrics, print_header, use_wandb):
-    """fit()'s evaluation output: log the metrics, then save the params alone."""
+def _log_and_checkpoint(ckpt_mngr, step, epoch, eval_params, eval_metrics, print_header, use_wandb,
+                        checkpointing=None):
+    """fit()'s evaluation output: log the metrics, then save the params alone (or the
+    items `checkpointing` makes of them)."""
     _log_eval_metrics(step, epoch, eval_metrics, print_header, use_wandb)
-    _save_if_finite(ckpt_mngr, step, eval_metrics['eval_loss'], params=eval_params)
+    items = {'params': eval_params} if checkpointing is None else checkpointing.items(eval_params)
+    _save_if_finite(ckpt_mngr, step, eval_metrics['eval_loss'], **items)
 
 
 def fit(
@@ -1310,6 +1313,7 @@ def fit(
         stage_two_loss_fn=None,
         stage_two_val_fn=None,
         on_training_ready=None,
+        checkpointing=None,
 ):
     """
     Fit model.
@@ -1347,6 +1351,10 @@ def fit(
         adaptive_robust_loss_init_scale (float): Initial scale for adaptive robust loss. Defaults to 1.0.
         on_training_ready (Callable, optional): Called after checkpoint validation
             and restoration, before optimizer updates, to publish run metadata.
+        checkpointing (optional): For parameters that are not saved as they are trained
+            (LoRA, lora_utils.LoraCheckpointing): `item_names` of the checkpoint,
+            `items(params)` -> the items to save, whose 'params' item is the deployable
+            model, and `restore(ckpt_mngr, step)` -> the parameters to continue from.
     Returns:
 
     """
@@ -1360,7 +1368,8 @@ def fit(
     # Create orbax CheckpointManager.
     ckpt_mngr = checkpoint_utils.make_checkpoint_manager(
         ckpt_dir=ckpt_dir,
-        ckpt_mngr_options=checkpoint_utils.make_training_checkpoint_options(ckpt_manager_options)
+        ckpt_mngr_options=checkpoint_utils.make_training_checkpoint_options(ckpt_manager_options),
+        **({} if checkpointing is None else {'item_names': checkpointing.item_names}),
     )
 
     training_step_fn = make_training_step_fn(
@@ -1395,7 +1404,10 @@ def fit(
                 f'{ckpt_dir} already exists at step {latest_step}. If you want '
                 'to re-start training, set `allow_restart=True`.'
             )
-        params = checkpoint_utils.load_params_from_checkpoint(ckpt_dir=ckpt_dir, step=latest_step)
+        if checkpointing is None:
+            params = checkpoint_utils.load_params_from_checkpoint(ckpt_dir=ckpt_dir, step=latest_step)
+        else:
+            params = checkpointing.restore(ckpt_mngr, latest_step)
         params = expand_observables_to_theory_levels(params)
         step = latest_step
         logger.info('Loaded parameters from %s at step %s.', ckpt_dir, latest_step)
@@ -1560,7 +1572,7 @@ def fit(
                 eval_metrics = _validation_metrics(
                     validation_step_fn, eval_params, validation_batches(), graph_to_batch_fn)
                 _log_and_checkpoint(ckpt_mngr, step, epoch, eval_params, eval_metrics,
-                                    not header_printed, use_wandb)
+                                    not header_printed, use_wandb, checkpointing)
                 header_printed = True
 
                 # Early stopping on the validation loss.
@@ -1606,7 +1618,7 @@ def fit(
         _log_and_checkpoint(
             ckpt_mngr, step, epoch, eval_params,
             _validation_metrics(validation_step_fn, eval_params, validation_batches(), graph_to_batch_fn),
-            not header_printed, use_wandb)
+            not header_printed, use_wandb, checkpointing)
 
     # Wait until checkpoint manager completes all save operations.
     ckpt_mngr.wait_until_finished()
