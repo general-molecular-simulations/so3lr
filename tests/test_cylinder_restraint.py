@@ -551,6 +551,12 @@ def test_axial_boltzmann_distribution():
 
 MD_XYZ = __import__("pathlib").Path(__file__).parent / "test_data" / "benzoic_acid_aq_1.xyz"
 MD_RESTRAINT = dict(radius=0.2, k_r=5.0, axial_max=-0.3, k_z=3.0)
+# The long range of the MD runs: PME for both terms with the net force removed, as a periodic
+# structure gets by default (12 A cutoff: 2 A smearing, 1.55 A mesh). Pinned, so the reference
+# force below computes the same thing even if the defaults change.
+MD_KSPACE = dict(kspace_electrostatics="pme", kspace_smearing=2.0, kspace_spacing=1.55,
+                 kspace_dispersion="pme", kspace_dispersion_smearing=2.0, kspace_dispersion_spacing=3.0,
+                 kspace_remove_net_force=True)
 
 
 def _restraint_force_by_hand(atoms, R, L, axis, origin, radius, k_r, axial_max=None, k_z=None):
@@ -572,17 +578,27 @@ def _restraint_force_by_hand(atoms, R, L, axis, origin, radius, k_r, axial_max=N
 
 
 def _model_force(atoms, R, L):
-    """The model's force at Cartesian positions R in the box L, float64, without the restraint."""
+    """The model's force at Cartesian positions R in the box L, float64, without the restraint:
+    PME for both terms as MD_KSPACE sets them, minus its mean over the atoms
+    (kspace_remove_net_force), which MD takes from the model's force only, not the restraint's."""
     from functools import partial
     from so3lr.cli import so3lr_md as M
+    ks = MD_KSPACE
     geo = M.atoms_to_jnp(atoms, precision=jnp.float64)
     R, box, disp, _, _ = M.handle_box("periodic_cart", jnp.asarray(R), np.diag(L), precision=jnp.float64)
-    pot = M.load_model("so3lr-tauri-m-2606", precision=jnp.float64, lr_cutoff=12.0)
+    pot = M.load_model("so3lr-tauri-m-2606", precision=jnp.float64, lr_cutoff=12.0,
+                       kspace_electrostatics=ks["kspace_electrostatics"], kspace_dispersion=ks["kspace_dispersion"])
     nfn, nfn_lr, efn = M.process_model(pot, geo["species"], disp, box, precision=jnp.float64)
     nb, nb_lr = nfn.allocate(R, box=box), nfn_lr.allocate(R, box=box)
-    energy = partial(efn, k_smearing=None, k_smearing_disp=None, has_aux=False)
-    return -np.asarray(jax.grad(energy)(R, neighbor=nb.idx, neighbor_lr=nb_lr.idx, box=box,
-                                        k_grid=None, k_grid_disp=None))
+    k_grid, k_smearing = M.setup_kspace_grid(
+        ks["kspace_electrostatics"], ks["kspace_smearing"], ks["kspace_spacing"], box)
+    k_grid_disp, k_smearing_disp = M.setup_kspace_grid(
+        ks["kspace_dispersion"], ks["kspace_dispersion_smearing"], ks["kspace_dispersion_spacing"], box)
+    energy = partial(efn, k_smearing=k_smearing, k_smearing_disp=k_smearing_disp, has_aux=False)
+    force = -np.asarray(jax.grad(energy)(R, neighbor=nb.idx, neighbor_lr=nb_lr.idx, box=box,
+                                         k_grid=k_grid, k_grid_disp=k_grid_disp))
+    assert ks["kspace_remove_net_force"]
+    return force - force.mean(axis=0)
 
 
 @pytest.mark.slow
@@ -594,7 +610,9 @@ def _model_force(atoms, R, L):
 ])
 def test_restraint_force_in_md(tmp_path, ensemble, cartesian, tilted):
     """``so3lr --settings`` (perform_md) adds exactly the restraint's force to the model's
-    (float64, 3 steps). Each run is its own process, as a CLI run is (an NVT run after an
+    (float64, 3 steps), with PME and the net-force removal of a periodic run (MD_KSPACE): the
+    restraint pulls on the centre of mass of every atom, so taking the mean force off the total
+    instead of the model's force alone would weaken it and fail here. Each run is its own process, as a CLI run is (an NVT run after an
     NPT run in one Python process fails in jax-md's pytree checks, with or without the
     restraint)."""
     import subprocess
@@ -626,7 +644,8 @@ def test_restraint_force_in_md(tmp_path, ensemble, cartesian, tilted):
         relax_before_run=False, md_cycles=1, md_steps=3, save_buffer=1, seed=7, restart_save_path="r.npz",
         enforce_cartesian_coordinates=cartesian, cylinder_restraint_enabled=True,
         cylinder_restraint_atom_indices=list(range(len(atoms))),
-        cylinder_restraint_radius=restraint["radius"], cylinder_restraint_force_constant=restraint["k_r"])
+        cylinder_restraint_radius=restraint["radius"], cylinder_restraint_force_constant=restraint["k_r"],
+        **MD_KSPACE)
     if ensemble == "npt":
         settings["md_P"] = 1.0
     (tmp_path / "md.yaml").write_text(yaml.safe_dump(settings))
