@@ -917,28 +917,14 @@ def run_fine_tuning(
     # LoRA (--strategy lora): low-rank factors on the message-passing blocks, merged into
     # every saved checkpoint; see so3lr/mlff/utils/lora_utils.py.
     use_lora = strategy == LORA_STRATEGY
-    lora_settings = dict(config.training.get('lora', None) or {})
+    lora_settings = config.training.get('lora', None)
     if lora_settings and not use_lora:
         logger.warning(
             'training.lora is set but --strategy is %r; it applies to --strategy %s only and is ignored.',
             strategy, LORA_STRATEGY
         )
     if use_lora:
-        unknown = sorted(set(lora_settings) - set(lora_utils.LORA_CONFIG_KEYS))
-        if unknown:
-            raise ValueError(
-                f'training.lora has unknown keys {unknown}; choose from {list(lora_utils.LORA_CONFIG_KEYS)}.'
-            )
-        lora_rank = lora_settings.get('rank', None)
-        lora_rank = lora_utils.DEFAULT_LORA_RANK if lora_rank is None else int(lora_rank)
-        # alpha = 2 * rank (scale 2): an Adam step then changes W roughly as much as a step of
-        # full fine-tuning at the same learning rate, for the 128-256 wide SO3LR blocks.
-        lora_alpha = lora_settings.get('alpha', None)
-        lora_alpha = 2.0 * lora_rank if lora_alpha is None else float(lora_alpha)
-        if lora_rank < 1 or lora_alpha <= 0:
-            raise ValueError(
-                f'training.lora needs rank >= 1 and alpha > 0, got rank={lora_rank}, alpha={lora_alpha}.'
-            )
+        lora_rank, lora_alpha = lora_utils.parse_lora_settings(lora_settings)
         lora_scale = lora_alpha / lora_rank
         fine_tuning_record['lora'] = {'rank': lora_rank, 'alpha': lora_alpha}
     pending_metadata['fine_tuning.json'] = json.dumps(fine_tuning_record)
