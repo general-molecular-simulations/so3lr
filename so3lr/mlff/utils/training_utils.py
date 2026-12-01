@@ -720,6 +720,25 @@ def _prediction_key(target: str, outputs_predict: Dict) -> str:
         key = _RATIO_ALIAS[key]
     return key
 
+
+def _split_batch(batch: Dict[str, jnp.ndarray], targets):
+    """Split a batch into model inputs and target labels, resolving _RATIO_ALIAS
+    before filtering so aliased labels (e.g. 'hirshfeld_ratios' for target
+    'a0_ratios') are mapped into outputs_true and excluded from inputs
+    (trace-time only)."""
+    label_sources = {}
+    for target in targets:
+        if target in batch:
+            label_sources[target] = target
+        else:
+            alias = _RATIO_ALIAS.get(target)
+            if alias is not None and alias in batch:
+                label_sources[target] = alias
+    excluded = set(targets) | set(label_sources.values())
+    inputs = {k: v for k, v in batch.items() if k not in excluded}
+    outputs_true = {target: batch[src] for target, src in label_sources.items()}
+    return inputs, outputs_true
+
 def make_loss_fn(
     obs_fn: Callable, weights: Dict, scales: Dict = None,
     use_robust_loss: bool = False, robust_loss_alpha: float = 1.99,
@@ -758,19 +777,8 @@ def make_loss_fn(
 
     @jax.jit
     def loss_fn(params, batch: Dict[str, jnp.ndarray]):
-        inputs = {k: v for k, v in batch.items() if k not in targets}
-        outputs_true = {k: v for k, v in batch.items() if k in targets}
+        inputs, outputs_true = _split_batch(batch, targets)
         outputs_predict = obs_fn(params, **inputs)
-
-        # Ratio-head alias ('a0_ratios' vs 'hirshfeld_ratios'): predictions are
-        # resolved per target by _prediction_key; labels are renamed here.
-        # Trace-time only: the dict keys are Python-level.
-        for _t in targets:
-            _alias = _RATIO_ALIAS.get(_t)
-            if _alias is None:
-                continue
-            if _t not in outputs_true and _alias in outputs_true:
-                outputs_true[_t] = outputs_true.pop(_alias)
 
         # Extract adaptive robust loss parameters if enabled
         adaptive_alphas = None
@@ -867,17 +875,8 @@ def make_val_fn(
 
     @jax.jit
     def val_fn(params, batch: Dict[str, jnp.ndarray]):
-        inputs = {k: v for k, v in batch.items() if k not in targets}
-        outputs_true = {k: v for k, v in batch.items() if k in targets}
+        inputs, outputs_true = _split_batch(batch, targets)
         outputs_predict = obs_fn(params, **inputs)
-
-        # Mirror the ratio-head label rename used in make_loss_fn.
-        for _t in targets:
-            _alias = _RATIO_ALIAS.get(_t)
-            if _alias is None:
-                continue
-            if _t not in outputs_true and _alias in outputs_true:
-                outputs_true[_t] = outputs_true.pop(_alias)
 
         metrics = {}
 

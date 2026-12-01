@@ -264,3 +264,40 @@ def test_fit_skips_checkpoints_with_non_finite_loss(
                                          validation_iterator=_OneBatchIterator(),
                                          **kwargs)
     assert manager.saved_steps == saved_steps
+
+
+@pytest.mark.parametrize('fn_factory', [training_utils.make_loss_fn, training_utils.make_val_fn])
+@pytest.mark.parametrize(
+    'target_key, label_key, pred_key',
+    [
+        ('a0_ratios', 'hirshfeld_ratios', 'a0_ratios'),
+        ('a0_ratios', 'hirshfeld_ratios', 'hirshfeld_ratios'),
+        ('hirshfeld_ratios', 'a0_ratios', 'a0_ratios'),
+    ],
+)
+def test_ratio_alias_remaps_batch_labels(fn_factory, target_key, label_key, pred_key):
+    """Loss and validation functions resolve ratio labels via _RATIO_ALIAS from
+    the batch rather than after filtering to target keys, and keep the aliased
+    label key out of model inputs."""
+    seen_input_keys = []
+
+    def obs_fn(params, **inputs):
+        seen_input_keys.append(set(inputs))
+        return {pred_key: jnp.array([1.2, 0.8, 1.5])}
+
+    batch = {
+        'positions': jnp.zeros((3, 3)),
+        'batch_segments': jnp.zeros(3, dtype=int),
+        'graph_mask': jnp.ones(1, dtype=bool),
+        label_key: jnp.array([1.0, 1.0, 1.0]),
+    }
+
+    eval_fn = fn_factory(obs_fn, weights={target_key: 1.0})
+    loss, metrics = eval_fn({}, batch)
+
+    expected_mae = (0.2 + 0.2 + 0.5) / 3.0
+    expected_mse = (0.2 ** 2 + 0.2 ** 2 + 0.5 ** 2) / 3.0
+    npt.assert_allclose(loss, expected_mse, atol=1e-6)
+    npt.assert_allclose(metrics[f'{target_key}_mae'], expected_mae, atol=1e-6)
+    npt.assert_allclose(metrics[f'{target_key}_mse'], expected_mse, atol=1e-6)
+    assert label_key not in seen_input_keys[0]
