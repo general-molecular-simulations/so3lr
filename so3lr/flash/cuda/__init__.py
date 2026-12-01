@@ -215,19 +215,42 @@ def ffi_prefix(var):
     architecture and tiles), registered once per process. The names depend on these alone, so
     the jitted programs hit the persistent compilation cache from one process to the next."""
     t = build.tiles(var)
-    prefix = ("so3lr_flash_cuda_" + "_".join(f"{v:x}" if i == 4 else str(v) for i, v in enumerate(var))
-              + f"_{build.arch()}_" + "_".join(str(int(v)) for tile in t.values() for v in tile[:4]))
+    prefix = (f"so3lr_flash_cuda_{_var_tag(var)}_"
+              + "_".join(str(int(v)) for tile in t.values() for v in tile[:4]))
     _register(prefix, var)
     return prefix
+
+
+def layer0_prefix(var, elements):
+    """The FFI target names' prefix of layer 0's table kernels (``layer0.py``) of a variant for
+    up to ``elements`` elements (a power of two), registered once per process."""
+    prefix = f"so3lr_flash_cuda_l0_{_var_tag(var)}_t{elements}"
+    _register_layer0(prefix, var, elements)
+    return prefix
+
+
+def _var_tag(var):
+    """A variant and this GPU's architecture, for FFI target names."""
+    return "_".join(f"{v:x}" if i == 4 else str(v) for i, v in enumerate(var)) + f"_{build.arch()}"
+
+
+def _register_targets(prefix, targets):
+    for name, (lib, sym) in targets.items():
+        jax.ffi.register_ffi_target(f"{prefix}_{name}", jax.ffi.pycapsule(getattr(lib, sym)), platform="CUDA")
+
+
+@functools.cache
+def _register_layer0(prefix, var, elements):
+    lib = build.load_layer0(var, elements)
+    _register_targets(prefix, {"fwd": (lib, "L0Fwd"), "bwd": (lib, "L0Bwd")})
 
 
 @functools.cache
 def _register(prefix, var):
     libs = load_kernels(var)
-    for name, (lib, sym) in (("prep", (libs["fwd"], "PairPrep")), ("fwd", (libs["fwd"], "AttPair")),
-                             ("msg", (libs["fwd"], "AttMsg")), ("bwd", (libs["bwd"], "BwdPair7")),
-                             ("gather", (libs["bwd"], "BwdGather")), ("lr", (libs["lr"], "LongRange"))):
-        jax.ffi.register_ffi_target(f"{prefix}_{name}", jax.ffi.pycapsule(getattr(lib, sym)), platform="CUDA")
+    _register_targets(prefix, {"prep": (libs["fwd"], "PairPrep"), "fwd": (libs["fwd"], "AttPair"),
+                               "msg": (libs["fwd"], "AttMsg"), "bwd": (libs["bwd"], "BwdPair7"),
+                               "gather": (libs["bwd"], "BwdGather"), "lr": (libs["lr"], "LongRange")})
 
 
 class CudaKernels:
@@ -247,6 +270,18 @@ class CudaKernels:
         NH, rank = self.variant[1], self.variant[5]
         self.copies = bwd_copies(self.variant)      # of the per-slot forces and ev gradients
         self.prefix = ffi_prefix(self.variant)
+        # layer 0 on element-pair tables: its kernels for the system's elements, on the other
+        # layers' grid (every TABLE_SUB-th node: the float32 derivatives); where they do not
+        # build or load, layer 0 runs on the Pallas table kernels
+        self.l0_prefix = None
+        if eng._l0 is not None:
+            l0 = eng._l0
+            self.l0_tab = l0.tab.reshape(-1, l0.nodes, l0.tab.shape[1])[:, ::TABLE_SUB].reshape(-1, l0.tab.shape[1])
+            self.l0_nodes = -(-l0.nodes // TABLE_SUB)
+            try:
+                self.l0_prefix = layer0_prefix(self.variant, l0.TP)
+            except (BuildError, OSError) as e:
+                logger.warning("Flash: layer 0's CUDA kernels not built (%s); Pallas ones", str(e).splitlines()[0][:160])
         self.layers = []
         for li in range(eng.statics["num_layers"]):
             p = eng.params[f"layers_{li}"]["attention_block"]
@@ -430,18 +465,23 @@ class CudaKernels:
     def layer_forward(self, li, x, ev, pos3, nbr, cnt):
         eng, c = self.eng, self._sized()
         pos3 = _f64(pos3)
-        xt = eng._x_in(li, x, eng.elem)
-        proj, pvjp = jax.vjp(lambda xx: tuple(eng._project(li, xx)), xt)
-        S, Wst = self._pairs(c, li, proj, ev, self._pp)
-        x1, ev1 = c["msg"](proj[2], S, *pos3, eng._box(pos3[0]), nbr, cnt, xt, ev, eng.scal,
-                           _row_arg(eng._r0, eng._r0))
+        if li == 0 and eng._l0 is not None:
+            # layer 0 on element-pair tables: nothing per pair kept for its backward
+            x1, ev1 = eng._l0.forward(pos3, nbr, cnt)
+            Wst = S = jnp.zeros((0,), jnp.float32)
+        else:
+            xt = eng._x_in(li, x, eng.elem)
+            proj, pvjp = jax.vjp(lambda xx: tuple(eng._project(li, xx)), xt)
+            S, Wst = self._pairs(c, li, proj, ev, self._pp)
+            x1, ev1 = c["msg"](proj[2], S, *pos3, eng._box(pos3[0]), nbr, cnt, xt, ev, eng.scal,
+                               _row_arg(eng._r0, eng._r0))
+            self._proj[li] = (proj, pvjp)
         # the post block on this device's rows, gathered for the next layer's neighbours (the
         # heads take the last layer's rows as they are)
         (x2l, ev2l), post_vjp = jax.vjp(lambda a, b: eng._post(li, a, b), eng._mine(x1), eng._mine(ev1))
         x2, ev2 = eng._gather_rows(x2l, ev2l) if li < eng.statics["num_layers"] - 1 else (x2l, ev2l)
         # kept for the backward of the same program (the jitted force call runs both in one
         # trace; the staged programs ask for fresh VJPs instead, see forget)
-        self._proj[li] = (proj, pvjp)
         self._post_vjp[li] = post_vjp
         return (x2, ev2, x1, ev1, Wst, S)
 
@@ -462,10 +502,13 @@ class CudaKernels:
         gdxl, gdevl = vjp((eng._mine(g_x).astype(x1.dtype), eng._mine(g_ev).astype(ev1.dtype)))
         return eng._gather_rows(gdxl, gdevl)       # the attention backward reads the neighbours' rows
 
-    def attention_backward(self, li, x_l, ev_l, Wst, Sf, gdx, gdev, f3, nbr, cnt, fresh=False):
+    def attention_backward(self, li, x_l, ev_l, Wst, Sf, gdx, gdev, f3, pos3, nbr, cnt, fresh=False):
         """(dE/dx_in, dE/dev, forces) of layer li from dE/d(its attention output), with the
-        forward's filters per pair (Wst) and scores per slot (Sf)."""
+        forward's filters per pair (Wst) and scores per slot (Sf); pos3: layer 0 on tables
+        only."""
         eng, c = self.eng, self._sized()
+        if li == 0 and eng._l0 is not None:   # no layer below takes dE/dx_in or dE/dev
+            return gdx, gdev, eng._l0.backward(gdx, gdev, f3, pos3, nbr, cnt)
         cached = None if fresh else self._proj.pop(li, None)
         if cached is not None:
             proj, vjp = cached
@@ -486,7 +529,7 @@ class CudaKernels:
         eng = self.eng
         gdx, gdev = self.post_backward(li, kept, g_x, g_ev)
         x_l, ev_l, gdx, gdev = jax.lax.optimization_barrier((x_l, ev_l, gdx, gdev))
-        g_xin, gev, f3 = self.attention_backward(li, x_l, ev_l, kept[2], kept[3], gdx, gdev, f3, nbr, cnt)
+        g_xin, gev, f3 = self.attention_backward(li, x_l, ev_l, kept[2], kept[3], gdx, gdev, f3, pos3, nbr, cnt)
         return eng._g_x_below(li, g_xin), gev, f3
 
     # ---- in chunks: the engine's attention, a chunk of rows at a time ---------------------
@@ -494,6 +537,8 @@ class CudaKernels:
         """The engine's _attend: (x_in + dx, ev + dev) of layer li, each chunk's pair records
         and scores made, its rows' messages added, and dropped."""
         eng, nc = self.eng, self.chunk
+        if li == 0 and eng._l0 is not None:        # layer 0 on element-pair tables: no chunks
+            return eng._l0.forward(pos3, nbr, cnt)
         c = self._sized(nc)
         pos3 = _f64(pos3)
         box = eng._box(pos3[0])
@@ -513,6 +558,8 @@ class CudaKernels:
         dE/dev, the per-atom force and virial sums); in place (x_l None), carry[0] holds the
         layer input until a chunk overwrites its rows."""
         eng, nc = self.eng, self.chunk
+        if li == 0 and eng._l0 is not None:        # layer 0 on element-pair tables: no chunks
+            return eng._l0.backward_carry(gdx, gdev, carry, pos3, nbr, cnt)
         c = self._sized(nc)
         pos3 = _f64(pos3)
         inplace = eng._inplace(li)
@@ -559,7 +606,7 @@ class CudaKernels:
             if x_l is None and eng._inplace(li):
                 x_l = carry[0]                     # in place: the layer input rides in the carry (layer 0: None)
             g_xin, gev, f3 = self.attention_backward(li, x_l, ev_l, extra[0], extra[1], gdx, gdev, carry[2:],
-                                                     nb[3], nb[4], fresh=True)
+                                                     eng._pos3(R), nb[3], nb[4], fresh=True)
             return (g_xin, gev) + tuple(f3)
         return post, att
 

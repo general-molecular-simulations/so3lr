@@ -57,6 +57,7 @@ neighbour-list potential.
 from __future__ import annotations
 
 import contextlib
+import logging
 import math
 from functools import partial, reduce
 
@@ -75,6 +76,7 @@ from so3lr.mlff.nn.embed.embed_sparse import PAIR_FLOOR_WIDTH, nlh_reference_dis
 from so3lr.mlff.nn.observable.observable_sparse import c6_raw_potential
 from so3lr.mlff.utils.kspace_utils import kspace_grid_shape
 
+logger = logging.getLogger("SO3LR")
 BE = 16              # edges per chunk in the pair kernels
 NUM_WARPS = 2
 # The attention kernels' launch, (edges per chunk, warps), by the width of the spherical
@@ -275,10 +277,14 @@ def _rows(ref, rows, co, mask, dtype):
 
 
 def _radial(tv, td, i0, u, spacing, co, emask, with_derivative=False):
-    f0 = _rows(tv, i0, co, emask, u.dtype)
-    f1 = _rows(tv, i0 + 1, co, emask, u.dtype)
-    d0 = _rows(td, i0, co, emask, u.dtype)
-    d1 = _rows(td, i0 + 1, co, emask, u.dtype)
+    return _hermite(_rows(tv, i0, co, emask, u.dtype), _rows(tv, i0 + 1, co, emask, u.dtype),
+                    _rows(td, i0, co, emask, u.dtype), _rows(td, i0 + 1, co, emask, u.dtype),
+                    u, spacing, with_derivative)
+
+
+def _hermite(f0, f1, d0, d1, u, spacing, with_derivative=False):
+    """The cubic Hermite interpolant between nodes (f0, d0) and (f1, d1) at fraction u of the
+    interval (and its derivative in r)."""
     u2 = u * u
     u3 = u2 * u
     w = ((2.0 * u3 - 3.0 * u2 + 1.0) * f0 + (3.0 * u2 - 2.0 * u3) * f1
@@ -370,8 +376,12 @@ def _ylm(x, y, z, yc, MP):
 
 def _ylm_vjp(x, y, z, g, yc):
     """sum over columns c of g[:, c] dY_yc[c]/d(x, y, z)."""
+    return _ylm_vjp_cols(x, y, z, [jnp.sum(jnp.where(yc[None, :] == m, g, 0.0), axis=1) for m in range(24)])
+
+
+def _ylm_vjp_cols(x, y, z, col):
+    """sum over the 24 harmonic components m of col[m] dY_m/d(x, y, z) (col[m] per edge)."""
     k = _consts(x.dtype)
-    col = [jnp.sum(jnp.where(yc[None, :] == m, g, 0.0), axis=1) for m in range(24)]
     q5 = 5.0 * z * z - 1.0
     q7 = 7.0 * z * z - 1.0
     c3 = 7.0 * z ** 3 - 3.0 * z
@@ -1376,14 +1386,18 @@ class FlashSO3LR:
     back in the input's order, so the rows a device or a chunk of the CUDA kernels takes,
     and the neighbours' rows every kernel reads, stay local whatever that order is. staged:
     the caller runs the staged path (energy_forces_strain_staged), which the CUDA kernels
-    plan their memory for."""
+    plan their memory for. layer0_tables: layer 0's attention on element-pair tables
+    (``layer0.py``: the same energy and forces, a third to a half less attention work);
+    None: on NVIDIA GPUs (not yet measured on ROCm) where the system's elements allow.
+    elements: (atomic numbers, counts) the embedding is made for, sorted, a superset of z's
+    (domains.py: each domain's engine embeds the whole system's); default z's own."""
 
     def __init__(self, params, statics, z, box, *, total_charge=0.0, total_spin=0.0,
                  equilibration_charge=None, tile=1 << 17, max_neighbours=None, lr_scratch=1024,
                  keep_layer_inputs=True, keep_attention=False, split_channels=False,
                  split_blocks=False, pme_electrostatics=None, pme_dispersion=None, box_margin=0.0,
                  devices=1, atoms_per_program=None, size=None, kernels=None, sort_atoms=True,
-                 staged=False, remove_net_force=False):
+                 staged=False, remove_net_force=False, layer0_tables=None, elements=None):
         degrees = [int(d) for d in statics["degrees"]]
         self.nh = int(statics["num_heads"])
         # one head per degree entry, each on its own block of G features (so3lr-tauri-s/m: 4 x 32,
@@ -1453,13 +1467,19 @@ class FlashSO3LR:
         self.par = jnp.asarray([(-1.0) ** d for d in degrees], dt)
         self.z = jnp.asarray(z)
         # x0 depends on the element only: one row per element present
-        zu, inv = np.unique(z, return_inverse=True)
-        counts = jnp.asarray(np.bincount(inv), dt)
+        if elements is None:
+            zu, inv = np.unique(z, return_inverse=True)
+            counts = np.bincount(inv)
+        else:
+            zu, counts = (np.asarray(a) for a in elements)
+            inv = np.searchsorted(zu, z)
+            if np.any(np.diff(zu) <= 0) or not np.isin(z, zu).all():
+                raise ValueError("elements: sorted atomic numbers, every one of z's among them")
         self.elem = jnp.asarray(inv.astype(np.int32))
-        self.x0_table = self._embed_table(jnp.asarray(zu), counts, total_charge, total_spin)
+        self.x0_table = self._embed_table(jnp.asarray(zu), jnp.asarray(counts, dt), total_charge, total_spin)
         # radial tables per layer, both filters
         r_max = 1.05 * self.rc
-        grid = np.linspace(0.0, r_max, TABLE_INTERVALS + 1)
+        self.table_grid = grid = np.linspace(0.0, r_max, TABLE_INTERVALS + 1)
         self.tables = []
         for li in range(statics["num_layers"]):
             p = params[f"layers_{li}"]["attention_block"]
@@ -1521,6 +1541,17 @@ class FlashSO3LR:
         if self.kernels not in KERNELS:
             raise ValueError(f"kernels must be one of {', '.join(KERNELS)} (received {self.kernels!r})")
         self.cuda_kernels = None
+        # layer 0 on element-pair tables (before attach: the CUDA kernels build theirs with the others)
+        self._l0 = None
+        if layer0_tables or (layer0_tables is None and not is_rocm()):
+            from . import layer0
+            why = layer0.problem(self)
+            if why is None:
+                self._l0 = layer0.Layer0Tables(self)
+            elif layer0_tables:
+                raise ValueError(f"layer0_tables: {why}")
+            else:
+                logger.info("Flash: layer 0 not on tables (%s)", why)
         if self.kernels != "pallas":
             from .cuda import attach
             attach(self, strict=self.kernels == "cuda")   # the instance's methods on the CUDA kernels
@@ -1793,6 +1824,8 @@ class FlashSO3LR:
 
     def _attend(self, li, x_l, ev_l, pos3, nbr, cnt):
         """(x_in + dx, ev + dev) for layer li."""
+        if li == 0 and self._l0 is not None:
+            return self._l0.forward(pos3, nbr, cnt)
         n, F, dt = self.n, self.F, self.dtype
         p = self.params[f"layers_{li}"]["attention_block"]
         t1v, t1d, t2v, t2d = self.tables[li]
@@ -1837,12 +1870,16 @@ class FlashSO3LR:
         # the second pass still projects from x_l, so it gets its own buffer. Layer 0's
         # input is the constant embedding: no projection gradient at all.
         carry = (self._g_xin_start(li, x_l, gdx), g_ev, *f3)
-        for pi in range(len(self._passes())):
+        for pi in range(self._num_passes(li)):
             # not before the previous pass is done (XLA would make both passes' arrays early)
             x_l, carry = lax.optimization_barrier((x_l, carry))
             carry = self._attention_backward_pass(li, pi, None if self._inplace(li) else x_l,
                                                   ev, pos3, nbr, cnt, gdx, gdev, carry)
         return carry
+
+    def _num_passes(self, li):
+        """The passes of layer li's attention backward: layer 0 on tables takes one."""
+        return 1 if li == 0 and self._l0 is not None else len(self._passes())
 
     def _inplace(self, li):
         """dE/dx_in overwrites x_l: unsplit (x_l is dead once projected) or a block at a time
@@ -1856,6 +1893,8 @@ class FlashSO3LR:
         """One pass (channel) of _attention_backward. carry = (dE/dx_in, dE/dev, then the NFW
         per-atom sums: force and per-axis virial); in place (x_l None), carry[0] holds x_l until
         each tile overwrites it."""
+        if li == 0 and self._l0 is not None:        # nothing below takes layer 0's dE/dx_in, dE/dev
+            return self._l0.backward_carry(gdx, gdev, carry, pos3, nbr, cnt)
         n, F, dt, T = self.n, self.F, self.dtype, self.tile
         p = self.params[f"layers_{li}"]["attention_block"]
         t1v, t1d, t2v, t2d = self.tables[li]
@@ -2255,7 +2294,7 @@ class FlashSO3LR:
                 def post(x_l, ev_l, kept, g_x, g_ev, R, nb, li=li):
                     return self._post_backward(li, x_l, ev_l, kept, g_x, g_ev, self._pos3(R), nb[3], nb[4])
                 c["post", li] = jit(post, donate_argnums=(2, 3, 4))
-                for pi in range(len(self._passes())):
+                for pi in range(self._num_passes(li)):
                     def att(x_l, ev_l, gdx, gdev, carry, extra, R, nb, li=li, pi=pi):
                         return self._attention_backward_pass(li, pi, x_l, ev_l, self._pos3(R), nb[3], nb[4],
                                                              gdx, gdev, carry)
@@ -2313,7 +2352,7 @@ class FlashSO3LR:
             carry = (self._g_xin_start(li, x_l, g_x), g_ev + 0.0, *f3)
             if self._inplace(li):
                 x_l = None                         # lives on as carry[0]
-            for pi in range(len(self._passes())):
+            for pi in range(self._num_passes(li)):
                 carry = c["att", li, pi](x_l, ev_l, g_x, g_ev, carry, extra, R, nb)
             del x_l, ev_l
             g_xin, g_ev, *f3 = carry
