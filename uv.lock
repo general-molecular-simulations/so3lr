@@ -1141,11 +1141,15 @@ wheels = [
 [[package]]
 name = "jraph"
 version = "0.0.6.dev0"
-source = { git = "https://github.com/google-deepmind/jraph.git?rev=51f5990104f7374492f8f3ea1cbc47feb411c69c#51f5990104f7374492f8f3ea1cbc47feb411c69c" }
+source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "jax" },
     { name = "jaxlib" },
     { name = "numpy" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/8c/77/68d90dbc44c0b51aaa774b47b51f8568062452adf91e67b5e50f6711c981/jraph-0.0.6.dev0.tar.gz", hash = "sha256:c3ac3a0b224b344eb6d367e8bc312d95ea41bf825d01ea31b80dd8c22c0dd8b8", size = 68407, upload-time = "2022-08-12T15:24:47.474Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/2a/e2/f799edeb39a154560b52134cdb3a3359e2de965c76886949966e46d5c42b/jraph-0.0.6.dev0-py3-none-any.whl", hash = "sha256:350fe37bf717f934f1f84fd3370a480b3178bfcb61dfa217c738971308c57625", size = 90564, upload-time = "2022-08-12T15:24:45.568Z" },
 ]
 
 [[package]]
@@ -3056,7 +3060,7 @@ requires-dist = [
     { name = "jax-md", git = "https://github.com/kabylda/jax-md.git?rev=d27c351ab0187cf9eadd7cf26f2b1cdaf5b059b6" },
     { name = "jax-pme", git = "https://github.com/fbruenig/jax-pme.git?rev=de9a3a9dfeb1f5b635a54a8f277c1ec3ecd2bf6d" },
     { name = "jaxlib", specifier = "!=0.10.2,<0.11" },
-    { name = "jraph", git = "https://github.com/google-deepmind/jraph.git?rev=51f5990104f7374492f8f3ea1cbc47feb411c69c" },
+    { name = "jraph", specifier = "==0.0.6.dev0" },
     { name = "matscipy", marker = "extra == 'matscipy'", specifier = ">=1.0" },
     { name = "ml-collections", specifier = ">=1.1,<2" },
     { name = "numpy", specifier = ">=1.26,<3" },

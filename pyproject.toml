@@ -46,7 +46,7 @@ dependencies = [
     "jax-md @ git+https://github.com/kabylda/jax-md.git@d27c351ab0187cf9eadd7cf26f2b1cdaf5b059b6",
     "jax-pme @ git+https://github.com/fbruenig/jax-pme.git@de9a3a9dfeb1f5b635a54a8f277c1ec3ecd2bf6d",
     "jaxlib<0.11,!=0.10.2",
-    "jraph @ git+https://github.com/google-deepmind/jraph.git@51f5990104f7374492f8f3ea1cbc47feb411c69c",
+    "jraph==0.0.6.dev0",
     "ml-collections>=1.1,<2",
     "numpy>=1.26,<3",
     "optax<0.3",
