@@ -24,7 +24,13 @@ box the engine takes the first of so3lr's three ways that can compute it:
 
 ``engine``: auto (that order), flash (raise where flash cannot run), or standard (never flash),
 as for ``so3lr md`` and ``so3lr eval``: auto also falls back, for good, where flash does not
-import or fails (to start, or to lay out a new box).
+import or fails (to start, or to lay out a new box). ``engine="cpu"``: the CPU engine
+(``so3lr.flash.cpu``: flash's model with C++/OpenMP kernels on the host, built and kept as
+``so3lr md --engine cpu`` builds it: ``flash.md.SinglePoints`` on ``flash.md.CpuEngine``;
+orthorhombic boxes at least twice the long-range cutoff across, or no box without k-space set;
+real space or PME), raising where it cannot run (``flash.check.cpu_problem``: e.g. Ewald, or no
+C++ compiler). Build it before any JAX computation in the process (or set
+``MALLOC_ARENA_MAX=1``), and run JAX on its CPU backend.
 """
 from __future__ import annotations
 
@@ -35,8 +41,6 @@ import warnings
 import jax
 import jax.numpy as jnp
 import numpy as np
-
-from so3lr.jaxmd_utils import OVERFLOW_EXTRA_LR, OVERFLOW_EXTRA_SR
 
 _UNSET = object()
 
@@ -62,7 +66,7 @@ class So3lrEngine:
     kspace_spacing in A (None: so3lr's defaults); kspace_dispersion: pme or ewald for periodic
     dispersion in k-space (None: in real space up to lr_cutoff; flash takes pme only, and
     the exact images none), with kspace_dispersion_smearing and kspace_dispersion_spacing in
-    A (None: so3lr's defaults); engine: auto, flash or standard (above);
+    A (None: so3lr's defaults); engine: auto, flash, standard or cpu (above);
     skin: the neighbour lists' skin (A; they are updated at every call either way);
     matmul_precision: what the model's matrix products run in (highest: full float32).
 
@@ -79,6 +83,12 @@ class So3lrEngine:
         from so3lr.mlff.nn.observable.dispersion_ref_data import (
             check_atomic_numbers_supported, supported_atomic_numbers_for_model)
 
+        if engine == "cpu":
+            # one malloc arena, set before JAX's CPU client starts (so3lr.flash.cpp.single_arena);
+            # JAX's persistent compilation cache where $SO3LR_CPU_COMPILE_CACHE asks for it
+            from so3lr.flash.cpp import compile_cache, single_arena
+            single_arena()
+            compile_cache()
         # the arguments as given, for pickling: precision is resolved again where it is unpickled
         self._kwargs = dict(model=model, charge=charge, multiplicity=multiplicity, lr_cutoff=lr_cutoff,
                             dispersion_damping=dispersion_damping, precision=precision,
@@ -127,7 +137,7 @@ class So3lrEngine:
         self._flash_settings = dict(model_path=model, lr_cutoff=self.lr_cutoff,
                                     dispersion_damping=self.dispersion_damping, precision=self.precision,
                                     engine=engine, **self._kspace)
-        self.backend = None                 # the way the last call took: flash, neighbour-list or exact
+        self.backend = None                 # the way the last call took: flash, cpu, neighbour-list or exact
         self._last_box = _UNSET             # the box the way was chosen for
         self._flash_refusal = _UNSET        # why flash cannot run whatever the box (None: it can)
         self._flash = self._atoms = self._calc = self._step = self._step_periodic = None
@@ -154,7 +164,7 @@ class So3lrEngine:
             self.backend = self._route(positions, box)
             self._last_box = key
         with jax.default_matmul_precision(self.matmul_precision):
-            if self.backend == "flash":
+            if self.backend in ("flash", "cpu"):
                 result = self._call_flash(positions, box, key)
                 if result is not None:
                     return result
@@ -167,7 +177,9 @@ class So3lrEngine:
         if self.engine != "standard":
             problem = self._flash_problem(positions, box)
             if problem is None:
-                return "flash"
+                return "cpu" if self.engine == "cpu" else "flash"
+            if self.engine == "cpu":
+                raise ValueError(f"So3lrEngine: the CPU engine cannot run: {problem}")
             if self.engine == "flash":
                 raise ValueError(f"flash: {problem}")
         if box is None or self._minimum_image_works(box):
@@ -178,18 +190,20 @@ class So3lrEngine:
         return "exact"
 
     def _flash_problem(self, positions, box):
-        """Why flash cannot take this box (None if it can): the settings, model, device and
-        import checked once, the structure for each box."""
-        from so3lr.flash.check import flash_problem, structure_problem
+        """Why flash (with engine="cpu" the CPU engine) cannot take this box (None if it can): the
+        settings, model, device (the C++ kernels) and import checked once, the structure for each
+        box."""
+        from so3lr.flash import check
+        cpu = self.engine == "cpu"
         if self._flash_refusal is _UNSET:
-            problem = flash_problem(self._flash_settings, [], task="ase")
+            problem = (check.cpu_problem if cpu else check.flash_problem)(self._flash_settings, [], task="ase")
             if problem is None:
                 try:
                     import so3lr.flash.md  # noqa: F401
                 except Exception as exc:    # e.g. a JAX build without Pallas-Triton
                     problem = f"it does not import here ({type(exc).__name__}: {exc})"
             self._flash_refusal = problem
-        return self._flash_refusal or structure_problem(
+        return self._flash_refusal or (check.cpu_structure_problem if cpu else check.structure_problem)(
             self._flash_settings, self._ase_atoms(positions, box), self._model_cutoff)
 
     def _minimum_image_works(self, box):
@@ -210,16 +224,17 @@ class So3lrEngine:
 
     # ---- flash ----------------------------------------------------------------------
     def _call_flash(self, positions, box, key):
-        """Energy and forces on flash; None where flash failed under auto (to start, to lay
-        out a new box, ...): flash is then off for this engine and the way is chosen again
-        without it, as ``so3lr md`` falls back."""
+        """Energy and forces on flash, or the CPU engine (engine="cpu"); None where flash failed
+        under auto (to start, to lay out a new box, ...): flash is then off for this engine and
+        the way is chosen again without it, as ``so3lr md`` falls back."""
         from so3lr.flash.check import NPT_BOX_MARGIN
         from so3lr.flash.md import SinglePoints
-        if (self._flash is not None and not self._flash.box_margin and key != self._flash_box
-                and None not in (key, self._flash_box)):
+        if (self.engine != "cpu" and self._flash is not None and not self._flash.box_margin
+                and key != self._flash_box and None not in (key, self._flash_box)):
             # the box moves (a barostat): built again once, with NPT's margin, so later boxes
             # within it compile nothing (a fixed box keeps every cell the margin would cost;
-            # free space lays out its own box)
+            # free space lays out its own box). The CPU engine has no cell grid: it is built
+            # again only for a box with other PME meshes (CpuEngine.set_box)
             self._flash = None
             gc.collect()
         failed = None
@@ -231,7 +246,7 @@ class So3lrEngine:
                 self._flash_box = key
             energy, forces, _ = self._flash(self._ase_atoms(positions, box), self.charge, self.multiplicity - 1.0)
         except Exception as exc:
-            if self.engine == "flash":
+            if self.engine != "auto":       # flash or the CPU engine, as asked for: no fall back
                 raise
             failed = f"it failed ({type(exc).__name__}: {exc})"
         if failed is None:
@@ -245,6 +260,9 @@ class So3lrEngine:
 
     # ---- neighbour lists ------------------------------------------------------------
     def _call_lists(self, positions, box):
+        # here, not at import: so3lr.jaxmd_utils imports jax_md, which starts JAX's CPU client,
+        # and engine="cpu" sets its malloc arena before that (so3lr.flash.cpp.single_arena)
+        from so3lr.jaxmd_utils import OVERFLOW_EXTRA_LR, OVERFLOW_EXTRA_SR
         lengths = None if box is None else box.diagonal().copy()
         kwargs = self._k_grid(lengths) if self._kspace and lengths is not None else {}
         if self._step_periodic != (lengths is not None):

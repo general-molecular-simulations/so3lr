@@ -1,0 +1,407 @@
+// The CPU engine's OpenMP teams pinned (attn.cc's pin_plan / pin_self, shared by the other
+// kernels): the worker threads (not the master, XLA's thread) each to a CPU of the master's
+// affinity mask (not the master's own), one per physical core first, nearby cores in a row. A
+// team that was asleep (OMP_WAIT_POLICY=PASSIVE) is woken onto CPUs near the waker, often two
+// threads on a core while others idle, for longer than a call. A team that spans the mask's cores
+// is pinned; a smaller one to the mask's first cores where the engine sized it (compact(), below),
+// else left to the scheduler (several engines or processes sharing the CPUs: they would all pin
+// to the same cores). The pins stay with the pool's threads (they run only OpenMP work).
+// SO3LR_CPU_PIN=0: off. Never OMP_PROC_BIND: it pins the master too, and with it Python's thread
+// and every XLA thread.
+//
+// Use: by the master before the region, `const cpupin::Plan& pins = cpupin::plan(threads);`, and
+// first thing in the region `cpupin::pin(pins);`. The plan is the master's thread's, cached for its
+// mask, CPU and team size (a syscall a region).
+// Also here: cpupin::scratch, a thread's own arrays kept between calls, for the regions' per-thread
+// buffers (a malloc in a parallel region queues the team on the process's one malloc arena); the
+// atoms' split over a team that the per-atom kernels share with the attention (run_atoms,
+// my_atoms, my_blocks); a barrier of part of a team (Barrier).
+#pragma once
+#include "omp_shim.h"
+#include "sched.h"
+
+#include <sys/mman.h>
+
+#include <algorithm>
+#include <atomic>
+#include <climits>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <new>
+#include <thread>
+#include <vector>
+#if defined(__linux__)
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
+#if defined(__linux__) && defined(_OPENMP)
+#include <pthread.h>
+#include <sched.h>
+
+#include <mutex>
+#endif
+
+namespace cpupin {
+
+struct Plan {
+  bool on = false;
+  std::vector<int> cpus;                   // the workers' CPUs: worker t (t >= 1) on cpus[(t - 1) % size]
+};
+
+#if defined(__linux__) && defined(_OPENMP)
+inline int sysfs_int(int cpu, const char* what) {
+  char path[128];
+  std::snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/topology/%s", cpu, what);
+  FILE* f = std::fopen(path, "r");
+  int v = -1;
+  if (f) { if (std::fscanf(f, "%d", &v) != 1) v = -1; std::fclose(f); }
+  return v;
+}
+
+// the CPUs of a mask ordered: one per physical core first (by package, the package with the
+// most of the mask's cores first, then by core: a core's chiplet's cores in a row), then the
+// cores' second hardware threads; and the number of cores. The packages by size: a team of one
+// socket's cores (cpu.py's one-socket team, the first cores of the order) is then the larger
+// socket's where the mask splits unevenly (batch jobs get e.g. 46 + 21 cores).
+inline void ordered_cpus(const cpu_set_t& set, std::vector<int>& out, int& cores) {
+  struct C { int cpu, pkg, core, rank, size; };
+  std::vector<C> v;
+  for (int c = 0; c < CPU_SETSIZE; ++c)
+    if (CPU_ISSET(c, &set)) {
+      int pkg = sysfs_int(c, "physical_package_id"), core = sysfs_int(c, "core_id");
+      if (core < 0) { pkg = 0; core = c; }
+      v.push_back({c, pkg, core, 0, 0});
+    }
+  std::sort(v.begin(), v.end(), [](const C& a, const C& b) {
+    return a.pkg != b.pkg ? a.pkg < b.pkg : (a.core != b.core ? a.core < b.core : a.cpu < b.cpu); });
+  for (size_t i = 1; i < v.size(); ++i)
+    if (v[i].pkg == v[i - 1].pkg && v[i].core == v[i - 1].core) v[i].rank = v[i - 1].rank + 1;
+  for (const C& c : v)                                 // each package's cores in the mask
+    if (c.rank == 0)
+      for (C& d : v) d.size += d.pkg == c.pkg;
+  std::stable_sort(v.begin(), v.end(), [](const C& a, const C& b) {
+    return a.rank != b.rank ? a.rank < b.rank : (a.size != b.size ? a.size > b.size : a.pkg < b.pkg); });
+  out.clear();
+  cores = 0;
+  for (const C& c : v) { out.push_back(c.cpu); cores += c.rank == 0; }
+}
+
+inline bool enabled() {
+  static const bool on = [] { const char* e = std::getenv("SO3LR_CPU_PIN"); return !(e && e[0] == '0'); }();
+  return on;
+}
+#endif
+
+// Teams smaller than the mask's cores pinned too, to the first `threads` cores of the order (one
+// socket first, its cores in order: whole chiplets where the team is a multiple of theirs), when
+// the engine sized the team itself (cpu.py sets it: the atoms' cap, the one-socket choice); 0
+// (default, and where the user set SO3LR_CPU_THREADS below the mask's cores, i.e. CPUs shared
+// with other engines or processes): left to the scheduler. Unpinned, such a team doubles up on
+// cores: 1.5k water MD on a 128-core node, 96 threads, ~1.9x slower a step unpinned than pinned.
+// Teams of fewer than COMPACT_MIN threads stay unpinned even so: XLA starts small systems' kernels
+// from several threads at once, each with a team of its own, and small teams pinned to the same
+// first cores then queue on them (42 atoms on 3 threads ~17% slower a call pinned, 192 atoms on 12
+// ~4%; 1.5k water MD on 16 threads ~6% slower a step pinned; on 32 slightly faster). cpu.py's
+// COMPACT_MIN is the same number.
+constexpr int COMPACT_MIN = 32;
+inline std::atomic<int>& compact() {
+  static std::atomic<int> on{0};
+  return on;
+}
+
+// by the master, before the region: the plan for a team of `threads` (cached per master thread for
+// its last mask, CPU and team size: one sched_getaffinity a call)
+inline const Plan& plan(int threads) {
+  static const Plan off;
+#if defined(__linux__) && defined(_OPENMP) && !defined(NO_CPUPIN)    // -DNO_CPUPIN: every kernel's pins off
+  if (threads <= 1 || !enabled()) return off;
+  struct Cache {
+    cpu_set_t set;
+    int master = -2, threads = -1, cores = 0, compact = -1;
+    bool topo = false;
+    std::vector<int> ordered;
+    Plan plan;
+  };
+  static thread_local Cache c;
+  cpu_set_t set;
+  CPU_ZERO(&set);
+  if (sched_getaffinity(0, sizeof(set), &set) != 0) return off;
+  const int master = sched_getcpu();
+  if (!c.topo || !CPU_EQUAL(&set, &c.set)) {
+    ordered_cpus(set, c.ordered, c.cores);
+    c.set = set;
+    c.topo = true;
+    c.master = -2;
+  }
+  const int cmp = compact().load(std::memory_order_relaxed);
+  if (c.master != master || c.threads != threads || c.compact != cmp) {
+    c.plan = Plan();
+    if (threads >= c.cores) {
+      for (int cpu : c.ordered)
+        if (cpu != master) c.plan.cpus.push_back(cpu);
+    } else if (cmp && threads >= COMPACT_MIN) {
+      // the first `threads` cores of the order, the master's left out (it is the server's home,
+      // ordered[0], on the server); a master outside them (XLA's thread, called directly)
+      // leaves the last of them free
+      for (int i = 0; i < threads && (int)c.plan.cpus.size() < threads - 1; ++i)
+        if (c.ordered[(size_t)i] != master) c.plan.cpus.push_back(c.ordered[(size_t)i]);
+    }
+    c.plan.on = !c.plan.cpus.empty();
+    c.master = master;
+    c.threads = threads;
+    c.compact = cmp;
+  }
+  return c.plan;
+#else
+  (void)threads;
+  return off;
+#endif
+}
+
+// by each thread of the team, first thing in the region
+inline void pin(const Plan& pl) {
+#if defined(__linux__) && defined(_OPENMP)
+  const int t = omp_get_thread_num();
+  if (!pl.on || t == 0) return;
+  static thread_local int pinned = -1;
+  const int cpu = pl.cpus[(size_t)(t - 1) % pl.cpus.size()];
+  if (pinned == cpu) return;
+  cpu_set_t one;
+  CPU_ZERO(&one);
+  CPU_SET(cpu, &one);
+  if (pthread_setaffinity_np(pthread_self(), sizeof(one), &one) == 0) pinned = cpu;
+#else
+  (void)pl;
+#endif
+}
+
+// Memory straight from mmap, for the arrays the threads keep between calls (scratch, tvector).
+// Not malloc's: the first call makes them while XLA's scratch for the call (~1 GB at 12k atoms)
+// is live, and kept malloc blocks above it would split it from the heap's top, so that a later
+// call's scratch no longer fits where it was and the heap grows by most of a scratch (+0.7 GiB
+// RSS at 12k atoms; with mmap's the heap stays put). For small arrays only: XLA starts kernels
+// from several threads (5 over 60 calls at 12k atoms), each with a team of its own, so a thread's
+// arrays exist that many times over.
+template <typename X>
+struct MmapAlloc {
+  using value_type = X;
+  MmapAlloc() = default;
+  template <typename U>
+  MmapAlloc(const MmapAlloc<U>&) {}
+  X* allocate(size_t n) {
+    void* p = mmap(nullptr, n * sizeof(X), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) throw std::bad_alloc();
+    return static_cast<X*>(p);
+  }
+  void deallocate(X* p, size_t n) { munmap(p, n * sizeof(X)); }
+  template <typename U>
+  bool operator==(const MmapAlloc<U>&) const { return true; }
+  template <typename U>
+  bool operator!=(const MmapAlloc<U>&) const { return false; }
+};
+template <typename X>
+using tvector = std::vector<X, MmapAlloc<X>>;
+
+// the calling thread's own array of at least n X, kept (grown, never shrunk) between calls; Tag
+// tells a caller's arrays apart. Its contents are left from the last use (not zeroed).
+template <typename X, typename Tag>
+inline X* scratch(size_t n) {
+  static thread_local tvector<X> v;
+  if (v.size() < n) v.resize(n);
+  return v.data();
+}
+
+// [lo, hi) of thread t of k in a static contiguous split of [0, count)
+inline void split(int count, int t, int k, int& lo, int& hi) {
+  lo = (int)((int64_t)count * t / k);
+  hi = (int)((int64_t)count * (t + 1) / k);
+}
+
+// The atoms' split over a team, the same in every per-atom kernel: thread t's atoms are those of
+// its run in the attention's gather passes (attn.cc's Runs: chunks of sched::RUN_CHUNK atoms, run t the
+// chunks [nch t / R, nch (t + 1) / R), R = min(threads, nch)). With the teams pinned alike (worker
+// t on the t-th CPU), each thread then finds the rows the kernel before it wrote for its atoms in
+// its own core's L2, its chiplet's L3 and its NUMA node, not in another chiplet's or socket's (an
+// atom's rows move between kernels only where a run's chunks are stolen). Kernels in fixed blocks
+// of atoms (sums in a fixed order) keep their blocks: block b goes to the thread whose run holds
+// its first atom.
+inline int run_start(int n, int t, int nt) {          // run t's first atom (t >= the runs: n)
+  const int nch = (n + sched::RUN_CHUNK - 1) / sched::RUN_CHUNK, R = std::max(1, std::min(nt, nch));
+  return (int)sched::run_lo(n, R, t);                 // the one definition (sched.h), attn.cc's Runs too
+}
+inline void run_atoms(int n, int t, int nt, int& lo, int& hi) {
+  lo = run_start(n, t, nt);
+  hi = run_start(n, t + 1, nt);
+}
+inline void run_blocks(int n, int B, int t, int nt, int& b0, int& b1) {
+  b0 = (run_start(n, t, nt) + B - 1) / B;
+  b1 = (run_start(n, t + 1, nt) + B - 1) / B;
+}
+// the calling thread's (in a region) atoms / blocks of the split
+inline void my_atoms(int n, int& lo, int& hi) { run_atoms(n, omp_get_thread_num(), omp_get_num_threads(), lo, hi); }
+inline void my_blocks(int n, int B, int& b0, int& b1) {
+  run_blocks(n, B, omp_get_thread_num(), omp_get_num_threads(), b0, b1);
+}
+
+// The cache lines of [p, p + bytes) fetched for writing (PREFETCHW) some time before a kernel
+// stores to them: its outputs' lines are mostly still in other cores' caches (the kernels that read
+// them in the last step: an atom's rows are read by its partners' threads, ~30-40% of them on
+// other chiplets at 12k atoms on 48 cores), and a store must first take the line from them (a
+// read for ownership through the fabric: ~110 ns from another chiplet, ~200-330 from the other
+// socket, against 13 in the own chiplet's L3). Fetched early, the transfer runs while the kernel
+// computes. A small effect, ~1% of the MD step on one socket (12k water, medians of 3, the other
+// changes held) and within the noise on two: the stores are only a part of what moves, the reads
+// of the partners' rows the larger (with proj_fwd's rows not written at all, a timing-only
+// ablation, the attention's passes were ~1.5 ms a layer faster: those rows' lines then stay shared
+// in the readers' caches). -DNO_PREFETCHW: off.
+inline void prefetchw_span(void* p, size_t bytes) {
+#ifndef NO_PREFETCHW
+  const uintptr_t a = reinterpret_cast<uintptr_t>(p), e = a + bytes;
+  for (uintptr_t c = a & ~(uintptr_t)63; c < e; c += 64) __builtin_prefetch(reinterpret_cast<void*>(c), 1, 3);
+#else
+  (void)p; (void)bytes;
+#endif
+}
+
+// The socket (package) of each thread of a team of `threads`, thread t on the t-th CPU of the
+// calling thread's mask in the order above (the plans' order, the master on the first): empty where
+// the team spans one socket. A copy (the caller keeps it for its region) of the calling thread's
+// cache for its last mask and team size (several masters, e.g. engines run at once, each its own).
+inline std::vector<int> team_pkgs(int threads) {
+#if defined(__linux__) && defined(_OPENMP)
+  static thread_local cpu_set_t last;
+  static thread_local int last_threads = -1;
+  static thread_local std::vector<int> pk;
+  static thread_local bool multi = false;
+  cpu_set_t set;
+  CPU_ZERO(&set);
+  if (threads <= 1 || sched_getaffinity(0, sizeof(set), &set) != 0) return {};
+  if (last_threads != threads || !CPU_EQUAL(&set, &last)) {
+    std::vector<int> ordered;
+    int cores = 0;
+    ordered_cpus(set, ordered, cores);
+    pk.assign((size_t)threads, 0);
+    multi = false;
+    for (int t = 0; t < threads && !ordered.empty(); ++t) {
+      pk[(size_t)t] = sysfs_int(ordered[std::min<size_t>((size_t)t, ordered.size() - 1)], "physical_package_id");
+      multi = multi || pk[(size_t)t] != pk[0];
+    }
+    last = set;
+    last_threads = threads;
+  }
+  return multi ? pk : std::vector<int>();
+#else
+  (void)threads;
+  return {};
+#endif
+}
+
+// fn(u) for each of R runs in the order thread t takes them: its own, then those of the threads on
+// its socket (t + 1, t + 2, ... with wrap-around, as on one socket), then the other sockets' (pkg:
+// each run's socket, team_pkgs; null: one socket, the order t, t + 1, ... of before). Before, the
+// last threads of a socket stole from the other socket first, and a chunk stolen there is all
+// cross-socket fills (its rows, its slots, its outputs' lines: ~200-330 ns each against 13 in the
+// own chiplet's L3 and ~110 in another chiplet's). 12k water MD step on 38 + 36 cores with the
+// per-atom kernels' stealing and prefetchw (Steal, prefetchw_span): ~4% faster than with the old
+// order (medians of 3), ~7% faster than before both. Without them (the static per-atom split) the
+// order was within the noise. (Tried: nearest first, t + 1, t - 1, t + 2, ..., with the per-atom
+// stealing: 4% faster on two sockets, 2% slower on one.)
+template <typename Fn>
+inline void steal_order(int t, int R, const int* pkg, Fn&& fn) {
+  if (t < 0 || t >= R) t = ((t % R) + R) % R;
+  fn(t);
+  for (int pass = 0; pass < (pkg ? 2 : 1); ++pass)
+    for (int d = 1; d < R; ++d) {
+      const int u = (t + d) % R;
+      if (pkg && ((pkg[u] == pkg[t]) != (pass == 0))) continue;
+      fn(u);
+    }
+}
+
+// The blocks of a per-atom kernel claimed like attn.cc's runs: thread t first takes the blocks of
+// its run of the split above (run_blocks), one at a time, then what is left of the others' runs.
+// The static split alone leaves the team waiting for its slowest thread, and the cores are not
+// equally fast: on two sockets (12k water, 48 threads, per-thread timings) a thread of a chiplet whose
+// eight cores all run the team took 0.62-0.71 ms for proj_fwd's blocks, one of a chiplet with four
+// 0.37-0.40; the slowest thread of a region was 15-50% above the mean (heads_fwd 1.06 vs 0.70 ms).
+// With stealing (12k water on 37 + 40 cores, a call's regions a layer): proj_fwd 0.93 -> 0.79 ms,
+// proj_bwd 1.11 -> 0.81, heads_fwd 1.22 -> 0.89, post_bwd 0.68 -> 0.55; heads_bwd 0.69 -> 0.79
+// (the kept rows of the blocks heads_fwd's thieves took are then in their caches; on one socket of
+// 48 cores 0.74 -> 1.01, the others 0.01-0.21 ms faster each). The MD step (12k water, medians of
+// 3): ~2% faster on 47 cores of one socket, ~4% on 47 + 28. A block's results do not depend on
+// which thread computes it (no sums across blocks in the region), so the outputs are the same bits
+// whoever takes it (12k water, float32: the same digest as without stealing). The cursors are the
+// master's, made per region (Steal st(n, B, threads) before it; st.claim(fn) in it).
+// -DNO_STEAL: the static split.
+struct Steal {
+  struct alignas(64) Cur { std::atomic<int> v{0}; };
+  int n, B, R;
+  std::vector<Cur> cur;
+  std::vector<int> pkgs;                   // each run's socket (team_pkgs; empty: one)
+  const int* pkg;
+  Steal(int n_, int B_, int threads)
+      : n(n_), B(B_), R(std::max(1, threads)), cur(std::max(1, threads)), pkgs(team_pkgs(std::max(1, threads))),
+        pkg(pkgs.empty() ? nullptr : pkgs.data()) {}
+  Steal(const Steal&) = delete;
+  Steal& operator=(const Steal&) = delete;
+  template <typename Fn>
+  void claim(Fn&& fn) {
+    const int t = omp_get_thread_num(), nt = omp_get_num_threads();
+#ifdef NO_STEAL
+    int b0, b1;
+    run_blocks(n, B, t, nt, b0, b1);
+    for (int b = b0; b < b1; ++b) fn(b);
+#else
+    (void)nt;
+    steal_order(t, R, pkg, [&](int u) {
+      int b0, b1;
+      run_blocks(n, B, u, R, b0, b1);
+      if (b0 >= b1) return;
+      std::atomic<int>& v = cur[u].v;
+      if (u != t && v.load(std::memory_order_relaxed) >= b1 - b0) return;
+      for (;;) {
+        const int b = b0 + v.fetch_add(1, std::memory_order_relaxed);
+        if (b >= b1) break;
+        fn(b);
+      }
+    });
+#endif
+  }
+};
+
+// A barrier of some of a team's threads (the first k of a region whose other threads have
+// nothing to do: they go on to the region's end), as attn.cc's: spins a little, then sleeps
+// (futex). Not OpenMP's: that one waits for the whole team.
+struct alignas(64) Barrier {
+  std::atomic<int> count{0};
+  alignas(64) std::atomic<int> gen{0};
+  void wait(int k, int spin = 4000) {
+    if (k <= 1) return;
+    const int g = gen.load(std::memory_order_acquire);
+    if (count.fetch_add(1, std::memory_order_acq_rel) == k - 1) {
+      count.store(0, std::memory_order_relaxed);
+      gen.store(g + 1, std::memory_order_release);
+#if defined(__linux__)
+      syscall(SYS_futex, reinterpret_cast<int*>(&gen), FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0);
+#endif
+      return;
+    }
+    for (int s = 0; s < spin; ++s) {
+      if (gen.load(std::memory_order_acquire) != g) return;
+#if defined(__x86_64__) || defined(__i386__)
+      __builtin_ia32_pause();
+#endif
+    }
+    while (gen.load(std::memory_order_acquire) == g) {
+#if defined(__linux__)
+      syscall(SYS_futex, reinterpret_cast<int*>(&gen), FUTEX_WAIT_PRIVATE, g, nullptr, nullptr, 0);
+#else
+      std::this_thread::yield();
+#endif
+    }
+  }
+};
+
+}  // namespace cpupin

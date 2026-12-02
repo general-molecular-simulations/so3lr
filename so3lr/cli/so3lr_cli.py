@@ -22,7 +22,7 @@ from ..finetuning_strategies import FINETUNING_STRATEGY_NAMES, REMOVED_FINETUNIN
 from ..md_observables import MD_OBSERVABLES
 from ..md_settings_validation import (
     DEFAULT_PRECISION, DEFAULT_PRESSURE, PRECISIONS, load_settings_yaml, resolve_ensemble, validate_md_counts)
-from ..flash.check import ENGINES, FLASH_MODES, KERNELS, reserve_gpu
+from ..flash.check import ENGINES, FLASH_MODES, KERNELS, prepare_cpu_engine, reserve_gpu
 # Import-cheap (standard library only); the --model help is built from it so the
 # listed names and the default cannot go stale when a release lands.
 from ..model_registry import DEFAULT_MODEL, available_models
@@ -435,7 +435,10 @@ def flash_options(f: Callable) -> Callable:
                           'real-space long range or PME, '
                           'so3lr-tauri-s/m/l or the legacy so3lr; for MD nve/nvt/nvt-langevin/isotropic or '
                           'semi-isotropic npt, for eval the targets energy and forces -- else the neighbour-list potential; the '
-                          'log says which and why. flash or standard forces one. [default: auto]')(f)
+                          'log says which and why. flash or standard forces one. cpu (md and opt): the CPU engine, '
+                          'C++/OpenMP kernels on the host (orthorhombic boxes at least twice the cutoff across or none, '
+                          'real space or PME; built with the system C++ compiler on first use, GCC 11 or newer), '
+                          'usually much faster than the neighbour-list potential on CPU-only nodes. [default: auto]')(f)
     f = click.option('--flash-mode', 'flash_mode', default='auto',
                      type=click.Choice(list(FLASH_MODES)),
                      help='SO3LR-Flash memory mode, fastest first; auto picks the fastest that fits. '
@@ -1188,6 +1191,8 @@ def _record_run_failure(exc, message, log_file):
 def _execute_md(settings: Dict[str, Any], settings_source=None, long_range_note='') -> None:
     """Share presentation lifetime between YAML and flag-based MD invocations."""
     # The display starts before the lazy MD import initializes JAX.
+    # engine cpu: before the display, whose logger imports so3lr_md (jax_md starts JAX's CPU client)
+    prepare_cpu_engine(settings)
     with _command_display(settings, failure='Simulation failed', log_file=settings.get('log_file'), record=True):
         if settings_source is not None:
             logger.info(f'Loading settings from {settings_source}')
@@ -1580,6 +1585,7 @@ def fire_optimization(
     _refuse_existing_outputs(settings, task='opt')
     long_range_note = _resolve_long_range(settings, input_file)
 
+    prepare_cpu_engine(settings)    # engine cpu: before the display starts JAX (see _execute_md)
     with _command_display(settings, failure='Optimization failed', log_file=log_file, record=True,
                           operation='optimization'):
         logger.info("=" * 60)
@@ -2094,7 +2100,7 @@ def train_model(
 @_kspace(automatic=False)
 @click.option('--jit-compile/--no-jit-compile', 'jit_compile', default=True,
               help='Use JIT compilation for speed. [default: enabled]')
-@click.option('--engine', 'engine', default='auto', type=click.Choice(list(ENGINES)),
+@click.option('--engine', 'engine', default='auto', type=click.Choice([e for e in ENGINES if e != 'cpu']),
               help='auto: tune PME on the flash engine (its charges, and timings of its force calls, '
                    'with no per-edge arrays: tens of thousands of atoms fit a GPU) whenever flash takes the '
                    'structure, else on the neighbour-list potential; the log says which and why. standard '

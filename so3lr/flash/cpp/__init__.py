@@ -1,0 +1,545 @@
+"""The CPU engine's C++ kernels (OpenMP, XLA FFI on the CPU), built with the system's C++
+compiler on first use and cached by the source, flags, the compiler's version, the CPU model
+(``-march=native``; OpenMP where the compiler has it, else one thread) and the JAX version
+(``$SO3LR_CPU_CACHE``, default ``~/.cache/so3lr/flash_cpu``). ``$SO3LR_CXX`` names the compiler
+(default g++, then c++). The kernels are C++17 with GCC vector extensions and
+``__builtin_bit_cast``: GCC 11 or newer (11.3, 11.5, 12.3, 13.3 and 14.2 build them; the system
+g++ 8.5 of RHEL 8 does not: load a newer GCC, or point ``$SO3LR_CXX`` at one). A first build
+takes a few minutes. Apple's clang builds them without OpenMP (one thread)."""
+import ctypes
+import functools
+import hashlib
+import logging
+import os
+import shutil
+import subprocess
+import sys
+
+import jax
+
+logger = logging.getLogger("SO3LR")
+HERE = os.path.dirname(os.path.abspath(__file__))
+FLAGS = ["-O3", "-std=c++17", "-fPIC", "-shared", "-fno-math-errno", "-fno-trapping-math", "-Wno-unknown-pragmas"]
+SOURCES = ("attn.cc", "terms.cc", "rows.cc", "pme.cc", "post.cc", "fft.cc", "proj.cc", "heads.cc", "serial.cc",
+           "attn_none.cc")
+HEADERS = ("cells.h", "omp_shim.h", "dense.h", "fft.h", "sched.h", "pin.h", "projblk.h", "headsblk.h",
+           "ylm.h")
+SYMBOLS = {"attn_fwd": "AttnFwd", "attn_bwd": "AttnBwd", "l0_fwd": "L0Fwd", "l0_bwd": "L0Bwd", "rep": "Rep",
+           "post_fwd": "PostFwd", "post_bwd": "PostBwd", "rfft3": "Rfft3", "irfft3": "Irfft3",
+           "proj_fwd": "ProjFwd", "proj_bwd": "ProjBwd", "heads_fwd": "HeadsFwd", "heads_bwd": "HeadsBwd",
+           "postx_fwd": "PostXFwd", "postx_bwd": "PostXBwd", "postproj_fwd": "PostProjFwd",
+           "projpost_bwd": "ProjPostBwd", "postheads_fwd": "PostHeadsFwd", "headspost_bwd": "HeadsPostBwd"}
+LR_SYMBOLS = ("F32", "F64", "D32")   # the long range, geometry: positions and model float32, float64, or 64 and 32
+
+
+class BuildError(RuntimeError):
+    """The compiler failed, or a built library does not load."""
+
+
+def compiler():
+    for cand in (os.environ.get("SO3LR_CXX"), shutil.which("g++"), shutil.which("c++")):
+        if cand and os.path.isfile(cand):
+            return cand
+    return None
+
+
+@functools.cache
+def compiler_version(cxx):
+    return subprocess.run([cxx, "--version"], capture_output=True, text=True).stdout
+
+
+@functools.cache
+def cpu_model():
+    """The CPU's model and instruction-set flags (the -march=native build runs on these only):
+    x86's model name and flags, or ARM's implementer, part, variant and features."""
+    import platform
+    try:
+        with open("/proc/cpuinfo") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        lines = []
+    keys = ("model name", "flags", "CPU implementer", "CPU part", "CPU variant", "Features")
+    seen = {}
+    for ln in lines:
+        k = ln.split(":")[0].strip()
+        if k in keys and k not in seen:          # the first CPU's (the build's flags hold for its kind)
+            seen[k] = ln
+    return "\n".join(seen.values()) or platform.processor() + platform.machine()
+
+
+@functools.cache
+def problem():
+    """Why the kernels cannot be built here (None: they can)."""
+    if not sys.platform.startswith(("linux", "darwin")):
+        return f"the C++ kernels are built on Linux and macOS only (this is {sys.platform})"
+    cxx = compiler()
+    if cxx is None:
+        return "no C++ compiler (set SO3LR_CXX, or install g++)"
+    major = gcc_major(cxx)
+    if major is not None and major < MIN_GCC:
+        return (f"{cxx} is GCC {major}, and the kernels need GCC {MIN_GCC} or newer (load a newer GCC, or point "
+                f"SO3LR_CXX at one)")
+    return None
+
+
+MIN_GCC = 11          # the kernels use __builtin_bit_cast, which GCC has from 11 on
+
+
+def gcc_major(cxx):
+    """GCC's major version of the compiler cxx, None where it is not GCC (clang) or does not say."""
+    import re
+    try:
+        first = compiler_version(cxx).splitlines()[0]
+    except (IndexError, OSError):
+        return None
+    m = re.search(r"\((?:GCC|Ubuntu|Debian)[^)]*\)\s+(\d+)\.", first) or re.match(r"g\+\+\S*\s.*?\s(\d+)\.\d+", first)
+    return int(m.group(1)) if m and "clang" not in first.lower() else None
+
+
+def cache_root():
+    """Where the built kernels go ($SO3LR_CPU_CACHE, default ~/.cache/so3lr/flash_cpu)."""
+    return os.environ.get("SO3LR_CPU_CACHE", os.path.expanduser("~/.cache/so3lr/flash_cpu"))
+
+
+def compile_cache():
+    """$SO3LR_CPU_COMPILE_CACHE=<dir> (opt-in): JAX's persistent compilation cache for the
+    process, in a directory of <dir> per CPU model and JAX version (the programs are compiled
+    for this CPU), every compile cached (min compile time 0). A process's first CPU-engine call
+    then takes ~1.6 s instead of ~3.5 s at 42 atoms once the cache holds its programs, with the
+    same results bit for bit. It is JAX's process-wide setting (it caches the
+    process's other compiles too), so it is set only on request and only where the process has
+    no cache directory of its own. Returns the directory in use (None: none)."""
+    d = os.environ.get("SO3LR_CPU_COMPILE_CACHE")
+    if jax.config.jax_compilation_cache_dir or not d:
+        return jax.config.jax_compilation_cache_dir or None
+    key = hashlib.sha256((cpu_model() + jax.__version__).encode()).hexdigest()[:12]
+    path = os.path.join(os.path.expanduser(d), key)
+    jax.config.update("jax_compilation_cache_dir", path)
+    jax.config.update("jax_persistent_cache_min_compile_time_secs", 0.0)
+    jax.config.update("jax_persistent_cache_min_entry_size_bytes", -1)
+    return path
+
+
+@functools.cache
+def platform_flags(cxx):
+    """-march=native and OpenMP where the compiler takes them (Apple's clang has no OpenMP:
+    the kernels then run on one thread). The probe compiles test programs (a second or two in a
+    new process), so its answer is kept in the cache, by the compiler's path and version and the
+    CPU."""
+    key = hashlib.sha256((cxx + compiler_version(cxx) + cpu_model()).encode()).hexdigest()[:16]
+    path = os.path.join(cache_root(), f"flags_{key}.txt")
+    try:
+        with open(path) as f:
+            return tuple(f.read().split())
+    except OSError:
+        pass
+    flags = _probe_flags(cxx)
+    try:
+        os.makedirs(cache_root(), exist_ok=True)
+        tmp = f"{path}.{os.getpid()}.tmp"
+        with open(tmp, "w") as f:
+            f.write(" ".join(flags) + "\n")
+        os.replace(tmp, path)
+    except OSError:
+        pass
+    return flags
+
+
+def _probe_flags(cxx):
+    import tempfile
+    flags = []
+    with tempfile.TemporaryDirectory() as d:
+        plain, omp = os.path.join(d, "a.cc"), os.path.join(d, "b.cc")
+        with open(plain, "w") as f:
+            f.write("int main() { return 0; }\n")
+        with open(omp, "w") as f:
+            f.write("#include <omp.h>\nint main() { return omp_get_max_threads() > 0 ? 0 : 1; }\n")
+
+        def builds(extra, src):
+            return subprocess.run([cxx, *extra, src, "-o", os.path.join(d, "t")], capture_output=True).returncode == 0
+        for cand in ("-march=native", "-mcpu=native"):
+            if builds([cand], plain):
+                flags.append(cand)
+                break
+        if builds(["-fopenmp"], omp):
+            flags.append("-fopenmp")
+        elif builds(["-fopenmp-simd"], plain):
+            flags.append("-fopenmp-simd")             # the simd pragmas without the runtime
+    if "-fopenmp" not in flags:
+        logger.info("CPU engine: %s has no OpenMP: the C++ kernels run on one thread", cxx)
+    return tuple(flags)
+
+
+def load(variant):
+    """The FFI target prefix of the kernels of ``variant`` = (features, heads, components,
+    hidden units), built where the cache has none and registered for the CPU:
+    ``{prefix}_attn_fwd_F32`` etc. (SYMBOLS, LR_SYMBOLS); and the library (its ``so3lr_rows``, the
+    neighbour rows, through ctypes)."""
+    why = problem()
+    if why:
+        raise BuildError(f"CPU kernels: {why}")
+    return _load(tuple(int(v) for v in variant))
+
+
+@functools.cache
+def _load(variant):
+    F, NH, M, SH = variant
+    cxx = compiler()
+    flags = FLAGS + list(platform_flags(cxx)) + [f"-DVF={F}", f"-DVNH={NH}", f"-DVM={M}", f"-DVSH={SH}"] + \
+        os.environ.get("SO3LR_CPU_FLAGS", "").split()
+    srcs = [os.path.join(HERE, name) for name in SOURCES]
+    h = hashlib.sha256()
+    for path in srcs + [os.path.join(HERE, h) for h in HEADERS]:
+        with open(path, "rb") as f:
+            h.update(f.read())
+    h.update((" ".join(flags) + compiler_version(cxx) + cpu_model() + jax.__version__).encode())
+    key = h.hexdigest()[:16]
+    root = cache_root()
+    os.makedirs(root, exist_ok=True)
+    out = os.path.join(root, f"lib_cpu_{key}.so")
+    if not os.path.isfile(out):
+        import fcntl
+        with open(os.path.join(root, ".lock"), "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if not os.path.isfile(out):
+                _build(cxx, srcs, flags, out)
+    # OpenMP's threads sleep between calls instead of spinning (XLA's own pool runs the rest),
+    # after a short spin (libgomp's GOMP_SPINCOUNT, which PASSIVE's zero gives way to; ~0.1 ms): a
+    # call runs ~45 parallel regions back to back, and waking a sleeping team costs ~70 us at 32
+    # threads (unpinned teams: an empty region 72 -> 7 us). It pays where the team
+    # is smaller than the CPUs, so not pinned (192 atoms on 12 threads 3.85 -> 3.02 ms, 42 atoms
+    # 1.65 -> 1.48), and changes nothing measurable for pinned teams (1.5k, 12k on 32 cores). Set
+    # before the library loads libgomp; the user's own setting wins.
+    os.environ.setdefault("OMP_WAIT_POLICY", "PASSIVE")
+    os.environ.setdefault("GOMP_SPINCOUNT", "10000")
+    keep_memory()
+    try:
+        lib = ctypes.cdll.LoadLibrary(out)
+    except OSError as exc:
+        raise BuildError(f"CPU kernels: cannot load {out} ({exc})") from exc
+    prefix = f"so3lr_cpu_{key}"
+    targets = [(f"{prefix}_{name}_{sfx}", sym + sfx) for name, sym in SYMBOLS.items() for sfx in ("F32", "F64")]
+    targets += [(f"{prefix}_rows_{sfx}", "Rows" + sfx) for sfx in ("F32", "F64")]
+    targets += [(f"{prefix}_{name}_{sfx}", sym + sfx) for sfx in LR_SYMBOLS
+                for name, sym in (("lr", "Lr"), ("geo_fwd", "GeoFwd"), ("geo_bwd", "GeoBwd"), ("geox_bwd", "GeoXBwd"),
+                                  ("pme_spread", "PmeSpread"), ("pme_gather", "PmeGather"), ("pme_mesh", "PmeMesh"),
+                                  ("geol0_fwd", "GeoL0Fwd"))]
+    # each target twice: called directly, and on the library's own thread (serial.cc's server)
+    # under SERVER_SUFFIX (CpuSO3LR takes those for large systems: use_server)
+    lib.so3lr_serial_slot.restype = ctypes.c_void_p
+    lib.so3lr_serial_slot.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
+    lib.so3lr_serial_init.argtypes = [ctypes.c_int]
+    lib.so3lr_serial_init(int(os.environ.get("SO3LR_CPU_SERVER_HOME", "1") != "0"))
+    slot = 0
+    for server in (0, 1):
+        for target, sym in targets:
+            fn = ctypes.cast(getattr(lib, sym), ctypes.c_void_p).value
+            # every target through its slot (serial.cc): the run-time team (so3lr_team_set) too
+            fn = lib.so3lr_serial_slot(slot, fn, server)
+            slot += 1
+            if not fn:
+                raise BuildError(f"CPU kernels: no serial slot for {target}")
+            if server:
+                target = target.replace(prefix, prefix + SERVER_SUFFIX, 1)
+            jax.ffi.register_ffi_target(target, jax.ffi.pycapsule(fn), platform="cpu")
+    lib.so3lr_rows.restype = ctypes.c_int
+    lib.so3lr_rows.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_double, ctypes.c_int,
+                               ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
+    lib.so3lr_pairs.restype = ctypes.c_int
+    lib.so3lr_pairs.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                                ctypes.c_void_p, ctypes.c_void_p]
+    lib.so3lr_attn_colour.restype = ctypes.c_int
+    lib.so3lr_attn_colour.argtypes = [ctypes.c_int, ctypes.c_int]
+    lib.so3lr_attn_keep.restype = ctypes.c_int
+    lib.so3lr_attn_keep.argtypes = [ctypes.c_int, ctypes.c_int]
+    lib.so3lr_attn_keep_team.argtypes = [ctypes.c_int, ctypes.c_int]
+    lib.so3lr_attn_keep_calls.restype = ctypes.c_longlong
+    lib.so3lr_attn_keep_calls.argtypes = [ctypes.c_int]
+    lib.so3lr_sched_size.restype = ctypes.c_int64
+    lib.so3lr_sched_size.argtypes = [ctypes.c_int64, ctypes.c_int64]
+    lib.so3lr_sched.restype = ctypes.c_int64
+    lib.so3lr_sched.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_double, ctypes.c_void_p,
+                                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+                                ctypes.c_int64]
+    lib.so3lr_sched_check.restype = ctypes.c_int64
+    lib.so3lr_sched_check.argtypes = [ctypes.c_void_p, ctypes.c_int64, ctypes.c_int, ctypes.c_int, ctypes.c_void_p,
+                                      ctypes.c_void_p, ctypes.c_void_p]
+    lib.so3lr_server_warm.argtypes = [ctypes.c_int]
+    lib.so3lr_pin_compact.argtypes = [ctypes.c_int]
+    lib.so3lr_team_set.restype = ctypes.c_int
+    lib.so3lr_team_set.argtypes = [ctypes.c_int, ctypes.c_int]
+    lib.so3lr_team_calls.restype = ctypes.c_int64
+    for name in ("so3lr_rows", "so3lr_pairs", "so3lr_sched"):     # the same on the server (serial.cc)
+        srv = getattr(lib, name + "_srv")
+        srv.restype, srv.argtypes = getattr(lib, name).restype, getattr(lib, name).argtypes
+    return prefix, lib
+
+
+@functools.cache
+def keep_memory():
+    """glibc keeps freed memory for reuse instead of returning it to the system (no mmap for
+    large blocks, no trimming): the engine's per-call buffers (the kept filters are ~30 KB an
+    atom) are then not page-faulted in again every call, which cost a third of an MD step at
+    12k atoms. Linux/glibc only; SO3LR_CPU_KEEP_MEMORY=0 leaves malloc as it is."""
+    if os.environ.get("SO3LR_CPU_KEEP_MEMORY", "1") == "0" or not sys.platform.startswith("linux"):
+        return False
+    try:
+        libc = ctypes.CDLL("libc.so.6")
+        M_TRIM_THRESHOLD, M_TOP_PAD, M_MMAP_MAX = -1, -2, -4
+        # trim threshold -1: glibc takes the int as a size_t, so SIZE_MAX (never trim). 2**31 - 1
+        # (2 GiB) was too small from ~30k atoms on: at 98k atoms a call's ~6 GiB of scratch was
+        # trimmed after every call and page-faulted in again by the next (a 560-580 ms gap in a
+        # 1.3-2.5 s call)
+        ok = (libc.mallopt(M_MMAP_MAX, 0) == 1 and libc.mallopt(M_TRIM_THRESHOLD, -1) == 1
+              and libc.mallopt(M_TOP_PAD, 1 << 28) == 1)
+    except (OSError, AttributeError):
+        return False
+    if ok:
+        logger.info("CPU engine: malloc keeps freed memory (SO3LR_CPU_KEEP_MEMORY=0: off)")
+    return ok
+
+
+def release_memory():
+    """The heap's free pages given back to the system (glibc's malloc_trim(0)), for the next call
+    to fault them in again where its threads run: a call's scratch pages stay on the NUMA nodes of
+    the team that first touched them (keep_memory keeps them), so after the engine changes its team
+    (one socket instead of two, CpuSO3LR._tune) half of them would sit on the other socket. True
+    where it ran (Linux/glibc)."""
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(ctypes.c_size_t(0))
+        return True
+    except (OSError, AttributeError):
+        return False
+
+
+SERVER_SUFFIX = "_srv"
+SERVER_ATOMS = 4096
+SUBSET_SERVER_ATOMS = 1024
+
+
+def use_server(n, threads, subset=False):
+    """Whether an engine of n atoms whose kernels run on `threads` threads calls them on the
+    library's own thread (serial.cc; FFI targets under prefix + SERVER_SUFFIX):
+    $SO3LR_CPU_SERIAL=server always (more than one thread), off never, auto (default) from
+    SERVER_ATOMS atoms on, or from SUBSET_SERVER_ATOMS where the team is a pinned subset of the
+    CPUs' cores (subset: cpu.py's one-socket team; the server then sits on its first core, XLA's
+    threads anywhere in the mask): 1.5k water MD with a one-socket team on a 48 + 19-core mask, a
+    step ~15% faster on the server than called directly, 3k ~10%; on a 64 + 64-core node the same
+    within its noise. It pays where XLA's threads take turns at the kernels the most: 98k water on
+    both sockets (68-78 cores), where the long range ran 60-100 ms in half the calls (~340 ms a
+    call) against ~11 ms on the server (~230-250 ms a call); at 12k it changes little by itself,
+    nor on 8-24 cores; small systems gain nothing from it (1.5k water on 32 cores: ~2% slower)."""
+    v = os.environ.get("SO3LR_CPU_SERIAL", "auto").strip().lower()
+    if v not in ("auto", "server", "off", "0", "1"):
+        raise ValueError(f"SO3LR_CPU_SERIAL must be auto, server or off (not {v!r})")
+    if threads <= 1 or v in ("off", "0"):
+        return False
+    return v in ("server", "1") or n >= SERVER_ATOMS or (subset and n >= SUBSET_SERVER_ATOMS)
+
+
+_ARENA = {}
+
+
+def single_arena():
+    """One glibc malloc arena for the process's threads (mallopt M_ARENA_MAX 1), set before
+    JAX starts its CPU client. XLA runs each call on its client's threads, and each thread
+    allocating has an arena of its own; an arena other than the main one cannot grow past 64
+    MiB, so the call's scratch (~80 KiB an atom: 974 MiB at 12k atoms) is mmapped there and
+    munmapped after every call, whatever keep_memory sets. The next call then waits for that
+    munmap before it starts (60-75 ms at 12k atoms, 10-14 ms at 1.5k: 40% of an MD step), and
+    pages in its scratch again. With one arena the scratch is the main arena's, kept between
+    calls. It must run before JAX's CPU client exists (the threads take their arenas when they
+    start; later it changes nothing, and is not done):
+    so3lr.flash.cpu and So3lrEngine(engine="cpu") call it on import and construction (importing
+    jax_md starts the client: so3lr.engine imports it late). It is the process's malloc for
+    every thread after. True: set in time (or $MALLOC_ARENA_MAX set); False: too late; None: not
+    glibc, or SO3LR_CPU_KEEP_MEMORY=0 (which leaves malloc as it is)."""
+    if "done" in _ARENA:
+        return _ARENA["done"]
+    ok = None
+    if os.environ.get("MALLOC_ARENA_MAX") or "arena_max" in os.environ.get("GLIBC_TUNABLES", ""):
+        ok = True                                   # the user's own setting
+    elif os.environ.get("SO3LR_CPU_KEEP_MEMORY", "1") != "0" and sys.platform.startswith("linux"):
+        try:
+            from jax._src import xla_bridge
+            started = xla_bridge.backends_are_initialized()
+        except (ImportError, AttributeError):
+            started = True
+        if started:
+            ok = False                              # too late to help: malloc left as it is
+        else:
+            try:
+                M_ARENA_MAX = -8
+                ok = True if ctypes.CDLL("libc.so.6").mallopt(M_ARENA_MAX, 1) == 1 else None
+            except (OSError, AttributeError):
+                pass
+    _ARENA["done"] = ok
+    return ok
+
+
+INTERLEAVE_SOCKET_ATOMS = 64    # numa_interleave: below this many atoms per core of all the sockets, one socket's nodes
+INTERLEAVE_ATOMS = 32768        # and from here none (first touch): attn.cc's halo path starts here on two sockets
+INTERLEAVE_SOCKET_NODES = 4     # and none where the first socket spans fewer NUMA nodes (measured gains: NPS4 only)
+_INTERLEAVE = {}
+_SET_MEMPOLICY = {"x86_64": 238, "aarch64": 237}      # the syscall's number (glibc has no wrapper)
+
+
+def _cpu_topology(cpus):
+    """{cpu: (socket, core, NUMA node)} for the CPUs, from sysfs; None where it cannot be read."""
+    out = {}
+    try:
+        for c in cpus:
+            d = f"/sys/devices/system/cpu/cpu{c}"
+            with open(f"{d}/topology/physical_package_id") as f:
+                p = int(f.read())
+            with open(f"{d}/topology/core_id") as f:
+                core = int(f.read())
+            nodes = [int(x[4:]) for x in os.listdir(d) if x.startswith("node") and x[4:].isdigit()]
+            out[c] = (p, core, nodes[0] if nodes else 0)
+    except (OSError, ValueError):
+        return None
+    return out
+
+
+def _set_interleave(nodes):
+    """This thread's pages from now on interleaved over the NUMA nodes (set_mempolicy
+    MPOL_INTERLEAVE; the threads it starts after inherit it): True where it took."""
+    import platform
+    nr = _SET_MEMPOLICY.get(platform.machine())
+    if nr is None or max(nodes) >= 1024:
+        return False
+    mask = (ctypes.c_ulong * 16)()
+    for nd in nodes:
+        mask[nd // 64] |= 1 << (nd % 64)
+    try:
+        return ctypes.CDLL(None, use_errno=True).syscall(nr, 3, mask, 1025) == 0     # 3: MPOL_INTERLEAVE
+    except (OSError, AttributeError):
+        return False
+
+
+def numa_interleave(n):
+    """For a run of n atoms, before JAX starts its CPU client: the process's pages interleaved
+    over NUMA nodes (set_mempolicy, which every thread started after inherits: XLA's, the
+    kernels' teams), where its CPUs span several. With first touch a kernel's per-atom pages stay
+    wherever they were first written, and XLA reuses its scratch for arrays of other shapes, so
+    a page faulted for one thread's rows serves another's: on a two-socket node of 2x 64 cores in
+    NPS4 (8 nodes), 35-57% of each kernel's pages sat on the node of the thread that used them at 12k
+    water on 64 threads. Interleaved (the same bits; MD steps, whole node, first touch -> this):
+    - below INTERLEAVE_SOCKET_ATOMS per core of all the sockets, over the first socket's nodes
+      (the kernels' one-socket team's: cpu.team picks it there): 1.5k T-M 11.3-14.3 -> 8.8-9.2 ms,
+      6k 26.0 -> 24.5;
+    - from there to INTERLEAVE_ATOMS, over all the nodes (the gather path reads every thread's
+      rows; the tuner may then take both sockets): 12k T-M 50.3 -> 41.5 ms (median of 3),
+      T-S 30.7 -> 26.4, T-L 131.9 -> 100.0; 28k T-M 98.5 -> 83.4;
+    - from INTERLEAVE_ATOMS none: the halo path's pages are each thread's own rows, which first
+      touch places (41k-98k: level, or up to 5% slower interleaved);
+    - none where the first socket spans fewer than INTERLEAVE_SOCKET_NODES nodes: with one or two
+      nodes a socket no gain was measured, and first touch is kept.
+    $SO3LR_CPU_INTERLEAVE: auto (default), socket (the first socket's nodes at any size), all
+    (all the nodes at any size), 0 (none). Nothing where JAX has started, off Linux, with one node,
+    where $SO3LR_CPU_THREADS is set (a shared node) or $SO3LR_CPU_PIN=0; $SO3LR_CPU_SOCKETS=1
+    takes the first socket's nodes and all all the nodes (below INTERLEAVE_ATOMS). The CLI calls
+    it (check.prepare_cpu_engine): it is the whole process's memory policy, so So3lrEngine does
+    not. Returns the nodes (also numa_interleave_nodes()), or None."""
+    if "nodes" in _INTERLEAVE or n is None or not sys.platform.startswith("linux"):
+        return _INTERLEAVE.get("nodes")
+    mode = os.environ.get("SO3LR_CPU_INTERLEAVE", "auto").strip().lower()
+    if mode in ("0", "off", "none"):
+        return None
+    if mode not in ("auto", "socket", "all"):
+        raise ValueError(f"SO3LR_CPU_INTERLEAVE must be auto, socket, all or 0 (not {mode!r})")
+    if os.environ.get("SO3LR_CPU_THREADS") or os.environ.get("SO3LR_CPU_PIN", "1").strip() == "0":
+        return None
+    try:
+        from jax._src import xla_bridge
+        if xla_bridge.backends_are_initialized():
+            return None
+        cpus = os.sched_getaffinity(0)
+    except (ImportError, AttributeError):
+        return None
+    topo = _cpu_topology(cpus)
+    if not topo:
+        return None
+    every = sorted({nd for _, _, nd in topo.values()})
+    if len(every) < 2:
+        return None
+    cores, nodes = {}, {}
+    for p, core, nd in topo.values():
+        cores.setdefault(p, set()).add(core)
+        nodes.setdefault(p, set()).add(nd)
+    first = max(cores, key=lambda p: (len(cores[p]), -p))           # pin.h's ordered_cpus: the first socket
+    if mode == "auto" and len(nodes[first]) < INTERLEAVE_SOCKET_NODES:
+        # fewer nodes a socket (one or two): no gain measured there, first touch kept
+        return None
+    one = sorted(nodes[first])
+    socks = os.environ.get("SO3LR_CPU_SOCKETS", "auto").strip().lower()
+    if mode == "socket":
+        want = one
+    elif mode == "all":
+        want = every
+    elif n >= INTERLEAVE_ATOMS:
+        return None
+    elif socks == "1" or (socks != "all" and len(cores[first]) >= 32
+                          and n < INTERLEAVE_SOCKET_ATOMS * sum(map(len, cores.values()))):
+        want = one
+    else:
+        want = every
+    if len(want) < 2 or not _set_interleave(want):
+        return None
+    _INTERLEAVE["nodes"] = want
+    _INTERLEAVE["sockets"] = len({p for p in nodes if nodes[p] & set(want)})
+    return want
+
+
+def numa_interleave_nodes():
+    """The NUMA nodes numa_interleave interleaved this process's pages over, or None."""
+    return _INTERLEAVE.get("nodes")
+
+
+def numa_interleave_wide():
+    """Whether numa_interleave spread this process's pages over the nodes of more than one
+    socket (cpu.team then starts on all of them: a one-socket team would read half its pages
+    from the other socket)."""
+    return _INTERLEAVE.get("sockets", 0) > 1
+
+
+def _build(cxx, srcs, flags, out):
+    """The library at out: each source compiled to an object by a compiler process of its own, as
+    many at once as this process has CPUs, then linked (the same flags throughout: the same library
+    as one compiler call on all the sources, in about the time of the slowest source)."""
+    import tempfile
+    tmp = f"{out}.{os.getpid()}.tmp"
+    inc = f"-I{jax.ffi.include_dir()}"
+    logger.info("CPU engine: building the C++ kernels (once), each source as `%s -c SOURCE`, then "
+                "linked to %s: %s", " ".join([cxx, *flags, inc]), out, " ".join(srcs))
+    with tempfile.TemporaryDirectory(dir=os.path.dirname(out)) as d:
+        procs = []                              # (process, source, object, its stderr: a file, never a full pipe)
+        try:
+            cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
+            for i in range(0, len(srcs), cpus):
+                batch = []
+                for src in srcs[i:i + cpus]:
+                    obj, log = (os.path.join(d, os.path.basename(src) + ext) for ext in (".o", ".err"))
+                    with open(log, "w") as err:
+                        batch.append((subprocess.Popen([cxx, *flags, inc, "-c", src, "-o", obj],
+                                                       stdout=subprocess.DEVNULL, stderr=err), src, obj, log))
+                    procs.append(batch[-1])           # killed in the finally block if a later start fails
+                for proc, src, _, log in batch:
+                    if proc.wait() != 0:
+                        with open(log) as err:
+                            raise BuildError(f"CPU kernels: the compiler failed on {os.path.basename(src)}:\n"
+                                             f"{err.read()[-4000:]}")
+            link = subprocess.run([cxx, *flags, *(obj for _, _, obj, _ in procs), "-o", tmp], capture_output=True,
+                                  text=True)
+            if link.returncode != 0:
+                raise BuildError(f"CPU kernels: the link failed:\n{link.stderr[-4000:]}")
+            os.replace(tmp, out)
+        finally:
+            for proc, _, _, _ in procs:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+            if os.path.exists(tmp):
+                os.remove(tmp)
