@@ -327,10 +327,8 @@ class FlashDomains:
             gc.collect()
             params = self._on(p, "params", lambda: self.params)
             eng = FlashSO3LR(params, self.statics, np.asarray(zz), np.diag(sub_L),     # run staged, a domain at a time
-                             total_charge=self.total_charge, total_spin=self.total_spin, **dict(kw, staged=True))
-            eng.x0_table = self._on(p, "x0", lambda: eng._embed_table(
-                jnp.asarray(self.zu), jnp.asarray(self.counts, eng.dtype), self.total_charge,
-                self.total_spin))                # before anything is traced
+                             total_charge=self.total_charge, total_spin=self.total_spin,
+                             elements=(self.zu, self.counts), **dict(kw, staged=True))
             self._engines[(p, key)] = ((n_pad, tuple(sub_L)), eng)
         return self._engines[(p, key)][1]
 

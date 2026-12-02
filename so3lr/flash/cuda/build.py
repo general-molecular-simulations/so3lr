@@ -40,15 +40,29 @@ class BuildError(RuntimeError):
 def kernel_flags(variant):
     """{"fwd", "bwd", "lr"}: (source, flags) for ``variant`` = (features, heads, components,
     hidden units, degrees as nibbles, rank) on this GPU."""
-    F, NH, M, SH, degs, rank = variant
     t = tiles(variant)
-    v = [f"-DVF={F}", f"-DVNH={NH}", f"-DVM={M}", f"-DVSH={SH}", f"-DVDEGS={degs:#x}", f"-DRANK={rank}"]
-    extra = os.environ.get("SO3LR_CUDA_FLAGS", "").split()
+    v = _variant_defines(variant)
+    extra = _extra_flags()
     return {
         "fwd": ("attn_pair7.cu", v + t["fwd"].flags() + ["-DLDM"] + extra),
         "bwd": ("attn_bwd7.cu", v + t["bwd"].flags() + ["-DGSPLIT=2", "-DLDM"] + extra),
         "lr": ("lr.cu", ["--use_fast_math"] + extra),
     }
+
+
+def layer0_flags(variant, elements):
+    """(source, flags) of layer 0's table kernels (layer0.cu) for ``variant`` and systems of up
+    to ``elements`` elements (a power of two: the per-atom sums per element are registers)."""
+    return "layer0.cu", _variant_defines(variant) + [f"-DVT={elements}"] + _extra_flags()
+
+
+def _variant_defines(variant):
+    F, NH, M, SH, degs, rank = variant
+    return [f"-DVF={F}", f"-DVNH={NH}", f"-DVM={M}", f"-DVSH={SH}", f"-DVDEGS={degs:#x}", f"-DRANK={rank}"]
+
+
+def _extra_flags():
+    return os.environ.get("SO3LR_CUDA_FLAGS", "").split()
 
 
 def bwd_copies(variant):
@@ -191,6 +205,16 @@ def load_kernels(variant):
     the cache has none: the three at once, under a lock (processes starting together on an
     empty cache build once), each keyed on its own source and flags (the long range's library
     is shared by the variants)."""
+    return _load(kernel_flags(variant))
+
+
+def load_layer0(variant, elements):
+    """Layer 0's table kernels' library (layer0_flags), built where the cache has none."""
+    return _load({"l0": layer0_flags(variant, elements)})["l0"]
+
+
+def _load(specs):
+    """{name: library} for specs {name: (source, flags)}, built where the cache has none."""
     why = problem()
     if why:
         raise RuntimeError(f"Flash CUDA kernels: {why}")
@@ -199,7 +223,7 @@ def load_kernels(variant):
     os.makedirs(root, exist_ok=True)
     headers = sorted(glob.glob(os.path.join(HERE, "*.cuh")))
     outs = {}
-    for name, (src, flags) in kernel_flags(variant).items():
+    for name, (src, flags) in specs.items():
         h = hashlib.sha256()
         for path in [os.path.join(HERE, src)] + headers:
             with open(path, "rb") as f:

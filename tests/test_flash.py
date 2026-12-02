@@ -2103,3 +2103,65 @@ def test_tune_ewald_on_flash(tmp_path):
     timed = re.findall(r"flash, lr_cutoff ([0-9.]+), PME mesh (\([0-9, ]+\))", flash)
     assert len(timed) == len(set(timed)) <= 2, timed
     assert "Optimally timed PME parameters" in flash, flash[-3000:]
+
+
+# ---- layer 0 on element-pair tables (layer0.py) ----------------------------------------
+# The tables are on by default, so the tests above run them: against the neighbour-list
+# engine (float64), in small boxes, in float32, on the CUDA kernels in chunks, on several GPUs
+# and in domains, all on water or diamond. These add several elements (the per-element sums,
+# the CUDA kernels built for eight), so3lr-tauri-l's shapes in float64 and the passes of a
+# split backward, against layer 0 off. so3lr-tauri-s and the legacy so3lr have so3lr-tauri-m's
+# layer 0.
+def _mixed():
+    """27 water boxes (5184 atoms) with a few oxygens and hydrogens made S, F, N and Cl: six
+    elements."""
+    atoms = _water((3, 3, 3))
+    z = atoms.get_atomic_numbers()
+    o, h = np.flatnonzero(z == 8), np.flatnonzero(z == 1)
+    for i, el in enumerate([16, 9, 7, 17]):
+        z[(o if el in (16, 7) else h)[i::17][:12]] = el
+    atoms.set_atomic_numbers(z)
+    return atoms
+
+
+@GPU
+@pytest.mark.parametrize("model,kw", [
+    ("so3lr-tauri-m-2606", dict(keep_layer_inputs=False, split_blocks=True)),
+    ("so3lr-tauri-l-2606", {}),
+])
+def test_layer0_tables_match_the_attention(model, kw):
+    """Layer 0 on element-pair tables gives the attention kernels' energy, forces and
+    dE/d(strain) per axis to rounding (float64, six elements), jitted and staged."""
+    atoms = _mixed()
+    R = jnp.asarray(atoms.get_positions(), jnp.float64)
+    e_ref, f_ref, w_ref = _engine(model, atoms, "float64", layer0_tables=False, **kw).energy_forces_strain(
+        R, diag=True)
+    eng = _engine(model, atoms, "float64", layer0_tables=True, **kw)     # explicit: off by default on ROCm
+    for call in (eng.energy_forces_strain, eng.energy_forces_strain_staged):
+        e, f, w = call(R, diag=True)
+        _check("energy", e, e_ref, 1e-12)
+        _check("forces", f, f_ref, 1e-10)
+        _check("dE/d(strain) per axis", w, w_ref, 1e-10)
+
+
+@CUDA
+def test_cuda_layer0_tables():
+    """Layer 0 on the CUDA table kernels (layer0.cu, built for eight elements) gives the float64
+    engine's energy, forces and dE/d(strain) per axis without the tables to float32 accuracy,
+    jitted and staged; and forces as close as the attention kernels' own layer 0."""
+    model, atoms = "so3lr-tauri-m-2606", _mixed()
+    R = atoms.get_positions()
+    e_ref, f_ref, w_ref = (np.asarray(x) for x in _engine(model, atoms, "float64", layer0_tables=False)
+                           .energy_forces_strain(jnp.asarray(R, jnp.float64), diag=True))
+    R32 = jnp.asarray(R, jnp.float32)
+    base = _engine(model, atoms, "float32", keep_attention=True, kernels="cuda", layer0_tables=False)
+    f_base = np.asarray(base.energy_forces_strain(R32, diag=True)[1])
+    eng = _engine(model, atoms, "float32", keep_attention=True, kernels="cuda")
+    assert eng.cuda_kernels.l0_prefix is not None
+    rms = lambda f: float(np.sqrt(np.mean((np.asarray(f, np.float64) - f_ref) ** 2)))  # noqa: E731
+    for call in (eng.energy_forces_strain, eng.energy_forces_strain_staged):
+        e, f, w = call(R32, diag=True)
+        _check("energy", e, e_ref, 1e-6)
+        _check("forces", f, f_ref, 1e-4)
+        _check("dE/d(strain) per axis", w, w_ref, 1e-4)
+        assert rms(f) <= 1.5 * rms(f_base) + 1e-6, (rms(f), rms(f_base))
