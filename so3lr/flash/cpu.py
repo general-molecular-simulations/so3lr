@@ -17,6 +17,8 @@ It runs from
       energy, forces = eng.energy_forces(R)                   # eV, eV/A
       energy, forces, dE_dstrain = eng.energy_forces_strain(R)
 
+* many structures at once: ``so3lr.flash.many`` (pinned single-core worker processes).
+
 It takes orthorhombic boxes at least twice the larger cutoff across (its rows hold one image of
 each partner, the minimum image) or free space (box None); the long range in real space or with
 PME (not Ewald or P3M); float32, float64, or a float32 model around float64 positions (mixed).
@@ -95,6 +97,7 @@ Developer knobs (the defaults are the measured best; for experiments and the tes
   SO3LR_CPU_PROJ=xla, SO3LR_CPU_FFT=xla
                            XLA's projections, XLA's FFTs
   SO3LR_CPU_FLAGS          extra compiler flags (a library of their own)
+  SO3LR_MANY_CPUS          internal: so3lr.flash.many's worker CPU sets
 """
 from __future__ import annotations
 

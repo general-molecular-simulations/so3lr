@@ -1,0 +1,175 @@
+"""so3lr.flash.many: the workers' CPU sets, the order structures are given out in, the MD
+integrator, a whole run (two pinned worker processes, through the script's entry point)
+against the same work done in this process, and a failing one through `so3lr many`."""
+import json
+import os
+
+import numpy as np
+import pytest
+
+
+def _cores(sockets=2, domains=2, per=4, smt=True):
+    """A made-up topology: sockets x cache domains x cores, CPU c's sibling c + 1000."""
+    out, cpu = [], 0
+    for s in range(sockets):
+        for d in range(domains):
+            for c in range(per):
+                out.append(dict(cpu=cpu, cpus=[cpu, cpu + 1000] if smt else [cpu], socket=s, core=d * per + c,
+                                l3=f"s{s}d{d}"))
+                cpu += 1
+    return out
+
+
+def test_worker_cpus_spread_and_groups():
+    from so3lr.flash.many import worker_cpus
+    cores = _cores()
+    one = worker_cpus(1, cores=cores)
+    assert sorted(c for g in one for c in g) == list(range(16)) and all(len(g) == 1 for g in one)
+    # one core a worker, in turn over the sockets and, within each, their cache domains
+    assert one[:4] == [[0], [8], [4], [12]]
+    assert worker_cpus(1, workers=3, cores=cores) == [[0], [8], [4]]
+    # groups of k cores inside a cache domain where they fit
+    four = worker_cpus(4, cores=cores)
+    assert four == [[0, 1, 2, 3], [8, 9, 10, 11], [4, 5, 6, 7], [12, 13, 14, 15]]
+    # k = 3: one group a domain, the domains' leftovers of a socket grouped too
+    three = worker_cpus(3, cores=cores)
+    assert len(three) == 4 and all(len(g) == 3 for g in three)
+    assert {c // 8 for c in three[1]} == {1}                # the second group on the other socket
+    # larger than a socket: across the sockets (one engine on all cores)
+    assert worker_cpus(16, cores=cores) == [list(range(16))]
+    assert [len(g) for g in worker_cpus(12, cores=cores)] == [12]
+    # smt: a worker on each CPU of each core
+    smt = worker_cpus(1, smt=True, cores=cores)
+    assert len(smt) == 32 and sorted(g[0] for g in smt) == sorted(list(range(16)) + list(range(1000, 1016)))
+
+
+def test_auto_cores_per_worker():
+    from so3lr.flash.many import auto_cores_per_worker
+    assert auto_cores_per_worker([45] * 200, 128) == 1           # more structures than cores: one each
+    assert auto_cores_per_worker([45] * 72, 128) == 1
+    assert auto_cores_per_worker([45] * 32, 128) == 3            # the team's cap: a thread per 16 atoms
+    assert auto_cores_per_worker([6000] * 16, 128) == 8          # fewer structures than cores: shared out
+    assert auto_cores_per_worker([6000] * 64, 128, workers=8) == 16
+
+
+def test_physical_cores_here():
+    from so3lr.flash.many import physical_cores
+    cores = physical_cores()
+    assert cores and all(c["cpu"] in c["cpus"] for c in cores)
+    cpus = [c for core in cores for c in core["cpus"]]
+    assert len(cpus) == len(set(cpus))
+
+
+def test_task_queue_prefers_composition_then_shape():
+    from so3lr.flash.many import TaskQueue, composition, shape
+    zs = {0: [6, 1, 1, 1, 1], 1: [8, 1, 1], 2: [6, 1, 1, 1, 1], 3: [6, 8, 1, 1, 1, 1], 4: [6, 6, 7, 1, 1, 1, 1, 1, 1],
+          5: [1, 6, 7]}
+    items = [(i, composition(z), shape(z), len(z)) for i, z in zs.items()]
+    q = TaskQueue(items)
+    c0, s0 = composition(zs[0]), shape(zs[0])
+    assert q.next() == 4                     # the largest first
+    assert q.next(c0, s0) == 0               # then the asking worker's composition ...
+    assert q.next(c0, s0) == 2
+    assert q.next(c0, s0) == 1               # ... its element count (two), before the larger 3 ...
+    assert q.next(c0, s0) == 3               # ... then the largest left
+    assert q.next(composition(zs[5]), shape(zs[5])) == 5
+    assert q.next() is None and len(q) == 0
+    # conformers: a worker with nothing of its own takes a composition no other worker is on
+    a, b = [6, 8, 1, 1, 1, 1], [7, 8, 1, 1, 1, 1]
+    q = TaskQueue([(i, composition(z), shape(z), 6) for i, z in enumerate([a, a, a, b, b, b])])
+    first = q.next()
+    assert first == 0 and q.next(busy={composition(a)}) == 3
+    assert q.next(composition(a), shape(a), busy={composition(b)}) == 1
+    assert q.next(busy={composition(a), composition(b)}) == 2     # nothing free: the largest left
+
+
+class _Harmonic:
+    """energy_forces of independent harmonic springs to the start (k in eV/A^2)."""
+
+    def __init__(self, x0, k=5.0):
+        self.x0, self.k = np.array(x0, np.float64), k
+
+    def energy_forces(self, x):
+        d = np.asarray(x) - self.x0
+        return 0.5 * self.k * float((d * d).sum()), -self.k * d
+
+
+def test_md_velocity_verlet_and_langevin(tmp_path):
+    from ase.build import molecule
+    from ase.io import read
+    from so3lr.flash.many import run_md
+    a = molecule("CH4")
+    eng = _Harmonic(a.positions)
+    out, last = run_md(a, eng, steps=400, dt=0.5, temperature=300.0, friction=0.0, traj_every=100, seed=1,
+                       path=str(tmp_path / "nve.extxyz"))
+    assert abs(out["total_energy_drift"]) < 1e-2 * 3 * len(a) * 300 * 8.617e-5     # 1% of 3N kT
+    frames = read(tmp_path / "nve.extxyz", ":")
+    assert [f.info["step"] for f in frames] == [0, 100, 200, 300, 400] and frames[-1].get_velocities() is not None
+    assert np.allclose(frames[-1].positions, last.positions)
+    hot = run_md(a, eng, steps=4000, dt=0.5, temperature=300.0, friction=0.05, traj_every=4000, seed=2)[0]
+    assert 200 < hot["temperature_mean"] < 500     # 15 springs over 3N - 3 dof: ~375 K
+
+
+@pytest.fixture
+def _cpp():
+    from so3lr.flash import cpp
+    if cpp.problem() is not None:
+        pytest.skip(str(cpp.problem()))
+
+
+def test_run_many_matches_in_process(tmp_path, _cpp, x64):
+    """Two structures on two pinned workers (the script's entry point): the optimised energies and the
+    last MD frame are the in-process run's (the float64 model: XLA's own threads, off in the workers,
+    change a float32 model's last bits; the same seeds)."""
+    from ase import Atoms
+    from ase.build import molecule
+    from ase.io import read, write
+    from so3lr.flash.many import Engines, main, run_structure
+    nh4 = Atoms("NH4", positions=[[0, 0, 0], [0.6, 0.6, 0.6], [-0.6, -0.6, 0.6], [-0.6, 0.6, -0.6], [0.6, -0.6, -0.6]])
+    nh4.info["charge"] = 1                   # read back from the file as numpy.int64: must reach the worker
+    mols = [molecule("H2O"), nh4]
+    for i, m in enumerate(mols):
+        m.positions += np.random.default_rng(i).normal(0, 0.05, m.positions.shape)
+        m.info["name"] = m.get_chemical_formula()
+    write(tmp_path / "in.extxyz", mols)
+    args = ["--opt-steps", "8", "--md-steps", "12", "--traj-every", "6", "--seed", "3", "--compile-cache", "none",
+            "--precision", "float64"]
+    main([str(tmp_path / "in.extxyz"), "--out", str(tmp_path / "out"), "--workers", "2"] + args)
+    rows = {r["index"]: r for r in map(json.loads, open(tmp_path / "out" / "results.jsonl"))}
+    assert sorted(rows) == [0, 1] and all("error" not in r for r in rows.values())
+    assert {r["threads"] for r in rows.values()} == {1}
+    assert [rows[0]["charge"], rows[1]["charge"]] == [0.0, 1.0] and rows[1]["name"] == "H4N"
+    summary = json.load(open(tmp_path / "out" / "summary.json"))
+    assert summary["done"] == 2 and summary["workers"] == 2
+    import glob
+    assert not glob.glob(f"/dev/shm/so3lr_tab_{os.getpid()}_*")      # the workers' shared tables removed
+    engines = Engines(precision="float64")
+    for i, m in enumerate(mols):
+        r = run_structure(engines, m, i, str(tmp_path / "here"), dict(steps=8), dict(steps=12, traj_every=6, seed=3))
+        assert r["opt"]["steps"] == rows[i]["opt"]["steps"]
+        assert abs(r["energy_opt"] - rows[i]["energy_opt"]) < 1e-9
+        assert abs(r["md"]["energy_last"] - rows[i]["md"]["energy_last"]) < 1e-9
+        stem = f"{i:05d}_{m.info['name']}.extxyz"
+        there, here = read(tmp_path / "out" / "md" / stem, ":"), read(tmp_path / "here" / "md" / stem, ":")
+        assert [f.info["step"] for f in there] == [0, 6, 12]
+        assert np.abs(there[-1].positions - here[-1].positions).max() < 2e-8      # extxyz keeps 8 decimals
+        assert abs(read(tmp_path / "out" / "opt" / stem).get_potential_energy() - rows[i]["energy_opt"]) < 1e-9
+
+
+def test_run_many_failures_exit_nonzero(tmp_path):
+    """`so3lr many` (the command line to a worker process): a structure that fails is recorded with
+    its error (an element the model was not trained on: before its engine is built) and the
+    command exits 1; an unknown optimizer stops the command before any worker starts."""
+    from ase import Atoms
+    from ase.io import write
+    from click.testing import CliRunner
+    from so3lr.cli import so3lr_cli
+    write(tmp_path / "in.extxyz", [Atoms(numbers=[118], positions=[[0.0, 0.0, 0.0]])])
+    args = ["many", str(tmp_path / "in.extxyz"), "--workers", "1", "--md-steps", "2", "--compile-cache", "none"]
+    result = CliRunner().invoke(so3lr_cli.cli, args + ["--out", str(tmp_path / "out")])
+    assert result.exit_code == 1, (result.output[-2000:], result.exception)
+    rows = [json.loads(line) for line in open(tmp_path / "out" / "results.jsonl")]
+    assert len(rows) == 1 and "Z=118" in rows[0]["error"]
+    result = CliRunner().invoke(so3lr_cli.cli, args + ["--out", str(tmp_path / "out2"), "--optimizer", "NoSuchOptimizer"])
+    assert result.exit_code != 0 and "NoSuchOptimizer" in result.output + str(result.exception)
+    assert not (tmp_path / "out2" / "results.jsonl").exists()

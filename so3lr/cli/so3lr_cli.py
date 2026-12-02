@@ -23,6 +23,7 @@ from ..md_observables import MD_OBSERVABLES
 from ..md_settings_validation import (
     DEFAULT_PRECISION, DEFAULT_PRESSURE, PRECISIONS, load_settings_yaml, resolve_ensemble, validate_md_counts)
 from ..flash.check import ENGINES, FLASH_MODES, KERNELS, prepare_cpu_engine, reserve_gpu
+from ..flash.many import MD as MANY_MD, OPT as MANY_OPT     # so3lr many's defaults (it imports the stdlib only)
 # Import-cheap (standard library only); the --model help is built from it so the
 # listed names and the default cannot go stale when a release lands.
 from ..model_registry import DEFAULT_MODEL, available_models
@@ -1710,6 +1711,72 @@ def nve_md(**kwargs) -> None:
         --dt 0.5 --md-cycles 100 --md-steps 20
     """
     run_md_simulation(ensemble='nve', **kwargs)
+
+
+# Define the 'many' subcommand: so3lr.flash.many's script (python -m so3lr.flash.many) under the CLI,
+# with its defaults (many.OPT, many.MD)
+@cli.command(name='many', short_help='Optimize and run MD on many molecules, one CPU core each')
+@click.argument('inputs', nargs=-1, type=click.Path(exists=True, dir_okay=False))
+@click.option('--out', 'out', type=click.Path(file_okay=False), default=None,
+              help='Directory for the results: opt/ and md/ trajectories, results.jsonl, summary.json, logs/.')
+@click.option('--model', '--model_path', '--model-path', 'model_path', type=str, default=None,
+              callback=_validate_model_choice, help=MODEL_HELP)
+@click.option('--precision', default='mixed', type=click.Choice(['mixed', 'float32', 'float64']),
+              help='mixed: float32 model, float64 positions and sums. [default: mixed]')
+@click.option('--lr-cutoff', default=100.0, type=float,
+              help='Long-range cutoff in Å (free space). [default: 100]')
+@click.option('--cores-per-worker', default='auto',
+              help='Cores a worker process: an integer, or auto (one each, more where there are fewer '
+                   'molecules than cores). [default: auto]')
+@click.option('--workers', type=click.IntRange(min=1), default=None,
+              help='At most this many worker processes. [default: every core, or group of cores]')
+@click.option('--smt', is_flag=True, help='A worker on each hardware thread (two a core) instead of one a core.')
+@click.option('--optimizer', default=MANY_OPT['optimizer'],
+              help=f"ASE optimizer (LBFGS, BFGS, FIRE, ...). [default: {MANY_OPT['optimizer']}]")
+@click.option('--fmax', default=MANY_OPT['fmax'], type=float,
+              help=f"Force convergence of the optimization in eV/Å. [default: {MANY_OPT['fmax']:g}]")
+@click.option('--opt-steps', default=MANY_OPT['steps'], type=click.IntRange(min=0),
+              help=f"Optimization steps at most (0: none). [default: {MANY_OPT['steps']}]")
+@click.option('--md-steps', default=MANY_MD['steps'], type=click.IntRange(min=0),
+              help=f"MD steps (0: none). [default: {MANY_MD['steps']}]")
+@click.option('--opt-only', is_flag=True, help='Optimize only (--md-steps 0).')
+@click.option('--dt', default=MANY_MD['dt'], type=float, help=f"MD timestep in fs. [default: {MANY_MD['dt']:g}]")
+@click.option('--temperature', default=MANY_MD['temperature'], type=float,
+              help=f"MD temperature in K. [default: {MANY_MD['temperature']:g}]")
+@click.option('--friction', default=MANY_MD['friction'], type=float,
+              help=f"Langevin friction in 1/fs; 0: velocity Verlet (NVE). [default: {MANY_MD['friction']:g}]")
+@click.option('--traj-every', default=MANY_MD['traj_every'], type=click.IntRange(min=1),
+              help=f"MD frames every this many steps. [default: {MANY_MD['traj_every']}]")
+@click.option('--seed', default=MANY_MD['seed'], type=int,
+              help=f"Velocity and noise seed (plus each molecule's index). [default: {MANY_MD['seed']}]")
+@click.option('--compile-cache', default='auto',
+              help='JAX compilation cache shared by the workers: a directory, auto (node-local) or none. [default: auto]')
+@click.option('--limit', type=click.IntRange(min=1), default=None, help='The first this many molecules only.')
+@click.option('--help', '-h', is_flag=True, help='Show command help.')
+def many_command(inputs, out, model_path, precision, lr_cutoff, cores_per_worker, workers, smt, optimizer, fmax,
+                 opt_steps, md_steps, opt_only, dt, temperature, friction, traj_every, seed, compile_cache, limit,
+                 help) -> None:
+    """Optimize and then run MD on each of many molecules on the CPU engine, spread over worker
+    processes pinned to one core each (more for large molecules), every frame of every input
+    file. Molecules in free space only; charge and multiplicity from each structure's info
+    (as for So3lrCalculator). Exits 1 if any molecule failed (results.jsonl says why).
+
+    \b
+    so3lr many mols.extxyz --out results
+    so3lr many mols.extxyz --out results --opt-only
+    """
+    if _help_or_require_input(help, **{'INPUTS': inputs, '--out': out}):
+        return
+    if cores_per_worker != 'auto' and not str(cores_per_worker).isdigit():
+        raise click.BadParameter("an integer, or auto", param_hint="'--cores-per-worker'")
+    from ..flash import many
+    many.run_files(inputs, out, limit=limit, model=model_path,
+                   cores_per_worker=cores_per_worker if cores_per_worker == 'auto' else int(cores_per_worker),
+                   workers=workers, smt=smt, opt=dict(optimizer=optimizer, fmax=fmax, steps=opt_steps),
+                   md=dict(steps=0 if opt_only else md_steps, dt=dt, temperature=temperature, friction=friction,
+                           traj_every=traj_every, seed=seed),
+                   precision=precision, lr_cutoff=lr_cutoff,
+                   compile_cache=None if compile_cache == 'none' else compile_cache)
 
 
 # Define the 'eval' subcommand

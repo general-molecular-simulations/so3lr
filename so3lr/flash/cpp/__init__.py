@@ -22,7 +22,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 FLAGS = ["-O3", "-std=c++17", "-fPIC", "-shared", "-fno-math-errno", "-fno-trapping-math", "-Wno-unknown-pragmas"]
 SOURCES = ("attn.cc", "terms.cc", "rows.cc", "pme.cc", "post.cc", "fft.cc", "proj.cc", "heads.cc", "serial.cc",
            "attn_none.cc")
-HEADERS = ("cells.h", "omp_shim.h", "dense.h", "fft.h", "sched.h", "pin.h", "projblk.h", "headsblk.h",
+HEADERS = ("cells.h", "omp_shim.h", "dense.h", "fft.h", "sched.h", "pin.h", "projblk.h", "headsblk.h", "shro.h",
            "ylm.h")
 SYMBOLS = {"attn_fwd": "AttnFwd", "attn_bwd": "AttnBwd", "l0_fwd": "L0Fwd", "l0_bwd": "L0Bwd", "rep": "Rep",
            "post_fwd": "PostFwd", "post_bwd": "PostBwd", "rfft3": "Rfft3", "irfft3": "Irfft3",

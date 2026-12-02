@@ -15,9 +15,9 @@ from so3lr.md_settings_validation import DEFAULT_PRESSURE, load_settings_yaml, r
 PROJECT_ROOT = pathlib.Path(__file__).resolve().parent.parent
 MD_SETTINGS_PATH = PROJECT_ROOT / "so3lr" / "cli" / "md_settings.yaml"
 
-SUBCOMMANDS = ["opt", "nvt", "nvt-langevin", "npt", "nve", "eval", "finetune", "train", "tune-ewald"]
+SUBCOMMANDS = ["opt", "nvt", "nvt-langevin", "npt", "nve", "many", "eval", "finetune", "train", "tune-ewald"]
 # All visible command groups; the legacy init alias intentionally stays hidden.
-HELP_LISTED_COMMANDS = ["start", "show", "resume", "opt", "nvt", "nvt-langevin", "npt", "nve", "eval", "finetune", "train", "tune-ewald"]
+HELP_LISTED_COMMANDS = ["start", "show", "resume", "opt", "nvt", "nvt-langevin", "npt", "nve", "many", "eval", "finetune", "train", "tune-ewald"]
 
 
 # ---------------------------------------------------------------------------

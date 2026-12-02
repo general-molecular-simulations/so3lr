@@ -86,7 +86,7 @@ def format_overview(command, ctx, formatter, version):
                              f'Use {click.style("so3lr --settings run.yaml", bold=True)} to run a saved setup.')
 
     groups = (
-        ('Set up and run', ('start', 'opt', 'nvt', 'nvt-langevin', 'npt', 'nve')),
+        ('Set up and run', ('start', 'opt', 'nvt', 'nvt-langevin', 'npt', 'nve', 'many')),
         ('Monitor and continue', ('show', 'resume')),
         ('Evaluate and train', ('eval', 'finetune', 'train')),
         ('Tune electrostatics', ('tune-ewald',)),

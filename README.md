@@ -101,6 +101,13 @@ another), which takes a minute or more once. Its threads and pinning are set by 
 variables, which are listed in [`so3lr/flash/cpu.py`](so3lr/flash/cpu.py). From Python, use
 `So3lrEngine(numbers, engine="cpu")`.
 
+To optimize and then run MD on many molecules at once, each on its own core, use `so3lr many`.
+It works on molecules in free space only:
+
+```shell
+so3lr many molecules.extxyz --out results --md-steps 1000   # --opt-only: no MD
+```
+
 ## Models
 
 The models are bundled with the package and selected by name. The SO3LR Tauri

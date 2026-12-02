@@ -105,8 +105,8 @@ jobs:
             # The CPU engine (so3lr.flash.cpu, --engine cpu): its C++ kernels are built with the
             # runner's g++ on first use (a library per model width, cached under ~/.cache for the
             # job), then checked against the neighbour-list potential.
-            run_short: "uv run --no-sync pytest tests/test_cpu_engine.py tests/test_cpu_cli.py -v --tb=short"
-            run_full: "uv run --no-sync pytest tests/test_cpu_engine.py tests/test_cpu_cli.py -v --tb=short --full"
+            run_short: "uv run --no-sync pytest tests/test_cpu_engine.py tests/test_cpu_many.py tests/test_cpu_cli.py -v --tb=short"
+            run_full: "uv run --no-sync pytest tests/test_cpu_engine.py tests/test_cpu_many.py tests/test_cpu_cli.py -v --tb=short --full"
     runs-on: ubuntu-latest
     name: "${{ matrix.name }}"
     # The full md-regressions lane launches every drift case in a fresh Python
