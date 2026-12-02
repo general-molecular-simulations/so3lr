@@ -444,6 +444,38 @@ def test_team_starts_on_both_sockets_when_pages_are_interleaved_over_both(monkey
         cpp._INTERLEAVE.clear()
 
 
+# ---- so3lr many (a run on its workers: test_cpu_many) ------------------------------------------
+def test_so3lr_many_maps_its_options(tmp_path, monkeypatch):
+    """`so3lr many`'s options reach so3lr.flash.many.run_files unchanged (--opt-only: no MD steps),
+    the others many's own defaults; a periodic structure is refused before any worker starts; bare
+    `so3lr many` shows its help."""
+    from ase.build import molecule
+    from ase.io import write
+    from click.testing import CliRunner
+    from so3lr.cli import so3lr_cli
+    from so3lr.flash import many
+    write(tmp_path / "in.extxyz", [molecule("H2O")])
+    seen = []
+    monkeypatch.setattr(many, "run_files", lambda paths, out, **kw: seen.append((paths, out, kw)))
+    result = CliRunner().invoke(so3lr_cli.cli, ["many", str(tmp_path / "in.extxyz"), "--out", str(tmp_path / "o"),
+                                                "--opt-only", "--cores-per-worker", "2", "--workers", "3",
+                                                "--model", "so3lr-tauri-s", "--fmax", "0.02"])
+    assert result.exit_code == 0, (result.output, result.exception)
+    paths, out, kw = seen[0]
+    assert list(paths) == [str(tmp_path / "in.extxyz")] and out == str(tmp_path / "o")
+    assert (kw["cores_per_worker"], kw["workers"], kw["model"]) == (2, 3, "so3lr-tauri-s")
+    assert kw["opt"] == dict(many.OPT, fmax=0.02) and kw["md"] == dict(many.MD, steps=0), kw
+    result = CliRunner().invoke(so3lr_cli.cli, ["many", str(tmp_path / "in.extxyz"), "--out", "o",
+                                                "--cores-per-worker", "two"])
+    assert result.exit_code == 2 and "--cores-per-worker" in result.output
+    assert "Usage:" in CliRunner().invoke(so3lr_cli.cli, ["many"]).output
+    monkeypatch.undo()
+    write(tmp_path / "box.extxyz", [_water()])
+    result = CliRunner().invoke(so3lr_cli.cli, ["many", str(tmp_path / "box.extxyz"), "--out", str(tmp_path / "b")])
+    assert result.exit_code != 0 and "free space only" in str(result.exception), (result.output, result.exception)
+
+
+@pytest.mark.skipif(not __import__("sys").platform.startswith("linux"), reason="glibc's malloc arenas: Linux")
 def test_cli_sets_the_malloc_arena_before_jax_starts(tmp_path):
     """A new `so3lr nvt --engine cpu` process (the MD itself stubbed out, JAX_PLATFORMS unset):
     prepare_cpu_engine runs before anything starts JAX's client (the display's logger imports

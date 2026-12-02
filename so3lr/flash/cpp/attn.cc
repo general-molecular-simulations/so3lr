@@ -100,6 +100,7 @@
 
 #include "pin.h"
 #include "sched.h"
+#include "shro.h"
 #include "xla/ffi/api/ffi.h"
 #include <cstdio>
 #include <mutex>
@@ -2306,7 +2307,7 @@ static Params<ffi::NativeType<DT>> params(S32 nbr, S32 rev, S32 pidx, B<DT> ce, 
   p.k2 = k2.typed_data(); p.ev = ev.typed_data();
   p.wa1 = wa1.typed_data(); p.ba1 = ba1.typed_data(); p.wb1 = wb1.typed_data(); p.bb1 = bb1.typed_data();
   p.wa2 = wa2.typed_data(); p.ba2 = ba2.typed_data(); p.wb2 = wb2.typed_data(); p.bb2 = bb2.typed_data();
-  p.tab = tab.typed_data();
+  p.tab = shro::share(tab.typed_data(), (size_t)tab.element_count());   // one copy a node under so3lr many (shro.h)
   p.cdeg = cdeg.typed_data(); p.md = md.typed_data(); p.yc = yc.typed_data();
   p.spacing = scal.typed_data()[0];
   p.wbt1 = wbt1.typed_data(); p.wbt2 = wbt2.typed_data();
