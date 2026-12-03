@@ -289,7 +289,8 @@ def _report_step(reporter, step, start_step, epoch, num_epochs):
 # their units: training works in eV and Angstrom.
 _SHOWN_ERRORS = (('energy_mae', 'Energy MAE', 'eV'), ('forces_mae', 'Force MAE', 'eV/Å'),
                  ('stress_mae', 'Stress MAE', 'eV/Å³'), ('dipole_vec_mae', 'Dipole MAE', 'e·Å'),
-                 ('hirshfeld_ratios_mae', 'Hirshfeld ratio MAE', ''))
+                 ('hirshfeld_ratios_mae', 'Hirshfeld ratio MAE', ''),
+                 ('a0_ratios_mae', 'a0 ratio MAE', ''))
 
 
 def _report_validation(step, epoch, eval_metrics):
@@ -725,6 +726,8 @@ def _split_batch(batch: Dict[str, jnp.ndarray], targets: list[str]):
     """(model inputs, labels keyed by target): a target missing from the batch takes its
     _RATIO_ALIAS partner's label, which is then kept out of the inputs (trace-time only)."""
     label_keys = {t: t if t in batch else _RATIO_ALIAS.get(t, t) for t in targets}
+    if len(set(label_keys.values())) < len(label_keys):
+        raise ValueError(f'loss_weights {targets} name both spellings of one ratio label.')
     inputs = {k: v for k, v in batch.items() if k not in label_keys.values()}
     outputs_true = {t: batch[k] for t, k in label_keys.items() if k in batch}
     return inputs, outputs_true
@@ -761,8 +764,8 @@ def make_loss_fn(
     for _t in targets:
         if _t in _RATIO_ALIAS:
             logger.info(
-                f"[loss] ratio target '{_t}' is alias-aware: model output "
-                f"'{_RATIO_ALIAS[_t]}' (if present) will be remapped to '{_t}'."
+                f"[loss] ratio target '{_t}' is alias-aware: a label or model output "
+                f"keyed '{_RATIO_ALIAS[_t]}' is scored as '{_t}'."
             )
             break
 

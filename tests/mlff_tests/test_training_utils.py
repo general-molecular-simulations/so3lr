@@ -299,3 +299,13 @@ def test_ratio_alias_remaps_batch_labels(fn_factory, target_key, label_key, pred
     npt.assert_allclose(metrics[f'{target_key}_mae'], expected_mae, atol=1e-6)
     npt.assert_allclose(metrics[f'{target_key}_mse'], expected_mse, atol=1e-6)
 
+
+@pytest.mark.parametrize('fn_factory', [training_utils.make_loss_fn, training_utils.make_val_fn])
+def test_both_ratio_spellings_are_refused(fn_factory):
+    """Both spellings would score one label twice, doubling its weight."""
+    batch = {'batch_segments': jnp.zeros(3, dtype=int), 'graph_mask': jnp.ones(1, dtype=bool),
+             'hirshfeld_ratios': jnp.ones(3)}
+    eval_fn = fn_factory(lambda params, **inputs: {'a0_ratios': jnp.ones(3)},
+                         weights={'a0_ratios': 1.0, 'hirshfeld_ratios': 1.0})
+    with pytest.raises(ValueError, match='both spellings'):
+        eval_fn({}, batch)
