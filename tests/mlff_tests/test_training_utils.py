@@ -276,13 +276,11 @@ def test_fit_skips_checkpoints_with_non_finite_loss(
     ],
 )
 def test_ratio_alias_remaps_batch_labels(fn_factory, target_key, label_key, pred_key):
-    """Loss and validation functions resolve ratio labels via _RATIO_ALIAS from
-    the batch rather than after filtering to target keys, and keep the aliased
-    label key out of model inputs."""
-    seen_input_keys = []
+    """A ratio target is scored on the batch label of either spelling, and that label
+    is never passed to the model as an input."""
 
     def obs_fn(params, **inputs):
-        seen_input_keys.append(set(inputs))
+        assert label_key not in inputs
         return {pred_key: jnp.array([1.2, 0.8, 1.5])}
 
     batch = {
@@ -300,4 +298,4 @@ def test_ratio_alias_remaps_batch_labels(fn_factory, target_key, label_key, pred
     npt.assert_allclose(loss, expected_mse, atol=1e-6)
     npt.assert_allclose(metrics[f'{target_key}_mae'], expected_mae, atol=1e-6)
     npt.assert_allclose(metrics[f'{target_key}_mse'], expected_mse, atol=1e-6)
-    assert label_key not in seen_input_keys[0]
+

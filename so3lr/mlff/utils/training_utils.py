@@ -696,8 +696,8 @@ property_to_loss = {
 
 # Ratio-head alias: legacy SO3LR emits 'hirshfeld_ratios'; the new so3lr-tauri-s/m/l
 # models emit 'a0_ratios' (per-atom static-polarizability ratios). Loaded data
-# is always keyed 'hirshfeld_ratios'. We accept either spelling in loss_weights
-# and remap at the loss-fn entry point so users do not see a KeyError.
+# is always keyed 'hirshfeld_ratios'. We accept either spelling in loss_weights:
+# _split_batch resolves the label and _prediction_key the model output.
 _RATIO_ALIAS = {'hirshfeld_ratios': 'a0_ratios', 'a0_ratios': 'hirshfeld_ratios'}
 
 # Anchor targets ('anchor_<quantity>'): <quantity> as predicted by the model being
@@ -721,23 +721,14 @@ def _prediction_key(target: str, outputs_predict: Dict) -> str:
     return key
 
 
-def _split_batch(batch: Dict[str, jnp.ndarray], targets):
-    """Split a batch into model inputs and target labels, resolving _RATIO_ALIAS
-    before filtering so aliased labels (e.g. 'hirshfeld_ratios' for target
-    'a0_ratios') are mapped into outputs_true and excluded from inputs
-    (trace-time only)."""
-    label_sources = {}
-    for target in targets:
-        if target in batch:
-            label_sources[target] = target
-        else:
-            alias = _RATIO_ALIAS.get(target)
-            if alias is not None and alias in batch:
-                label_sources[target] = alias
-    excluded = set(targets) | set(label_sources.values())
-    inputs = {k: v for k, v in batch.items() if k not in excluded}
-    outputs_true = {target: batch[src] for target, src in label_sources.items()}
+def _split_batch(batch: Dict[str, jnp.ndarray], targets: list[str]):
+    """(model inputs, labels keyed by target): a target missing from the batch takes its
+    _RATIO_ALIAS partner's label, which is then kept out of the inputs (trace-time only)."""
+    label_keys = {t: t if t in batch else _RATIO_ALIAS.get(t, t) for t in targets}
+    inputs = {k: v for k, v in batch.items() if k not in label_keys.values()}
+    outputs_true = {t: batch[k] for t, k in label_keys.items() if k in batch}
     return inputs, outputs_true
+
 
 def make_loss_fn(
     obs_fn: Callable, weights: Dict, scales: Dict = None,
@@ -765,8 +756,8 @@ def make_loss_fn(
     _scales = {k: jnp.ones(1) for k in targets} if scales is None else scales
     target_to_idx = {t: i for i, t in enumerate(targets)}
 
-    # One-time announcement if a ratio target is present; the actual rename
-    # happens at JIT-trace time inside loss_fn below.
+    # One-time announcement if a ratio target is present; the rename itself happens
+    # at trace time, in _split_batch (labels) and _prediction_key (predictions).
     for _t in targets:
         if _t in _RATIO_ALIAS:
             logger.info(
