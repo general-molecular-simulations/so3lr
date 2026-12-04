@@ -244,9 +244,11 @@ def _geometry(px, py, pz, jj, emask, ax, ay, az, Lx, Ly, Lz, rc, sh=None):
     uy = jnp.where(ok, dy * inv, 0.0)
     uz = jnp.where(ok, dz * inv, 0.0)
     x = r / rc
+    y = 1.0 - x
+    y2 = y * y
     inside = r < rc
-    cut = jnp.where(inside, 1.0 - 6.0 * x ** 5 + 15.0 * x ** 4 - 10.0 * x ** 3, 0.0)
-    dcut = jnp.where(inside, (-30.0 * x ** 4 + 60.0 * x ** 3 - 30.0 * x ** 2) / rc, 0.0)
+    cut = jnp.where(inside, (y2 * y) * (1.0 + x * (3.0 + 6.0 * x)), 0.0)
+    dcut = jnp.where(inside, (-30.0 * x * x * y2) / rc, 0.0)
     return ux, uy, uz, r, cut, dcut
 
 
