@@ -52,13 +52,9 @@ def mlp(p, names, x, *, use_bias=True, final_use_bias=True):
 
 def scalar_equivariant_exchange(p, scalar_features, equivariant_features, *, degrees):
     repeats, total = degree_repeats(degrees)
-    F = scalar_features.shape[-1]
-    l0 = l0_contraction(equivariant_features, degrees)
-    w = p["mlp_layer_2"]["kernel"]
-    updates = scalar_features @ w[:F, :] + l0 @ w[F:, :]
-    if "bias" in p["mlp_layer_2"] and p["mlp_layer_2"]["bias"] is not None:
-        updates = updates + p["mlp_layer_2"]["bias"]
-    scalar_update, equivariant_update = jnp.split(updates, [F], axis=-1)
+    features = jnp.concatenate([scalar_features, l0_contraction(equivariant_features, degrees)], axis=-1)
+    updates = linear(p["mlp_layer_2"], features)
+    scalar_update, equivariant_update = jnp.split(updates, [scalar_features.shape[-1]], axis=-1)
     equivariant_update = jnp.repeat(equivariant_update, repeats=repeats, axis=-1, total_repeat_length=total)
     return scalar_update, equivariant_update * equivariant_features
 

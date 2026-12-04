@@ -726,27 +726,30 @@ __global__ void __launch_bounds__(MW_V3 * 32, 3) att_msg_v3(MsgV3Params p) {
   }
 }
 
-static int g_pair_v3_smem_ready = 0;
-extern "C" int InitPair7Smem() {
+static uint64_t g_pair_v3_smem_mask = 0;
+extern "C" int InitPair7Smem(int dev) {
   cudaError_t err = cudaSuccess;
   if (PAIR_V3_SMEM > 48 * 1024) {
-    int orig = 0, ndev = 0;
-    if (cudaGetDevice(&orig) != cudaSuccess || cudaGetDeviceCount(&ndev) != cudaSuccess || ndev <= 0) ndev = 1;
-    for (int dev = 0; dev < ndev; ++dev) {
-      if (cudaSetDevice(dev) != cudaSuccess) continue;
-      cudaError_t e1 = cudaFuncSetAttribute(att_pair_v3<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, PAIR_V3_SMEM);
-      cudaError_t e2 = cudaFuncSetAttribute(att_pair_v3<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, PAIR_V3_SMEM);
-      if (err == cudaSuccess) err = (e1 != cudaSuccess) ? e1 : e2;
+    int orig = 0;
+    const bool sw = (dev >= 0 && cudaGetDevice(&orig) == cudaSuccess && orig != dev);
+    if (sw) {
+      err = cudaSetDevice(dev);
+      if (err != cudaSuccess) return (int)err;
     }
-    cudaSetDevice(orig);
+    cudaError_t e1 = cudaFuncSetAttribute(att_pair_v3<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, PAIR_V3_SMEM);
+    cudaError_t e2 = cudaFuncSetAttribute(att_pair_v3<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, PAIR_V3_SMEM);
+    err = (e1 != cudaSuccess) ? e1 : e2;
+    if (sw) cudaSetDevice(orig);
   }
-  if (err == cudaSuccess) g_pair_v3_smem_ready = 1;
+  if (err == cudaSuccess && dev >= 0 && dev < 64) g_pair_v3_smem_mask |= (1ULL << dev);
   return (int)err;
 }
 static void maybe_init_pair_v3_smem(cudaStream_t stream) {
-  if (g_pair_v3_smem_ready) return;
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return;
+  if (g_pair_v3_smem_mask & (1ULL << dev)) return;
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-  if (cudaStreamIsCapturing(stream, &cap) == cudaSuccess && cap == cudaStreamCaptureStatusNone) InitPair7Smem();
+  if (cudaStreamIsCapturing(stream, &cap) == cudaSuccess && cap == cudaStreamCaptureStatusNone) InitPair7Smem(dev);
 }
 
 static ffi::Error PairV3Impl(cudaStream_t stream,

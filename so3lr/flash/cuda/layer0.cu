@@ -332,76 +332,6 @@ __device__ __forceinline__ void l0_term(const L0PairParams& p, int i0, float u, 
   }
 }
 
-__global__ void __launch_bounds__(256, 3) l0_fwd_pair(L0PairParams p) {
-  const int P = min(p.off[p.nl], p.pmax);
-  const int q = blockIdx.x * 256 + threadIdx.x;
-  const bool valid = q < P;
-  const int r0 = p.row0[0], r_end = min(r0 + p.nl, p.n);
-
-  const int4 pi = valid ? p.PI[q] : make_int4(-1, -1, -1, -1);
-  const float4 g0 = valid ? p.PG[2 * q] : make_float4(1.f, 0.f, 0.f, 1.f);
-  const float4 g1 = valid ? p.PG[2 * q + 1] : make_float4(0.f, 0.f, 1.f, 0.f);
-  const bool live = valid && (pi.z >= 0) && (g1.x != 0.f);
-  const bool a_key = valid && (pi.z >= 0) && (pi.x >= r0 && pi.x < r_end);
-  const bool b_loc = live && (pi.w >= 0) && (pi.y >= r0 && pi.y < r_end);
-
-  const float inv_nc = p.scal[0], spacing = p.scal[1], n_int = p.scal[2];
-  const float sc = live ? (g1.x * inv_nc) : 0.f;
-  const float fi = fminf(fmaxf(floorf(g1.w), 0.f), n_int - 1.f);
-  const int i0 = (int)fi;
-  const float u = g1.w - fi;
-  const int ea = live ? __ldg(p.elem + pi.x) : 0;
-  const int eb = live ? __ldg(p.elem + pi.y) : 0;
-
-  float s_ab[NV], s_ba[NV], unused[NV];
-  if (live) {
-    l0_term<false>(p, i0, u, sc, 0.f, 0.f, spacing, 0.f, ea, eb, s_ab, unused);
-    if (ea == eb) {
-#pragma unroll
-      for (int k = 0; k < NV; ++k) s_ba[k] = s_ab[k];
-    } else {
-      l0_term<false>(p, i0, u, sc, 0.f, 0.f, spacing, 0.f, eb, ea, s_ba, unused);
-    }
-  } else {
-#pragma unroll
-    for (int k = 0; k < NV; ++k) s_ab[k] = s_ba[k] = 0.f;
-  }
-
-  // S[atom, f, h]: segmented on a for T <= 4, direct red_add for b
-  const int s_stride = p.te * NH;
-  if constexpr (T <= 4) {
-#pragma unroll
-    for (int f = 0; f < T; ++f) {
-      if (f < p.te) {
-#pragma unroll
-        for (int h = 0; h < NH; ++h) {
-          l0_warp_seg_add(p.S, pi.x, s_stride, f * NH + h, (live && eb == f) ? s_ab[h] : 0.f, a_key);
-        }
-      }
-    }
-  } else {
-    if (live && a_key) {
-#pragma unroll
-      for (int h = 0; h < NH; ++h) l0_red_add(p.S + (size_t)pi.x * s_stride + eb * NH + h, s_ab[h]);
-    }
-  }
-  if (b_loc) {
-#pragma unroll
-    for (int h = 0; h < NH; ++h) l0_red_add(p.S + (size_t)pi.y * s_stride + ea * NH + h, s_ba[h]);
-  }
-
-  // dev[atom, m]: warp-uniform compile-time ylm, segmented on a, direct red_add on b
-  l0_unroll_c<0, M>([&](auto kc) {
-    constexpr int m = decltype(kc)::value;
-    constexpr int en = l0_entry_of_c(m);
-    constexpr int yi = l0_yidx_c(m);
-    constexpr float par = (deg_of(en) & 1) ? -1.f : 1.f;
-    const float Y = live ? ylm(yi, g0.x, g0.y, g0.z) : 0.f;
-    l0_warp_seg_add(p.dev, pi.x, M, m, s_ab[NH + en] * Y, a_key);
-    if (b_loc) l0_red_add(p.dev + (size_t)pi.y * M + m, par * s_ba[NH + en] * Y);
-  });
-}
-
 __global__ void __launch_bounds__(256, 2) l0_bwd_pair(L0PairParams p) {
   const int P = min(p.off[p.nl], p.pmax);
   const int q = blockIdx.x * 256 + threadIdx.x;
@@ -676,23 +606,6 @@ static ffi::Error L0FwdAtomPGImpl(cudaStream_t stream, S32 PI, F32 PG, S32 PIDX,
   return launch_status();
 }
 
-static ffi::Error L0FwdPairImpl(cudaStream_t stream, S32 PI, F32 PG, S32 off, S32 elem, F32 tab, F32 C, F32 scal,
-                                S32 row0, RF32 S, RF32 dev, int64_t nodes, int64_t P, int64_t NL) {
-  L0PairParams p{};
-  p.PI = reinterpret_cast<const int4*>(PI.typed_data());
-  p.PG = reinterpret_cast<const float4*>(PG.typed_data());
-  p.off = off.typed_data(); p.elem = elem.typed_data(); p.row0 = row0.typed_data();
-  p.tab = tab.typed_data(); p.C = C.typed_data(); p.scal = scal.typed_data();
-  p.S = S->typed_data(); p.dev = dev->typed_data();
-  p.n = (int)elem.dimensions()[0]; p.nl = (int)NL; p.pmax = (int)P; p.nodes = (int)nodes;
-  p.te = l0_elements(C);
-  if (p.te > T) return ffi::Error(ffi::ErrorCode::kInvalidArgument, "layer0_fast: more elements than built for");
-  cudaMemsetAsync(p.S, 0, (size_t)p.n * p.te * NH * sizeof(float), stream);
-  cudaMemsetAsync(p.dev, 0, (size_t)p.n * M * sizeof(float), stream);
-  l0_fwd_pair<<<((int)P + 255) / 256, 256, 0, stream>>>(p);
-  return launch_status();
-}
-
 static ffi::Error L0BwdPairImpl(cudaStream_t stream, S32 PI, F32 PG, S32 off, S32 elem, F32 tab, F32 C, F32 scal,
                                 S32 row0, F32 P_in, F32 gdev, F32 fw_in, RF32 fw, int64_t nodes, int64_t P,
                                 int64_t NL) {
@@ -734,12 +647,6 @@ SO3LR_FFI_HANDLER(L0FwdAtomPG, l0_fast::L0FwdAtomPGImpl,
         .Arg<S32>().Arg<F32>().Arg<S32>().Arg<S32>().Arg<S32>()
         .Arg<F32>().Arg<F32>().Arg<F32>().Arg<S32>().Arg<F32>().Arg<F32>()
         .Ret<F32>().Ret<F32>().Attr<int64_t>("nodes").Attr<int64_t>("K").Attr<int64_t>("NL"));
-
-SO3LR_FFI_HANDLER(L0FwdPair, l0_fast::L0FwdPairImpl,
-    ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>()
-        .Arg<S32>().Arg<F32>().Arg<S32>().Arg<S32>()
-        .Arg<F32>().Arg<F32>().Arg<F32>().Arg<S32>()
-        .Ret<F32>().Ret<F32>().Attr<int64_t>("nodes").Attr<int64_t>("P").Attr<int64_t>("NL"));
 
 SO3LR_FFI_HANDLER(L0BwdPair, l0_fast::L0BwdPairImpl,
     ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>()

@@ -22,11 +22,13 @@ gives the positions, the engine evaluates there, and the step runs again with th
 result. The staged memory modes (``engine.MODES``), whose force cannot be traced into a
 jax-md step, run every step this way; the jitted ones run ``md_steps - 1`` steps in one
 jitted loop and only the last in two calls, which also gives the energy for the log.
-NPT runs every step in two calls: the engine evaluates in the box the step reaches
-(``set_box``), and the step takes the force and dE/d(strain) through an energy whose
-gradients they are (``_surrogate``). Semi-isotropic NPT (``npt_coupling: semi-isotropic``,
-jax-md's flexible cell with x and y coupled, z on its own) takes the engine's per-axis
-dE/d(strain_aa) the same way.
+NPT evaluates in the box the step reaches (``set_box``) and passes force and dE/d(strain)
+through an energy whose gradients they are (``_surrogate``). In jitted modes NPT likewise
+runs ``md_steps - 1`` steps in one jitted loop (``_run_jitted``), falling back to two-call
+steps if a table overflows or the box moves outside the cell grid's margin, and runs only
+the last step (or every step when staged) in two calls. Semi-isotropic NPT
+(``npt_coupling: semi-isotropic``, jax-md's flexible cell with x and y coupled, z on its
+own) takes the engine's per-axis dE/d(strain_aa) the same way.
 """
 import gc
 import logging
@@ -82,7 +84,8 @@ from so3lr.mlff.nn.observable.dispersion_ref_data import (
 from so3lr.pbc import box_to_diag
 
 from .check import NPT_BOX_MARGIN, flash_problem, in_vacuum, model_cutoff, structure_problem, vacuum_box, vacuum_size
-from .engine import MODES, FlashSO3LR, lr_scratch_bytes, mode_kib, pick_mode, pme_bytes
+from .engine import (
+    MODES, FlashSO3LR, lr_scratch_bytes, mode_kib, pick_mode, pme_bytes, resolve_kernel_precision)
 from .loader import load_params
 from so3lr.cli.presentation import get_reporter
 
@@ -104,7 +107,7 @@ def _pme(settings):
     return el, disp
 
 
-def build_engine(atoms, settings, dtype, box_margin=None, positions=None, default_precision=None):
+def build_engine(atoms, settings, dtype, box_margin=None, positions=None):
     """FlashSO3LR for ``atoms`` with the model, charges, PME and memory mode of
     ``settings``; the cell grid laid out for a box ``box_margin`` smaller (default: NPT's
     margin in NPT, else none). Atoms in free space (``check.in_vacuum``): the engine's box
@@ -137,15 +140,10 @@ def build_engine(atoms, settings, dtype, box_margin=None, positions=None, defaul
     # several GPUs run the jitted fast mode (validate_options refuses another)
     mode = "fast" if devices > 1 else (settings.get("flash_mode") or "auto")
     kernels = settings.get("flash_kernels") or "auto"
-    if default_precision is None:
-        default_precision = "strict" if settings.get("ensemble") == "nve" else "fast"
-    if dtype == jnp.float64:
-        kprec = "strict"
-    elif (os.environ.get("SO3LR_CUDA_PRECISION") or os.environ.get("SO3LR_PALLAS_PRECISION")
-          or os.environ.get("SO3LR_FLASH_PRECISION")):
-        kprec = "auto"
-    else:
-        kprec = default_precision
+    # Thermostatted MD (NVT, Langevin, NPT) defaults to fast kernels; NVE, opt, eval,
+    # FlashCalculator, verify and tune-ewald default to strict.
+    default_prec = "fast" if settings.get("ensemble") in ("nvt", "nvt-langevin", "npt") else "strict"
+    cuda_prec, _ = resolve_kernel_precision(None, dtype, default=default_prec)
     picked = None
     if mode == "auto":
         from .cuda import pick_mode as cuda_mode, serves as cuda_serves
@@ -153,7 +151,7 @@ def build_engine(atoms, settings, dtype, box_margin=None, positions=None, defaul
         # further); the CUDA kernels need no long-range scratch, and PME's meshes are not
         # alive at their peak (2 GiB left for what the engine allocates before it plans)
         free = max(_free_bytes() - (2 << 30), 0)
-        picked, why = cuda_mode(n, free, params, statics, precision=kprec) if kernels != "pallas" else (None, None)
+        picked, why = cuda_mode(n, free, params, statics, precision=cuda_prec) if kernels != "pallas" else (None, None)
         mode = picked or pick_mode(n, _free_bytes() - reserve, statics)
         if not picked and kernels == "auto":
             kernels = "pallas"           # not the CUDA kernels in a mode of theirs auto does not pick
@@ -179,7 +177,7 @@ def build_engine(atoms, settings, dtype, box_margin=None, positions=None, defaul
                           pme_electrostatics=pme_el, pme_dispersion=pme_disp,
                           box_margin=box_margin, devices=devices,
                           size=size, **kw,
-                          kernels=kernels, kernel_precision=kprec, staged=staged,
+                          kernels=kernels, _default_precision=default_prec, staged=staged,
                           remove_net_force=remove_kspace_net_force(settings))
     kw, staged = MODES[mode][:2]
     reporter.phase('Compiling', 'Preparing the Flash engine')
@@ -289,27 +287,35 @@ def _finite(state):
     return bool(jnp.isfinite(state.force).all() & jnp.isfinite(state.position).all())
 
 
-def _run_jitted(eng, make, state, k, predict, finish):
-    """k steps of make()'s integrator (jax-md's (init, apply) on the engine as it is) in one
-    jitted loop. jax-md jits its steps (FIRE through its NVE step), and a jitted step keeps
-    the engine's programs of its first trace, so the integrator is made again after the
-    engine is rebuilt (which empties eng.loops). If a step overflowed (its force is NaN,
-    and so are the positions of any step after it), the cycle runs again a step at a time
-    in two calls (predict, finish: _two_call_step), where the engine widens its tables or
-    lays out its box again (free space) at the step that needs it."""
+def _run_jitted(eng, make, state, k, predict, finish=None):
+    """k steps of make()'s integrator (jax-md's (init, apply) on the engine as it is, or a
+    single-step callable ``s -> s'`` when ``finish`` is None) in one jitted loop. jax-md jits
+    its steps (FIRE through its NVE step), and a jitted step keeps the engine's programs of
+    its first trace, so the integrator is made again after the engine is rebuilt (which
+    empties eng.loops). If a step overflowed (its force is NaN, and so are the positions of
+    any step after it), the cycle runs again a step at a time: in two calls (predict, finish:
+    _two_call_step), or via ``predict(state) -> (state', ok)`` when ``finish`` is None, where
+    the engine widens its tables or lays out its box again (NPT / free space) at the step
+    that needs it."""
     if (make, k) not in eng.loops:
-        step = make()[1]
+        made = make()
+        step = made[1] if isinstance(made, tuple) else made
         eng.loops[make, k] = jax.jit(lambda s: jax.lax.fori_loop(0, k, lambda i, x: step(x), s))
     new = eng.loops[make, k](state)
     if _finite(new):
         return new
     for _ in range(k):
-        R = predict(state)
-        F = eng.energy_forces(R)[1]
-        if not (bool(jnp.isfinite(R).all()) and bool(jnp.isfinite(F).all())):
+        if finish is None:
+            state, ok = predict(state)
+        else:
+            R = predict(state)
+            F = eng.energy_forces(R)[1]
+            ok = bool(jnp.isfinite(R).all()) and bool(jnp.isfinite(F).all())
+            if ok:
+                state = finish(state, F)
+        if not ok:
             raise RuntimeError("Flash: non-finite positions or forces: the dynamics diverged. Check the "
                                "timestep, temperature and structure.")
-        state = finish(state, F)
     logger.info(f"Flash: a step overflowed; cycle repeated a step at a time (neighbour rows {eng.K}, "
                 f"scratch {eng.maxh}{'; ' + _free_space(eng) if eng.vacuum else ''})")
     return state
@@ -395,10 +401,11 @@ def perform_min_flash(all_settings, atoms):
                                                  s.get("kspace_smearing")) is None
     atoms = atoms.copy()
     dtype, sdt = run_dtypes(s)
+    resolve_kernel_precision(None, dtype)
     box = _start_box(atoms, vacuum, sdt)
     position = jnp.asarray(atoms.get_positions(), sdt)
     try:
-        eng, staged = build_engine(atoms, s, dtype, default_precision="strict")
+        eng, staged = build_engine(atoms, dict(s, ensemble=None), dtype)
         position, box = replicated(eng, (position, box))
         start = (eng.energy_forces_staged if staged else eng.energy_forces)(position)
     except Exception as exc:
@@ -427,6 +434,7 @@ class SinglePoints:
             raise ValueError(f"flash: {problem}")
         self.settings, self.matmul_precision, self.box_margin = settings, matmul_precision, box_margin
         self.dtype, self.position_dtype = run_dtypes(settings)
+        resolve_kernel_precision(None, self.dtype)
         self.supported = supported_atomic_numbers_for_model(settings.get("model_path"))
         self.rc = model_cutoff(settings.get("model_path"))
         self.engine = self._ef = self._key = self._box = None
@@ -449,9 +457,9 @@ class SinglePoints:
                 self.engine = self._ef = self._key = None    # until the new engine exists
                 gc.collect()                 # the last engine's arrays, before the next one's
                 self.engine, staged = build_engine(
-                    atoms, dict(self.settings, total_charge=key[1], num_unpaired_electrons=key[2],
+                    atoms, dict(self.settings, ensemble=None, total_charge=key[1], num_unpaired_electrons=key[2],
                                 kspace_remove_net_force=False), self.dtype,     # the model's forces, as So3lrCalculator's
-                    box_margin=self.box_margin, default_precision="strict")
+                    box_margin=self.box_margin)
                 self._ef = self.engine.energy_forces_staged if staged else self.engine.energy_forces
                 self._key, self._builds = key, 0
             elif box != self._box and not vacuum:
@@ -503,6 +511,7 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
     vacuum = cell_from_atoms_boundary_conditions(atoms, s.get("lr_cutoff", 12.0), s.get("kspace_electrostatics"),
                                                  s.get("kspace_smearing")) is None
     dtype, sdt = run_dtypes(s)
+    resolve_kernel_precision(None, dtype)
     box = _start_box(atoms, vacuum, sdt)              # [0] in the trajectory and restart files
     geo = atoms_to_jnp(atoms, precision=sdt)
     position = geo["positions"]
@@ -562,13 +571,15 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
     except Exception as exc:
         raise FlashUnavailable(f"{type(exc).__name__}: {exc}") from exc
     del start
+    kprec = getattr(eng, "kernel_precision", None)
+    kprec_str = f", kernels {kprec}" if kprec is not None else ""
     logger.info(
         f"Flash precision: {s['precision']} (model {jnp.dtype(dtype).name}, "
-        f"MD state {jnp.dtype(sdt).name}, kernels {eng.kernel_precision})"
+        f"MD state {jnp.dtype(sdt).name}{kprec_str})"
     )
-    if (ensemble == "nve" and dtype == jnp.float32 and eng.kernel_precision == "strict"
-            and not (os.environ.get("SO3LR_CUDA_PRECISION") or os.environ.get("SO3LR_PALLAS_PRECISION")
-                     or os.environ.get("SO3LR_FLASH_PRECISION"))):
+    active_env = "SO3LR_CUDA_PRECISION" if getattr(eng, "cuda_kernels", None) is not None else "SO3LR_PALLAS_PRECISION"
+    if (ensemble == "nve" and dtype == jnp.float32 and kprec == "strict"
+            and not (os.environ.get(active_env) or os.environ.get("SO3LR_FLASH_PRECISION"))):
         logger.info("Flash NVE: using strict kernel precision for energy conservation "
                     "(set SO3LR_FLASH_PRECISION=fast for faster kernels)")
     ef = eng.energy_forces_staged if staged else eng.energy_forces
@@ -672,29 +683,36 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
         predict = jax.jit(lambda st: cartesian(apply_fn(st, F=jnp.zeros_like(st.position), W=zero_w, E=zero)))
         finish = jax.jit(lambda st, F, W, E: apply_fn(st, F=F, W=W, E=E))
 
+        def make_npt_step():
+            L_lo = jnp.asarray(eng.L_lo, sdt)
+            L_hi = jnp.asarray([(1.0 + eng.box_margin) * b for b in eng.L], sdt)
+
+            def npt_step(st_cur):
+                R1, L1 = cartesian(apply_fn(st_cur, F=jnp.zeros_like(st_cur.position), W=zero_w, E=zero))
+                e1, F1, over, w3 = eng._energy_forces(R1, L1)
+                ok = (over == 0) & jnp.all((L1 >= L_lo) & (L1 <= L_hi))
+                W1 = w3 if semi else w3.sum()
+                return apply_fn(
+                    st_cur,
+                    F=jnp.where(ok, F1, jnp.nan).astype(sdt),
+                    W=jnp.where(ok, W1, jnp.nan).astype(sdt),
+                    E=jnp.where(ok, e1, jnp.nan).astype(sdt),
+                )
+            return npt_step
+
+        def npt_two_call(st_cur):
+            R1, L1 = predict(st_cur)
+            if not (bool(jnp.isfinite(R1).all()) and bool(jnp.isfinite(L1).all())):
+                return st_cur, False
+            eng.set_box(L1)
+            e, F, W = strain(R1)
+            ok = bool(jnp.isfinite(F).all()) and bool(jnp.isfinite(W).all()) and bool(jnp.isfinite(e).all())
+            return (finish(st_cur, F, jnp.asarray(W, sdt), jnp.asarray(e, sdt)) if ok else st_cur), ok
+
         def advance(st, k):
             """k steps; the energy at the last positions too."""
             if not staged and k > 1:
-                loop_key = ("npt", k - 1)
-                if loop_key not in eng.loops:
-                    L_lo = jnp.asarray(eng.L_lo, sdt)
-                    L_hi = jnp.asarray([(1.0 + eng.box_margin) * b for b in eng.L], sdt)
-
-                    def npt_step(_, st_cur):
-                        R1, L1 = cartesian(apply_fn(st_cur, F=jnp.zeros_like(st_cur.position), W=zero_w, E=zero))
-                        e1, F1, over, w3 = eng._energy_forces(R1, L1)
-                        ok = (over == 0) & jnp.all((L1 >= L_lo) & (L1 <= L_hi))
-                        W1 = w3 if semi else w3.sum()
-                        return apply_fn(
-                            st_cur,
-                            F=jnp.where(ok, F1, jnp.nan).astype(sdt),
-                            W=jnp.where(ok, W1, jnp.nan).astype(sdt),
-                            E=jnp.where(ok, e1, jnp.nan).astype(sdt),
-                        )
-                    eng.loops[loop_key] = jax.jit(lambda st_in: jax.lax.fori_loop(0, k - 1, npt_step, st_in))
-                new = eng.loops[loop_key](st)
-                if _finite(new):
-                    st, k = new, 1
+                st, k = _run_jitted(eng, make_npt_step, st, k - 1, npt_two_call), 1
             for _ in range(k):
                 R1, L1 = predict(st)
                 eng.set_box(L1)

@@ -1,8 +1,7 @@
-// Fused Tensor-Core per-atom kernels for FlashSO3LR (sm_90a / sm_80+):
-//   1. FusedPostFwd/Bwd (F=128, FP16x3 = 22-bit mantissa on 989 TFLOP/s m16n8k16.f16):
-//      W1_hi, W2_hi, Wxs_hi pinned once per CTA in SMEM (0 weight reloads, 0 __syncthreads() in loop);
-//      W_lo pre-packed into coalesced uint4 L1 bursts; Acc16 named scalar accumulators -> 0 B stack/spills!
-//   2. FusedProjectFwd/Bwd (NH=4 or NH=8, TF32 / TF32x3, F16 output): fuses 5x per-head
+// Fused Tensor-Core per-atom kernels for FlashSO3LR fast mode (sm_80+):
+//   1. FusedPostFwd/Bwd (F=128, FP16x3 = 22-bit mantissa on m16n8k16.f16):
+//      W1_hi, W2_hi, Wxs_hi pinned once per CTA in SMEM; W_lo pre-packed into coalesced uint4 bursts.
+//   2. FusedProjectFwd/Bwd (NH=4 or NH=8, TF32x3, F16 output): fuses 5x per-head
 //      projections + 4x QK RMSNorm + interleaved (q,k) FP16 packing with full FP32 dynamic range.
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -18,11 +17,10 @@ constexpr float LO_SCALE = 2048.f;
 constexpr float INV_LO_SCALE = 1.f / 2048.f;
 
 __device__ __forceinline__ void split_f16x2(float a, float b, uint32_t& hi, uint32_t& lo) {
-  const float ac = fminf(fmaxf(a, -65504.f), 65504.f);
-  const float bc = fminf(fmaxf(b, -65504.f), 65504.f);
-  const __half2 h = __floats2half2_rn(ac, bc);
+  // Never clamp silently: values outside FP16 range (+/-65504) become +/-inf -> NaN and are caught.
+  const __half2 h = __floats2half2_rn(a, b);
   const float2 hf = __half22float2(h);
-  const __half2 l = __floats2half2_rn((ac - hf.x) * LO_SCALE, (bc - hf.y) * LO_SCALE);
+  const __half2 l = __floats2half2_rn((a - hf.x) * LO_SCALE, (b - hf.y) * LO_SCALE);
   hi = *reinterpret_cast<const uint32_t*>(&h);
   lo = *reinterpret_cast<const uint32_t*>(&l);
 }
@@ -1112,42 +1110,36 @@ static ffi::Error FusedProjectBwdImpl(
 
 }  // namespace post_proj
 
-extern "C" int InitPostSmem() {
+extern "C" int InitPostSmem(int dev) {
   using namespace post_proj;
-  int orig = 0, ndev = 0;
-  cudaError_t e = cudaGetDevice(&orig);
-  if (e != cudaSuccess) return (int)e;
-  if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev <= 0) ndev = 1;
+  int orig = 0;
+  const bool sw = (dev >= 0 && cudaGetDevice(&orig) == cudaSuccess && orig != dev);
+  cudaError_t err = cudaSuccess;
+  if (sw) {
+    err = cudaSetDevice(dev);
+    if (err != cudaSuccess) return (int)err;
+  }
   const int pf_smem = (int)sizeof(PostFwdSmem);
   const int pb_smem = (int)sizeof(PostBwdSmem);
   const int pjf_smem = (int)((160 * JSTR + JNW * 16 * JSTR) * sizeof(float));
   const int pjb_smem = (int)((160 * JSTR + 2 * JNW * 16 * JSTR) * sizeof(float));
-  cudaError_t err = cudaSuccess;
-  for (int dev = 0; dev < ndev; ++dev) {
-    if (cudaSetDevice(dev) != cudaSuccess) continue;
-    int max_optin = 0;
-    if ((e = cudaDeviceGetAttribute(&max_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev)) != cudaSuccess) {
-      if (err == cudaSuccess) err = e;
-      continue;
-    }
-    auto opt = [&](auto fn, int req) -> cudaError_t {
-      return (req <= max_optin) ? cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, req) : cudaSuccess;
-    };
-    auto check = [&](cudaError_t r) { if (err == cudaSuccess && r != cudaSuccess) err = r; };
-    check(opt(fused_post_fwd_f128<false, true>,  pf_smem));
-    check(opt(fused_post_fwd_f128<false, false>, pf_smem));
-    check(opt(fused_post_fwd_f128<true,  true>,  pf_smem));
-    check(opt(fused_post_fwd_f128<true,  false>, pf_smem));
-    check(opt(fused_post_bwd_f128<false, true>,  pb_smem));
-    check(opt(fused_post_bwd_f128<false, false>, pb_smem));
-    check(opt(fused_post_bwd_f128<true,  true>,  pb_smem));
-    check(opt(fused_post_bwd_f128<true,  false>, pb_smem));
-    check(opt(fused_project_fwd_f16<false>, pjf_smem));
-    check(opt(fused_project_fwd_f16<true>,  pjf_smem));
-    check(opt(fused_project_bwd<false>,     pjb_smem));
-    check(opt(fused_project_bwd<true>,      pjb_smem));
+  int max_optin = 0;
+  cudaError_t e = cudaDeviceGetAttribute(&max_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev >= 0 ? dev : orig);
+  if (e != cudaSuccess) {
+    if (sw) cudaSetDevice(orig);
+    return (int)e;
   }
-  cudaSetDevice(orig);
+  auto opt = [&](auto fn, int req) -> cudaError_t {
+    return (req <= max_optin) ? cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, req) : cudaSuccess;
+  };
+  auto check = [&](cudaError_t r) { if (err == cudaSuccess && r != cudaSuccess) err = r; };
+  check(opt(fused_post_fwd_f128<true,  true>,  pf_smem));
+  check(opt(fused_post_fwd_f128<true,  false>, pf_smem));
+  check(opt(fused_post_bwd_f128<true,  true>,  pb_smem));
+  check(opt(fused_post_bwd_f128<true,  false>, pb_smem));
+  check(opt(fused_project_fwd_f16<true>, pjf_smem));
+  check(opt(fused_project_bwd<true>,     pjb_smem));
+  if (sw) cudaSetDevice(orig);
   return (int)err;
 }
 
@@ -1165,25 +1157,13 @@ using F16Arg = ffi::Buffer<ffi::F16>;
       .Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<S32>().Arg<F32>()            \
       .Ret<F32>().Ret<F32>().Attr<int64_t>("ln1").Attr<int64_t>("ln2").Attr<int64_t>("rms_norm")
 
-SO3LR_FFI_HANDLER(FusedPostFwdFP16, post_proj::FusedPostFwdImpl<false>, POST_FWD_BIND());
-SO3LR_FFI_HANDLER(FusedPostBwdFP16, post_proj::FusedPostBwdImpl<false>, POST_BWD_BIND());
 SO3LR_FFI_HANDLER(FusedPostFwdFP16X3, post_proj::FusedPostFwdImpl<true>, POST_FWD_BIND());
 SO3LR_FFI_HANDLER(FusedPostBwdFP16X3, post_proj::FusedPostBwdImpl<true>, POST_BWD_BIND());
-
-SO3LR_FFI_HANDLER(FusedProjectFwdTF32_F16, post_proj::FusedProjectFwdF16Impl<false>,
-    ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>().Arg<F32>().Arg<F32>()
-        .Ret<ffi::Buffer<ffi::F16>>().Ret<ffi::Buffer<ffi::F16>>().Ret<ffi::Buffer<ffi::F16>>().Ret<F32>()
-        .Attr<int64_t>("nh").Attr<int64_t>("do_norm"));
 
 SO3LR_FFI_HANDLER(FusedProjectFwdTF32X3_F16, post_proj::FusedProjectFwdF16Impl<true>,
     ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>().Arg<F32>().Arg<F32>()
         .Ret<ffi::Buffer<ffi::F16>>().Ret<ffi::Buffer<ffi::F16>>().Ret<ffi::Buffer<ffi::F16>>().Ret<F32>()
         .Attr<int64_t>("nh").Attr<int64_t>("do_norm"));
-
-SO3LR_FFI_HANDLER(FusedProjectBwdTF32, post_proj::FusedProjectBwdImpl<false>,
-    ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>()
-        .Arg<F16Arg>().Arg<F16Arg>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>()
-        .Ret<F32>().Attr<int64_t>("nh").Attr<int64_t>("do_norm"));
 
 SO3LR_FFI_HANDLER(FusedProjectBwdTF32X3, post_proj::FusedProjectBwdImpl<true>,
     ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>()

@@ -2555,29 +2555,30 @@ __global__ void __launch_bounds__(GW_BWD * 32, GMINBLK) bwd_gather(GatherParams 
   else if (my_m < M + NFW) p.f_out[(size_t)(my_m - M) * p.n + a] = p.f_in[(size_t)(my_m - M) * p.n + a] + sv;
 }
 
-static int g_bwd_smem_ready = 0;
-extern "C" int InitBwd7Smem() {
+static uint64_t g_bwd_smem_mask = 0;
+extern "C" int InitBwd7Smem(int dev) {
   cudaError_t err = cudaSuccess;
-  int orig = 0, ndev = 0;
-  if (cudaGetDevice(&orig) != cudaSuccess || cudaGetDeviceCount(&ndev) != cudaSuccess || ndev <= 0) ndev = 1;
-  for (int dev = 0; dev < ndev; ++dev) {
-    if (cudaSetDevice(dev) != cudaSuccess) continue;
-    cudaError_t e = cudaSuccess;
-#ifdef USE_BWD_V4
-    if (B7_V4_SMEM > 48 * 1024) e = cudaFuncSetAttribute(bwd7_v4, cudaFuncAttributeMaxDynamicSharedMemorySize, B7_V4_SMEM);
-#else
-    if (B7_V3_SMEM > 48 * 1024) e = cudaFuncSetAttribute(bwd7_v3, cudaFuncAttributeMaxDynamicSharedMemorySize, B7_V3_SMEM);
-#endif
-    if (err == cudaSuccess && e != cudaSuccess) err = e;
+  int orig = 0;
+  const bool sw = (dev >= 0 && cudaGetDevice(&orig) == cudaSuccess && orig != dev);
+  if (sw) {
+    err = cudaSetDevice(dev);
+    if (err != cudaSuccess) return (int)err;
   }
-  cudaSetDevice(orig);
-  if (err == cudaSuccess) g_bwd_smem_ready = 1;
+#ifdef USE_BWD_V4
+  if (B7_V4_SMEM > 48 * 1024) err = cudaFuncSetAttribute(bwd7_v4, cudaFuncAttributeMaxDynamicSharedMemorySize, B7_V4_SMEM);
+#else
+  if (B7_V3_SMEM > 48 * 1024) err = cudaFuncSetAttribute(bwd7_v3, cudaFuncAttributeMaxDynamicSharedMemorySize, B7_V3_SMEM);
+#endif
+  if (sw) cudaSetDevice(orig);
+  if (err == cudaSuccess && dev >= 0 && dev < 64) g_bwd_smem_mask |= (1ULL << dev);
   return (int)err;
 }
 static void maybe_init_bwd_smem(cudaStream_t stream) {
-  if (g_bwd_smem_ready) return;
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return;
+  if (g_bwd_smem_mask & (1ULL << dev)) return;
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-  if (cudaStreamIsCapturing(stream, &cap) == cudaSuccess && cap == cudaStreamCaptureStatusNone) InitBwd7Smem();
+  if (cudaStreamIsCapturing(stream, &cap) == cudaSuccess && cap == cudaStreamCaptureStatusNone) InitBwd7Smem(dev);
 }
 
 static ffi::Error B7Impl(cudaStream_t stream,
