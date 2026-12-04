@@ -31,6 +31,12 @@
 #include <new>
 #include <thread>
 #include <vector>
+#if defined(__APPLE__) && defined(__has_include)
+#if __has_include(<os/os_sync_wait_on_address.h>)
+#include <os/os_sync_wait_on_address.h>
+#define CPUPIN_MAC_FUTEX 1
+#endif
+#endif
 #if defined(__linux__)
 #include <linux/futex.h>
 #include <sys/syscall.h>
@@ -44,6 +50,12 @@
 #endif
 
 namespace cpupin {
+
+#if defined(__APPLE__) && defined(__aarch64__)
+constexpr size_t CACHE_LINE = 128;
+#else
+constexpr size_t CACHE_LINE = 64;
+#endif
 
 inline int nthreads(int64_t threads) { return threads > 0 ? (int)threads : omp_get_max_threads(); }
 
@@ -285,7 +297,8 @@ inline void run_blocks(int n, int B, int t, int nt, int& b0, int& b1) {
 // in the readers' caches).
 inline void prefetchw_span(void* p, size_t bytes) {
   const uintptr_t a = reinterpret_cast<uintptr_t>(p), e = a + bytes;
-  for (uintptr_t c = a & ~(uintptr_t)63; c < e; c += 64) __builtin_prefetch(reinterpret_cast<void*>(c), 1, 3);
+  for (uintptr_t c = a & ~(uintptr_t)(CACHE_LINE - 1); c < e; c += CACHE_LINE)
+    __builtin_prefetch(reinterpret_cast<void*>(c), 1, 3);
 }
 
 // The socket (package) of each thread of a team of `threads`, thread t on the t-th CPU of the
@@ -358,7 +371,7 @@ inline void steal_order(int t, int R, const int* pkg, Fn&& fn) {
 // whoever takes it (12k water, float32: the same digest as without stealing). The cursors are the
 // master's, made per region (Steal st(n, B, threads) before it; st.claim(fn) in it).
 struct Steal {
-  struct alignas(64) Cur { std::atomic<int> v{0}; };
+  struct alignas(CACHE_LINE) Cur { std::atomic<int> v{0}; };
   int n, B, R;
   std::vector<Cur> cur;
   std::vector<int> pkgs;                   // each run's socket (team_pkgs; empty: one)
@@ -389,17 +402,20 @@ struct Steal {
 // A barrier of some of a team's threads (the first k of a region whose other threads have
 // nothing to do: they go on to the region's end), as attn.cc's: spins a little, then sleeps
 // (futex). Not OpenMP's: that one waits for the whole team.
-struct alignas(64) Barrier {
-  std::atomic<int> count{0};
-  alignas(64) std::atomic<int> gen{0};
-  void wait(int k, int spin = 4000) {
+struct alignas(CACHE_LINE) Barrier {
+  std::atomic<uint32_t> count{0};
+  alignas(CACHE_LINE) std::atomic<uint32_t> gen{0};
+  void wait(int k, int spin = 2000) {
     if (k <= 1) return;
-    const int g = gen.load(std::memory_order_acquire);
-    if (count.fetch_add(1, std::memory_order_acq_rel) == k - 1) {
+    const uint32_t g = gen.load(std::memory_order_acquire);
+    if (count.fetch_add(1, std::memory_order_acq_rel) == (uint32_t)(k - 1)) {
       count.store(0, std::memory_order_relaxed);
       gen.store(g + 1, std::memory_order_release);
 #if defined(__linux__)
-      syscall(SYS_futex, reinterpret_cast<int*>(&gen), FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0);
+      syscall(SYS_futex, reinterpret_cast<uint32_t*>(&gen), FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0);
+#elif defined(CPUPIN_MAC_FUTEX)
+      if (__builtin_available(macOS 14.4, *))
+        os_sync_wake_by_address_all(&gen, sizeof(uint32_t), OS_SYNC_WAKE_BY_ADDRESS_NONE);
 #endif
       return;
     }
@@ -407,11 +423,18 @@ struct alignas(64) Barrier {
       if (gen.load(std::memory_order_acquire) != g) return;
 #if defined(__x86_64__) || defined(__i386__)
       __builtin_ia32_pause();
+#elif defined(__aarch64__)
+      asm volatile("yield");
 #endif
     }
     while (gen.load(std::memory_order_acquire) == g) {
 #if defined(__linux__)
-      syscall(SYS_futex, reinterpret_cast<int*>(&gen), FUTEX_WAIT_PRIVATE, g, nullptr, nullptr, 0);
+      syscall(SYS_futex, reinterpret_cast<uint32_t*>(&gen), FUTEX_WAIT_PRIVATE, g, nullptr, nullptr, 0);
+#elif defined(CPUPIN_MAC_FUTEX)
+      if (__builtin_available(macOS 14.4, *))
+        os_sync_wait_on_address(&gen, g, sizeof(uint32_t), OS_SYNC_WAIT_ON_ADDRESS_NONE);
+      else
+        std::this_thread::yield();
 #else
       std::this_thread::yield();
 #endif

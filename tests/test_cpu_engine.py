@@ -725,3 +725,35 @@ def test_cpp_unwritable_cache_falls_back_under_auto(tmp_path, monkeypatch):
         assert eng.kernels == "jax"
     finally:
         cpp._load.cache_clear()
+
+
+def test_cpu_engine_macos_small_system_perflevel0_cap(monkeypatch):
+    """On macOS (no os.sched_getaffinity), small systems (0 < n <= 256) cap workers at
+    perflevel0's physical core count, larger systems use all cores, and SO3LR_CPU_THREADS wins."""
+    import os
+    from so3lr.flash import cpu
+    monkeypatch.delenv("SO3LR_CPU_THREADS", raising=False)
+    monkeypatch.setattr(cpu, "_sockets", lambda: [])
+    monkeypatch.delattr(os, "sched_getaffinity", raising=False)
+    monkeypatch.setattr(os, "cpu_count", lambda: 15)
+    monkeypatch.setattr(cpu, "_mac_perf0_cores", lambda: 5)
+    assert cpu._workers(192) == 5
+    assert cpu._workers(256) == 5
+    assert cpu._workers(257) == 15
+    assert cpu._workers(0) == 15
+    monkeypatch.setenv("SO3LR_CPU_THREADS", "8")
+    assert cpu._workers(192) == 8
+
+
+@NEED_CPP
+def test_cpp_sme_env_disables_sme_flags(tmp_path, monkeypatch):
+    """SO3LR_CPU_SME=0 omits +sme2 and -DSO3LR_SME2_F64 flags during compiler flag probing."""
+    from so3lr.flash import cpp
+    monkeypatch.setenv("SO3LR_CPU_CACHE", str(tmp_path))
+    monkeypatch.setenv("SO3LR_CPU_SME", "0")
+    cpp._platform_flags.cache_clear()
+    try:
+        flags = cpp.platform_flags(cpp.compiler())
+        assert not any("sme" in f.lower() for f in flags), flags
+    finally:
+        cpp._platform_flags.cache_clear()

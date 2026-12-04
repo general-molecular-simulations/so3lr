@@ -1,11 +1,11 @@
-"""The CPU engine's C++ kernels (OpenMP, XLA FFI on the CPU), built with the system's C++
-compiler on first use and cached by the source, flags, the compiler's version, the CPU model
-(``-march=native``; OpenMP where the compiler has it, else one thread) and the JAX version
-(``$SO3LR_CPU_CACHE``, default ``~/.cache/so3lr/flash_cpu``). ``$SO3LR_CXX`` names the compiler
-(default g++, then c++). The kernels are C++17 with GCC vector extensions and
-``__builtin_bit_cast``: GCC 11 or newer (11.3, 11.5, 12.3, 13.3 and 14.2 build them; the system
-g++ 8.5 of RHEL 8 does not: load a newer GCC, or point ``$SO3LR_CXX`` at one). A first build
-takes a few minutes. Apple's clang builds them without OpenMP (one thread)."""
+"""The CPU engine's C++ kernels (OpenMP on Linux, native C++ thread pool on macOS, XLA FFI on the
+CPU), built with the system's C++ compiler on first use and cached by the source, flags, the
+compiler's version, the CPU model (``-march=native``; plus ``+sme2`` / ``+sme-f64f64`` where
+supported) and the JAX version (``$SO3LR_CPU_CACHE``, default ``~/.cache/so3lr/flash_cpu``).
+``$SO3LR_CXX`` names the compiler (default g++, then c++). The kernels are C++17 with GCC vector
+extensions and ``__builtin_bit_cast``: GCC 11 or newer (11.3, 11.5, 12.3, 13.3 and 14.2 build
+them; the system g++ 8.5 of RHEL 8 does not: load a newer GCC, or point ``$SO3LR_CXX`` at one),
+or Apple clang on macOS. A first build takes a few minutes."""
 import ctypes
 import functools
 import hashlib
@@ -21,7 +21,7 @@ logger = logging.getLogger("SO3LR")
 HERE = os.path.dirname(os.path.abspath(__file__))
 FLAGS = ["-O3", "-std=c++17", "-fPIC", "-shared", "-fno-math-errno", "-fno-trapping-math", "-Wno-unknown-pragmas"]
 SOURCES = ("attn.cc", "terms.cc", "rows.cc", "pme.cc", "post.cc", "serial.cc")
-HEADERS = ("cells.h", "omp_shim.h", "dense.h", "fft.h", "sched.h", "pin.h", "projblk.h", "headsblk.h",
+HEADERS = ("cells.h", "omp_shim.h", "dense.h", "sme2_gemm.h", "fft.h", "sched.h", "pin.h", "projblk.h", "headsblk.h",
            "ylm.h")
 SYMBOLS = {"attn_fwd": "AttnFwd", "attn_bwd": "AttnBwd", "l0_bwd": "L0Bwd", "rep": "Rep",
            "postproj_fwd": "PostProjFwd", "projpost_bwd": "ProjPostBwd",
@@ -65,6 +65,14 @@ def cpu_model():
         k = ln.split(":")[0].strip()
         if k in keys and k not in seen:          # the first CPU's (the build's flags hold for its kind)
             seen[k] = ln
+    if sys.platform == "darwin":
+        parts = []
+        for key in ("machdep.cpu.brand_string", "hw.optional.arm.FEAT_SME2", "hw.optional.arm.FEAT_SME_F64F64"):
+            r = subprocess.run(["sysctl", "-n", key], capture_output=True, text=True)
+            if r.returncode == 0 and r.stdout.strip():
+                parts.append(f"{key}={r.stdout.strip()}")
+        if parts:
+            return "\n".join(parts)
     return "\n".join(seen.values()) or platform.processor() + platform.machine()
 
 
@@ -136,20 +144,25 @@ def compile_cache():
     return path
 
 
-@functools.cache
 def platform_flags(cxx):
-    """-march=native and OpenMP where the compiler takes them (Apple's clang has no OpenMP:
-    the kernels then run on one thread). The probe compiles test programs (a second or two in a
-    new process), so its answer is kept in the cache, by the compiler's path and version and the
-    CPU."""
-    key = hashlib.sha256((cxx + compiler_version(cxx) + cpu_model()).encode()).hexdigest()[:16]
+    """-march=native (plus +sme2/+sme-f64f64 where supported and $SO3LR_CPU_SME != 0) and OpenMP
+    where the compiler takes them (Apple's clang has no OpenMP: the kernels then use serial.cc's
+    native C++ thread pool). The probe compiles test programs (a second or two in a new process),
+    so its answer is kept in the cache, by the compiler's path and version, the CPU, and
+    $SO3LR_CPU_SME."""
+    return _platform_flags(cxx, os.environ.get("SO3LR_CPU_SME", "1"))
+
+
+@functools.cache
+def _platform_flags(cxx, sme_env):
+    key = hashlib.sha256((cxx + compiler_version(cxx) + cpu_model() + f"sme={sme_env}").encode()).hexdigest()[:16]
     path = os.path.join(cache_root(), f"flags_{key}.txt")
     try:
         with open(path) as f:
             return tuple(f.read().split())
     except OSError:
         pass
-    flags = _probe_flags(cxx)
+    flags = _probe_flags(cxx, sme_env)
     try:
         os.makedirs(cache_root(), exist_ok=True)
         tmp = f"{path}.{os.getpid()}.tmp"
@@ -161,7 +174,7 @@ def platform_flags(cxx):
     return flags
 
 
-def _probe_flags(cxx):
+def _probe_flags(cxx, sme_env="1"):
     import tempfile
     flags = []
     with tempfile.TemporaryDirectory() as d:
@@ -177,12 +190,35 @@ def _probe_flags(cxx):
             if builds([cand], plain):
                 flags.append(cand)
                 break
+        if sme_env != "0" and "-march=native" in flags:
+            sme_src, sme_bin = os.path.join(d, "sme.cc"), os.path.join(d, "sme_t")
+            with open(sme_src, "w") as f:
+                f.write('#include <arm_sme.h>\n'
+                        '__arm_locally_streaming __arm_new("za") static int f() { svzero_za(); return (int)svcntw(); }\n'
+                        'int main() { return f() == 16 ? 0 : 1; }\n')
+            if (subprocess.run([cxx, "-O2", "-march=native+sme2", sme_src, "-o", sme_bin],
+                               capture_output=True).returncode == 0
+                    and subprocess.run([sme_bin], capture_output=True).returncode == 0):
+                sme64_src, sme64_bin = os.path.join(d, "sme64.cc"), os.path.join(d, "sme64_t")
+                with open(sme64_src, "w") as f:
+                    f.write('#include <arm_sme.h>\n'
+                            '__arm_locally_streaming __arm_new("za") static double f() { svbool_t p = svptrue_b64(); '
+                            'svzero_za(); svmopa_za64_f64_m(0, p, p, svdup_f64(2.0), svdup_f64(3.0)); '
+                            'double o[8]; svst1_hor_za64(0, 0, p, o); return o[0]; }\n'
+                            'int main() { return (svcntsd() == 8 && f() == 6.0) ? 0 : 1; }\n')
+                if (subprocess.run([cxx, "-O2", "-march=native+sme2+sme-f64f64", sme64_src, "-o", sme64_bin],
+                                   capture_output=True).returncode == 0
+                        and subprocess.run([sme64_bin], capture_output=True).returncode == 0):
+                    flags[flags.index("-march=native")] = "-march=native+sme2+sme-f64f64"
+                    flags.append("-DSO3LR_SME2_F64=1")
+                else:
+                    flags[flags.index("-march=native")] = "-march=native+sme2"
         if builds(["-fopenmp"], omp):
             flags.append("-fopenmp")
         elif builds(["-fopenmp-simd"], plain):
             flags.append("-fopenmp-simd")             # the simd pragmas without the runtime
     if "-fopenmp" not in flags:
-        logger.info("CPU engine: %s has no OpenMP: the C++ kernels run on one thread", cxx)
+        logger.info("CPU engine: %s has no OpenMP; using native C++ thread pool", cxx)
     return tuple(flags)
 
 

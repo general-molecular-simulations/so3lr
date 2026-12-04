@@ -4,6 +4,8 @@
 #include "omp_shim.h"
 
 #include <algorithm>
+#include <atomic>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -16,6 +18,9 @@
 #if defined(__AVX2__) && defined(__FMA__)
 #include <immintrin.h>
 #define ROWS_AVX2 1
+#elif defined(__ARM_NEON)
+#include <arm_neon.h>
+#define ROWS_NEON 1
 #endif
 
 namespace rowsk {
@@ -90,6 +95,44 @@ static inline int scan(const double* xs, const double* ys, const double* zs, con
     _mm_storeu_si128((__m128i*)(cand + std::min(m, cap)), jv);
     m += __builtin_popcount((unsigned)bits);
   }
+#elif defined(ROWS_NEON)
+  (void)i;
+  const float64x2_t vxi = vdupq_n_f64(xi), vyi = vdupq_n_f64(yi), vzi = vdupq_n_f64(zi);
+  const float64x2_t vc2 = vdupq_n_f64(cut2), zero = vdupq_n_f64(0.0), half = vdupq_n_f64(0.5);
+  float64x2_t vb[3], vib[3];
+  if (PBC)
+    for (int q = 0; q < 3; ++q) { vb[q] = vdupq_n_f64(bx[q]); vib[q] = vdupq_n_f64(ib[q]); }
+  int s = a;
+  for (; s + 2 <= b; s += 2) {
+    float64x2_t d[3] = {vsubq_f64(vld1q_f64(xs + s), vxi), vsubq_f64(vld1q_f64(ys + s), vyi),
+                        vsubq_f64(vld1q_f64(zs + s), vzi)};
+    if (PBC)
+      for (int q = 0; q < 3; ++q) {
+        const float64x2_t v = vfmaq_f64(half, d[q], vib[q]);
+        float64x2_t f = vrndmq_f64(v);
+        if (GUARD) {
+          const float64x2_t fr = vsubq_f64(v, f);
+          const uint64x2_t near = vorrq_u64(vcltq_f64(fr, vdupq_n_f64(1e-7)), vcgtq_f64(fr, vdupq_n_f64(1.0 - 1e-7)));
+          if (vgetq_lane_u64(near, 0) | vgetq_lane_u64(near, 1))
+            f = vrndmq_f64(vaddq_f64(vdivq_f64(d[q], vb[q]), half));
+        }
+        d[q] = vfmsq_f64(d[q], vb[q], f);
+      }
+    const float64x2_t r2 = vfmaq_f64(vfmaq_f64(vmulq_f64(d[1], d[1]), d[0], d[0]), d[2], d[2]);
+    const uint64x2_t ok = vandq_u64(vcltq_f64(r2, vc2), vcgtq_f64(r2, zero));
+    if (vgetq_lane_u64(ok, 0)) { if (m < cap) cand[m] = js[s]; ++m; }
+    if (vgetq_lane_u64(ok, 1)) { if (m < cap) cand[m] = js[s + 1]; ++m; }
+  }
+  if (s < b) {
+    double dx = xs[s] - xi, dy = ys[s] - yi, dz = zs[s] - zi;
+    if (PBC) {
+      dx -= bx[0] * std::floor(dx / bx[0] + 0.5);
+      dy -= bx[1] * std::floor(dy / bx[1] + 0.5);
+      dz -= bx[2] * std::floor(dz / bx[2] + 0.5);
+    }
+    const double r2 = dx * dx + dy * dy + dz * dz;
+    if (r2 < cut2 && r2 > 0.0) { if (m < cap) cand[m] = js[s]; ++m; }
+  }
 #else
   for (int s = a; s < b; ++s) {
     const int j = js[s];
@@ -130,6 +173,21 @@ static inline int sort_into(int32_t* cand, int c, int32_t* row, int32_t v) {
     for (int k = 0; k < c; ++k) row[rank(cand[k])] = cand[k];
     return rank(v);
   }
+#elif defined(ROWS_NEON)
+  if (c <= 64) {
+    const int nv = (c + 3) / 4;
+    for (int k = c; k < 4 * nv; ++k) cand[k] = INT32_MAX;
+    int32x4_t x[16];
+    for (int q = 0; q < nv; ++q) x[q] = vld1q_s32(cand + 4 * q);
+    auto rank = [&](int32_t e) {
+      const int32x4_t ve = vdupq_n_s32(e);
+      int32x4_t acc = vdupq_n_s32(0);
+      for (int q = 0; q < nv; ++q) acc = vsubq_s32(acc, vreinterpretq_s32_u32(vcgtq_s32(ve, x[q])));
+      return vaddvq_s32(acc);
+    };
+    for (int k = 0; k < c; ++k) row[rank(cand[k])] = cand[k];
+    return rank(v);
+  }
 #endif
   std::copy(cand, cand + c, row);
   std::sort(row, row + c);
@@ -146,6 +204,15 @@ static inline int count_below(const int32_t* row, int c, int K, int32_t v) {
   for (; k + 8 <= K; k += 8)
     p += __builtin_popcount(
         (unsigned)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(vv, _mm256_loadu_si256((const __m256i*)(row + k))))));
+  for (; k < K; ++k) p += row[k] < v;
+  return p - (K - c);
+#elif defined(ROWS_NEON)
+  if (v <= 0) return 0;
+  const int32x4_t vv = vdupq_n_s32(v);
+  int32x4_t acc = vdupq_n_s32(0);
+  int k = 0;
+  for (; k + 4 <= K; k += 4) acc = vsubq_s32(acc, vreinterpretq_s32_u32(vcgtq_s32(vv, vld1q_s32(row + k))));
+  int p = vaddvq_s32(acc);
   for (; k < K; ++k) p += row[k] < v;
   return p - (K - c);
 #else
@@ -188,7 +255,8 @@ static int rows_fused(const PT* R, int n, const PT* box, double cut, int K, int 
   double bx[3] = {1, 1, 1}, ib[3] = {1, 1, 1};
   if (pbc)
     for (int a = 0; a < 3; ++a) { bx[a] = (double)box[a]; ib[a] = 1.0 / bx[a]; }
-  std::vector<int> most_t((size_t)nt * 16, 0);
+  constexpr size_t MOST_STRIDE = cpupin::CACHE_LINE / sizeof(int);
+  std::vector<int> most_t((size_t)nt * MOST_STRIDE, 0);
   cpupin::Barrier bar;
   cpupin::Steal st(n, B, nt);
   auto body = [&](int t, int nth) {
@@ -278,7 +346,7 @@ static int rows_fused(const PT* R, int n, const PT* box, double cut, int K, int 
       }
       bsum[b] = sum;
     });
-    most_t[(size_t)t * 16] = most;
+    most_t[(size_t)t * MOST_STRIDE] = most;
     if (!rev) { return; }
     bar.wait(nth);
     // the reverses; the upper slots' pair indices (pairs numbered by lower atom, then slot)
@@ -319,14 +387,13 @@ static int rows_fused(const PT* R, int n, const PT* box, double cut, int K, int 
     body(0, 1);
   } else {
     const cpupin::Plan& pins = cpupin::plan(nt);
-#pragma omp parallel num_threads(nt)
-    {
+    par::run(nt, [&](int t, int nth) {
       cpupin::pin(pins);
-      body(omp_get_thread_num(), omp_get_num_threads());
-    }
+      body(t, nth);
+    });
   }
   int most = 0;
-  for (int t = 0; t < nt; ++t) most = std::max(most, most_t[(size_t)t * 16]);
+  for (int t = 0; t < nt; ++t) most = std::max(most, most_t[(size_t)t * MOST_STRIDE]);
   return most;
 }
 
@@ -380,14 +447,17 @@ static int64_t hsched_impl(int n, const int32_t* nbr, const int32_t* cnt, const 
   auto& dest_vec = dest_buf;
   int* dest_p = nullptr;                         // each halo row's destination range
   std::vector<int> uniq(T, 0), cntu(T + 1, 0);
-  int64_t pairs = 0;
+  std::atomic<int64_t> pairs_a{0};
+  std::atomic<int> cur1{0}, cur2{0};
+  cpupin::Barrier bar;
   int H = 0;
   const cpupin::Plan& pins = cpupin::plan(threads);
-#pragma omp parallel num_threads(threads) reduction(+ : pairs)
-  {
+  par::run(threads, [&](int tid, int nth) {
     cpupin::pin(pins);
-#pragma omp for schedule(dynamic, 1)
-    for (int r = 0; r < T; ++r) {
+    int64_t lp = 0;
+    for (;;) {
+      const int r = cur1.fetch_add(1, std::memory_order_relaxed);
+      if (r >= T) break;
       const int i0 = rlo[r], i1 = rlo[r + 1];
       int* b = part_p + (size_t)i0 * K;
       int m = 0;
@@ -396,7 +466,7 @@ static int64_t hsched_impl(int n, const int32_t* nbr, const int32_t* cnt, const 
           const size_t a = (size_t)i * K + k;
           const int j = nbr[a];
           if (rev[a] < 0) continue;
-          pairs += j > i;
+          lp += j > i;
           if (j > i && (j < i0 || j >= i1)) b[m++] = j;
         }
       std::sort(b, b + m);
@@ -413,26 +483,31 @@ static int64_t hsched_impl(int n, const int32_t* nbr, const int32_t* cnt, const 
           hdest[a] = d;                          // the range's own halo row (attn.cc adds hoff[r])
         }
     }
-#pragma omp single
-    {
+    pairs_a.fetch_add(lp, std::memory_order_relaxed);
+    bar.wait(nth);
+    if (tid == 0) {
       hoff[0] = 0;
       for (int r = 0; r < T; ++r) hoff[r + 1] = hoff[r] + uniq[r];
       H = hoff[T];
       if (dest_vec.size() < (size_t)H + 1) dest_vec.resize((size_t)H + 1);
       dest_p = dest_vec.data();
     }
-#pragma omp for schedule(dynamic, 4)
-    for (int r = 0; r < T; ++r) {
-      if (uniq[r] == 0) continue;
-      const int* b = part_p + (size_t)rlo[r] * K;
-      int u = (int)(std::upper_bound(rlo, rlo + T + 1, b[0]) - rlo) - 1;
-      for (int l = 0; l < uniq[r]; ++l) {
-        while (rlo[u + 1] <= b[l]) ++u;          // b sorted: the owning range only moves on
-        dest_p[hoff[r] + l] = u;
+    bar.wait(nth);
+    for (;;) {
+      const int r0 = cur2.fetch_add(4, std::memory_order_relaxed);
+      if (r0 >= T) break;
+      for (int r = r0; r < std::min(T, r0 + 4); ++r) {
+        if (uniq[r] == 0) continue;
+        const int* b = part_p + (size_t)rlo[r] * K;
+        int u = (int)(std::upper_bound(rlo, rlo + T + 1, b[0]) - rlo) - 1;
+        for (int l = 0; l < uniq[r]; ++l) {
+          while (rlo[u + 1] <= b[l]) ++u;          // b sorted: the owning range only moves on
+          dest_p[hoff[r] + l] = u;
+        }
       }
     }
-#pragma omp single
-    {
+    bar.wait(nth);
+    if (tid == 0) {
       for (int g = 0; g < H; ++g) ++cntu[dest_p[g] + 1];
       inoff[0] = 0;
       for (int u = 0; u < T; ++u) inoff[u + 1] = inoff[u] + cntu[u + 1];
@@ -446,7 +521,8 @@ static int64_t hsched_impl(int n, const int32_t* nbr, const int32_t* cnt, const 
         }
       }
     }
-  }
+  });
+  const int64_t pairs = pairs_a.load();
   out[0] = sched::MAGIC2; out[1] = T; out[2] = H; out[3] = 0; out[4] = (int32_t)pairs; out[5] = rpt;
   for (int q = 6; q < sched::HDR; ++q) out[q] = 0;
   return pairs;

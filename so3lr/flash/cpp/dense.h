@@ -5,6 +5,9 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
+
+#include "sme2_gemm.h"
 
 template <typename T> struct PVT;
 template <> struct PVT<float> { typedef float type __attribute__((vector_size(32))); };
@@ -64,6 +67,25 @@ static inline __m256 psig8(__m256 x) {
   __m256 rc = _mm256_rcp_ps(d);
   return _mm256_mul_ps(rc, _mm256_fnmadd_ps(d, rc, _mm256_set1_ps(2.0f)));
 }
+#elif defined(__ARM_NEON)
+#include <arm_neon.h>
+#define DENSE_NEON_SIG 1
+static inline float32x4_t psig4(float32x4_t x) {
+  float32x4_t t = vminq_f32(vmaxq_f32(vnegq_f32(x), vdupq_n_f32(-87.0f)), vdupq_n_f32(88.0f));
+  const float32x4_t n = vrndmq_f32(vfmaq_f32(vdupq_n_f32(0.5f), t, vdupq_n_f32(1.44269504088896341f)));
+  float32x4_t r = vfmsq_f32(t, n, vdupq_n_f32(0.693359375f));
+  r = vfmsq_f32(r, n, vdupq_n_f32(-2.12194440e-4f));
+  float32x4_t pz = vdupq_n_f32(1.9875691500E-4f);
+  pz = vfmaq_f32(vdupq_n_f32(1.3981999507E-3f), pz, r);
+  pz = vfmaq_f32(vdupq_n_f32(8.3334519073E-3f), pz, r);
+  pz = vfmaq_f32(vdupq_n_f32(4.1665795894E-2f), pz, r);
+  pz = vfmaq_f32(vdupq_n_f32(1.6666665459E-1f), pz, r);
+  pz = vfmaq_f32(vdupq_n_f32(5.0000001201E-1f), pz, r);
+  const float32x4_t y = vaddq_f32(vfmaq_f32(r, vmulq_f32(pz, r), r), vdupq_n_f32(1.0f));
+  const int32x4_t e2 = vshlq_n_s32(vaddq_s32(vcvtq_s32_f32(n), vdupq_n_s32(127)), 23);
+  const float32x4_t d = vfmaq_f32(vdupq_n_f32(1.0f), y, vreinterpretq_f32_s32(e2));
+  return vdivq_f32(vdupq_n_f32(1.0f), d);
+}
 #endif
 
 
@@ -97,6 +119,22 @@ static inline void tile_rt(const T* in, int li, const T* P, int K, const T* bias
 // out[a][0:N] = (bias or 0) + in[a][0:K] W for rows a < R (R a multiple of MR; N whole vectors)
 template <typename T, int MR, int NB>
 static inline void dense_rt(const T* in, int li, const T* Wp, int K, int N, const T* bias, T* out, int lo, int R) {
+#if defined(__ARM_FEATURE_SME2)
+  if constexpr (NB == 2 && (std::is_same<T, float>::value
+#if defined(SO3LR_SME2_F64)
+                            || std::is_same<T, double>::value
+#endif
+                            )) {
+    constexpr int S2 = 2 * sme2::Ops<T>::SVL, TL = sme2::Ops<T>::TAIL;
+    if (sme2::available<T>() && (N % TL == 0)) {
+      for (int a = 0; a < R; a += S2) {
+        const int mr = (R - a) < S2 ? (R - a) : S2;
+        sme2::gemm_strided<T, false>(in + (size_t)a * li, li, Wp, K, N, bias, out + (size_t)a * lo, lo, mr);
+      }
+      return;
+    }
+  }
+#endif
   constexpr int W = W8<T>, BLK = NB * W;
   const int nfull = N / BLK * BLK;
   for (int c = 0; c < nfull; c += BLK)

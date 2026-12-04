@@ -205,7 +205,12 @@ static ffi::Error PmeMeshImpl(B<PD> R, B<PD> eps, B<PD> L0, B<DT> w, B<DT> K, B<
   T* og = gw->typed_data();
   T* of = frc->typed_data();
   // the team's barrier (its waits spin a while: under pme_fft_serial points the others wait for the
-  // one thread's FFTs, ~0.1-1 ms)
+  // one thread's FFTs, ~0.1-1 ms). Shorter spin on macOS where os_sync futex wakes are cheap.
+#ifdef __APPLE__
+  constexpr int PME_SPIN = 2000;
+#else
+  constexpr int PME_SPIN = 100000;
+#endif
   cpupin::Barrier all;
   // the FFT passes' claim cursors (fft.h's Team: 5 passes) and the team's sockets
   static thread_local std::unique_ptr<FftCur[]> fcur_kept;
@@ -233,7 +238,7 @@ static ffi::Error PmeMeshImpl(B<PD> R, B<PD> eps, B<PD> L0, B<DT> w, B<DT> K, B<
       for (int i = b * BLK; i < std::min(n, (b + 1) * BLK); ++i) s += (double)wt[i];
       wsum[b] = s;
     }
-    all.wait(nth, 100000);
+    all.wait(nth, PME_SPIN);
     if (t == 0) {
       int acc = 0;
       for (int pl = 0; pl < N[0]; ++pl) {
@@ -247,10 +252,10 @@ static ffi::Error PmeMeshImpl(B<PD> R, B<PD> eps, B<PD> L0, B<DT> w, B<DT> K, B<
       }
       poff[N[0]] = n;
     }
-    all.wait(nth, 100000);
+    all.wait(nth, PME_SPIN);
     cpupin::run_atoms(n, t, nth, lo, hi);
     for (int i = lo; i < hi; ++i) pord[myh[first[i]]++] = i;
-    all.wait(nth, 100000);
+    all.wait(nth, PME_SPIN);
     {                                         // bucketed spread: only atoms reaching slab t (in order per plane)
       const int ns = std::max(1, std::min(nth, N[0]));
       if (t < ns) {
@@ -292,7 +297,7 @@ static ffi::Error PmeMeshImpl(B<PD> R, B<PD> eps, B<PD> L0, B<DT> w, B<DT> K, B<
           }
         }
       }
-      all.wait(nth, 100000);
+      all.wait(nth, PME_SPIN);
     }
     const int fk = small_mesh ? 1 : nth;
     Team tm{t, fk, &all, fk > 1 ? fcur : nullptr, fpkg.empty() ? nullptr : fpkg.data()};
@@ -376,7 +381,7 @@ static ffi::Error PmeMeshImpl(B<PD> R, B<PD> eps, B<PD> L0, B<DT> w, B<DT> K, B<
       axis_pass<T>(X, (int)n1, (size_t)m2p, (int)(n0 * m2p), first1, w1, true, tm);
       irfft_last<T>(X, pot, (int)n0, (int)n1, (int)n2, tm, wh, wn, m2p);
     }
-    if (fk < nth) all.wait(nth, 100000);      // the potential whole (fk = nth: the pass's barrier was the team's)
+    if (fk < nth) all.wait(nth, PME_SPIN);      // the potential whole (fk = nth: the pass's barrier was the team's)
     // fused gather + per-atom terms (wsum already complete from phase 1; no pg buffer or extra barrier)
     double Wd = 0;
     for (int b = 0; b < nb; ++b) Wd += wsum[b];
@@ -401,11 +406,10 @@ static ffi::Error PmeMeshImpl(B<PD> R, B<PD> eps, B<PD> L0, B<DT> w, B<DT> K, B<
     mesh_all(0, 1);
   } else {
     const cpupin::Plan& pins = cpupin::plan(nt);
-#pragma omp parallel num_threads(nt)
-    {
+    par::run(nt, [&](int t, int nth) {
       cpupin::pin(pins);
-      mesh_all(omp_get_thread_num(), omp_get_num_threads());
-    }
+      mesh_all(t, nth);
+    });
   }
   double Wd = 0, Ed = 0;
   for (int b = 0; b < nb; ++b) { Wd += wsum[b]; Ed += esum[b]; }

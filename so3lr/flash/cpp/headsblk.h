@@ -13,7 +13,11 @@
 #define VF 128
 #endif
 constexpr int HF = VF;
+#if defined(__ARM_FEATURE_SME2)
+constexpr int HMR = 4, HNB = 2, HB = 32;            // post.cc's register tile and block (SME2)
+#else
 constexpr int HMR = 6, HNB = 2, HB = 24;            // post.cc's register tile and block
+#endif
 static_assert(HB % HMR == 0, "a block is whole register tiles");
 
 template <typename T>
@@ -61,6 +65,15 @@ static inline void heads_fwd_block(const Heads<T>& p, int i0, int nb, T* xb, T* 
       for (; u + 8 <= p.H; u += 8) {
         const __m256 z = _mm256_loadu_ps(s + u);
         _mm256_storeu_ps(s + u, _mm256_mul_ps(z, psig8(z)));
+      }
+      for (; u < p.H; ++u) s[u] = s[u] * sigm(s[u]);
+    } else
+#elif defined(DENSE_NEON_SIG)
+    if constexpr (std::is_same<T, float>::value) {
+      int u = 0;
+      for (; u + 4 <= p.H; u += 4) {
+        const float32x4_t z = vld1q_f32(s + u);
+        vst1q_f32(s + u, vmulq_f32(z, psig4(z)));
       }
       for (; u < p.H; ++u) s[u] = s[u] * sigm(s[u]);
     } else
@@ -137,6 +150,12 @@ static inline void heads_bwd_block(const Heads<T>& p, int i0, int nb, T ge, cons
     if constexpr (std::is_same<T, float>::value) {
       int u = 0;
       for (; u + 8 <= p.H; u += 8) _mm256_storeu_ps(sgb + u, psig8(_mm256_loadu_ps(g + u)));
+      for (; u < p.H; ++u) sgb[u] = sigm(g[u]);
+    } else
+#elif defined(DENSE_NEON_SIG)
+    if constexpr (std::is_same<T, float>::value) {
+      int u = 0;
+      for (; u + 4 <= p.H; u += 4) vst1q_f32(sgb + u, psig4(vld1q_f32(g + u)));
       for (; u < p.H; ++u) sgb[u] = sigm(g[u]);
     } else
 #endif

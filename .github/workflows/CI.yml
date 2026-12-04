@@ -151,6 +151,40 @@ jobs:
             ${{ matrix.run_short }}
           fi
 
+  cpu-engine-macos:
+    name: "cpu-engine-macos"
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff # v6
+        with:
+          version: "0.11.26"
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+
+      - name: Install the locked test environment
+        run: uv sync --locked --group dev
+
+      - name: Runner facts
+        run: |
+          sysctl -n machdep.cpu.brand_string hw.ncpu hw.perflevel0.physicalcpu 2>/dev/null || true
+          sysctl -n hw.optional.arm.FEAT_SME2 hw.optional.arm.FEAT_SME_F64F64 2>/dev/null || true
+
+      - name: Test CPU engine on macOS
+        env:
+          TEST_MODE: ${{ github.event.inputs.test_mode }}
+          PYTEST_ADDOPTS: "-o faulthandler_timeout=900"
+          HEAD_COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
+        run: |
+          if [ "$TEST_MODE" = "full" ] || [[ "$HEAD_COMMIT_MESSAGE" == *"[full tests]"* ]]; then
+            uv run --no-sync pytest tests/test_cpu_engine.py tests/test_cpu_cli.py -v --tb=short --full
+          else
+            uv run --no-sync pytest tests/test_cpu_engine.py tests/test_cpu_cli.py -v --tb=short
+          fi
+
   package:
     name: "package-py${{ matrix.python-version }}"
     runs-on: ubuntu-latest
