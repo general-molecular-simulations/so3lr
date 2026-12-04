@@ -534,4 +534,5 @@ print("SEEN", seen["started"], seen["arena"], seen["platforms"], jax.default_bac
     env = {k: v for k, v in os.environ.items()
            if k not in ("MALLOC_ARENA_MAX", "GLIBC_TUNABLES", "SO3LR_CPU_KEEP_MEMORY", "JAX_PLATFORMS")}
     out = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, env=env, cwd=tmp_path)
-    assert "SEEN False True cpu cpu" in out.stdout, (out.stdout[-2000:], out.stderr[-2000:])
+    expected_arena = "True" if sys.platform.startswith("linux") else "None"
+    assert f"SEEN False {expected_arena} cpu cpu" in out.stdout, (out.stdout[-2000:], out.stderr[-2000:])

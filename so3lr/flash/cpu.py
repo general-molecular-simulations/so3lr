@@ -23,13 +23,15 @@ PME (not Ewald or P3M); float32, float64, or a float32 model around float64 posi
 energy_forces (MD) runs a compiled call of its own that does not differentiate by the strain,
 energy_forces_strain (NPT, stress) one that does. Rows that fill up widen (one compile). Its
 energy and forces are so3lr's: float64 matches the neighbour-list model to rounding; the float32
-model's results do not depend on the threads (the same bits on 24, 48 and 96 threads for 1.5k
-waters), while float64 calls differ in the last bits from call to call (forces ~1e-15 relative).
+model's results do not depend on the threads for two or more threads (the same bits across
+multi-thread counts, while single-thread runs can differ by ~1e-6 eV/A), while float64 calls
+differ in the last bits from call to call (forces ~1e-15 relative).
 
 Building: the kernels are compiled with the system's C++ compiler on first use (a few
-minutes; cached by source, flags, compiler, CPU model and JAX version: ``cpp``). They need C++17 and
-OpenMP: GCC 11 or newer (cpp.MIN_GCC; RHEL 8's system g++ 8.5 does not build them); Apple's clang has no OpenMP, so
-on macOS they run on one thread.
+minutes; cached by source, flags, compiler, CPU model and JAX version: ``cpp``). They need C++17:
+GCC 11 or newer with OpenMP on Linux (cpp.MIN_GCC; RHEL 8's system g++ 8.5 does not build them),
+or Apple clang on macOS (which uses a native C++ thread pool with ARM NEON and, on M4/M5+ chips,
+SME2 FP32/FP64 matrix acceleration; no Homebrew or external libomp required).
 
 Before JAX starts: import this module (or build So3lrEngine(engine="cpu")) before any JAX
 computation in the process, or set MALLOC_ARENA_MAX=1. It caps glibc's malloc arenas at one
@@ -70,10 +72,12 @@ Developer knobs (the defaults are the measured best; for experiments and the tes
 
   SO3LR_CPU_ATOMS_PER_THREAD  at most one thread per this many atoms (16)
   SO3LR_CPU_ATTN           the attention's path: auto (default: hybrid for >=8192 atoms on
-                           >=16 threads or >=32768 atoms on two sockets, else gather), gather, hybrid
+                           >=16 threads, or >=8 threads with SME2, or >=32768 atoms on two
+                           sockets, else gather), gather, hybrid
   SO3LR_ATTN_HALO_ATOMS    where auto takes hybrid on two sockets (32768)
-  SO3LR_ATTN_HYBRID_ATOMS, SO3LR_ATTN_HYBRID_PER_THREAD
-                           where auto takes hybrid on >=16 threads (8192 atoms, 128 atoms/thread)
+  SO3LR_ATTN_HYBRID_ATOMS, SO3LR_ATTN_HYBRID_PER_THREAD, SO3LR_ATTN_HYBRID_THREADS
+                           where auto takes hybrid (8192 atoms, 128 atoms/thread, 8 threads with
+                           SME2 else 16)
   SO3LR_CPU_TABLE_INTERVALS, SO3LR_CPU_PAIR_INTERVALS
                            cubic Hermite table intervals (default 512 / 2048 in float32,
                            4096 / 16384 in float64)
@@ -84,6 +88,9 @@ Developer knobs (the defaults are the measured best; for experiments and the tes
   SO3LR_CPU_SERVER_HOME, SO3LR_CPU_SERVER_SPIN
                            0: that thread not kept on the team's first CPU; its spins
   SO3LR_PME_FFT_SERIAL     PME meshes of fewer points run their FFTs on one thread (32768)
+  SO3LR_CPU_SME            1 (default): use ARMv9 SME2 FP32/FP64 kernels where supported;
+                           0/false/off/no: NEON
+  SO3LR_MAC_SPIN_US        pre-sleep spin window in microseconds for the macOS thread pool (35)
   SO3LR_CPU_FLAGS          extra compiler flags (a library of their own)
 """
 from __future__ import annotations
@@ -184,12 +191,19 @@ def _spatial_order(R, box, cell):
     return np.argsort(key, kind="stable")
 
 
+def _mac_perf0_cores():
+    from .cpp import sysctl
+    val = sysctl("hw.perflevel0.physicalcpu")
+    return int(val) if val and val.isdigit() else 0
+
+
 def _workers(n=0):
     """Threads for the kernels and the neighbour search: $SO3LR_CPU_THREADS, else, below
     SMT_ATOMS atoms (n), the physical cores of the CPUs this process may run on (a core's second
     hardware thread left idle), else its CPUs. Water MD on every CPU of a two-socket node, threads
     two a core against one: 3-15% slower at 12k-98k on one, ~15% slower at 12k and ~4% faster at
-    98k on another."""
+    98k on another. On macOS, small systems (<= 256 atoms) cap at perflevel0's physical cores so
+    work stays within the top performance cluster's shared L2 cache."""
     if os.environ.get("SO3LR_CPU_THREADS"):
         return max(1, int(os.environ["SO3LR_CPU_THREADS"]))
     socks = _sockets() if n < SMT_ATOMS else []
@@ -198,7 +212,11 @@ def _workers(n=0):
     try:
         return len(os.sched_getaffinity(0))
     except AttributeError:            # macOS
-        return os.cpu_count() or 1
+        ncpu = os.cpu_count() or 1
+        p0 = _mac_perf0_cores()
+        if 0 < n <= 256 and 0 < p0 < ncpu:
+            return p0                 # stay on perflevel0's shared L2 cluster for small systems
+        return ncpu
 
 
 def _sockets():
