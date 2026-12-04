@@ -232,13 +232,13 @@ def test_cpu_engine_box_change_rebuilds_its_meshes():
     s = so3lr_md.setup_run(_settings(precision="float64"))
     eng = flash_md.build_engine(a, s, jnp.float64)[0]
     L0, R = np.diag(a.cell[:]).copy(), a.get_positions()
-    builds = eng.builds
+    builds, inner = eng.builds, eng.cpu
     if eng._meshes(L0 * 1.02) == eng._meshes(L0):
         eng.set_box(L0 * 1.02)
         assert eng.builds == builds and np.allclose(eng.box, L0 * 1.02)
     f = next(f for f in np.arange(1.03, 2.0, 0.01) if eng._meshes(L0 * f) != eng._meshes(L0))
     eng.set_box(L0 * f)
-    assert eng.builds == builds + 1
+    assert eng.builds == builds + 1 and eng.cpu is inner
     e, F = eng.energy_forces_staged(R * f)
     b = a.copy()
     b.set_cell(np.diag(L0 * f))

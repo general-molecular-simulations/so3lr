@@ -107,7 +107,7 @@ def _atom_edges(a, px, py, pz, nbr, cnt, z, elem, rmin, scal, boxl, *, BE, KS, Z
         rt, drt = E._floor(r, za, jj, emask, z, rmin, ZMAX)
         i0, u = E._table_coords(rt, spacing, n_int)
         eb = plgpu.load(elem.at[jj], mask=emask, other=0)
-        return _Edges(emask, emask & (ce != 0.0), jj, eb, ux, uy, uz, r, ce, dce, drt, i0, u)
+        return _Edges(emask, emask & (r < rc), jj, eb, ux, uy, uz, r, ce, dce, drt, i0, u)
     return E._cdiv(n_a, BE), edges
 
 

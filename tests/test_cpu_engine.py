@@ -126,7 +126,7 @@ def test_cpu_engine_strain_follows_the_energy(pme, kernels):
             assert np.abs(f1 - f0).max() <= 1e-13 * np.abs(f0).max()
             assert np.abs(st).max() > 0
         K = eng.K["sr"]
-        assert K in eng._calls and (K, False) in eng._calls     # each call compiled once, apart
+        assert (K, True, eng.meshes) in eng._calls and (K, False, eng.meshes) in eng._calls     # each compiled apart
 
 
 @pytest.mark.parametrize("kernels", KERNELS)
@@ -177,6 +177,8 @@ def test_cpu_engine_rows_widen(kernels):
     box, R = np.asarray(atoms.cell[:]) * 0.9, atoms.get_positions() * 0.9
     e, f = eng.energy_forces(R, box)
     assert eng.builds > builds and any((eng.K[w] or 0) > (K[w] or 0) for w in ("sr", "lr"))
+    if kernels == "cpp":
+        assert all(k[0] == eng.K["sr"] for k in eng._calls)     # old-K compiled programs dropped on widen
     dense = atoms.copy()
     dense.set_cell(box)
     dense.set_positions(R)
@@ -256,7 +258,8 @@ def test_cpu_engine_cpp_long_range_cell_grid(case):
 
     def e_cpp(R, eps, q, a0, c6):
         m = ec.m
-        return ec._cpp_lr(R, eps, jnp.zeros(3) if Lj is None else Lj, q, m.alphas[ec.z - 1] * a0, m.c6tab[ec.z - 1] * c6)
+        return ec._cpp_lr(R, eps, jnp.zeros(3) if Lj is None else Lj, q, m.alphas[ec.z - 1] * a0,
+                          m.c6tab[ec.z - 1] * c6, ec._state["lr"])
     args = (jnp.asarray(R), jnp.zeros(3), jnp.asarray(rng.normal(0, 0.3, n)), jnp.asarray(rng.uniform(0.8, 1.2, n)),
             jnp.asarray(rng.uniform(0.8, 1.2, n)))
     ej_, gj = jax.jit(jax.value_and_grad(e_jnp, argnums=range(5)))(*args)
@@ -425,9 +428,9 @@ def test_so3lr_engine_on_the_cpu_engine(pme):
 
 @NEED_CPP
 def test_so3lr_engine_cpu_box_changes():
-    """So3lrEngine(engine="cpu") works out the PME meshes once per box: a box a little larger with
-    the same meshes keeps its CPU engine, one whose meshes differ builds it again (and so does the
-    way back); each call gives what a new engine gives for that box."""
+    """So3lrEngine(engine="cpu") caches compiled programs by PME mesh: crossing to a new mesh
+    reuses the same CpuSO3LR (tables, weights, K and team intact), and returning to an earlier
+    mesh does zero new compiles; each call matches a fresh engine."""
     from so3lr import So3lrEngine
     from so3lr.flash.engine import pme_mesh_shape
     atoms = _water()
@@ -437,13 +440,15 @@ def test_so3lr_engine_cpu_box_changes():
     assert meshes[1.0] == meshes[1.002] and meshes[1.4] != meshes[1.0]
     eng = So3lrEngine(z, engine="cpu", **kw)
     built = []
+    ref1 = So3lrEngine(z, engine="cpu", **kw)(R0, box0)
     for s in (1.0, 1.002, 1.4, 1.0):
         e, f = eng(R0 * s, box0 * s)
-        built.append(eng._flash.engine.cpu)     # (kept: an id could be reused once the engine is freed)
-        e_ref, f_ref = So3lrEngine(z, engine="cpu", **kw)(R0 * s, box0 * s)
+        built.append(eng._flash.engine.cpu)
+        e_ref, f_ref = ref1 if s == 1.0 else So3lrEngine(z, engine="cpu", **kw)(R0 * s, box0 * s)
         assert abs(e - e_ref) <= 1e-10 * abs(e_ref), (s, e, e_ref)
         assert np.abs(f - f_ref).max() <= 1e-10 * np.abs(f_ref).max(), s
-    assert built[0] is built[1] and built[2] is not built[1] and built[3] is not built[2]
+    assert built[0] is built[1] is built[2] is built[3]
+    assert eng._flash.engine.builds == 2 and len(built[0]._calls) == 2
 
 
 def test_so3lr_engine_cpu_refuses_ewald():
@@ -476,7 +481,8 @@ def test_cpu_engine_cpp_cutoff_weight_inside_the_cutoff():
         params, statics = load_params(None, precision=prec, lr_cutoff=12.0)
         eng = CpuSO3LR(params, statics, z, None, kernels="cpp")
         sr, _ = eng.rows(R, None)
-        geo = eng._cpp_geol0(jnp.asarray(R), jnp.zeros(3), sr[0], sr[4], sr[2])
+        geo = eng._cpp_geol0(jnp.asarray(R), jnp.zeros(3), sr[0], sr[4], sr[2],
+                             (eng._state["geol0"], eng._state["common"]))
         ce, rr = np.asarray(geo[0]), np.asarray(geo[-3])
         inside = (rr > 0) & (rr < rc)
         assert inside.sum() == 2 * len(gaps)                  # both slots of every pair
@@ -725,3 +731,118 @@ def test_cpp_unwritable_cache_falls_back_under_auto(tmp_path, monkeypatch):
         assert eng.kernels == "jax"
     finally:
         cpp._load.cache_clear()
+
+
+@NEED_CPP
+def test_cpp_per_source_object_cache_shares_objects(tmp_path):
+    """Derived per-source defines cover every width macro referenced in each source and its
+    transitive local headers, sharing width-independent objects (rows, pme, serial) across all
+    variants and terms.o across variants with the same (nh, M)."""
+    import os
+    import re
+    from so3lr.flash import cpp
+    cxx = cpp.compiler()
+    pflags = cpp.platform_flags(cxx)
+    variants = {
+        "tm": (128, 4, 24, 32),
+        "tl": (256, 8, 48, 64),
+        "wide_f": (256, 4, 24, 32),
+    }
+    plans = {}
+    for k, v in variants.items():
+        raw = cpp._object_plan(v, cxx, pflags, [], str(tmp_path))[0]
+        plans[k] = {os.path.basename(s): (cflags, obj) for s, cflags, obj in raw}
+    # Every object's -D defines must cover all width macros referenced in its source + headers.
+    for name in cpp.SOURCES:
+        src = os.path.join(cpp.HERE, name)
+        used = set()
+        for path in cpp._local_deps(src):
+            used.update(re.findall(r"\b(?:VF|VNH|VM|VSH)\b", pathlib.Path(path).read_text()))
+        defs = {f.split("=", 1)[0][2:] for f in plans["tm"][name][0] if f.startswith("-D")}
+        assert used <= defs, (name, used, defs)
+    for src in ("rows.cc", "pme.cc", "serial.cc"):
+        assert plans["tm"][src][1] == plans["tl"][src][1] == plans["wide_f"][src][1], src
+    assert plans["tm"]["terms.cc"][1] == plans["wide_f"]["terms.cc"][1]
+    assert plans["tm"]["terms.cc"][1] != plans["tl"]["terms.cc"][1]
+
+
+@NEED_CPP
+def test_cpu_engine_compile_cache_hits_across_different_geometries():
+    """Weights, tables, z, elem and Hilbert permutation are passed as explicit call inputs, so
+    two engines with different jittered coordinates and Hilbert permutations (at the same K) lower
+    to identical HLO text (guaranteeing SO3LR_CPU_COMPILE_CACHE hits with zero baked constants)."""
+    import jax.numpy as jnp
+    from so3lr.flash.cpu import CpuSO3LR
+    from so3lr.flash.loader import load_params
+    atoms = _water()
+    box = np.asarray(atoms.cell[:])
+    R1 = atoms.get_positions()
+    R2 = R1 + np.array([3.7, 5.1, 2.3]) + np.random.default_rng(7).normal(0, 0.05, R1.shape)
+    p, s = load_params(None, precision="float32", lr_cutoff=LR)
+    z = atoms.get_atomic_numbers()
+    e1 = CpuSO3LR(p, s, z, box, positions=R1, kernels="cpp")
+    e2 = CpuSO3LR(p, s, z, box, positions=R2, kernels="cpp")
+    assert not np.array_equal(e1.perm, e2.perm)
+    K = 48
+    pd = e1.position_dtype
+    L = jnp.asarray(np.diag(box), pd)
+    eps = jnp.zeros(3, pd)
+    hlo1 = e1._call_cpp(K, False, e1.meshes).lower(
+        np.ascontiguousarray(R1, pd), L, eps, (None, None), e1._state).as_text()
+    hlo2 = e2._call_cpp(K, False, e2.meshes).lower(
+        np.ascontiguousarray(R2, pd), L, eps, (None, None), e2._state).as_text()
+    assert hlo1 == hlo2
+
+
+@NEED_CPP
+def test_cpu_engine_remove_net_force_inside_jit():
+    """CpuSO3LR(remove_net_force=True) removes net force inside the jitted program and matches
+    explicit F - F.mean(0) to rounding (both permuted and unpermuted)."""
+    from so3lr.flash.cpu import CpuSO3LR
+    from so3lr.flash.loader import load_params
+    atoms = _water()
+    R, box = atoms.get_positions(), np.asarray(atoms.cell[:])
+    params, statics = load_params(None, precision="float64", lr_cutoff=LR)
+    for pos in (R, None):
+        kw = dict(pme_electrostatics=(1.0, 1.0), pme_dispersion=(1.0, 1.0), kernels="cpp", positions=pos)
+        e0, f0 = CpuSO3LR(params, statics, atoms.get_atomic_numbers(), box, remove_net_force=False, **kw).energy_forces(R)
+        e1, f1 = CpuSO3LR(params, statics, atoms.get_atomic_numbers(), box, remove_net_force=True, **kw).energy_forces(R)
+        assert abs(e1 - e0) < 1e-12
+        assert np.abs(f1.mean(0)).max() < 1e-13
+        assert np.abs(f1 - (f0 - f0.mean(0, keepdims=True))).max() < 1e-12
+
+
+def test_cpu_engine_set_meshes_guard_jnp_and_eviction():
+    """set_meshes enforces the 2^31-point PME guard, updates the jnp path's compiled mesh, and
+    CpuEngine.builds reflects re-compiles when returning to a mesh evicted by row widening."""
+    import jax.numpy as jnp
+    from so3lr.cli import so3lr_md
+    from so3lr.flash import md as flash_md
+    atoms = _water()
+    R, box = atoms.get_positions(), np.asarray(atoms.cell[:])
+    eng_j = _cpu(atoms, pme=True, kernels="jax")
+    with pytest.raises(ValueError, match="2\\^31"):
+        eng_j.set_meshes(((2048, 2048, 2048), None))
+    # jnp path switches PME meshes cleanly and matches a fresh engine evaluated on that mesh.
+    eng_j.energy_forces(R)
+    alt = ((12, 12, 12), (12, 12, 12))
+    eng_j.set_meshes(alt)
+    e1, f1 = eng_j.energy_forces(R)
+    fresh = _cpu(atoms, pme=True, kernels="jax")
+    fresh.set_meshes(alt)
+    e0, f0 = fresh.energy_forces(R)
+    assert abs(e1 - e0) / len(atoms) < 1e-12 and np.abs(f1 - f0).max() < 1e-11
+    # CpuEngine.builds counts re-compiles after row widening evicts an earlier mesh.
+    from so3lr.flash import cpp
+    if cpp.problem() is not None:
+        return
+    s = so3lr_md.setup_run(dict(engine="cpu", lr_cutoff=LR, precision="float64", **PME))
+    ce, _ = flash_md.build_engine(atoms, s, jnp.float64)
+    L0 = np.diag(box).copy()
+    L1 = L0 * 1.4
+    ce.energy_forces_staged(jnp.asarray(R, jnp.float64))
+    ce.set_box(L1, exact_mesh=True)
+    assert ce.builds == 2
+    ce.cpu._widen("sr", ce.cpu.K["sr"] + 4)          # evicts L0's compiled program
+    ce.set_box(L0, exact_mesh=True)
+    assert ce.builds == 3

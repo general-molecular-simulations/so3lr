@@ -233,7 +233,7 @@ class CpuEngine:
     model's minus their mean with PME where ``remove_kspace_net_force`` says so, as on the other
     engines. The box is an argument of every call; under NPT the engine keeps its PME meshes
     while each side stays within NPT_BOX_MARGIN of the box they were made for, and outside that
-    is built again where the box's meshes differ (a compile), as flash lays out a box again."""
+    switches PME meshes in place (reusing CpuSO3LR, compiling once per distinct mesh)."""
     device_mesh = None              # (one host: replicated() leaves the MD state as it is)
 
     def __init__(self, atoms, settings, dtype, position_dtype, positions=None):
@@ -250,15 +250,20 @@ class CpuEngine:
         self.numbers = atoms.get_atomic_numbers()
         self.vacuum = in_vacuum(atoms)
         self.rc = float(self.statics["cutoff"])
-        self.builds = 0
         if self.vacuum:
             self._kw.update(pme_electrostatics=None, pme_dispersion=None)
-        self._kw.update(position_dtype=np.dtype(position_dtype), kernels="cpp")
         self.pme = (self._kw["pme_electrostatics"], self._kw["pme_dispersion"])
         self.net_free = remove_kspace_net_force(settings) and any(self.pme)
-        self._dtype = position_dtype
-        self._last_R = R = np.asarray(atoms.get_positions() if positions is None else positions, np.float64)
-        self._build(None if self.vacuum else np.diag(np.asarray(atoms.cell[:], np.float64)).copy(), R)
+        self._kw.update(position_dtype=np.dtype(position_dtype), kernels="cpp", remove_net_force=self.net_free)
+        R = np.asarray(atoms.get_positions() if positions is None else positions, np.float64)
+        L = None if self.vacuum else np.diag(np.asarray(atoms.cell[:], np.float64)).copy()
+        from .cpu import CpuSO3LR
+        self.cpu = CpuSO3LR(self.params, self.statics, self.numbers, None if L is None else np.diag(L),
+                            positions=R, **self._kw)
+        self.L0 = self.box = L
+        self._seen_meshes = {self.cpu.meshes}
+        self._evictions = 0
+        self.builds = 1
         cpu = self.cpu
         team = (f"{cpu.team} threads" + (f", {cpu._other} timed against them after a few calls" if cpu._other else ""))
         path = "hybrid" if cpu.hybrid else "gather"
@@ -270,51 +275,41 @@ class CpuEngine:
                         "(SO3LR_CPU_INTERLEAVE=0: first touch)")
         if self.vacuum:
             logger.info(f"CPU engine: no box, long-range partners within {cpu.rc_lr:g} A")
-        _log_pme("CPU engine", self.pme, (cpu.m.mesh_el, cpu.m.mesh_disp), self.statics)
-
-    def _build(self, L, R):
-        """The engine for the box of sides L (None: free space), its atoms in a spatial order of R."""
-        from .cpu import CpuSO3LR
-        self.cpu = None
-        gc.collect()                                # the last engine's arrays, before the next one's
-        self.cpu = CpuSO3LR(self.params, self.statics, self.numbers, None if L is None else np.diag(L),
-                            positions=R, **self._kw)
-        self.L0 = self.box = L
-        self.builds += 1
+        _log_pme("CPU engine", self.pme, cpu.meshes, self.statics)
 
     def _meshes(self, L):
-        from .engine import pme_mesh_shape
-        return tuple(None if p is None else tuple(pme_mesh_shape(list(L), p[1])) for p in self.pme)
+        return self.cpu.meshes_for(L)
 
     def set_box(self, L, exact_mesh=False):
         """The box of sides L for the next calls (an NPT step; exact_mesh: its own PME meshes, as
-        SinglePoints asks for); see the class."""
+        SinglePoints asks for): switches PME mesh shapes in place without rebuilding CpuSO3LR."""
         L = np.asarray(L, np.float64).reshape(-1)[:3].copy()
         if exact_mesh or np.abs(L / self.L0 - 1.0).max() > NPT_BOX_MARGIN:
-            if self._meshes(L) != self._meshes(self.L0):
-                logger.info(f"CPU engine: box {np.round(L, 3).tolist()} A, PME meshes {self._meshes(L)}: built again")
-                self._build(L, self._last_R)
+            meshes = self.cpu.meshes_for(L)
+            if self.cpu._evictions != self._evictions:
+                self._seen_meshes = {self.cpu.meshes}
+                self._evictions = self.cpu._evictions
+            if meshes != self.cpu.meshes:
+                logger.info(f"CPU engine: box {np.round(L, 3).tolist()} A, PME meshes {meshes}")
+                self.cpu.set_meshes(meshes)
+                if meshes not in self._seen_meshes:
+                    self._seen_meshes.add(meshes)
+                    self.builds += 1
             self.L0 = L
         self.box = L
 
-    def _call(self, R, strain):
-        R = np.asarray(R, np.float64)
-        self._last_R = R
-        box = None if self.box is None else np.diag(self.box)
-        e, F, w = self.cpu.energy_forces_strain(R, box) if strain else (*self.cpu.energy_forces(R, box), None)
-        if self.net_free:
-            F = F - F.mean(0, keepdims=True)
-        return e, jnp.asarray(F, self._dtype), w
+    def _box_mat(self):
+        return None if self.box is None else np.diag(self.box)
 
     def energy_forces_staged(self, R):
         """(energy in eV, forces in eV/A) at positions R (A) in the current box."""
-        return self._call(R, False)[:2]
+        return self.cpu.energy_forces(R, self._box_mat(), as_arrays=True)
 
     def energy_forces_strain_staged(self, R, diag=False):
         """(energy, forces, dE/d(strain)): box and positions scaled together, per axis with diag
         (shape [3], semi-isotropic NPT), else their sum (isotropic)."""
-        e, F, w = self._call(R, True)
-        return e, F, jnp.asarray(w if diag else w.sum(), self._dtype)
+        e, F, w = self.cpu.energy_forces_strain(R, self._box_mat(), as_arrays=True)
+        return e, F, w if diag else w.sum()
 
     energy_forces, energy_forces_strain = energy_forces_staged, energy_forces_strain_staged
 
