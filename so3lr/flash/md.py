@@ -30,6 +30,7 @@ dE/d(strain_aa) the same way.
 """
 import gc
 import logging
+import os
 import time
 from functools import partial
 from pathlib import Path
@@ -103,7 +104,7 @@ def _pme(settings):
     return el, disp
 
 
-def build_engine(atoms, settings, dtype, box_margin=None, positions=None):
+def build_engine(atoms, settings, dtype, box_margin=None, positions=None, default_precision=None):
     """FlashSO3LR for ``atoms`` with the model, charges, PME and memory mode of
     ``settings``; the cell grid laid out for a box ``box_margin`` smaller (default: NPT's
     margin in NPT, else none). Atoms in free space (``check.in_vacuum``): the engine's box
@@ -136,6 +137,15 @@ def build_engine(atoms, settings, dtype, box_margin=None, positions=None):
     # several GPUs run the jitted fast mode (validate_options refuses another)
     mode = "fast" if devices > 1 else (settings.get("flash_mode") or "auto")
     kernels = settings.get("flash_kernels") or "auto"
+    if default_precision is None:
+        default_precision = "strict" if settings.get("ensemble") == "nve" else "fast"
+    if dtype == jnp.float64:
+        kprec = "strict"
+    elif (os.environ.get("SO3LR_CUDA_PRECISION") or os.environ.get("SO3LR_PALLAS_PRECISION")
+          or os.environ.get("SO3LR_FLASH_PRECISION")):
+        kprec = "auto"
+    else:
+        kprec = default_precision
     picked = None
     if mode == "auto":
         from .cuda import pick_mode as cuda_mode, serves as cuda_serves
@@ -143,7 +153,7 @@ def build_engine(atoms, settings, dtype, box_margin=None, positions=None):
         # further); the CUDA kernels need no long-range scratch, and PME's meshes are not
         # alive at their peak (2 GiB left for what the engine allocates before it plans)
         free = max(_free_bytes() - (2 << 30), 0)
-        picked, why = cuda_mode(n, free, params, statics) if kernels != "pallas" else (None, None)
+        picked, why = cuda_mode(n, free, params, statics, precision=kprec) if kernels != "pallas" else (None, None)
         mode = picked or pick_mode(n, _free_bytes() - reserve, statics)
         if not picked and kernels == "auto":
             kernels = "pallas"           # not the CUDA kernels in a mode of theirs auto does not pick
@@ -169,7 +179,8 @@ def build_engine(atoms, settings, dtype, box_margin=None, positions=None):
                           pme_electrostatics=pme_el, pme_dispersion=pme_disp,
                           box_margin=box_margin, devices=devices,
                           size=size, **kw,
-                          kernels=kernels, staged=staged, remove_net_force=remove_kspace_net_force(settings))
+                          kernels=kernels, kernel_precision=kprec, staged=staged,
+                          remove_net_force=remove_kspace_net_force(settings))
     kw, staged = MODES[mode][:2]
     reporter.phase('Compiling', 'Preparing the Flash engine')
     eng = make(kw, staged, kernels)
@@ -184,7 +195,7 @@ def build_engine(atoms, settings, dtype, box_margin=None, positions=None):
     kib = eng.cuda_kernels.kib if eng.cuda_kernels is not None else mode_kib(mode, statics)
     reporter.update_info(device_count=eng.P, kernels='CUDA' if eng.cuda_kernels is not None else 'Pallas')
     logger.info(f"Flash: {n} atoms, memory mode {mode} ({'staged' if staged else 'jitted'}), "
-                f"~{kib:.1f} KiB/atom at peak")
+                f"kernel precision {eng.kernel_precision}, ~{kib:.1f} KiB/atom at peak")
     if vacuum:
         logger.info(f"Flash: {_free_space(eng)}")
     if eng.P > 1:
@@ -387,7 +398,7 @@ def perform_min_flash(all_settings, atoms):
     box = _start_box(atoms, vacuum, sdt)
     position = jnp.asarray(atoms.get_positions(), sdt)
     try:
-        eng, staged = build_engine(atoms, s, dtype)
+        eng, staged = build_engine(atoms, s, dtype, default_precision="strict")
         position, box = replicated(eng, (position, box))
         start = (eng.energy_forces_staged if staged else eng.energy_forces)(position)
     except Exception as exc:
@@ -440,7 +451,7 @@ class SinglePoints:
                 self.engine, staged = build_engine(
                     atoms, dict(self.settings, total_charge=key[1], num_unpaired_electrons=key[2],
                                 kspace_remove_net_force=False), self.dtype,     # the model's forces, as So3lrCalculator's
-                    box_margin=self.box_margin)
+                    box_margin=self.box_margin, default_precision="strict")
                 self._ef = self.engine.energy_forces_staged if staged else self.engine.energy_forces
                 self._key, self._builds = key, 0
             elif box != self._box and not vacuum:
@@ -551,7 +562,15 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
     except Exception as exc:
         raise FlashUnavailable(f"{type(exc).__name__}: {exc}") from exc
     del start
-    logger.info(f"Flash precision: {s['precision']} (model {jnp.dtype(dtype).name}, MD state {jnp.dtype(sdt).name})")
+    logger.info(
+        f"Flash precision: {s['precision']} (model {jnp.dtype(dtype).name}, "
+        f"MD state {jnp.dtype(sdt).name}, kernels {eng.kernel_precision})"
+    )
+    if (ensemble == "nve" and dtype == jnp.float32 and eng.kernel_precision == "strict"
+            and not (os.environ.get("SO3LR_CUDA_PRECISION") or os.environ.get("SO3LR_PALLAS_PRECISION")
+                     or os.environ.get("SO3LR_FLASH_PRECISION"))):
+        logger.info("Flash NVE: using strict kernel precision for energy conservation "
+                    "(set SO3LR_FLASH_PRECISION=fast for faster kernels)")
     ef = eng.energy_forces_staged if staged else eng.energy_forces
     _, shift = jax_md.space.free() if vacuum else jax_md.space.periodic(box)
     if not restart and s.get("relax_before_run", True):
@@ -655,6 +674,27 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
 
         def advance(st, k):
             """k steps; the energy at the last positions too."""
+            if not staged and k > 1:
+                loop_key = ("npt", k - 1)
+                if loop_key not in eng.loops:
+                    L_lo = jnp.asarray(eng.L_lo, sdt)
+                    L_hi = jnp.asarray([(1.0 + eng.box_margin) * b for b in eng.L], sdt)
+
+                    def npt_step(_, st_cur):
+                        R1, L1 = cartesian(apply_fn(st_cur, F=jnp.zeros_like(st_cur.position), W=zero_w, E=zero))
+                        e1, F1, over, w3 = eng._energy_forces(R1, L1)
+                        ok = (over == 0) & jnp.all((L1 >= L_lo) & (L1 <= L_hi))
+                        W1 = w3 if semi else w3.sum()
+                        return apply_fn(
+                            st_cur,
+                            F=jnp.where(ok, F1, jnp.nan).astype(sdt),
+                            W=jnp.where(ok, W1, jnp.nan).astype(sdt),
+                            E=jnp.where(ok, e1, jnp.nan).astype(sdt),
+                        )
+                    eng.loops[loop_key] = jax.jit(lambda st_in: jax.lax.fori_loop(0, k - 1, npt_step, st_in))
+                new = eng.loops[loop_key](st)
+                if _finite(new):
+                    st, k = new, 1
             for _ in range(k):
                 R1, L1 = predict(st)
                 eng.set_box(L1)

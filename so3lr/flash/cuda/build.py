@@ -1,11 +1,10 @@
 """The CUDA kernels built with nvcc on first use, each library cached by its source (and the
 headers), flags, the compiler's version, the GPU architecture and the JAX version
 (``$SO3LR_CUDA_CACHE``, default ``~/.cache/so3lr/flash_cuda``). The attention kernels' tiles
-are the largest whose shared memory fits the GPU's (``tiles``). ``$SO3LR_CUDA_FLAGS`` adds
-nvcc options: ``-lineinfo``, or one of the kernels' ablation switches for a timing-only
-build (wrong results): ``-DNOMMA`` ``-DNOPROD`` ``-DNOQK`` ``-DNOWST`` (the forward),
-``-DB_NOMMA`` ``-DB_NOPROD`` ``-DB_NOEPI`` ``-DB_NOQK`` (the backward), ``-DNOPAIR`` (the long
-range)."""
+are the largest whose shared memory fits the GPU's (``tiles``). ``$SO3LR_CUDA_PRECISION``
+(or ``$SO3LR_FLASH_PRECISION``) selects ``fast`` (default: FP16 attention + 22-bit FP16x3/TF32x3
+per-atom MLPs) or ``strict`` (TF32 x3 everywhere). ``$SO3LR_CUDA_FLAGS``
+adds nvcc options."""
 import ctypes
 import functools
 import glob
@@ -23,29 +22,54 @@ from ..check import is_rocm
 
 logger = logging.getLogger("SO3LR")
 HERE = os.path.dirname(os.path.abspath(__file__))
+PRECISIONS = ("strict", "fast")
 
 
 class BuildError(RuntimeError):
     """nvcc failed, or a built library does not load."""
 
 
-# library: (source, flags) for a model variant. The attention kernels: producer warps fill a
-# stage per tile of pairs, a consumer warp per channel and head takes it (double buffered:
-# two stages). Four heads (so3lr-tauri-s/m, so3lr): the forward one channel per CTA (two CTAs
-# an SM where they fit), the backward both channels in one CTA. Eight heads (so3lr-tauri-l):
-# a channel per CTA in both, the backward's two channel CTAs writing two copies of the
-# per-slot forces and ev gradients (``bwd_copies``). Where the shared memory is smaller, the
-# tiles are (``tiles``). The gather: two warps per atom (four with eight heads). The long
-# range: fast math.
-def kernel_flags(variant):
-    """{"fwd", "bwd", "lr"}: (source, flags) for ``variant`` = (features, heads, components,
-    hidden units, degrees as nibbles, rank) on this GPU."""
-    t = tiles(variant)
-    v = _variant_defines(variant)
+def cuda_precision(precision=None):
+    """Resolved CUDA precision mode: 'fast' (default: FP16 attention + 22-bit per-atom MLPs)
+    or 'strict' (TF32 x3 everywhere)."""
+    if precision is None or precision == "auto":
+        env = os.environ.get("SO3LR_CUDA_PRECISION") or os.environ.get("SO3LR_FLASH_PRECISION") or "fast"
+        p = env.strip().lower()
+    else:
+        p = precision.strip().lower()
+    if p not in PRECISIONS:
+        raise ValueError(f"SO3LR_CUDA_PRECISION must be one of {', '.join(PRECISIONS)} (received {p!r})")
+    return p
+
+
+def kernel_flags(variant, precision=None):
+    """{"geom", "fwd", "bwd", "lr"}: (source, flags) for ``variant`` = (features, heads,
+    components, hidden units, degrees as nibbles, rank) on this GPU."""
+    prec = cuda_precision(precision)
     extra = _extra_flags()
+    if prec == "strict":
+        t = tiles(variant)
+        v = _variant_defines(variant)
+        fwd_f = v + t["fwd"].flags() + ["-DPREC=0", "-DWST_FMT=0", "-DQKV16=0", "-DLDM", "-DCHUNK_SCHED=8"] + extra
+        bwd_f = v + t["bwd"].flags() + ["-DPREC=0", "-DWST_FMT=0", "-DQKV16=0", "-DSC16=0",
+                                        "-DGFV16=0", "-DGSPLIT=2", "-DGUNROLL=2", "-DGMINBLK=3", "-DLDM"] + extra
+    else:
+        NH = variant[1]
+        tf = fast_tiles(variant)
+        vf = _variant_defines(variant[:5] + (32,))
+        fwd_f = vf + tf["fwd"].flags() + ["-DPREC=3", "-DWST_FMT=1", "-DQKV16=1", "-DCHUNK_SCHED=8"] + extra
+        bwd_extra = []
+        if NH == 4 and not tf["bwd"].split:
+            bwd_extra += ["-DUSE_BWD_V4", "-DGUNROLL=2", "-DGMINBLK=3"]
+        elif NH == 8 and not tf["bwd"].split:
+            bwd_extra += (["-DUSE_BWD_V4"] if tf["bwd"].smem >= 220000 else []) + ["-DNPW=8", "-DGUNROLL=2", "-DGMINBLK=3"]
+        bwd_f = vf + tf["bwd"].flags() + ["-DPREC=3", "-DWST_FMT=1", "-DQKV16=1", "-DSC16=1",
+                                          "-DGFV16=0", "-DGSPLIT=2"] + bwd_extra + extra
     return {
-        "fwd": ("attn_pair7.cu", v + t["fwd"].flags() + ["-DLDM"] + extra),
-        "bwd": ("attn_bwd7.cu", v + t["bwd"].flags() + ["-DGSPLIT=2", "-DLDM"] + extra),
+        "geom": ("geom.cu", extra),
+        "post": ("post.cu", extra),
+        "fwd": ("attn_pair7.cu", fwd_f),
+        "bwd": ("attn_bwd7.cu", bwd_f),
         "lr": ("lr.cu", ["--use_fast_math"] + extra),
     }
 
@@ -65,10 +89,12 @@ def _extra_flags():
     return os.environ.get("SO3LR_CUDA_FLAGS", "").split()
 
 
-def bwd_copies(variant):
-    """The copies of the per-slot forces and ev gradients the backward of ``variant`` writes:
+def bwd_copies(variant, precision=None):
+    """The copies of the per-pair forces and ev gradients the backward of ``variant`` writes:
     one per channel where each channel runs in its own CTA."""
-    return 2 if tiles(variant)["bwd"].split else 1
+    prec = cuda_precision(precision)
+    t = tiles(variant) if prec == "strict" else fast_tiles(variant)
+    return 2 if t["bwd"].split else 1
 
 
 class Tile(NamedTuple):
@@ -86,33 +112,31 @@ class Tile(NamedTuple):
 
 
 def fwd_smem(variant, pairs, stages, split):
-    """The forward's shared memory per CTA in bytes (attn_pair7.cu asserts the same): a channel's
-    weights [FC][KD + 4], the stages of a tile of pairs (their [hz | coefficients] rows,
-    records, cutoffs and scores), the filters' first layer. It always runs a CTA per channel
-    (split, as bwd_smem's, is not read)."""
+    """The forward's shared memory per CTA in bytes (strict TF32 x3)."""
     _, NH, _, SH, _, R = variant
     FC, KD = 32 * NH, SH + R
     return 4 * (FC * (KD + 4) + 2 * (NH + 1) * SH) + stages * pairs * (4 * (KD + 4) + 20 + 8 * NH)
 
 
 def bwd_smem(variant, pairs, stages, split):
-    """The backward's shared memory per CTA in bytes (attn_bwd7.cu asserts the same): its
-    channels' weights (V transposed, wb), the stages of a tile of pairs, the epilogue's partials,
-    the filters' first layer. split: a CTA per channel."""
+    """The backward's shared memory per CTA in bytes (strict TF32 x3)."""
     _, NH, _, SH, _, R = variant
     FC, nch = 32 * NH, 1 if split else 2
-    ncw = nch * NH                                       # consumer warps
+    ncw = nch * NH
     stage = pairs * (4 * nch * (SH + R + 12) + 32 * NH + 48)
     epi = 4 * pairs * (ncw * NH + 2 * ncw + 10 * NH)
     return 4 * (nch * FC * (R + 4) + nch * SH * (FC + 4) + 2 * (NH + 1) * SH) + stages * stage + epi
 
 
 def tiles(variant):
-    """{"fwd", "bwd"}: the attention kernels' Tile on this GPU, or None where none fits its
-    shared memory. Of the tiles that fit a block (the largest first, two stages before one, the
-    backward's channels in one CTA before a CTA each), the first of which an SM holds as many
-    CTAs as the kernel is written for (two where a CTA has four heads), else the first."""
+    """{"fwd", "bwd"}: the strict (TF32 x3) attention kernels' Tile on this GPU, or None where
+    none fits its shared memory."""
     return _tiles(variant, smem())
+
+
+def fast_tiles(variant):
+    """{"fwd", "bwd"}: the FP16 attention kernels' Tile on this GPU, or None where none fits."""
+    return _fast_tiles(variant, smem())
 
 
 @functools.cache
@@ -137,6 +161,33 @@ def _tiles(variant, limits):
 
 
 @functools.cache
+def _fast_tiles(variant, limits):
+    per_block, per_sm, reserved = limits
+    lim = min(per_block, per_sm - reserved)
+    NH = variant[1]
+    if NH == 4:
+        if lim < 64000:
+            return None
+        fwd = Tile(32, 2, False, 2 if per_sm >= 2 * (62000 + reserved) else 1, 61952)
+        if lim >= 92000:
+            bwd = Tile(32, 2, False, 2 if per_sm >= 2 * (93184 + reserved) else 1, 90624)
+        else:
+            bwd = Tile(32, 2, True, 1, 56000)
+        return {"fwd": fwd, "bwd": bwd}
+    # NH == 8 (so3lr-tauri-l)
+    if lim < 118000:
+        return None
+    fwd = Tile(32, 2, True, 2 if per_sm >= 2 * (77000 + reserved) else 1, 76544)
+    if lim >= 227000:
+        bwd = Tile(32, 2, False, 1, 220160)
+    elif lim >= 204800:
+        bwd = Tile(32, 2, False, 1, 200448)
+    else:
+        bwd = Tile(32, 2, True, 1, 114000)
+    return {"fwd": fwd, "bwd": bwd}
+
+
+@functools.cache
 def smem():
     """The first GPU's shared memory in bytes: per block (opt-in), per SM, and the reserve per
     block (the driver's attributes; the process's GPUs taken alike, as for the architecture)."""
@@ -149,7 +200,6 @@ def smem():
         if cu.cuDeviceGetAttribute(ctypes.byref(v), a, dev):
             raise BuildError(f"Flash CUDA kernels: the GPU's attribute {a} not found (CUDA driver)")
         return v.value
-    # CU_DEVICE_ATTRIBUTE_ MAX_SHARED_MEMORY_PER_BLOCK_OPTIN, _PER_MULTIPROCESSOR, RESERVED_SHARED_MEMORY_PER_BLOCK
     return tuple(attribute(a) for a in (97, 81, 111))
 
 
@@ -169,18 +219,17 @@ def nvcc_version(nvcc):
 
 def arch():
     """The sm_XX of the first GPU (sm_90a for compute capability 9)."""
-    major, minor = jax.devices()[0].compute_capability.split(".")           # e.g. "9.0"
+    major, minor = jax.devices()[0].compute_capability.split(".")
     return f"sm_{major}{minor}{'a' if major == '9' else ''}"
 
 
 @functools.cache
 def problem():
     """Why the kernels cannot be built here (None: they can): no GPU, an AMD GPU, one of compute
-    capability below 8.0 (the kernels' TF32 tensor-core products), no nvcc. Decided once per
-    process."""
+    capability below 8.0 (the kernels' tensor-core products), no nvcc. Decided once per process."""
     try:
         dev = jax.devices()[0]
-    except Exception as exc:                 # no backend at all
+    except Exception as exc:
         return f"no JAX device ({exc})"
     if dev.platform != "gpu":
         return f"no GPU (this process has {dev.platform})"
@@ -191,7 +240,7 @@ def problem():
         return f"a GPU of compute capability {cc} (the kernels need 8.0 or newer)"
     try:
         smem()
-    except (OSError, BuildError) as exc:      # the driver library, or its answer
+    except (OSError, BuildError) as exc:
         return f"the GPU's shared memory unknown ({exc})"
     try:
         nvcc_path()
@@ -200,12 +249,24 @@ def problem():
     return None
 
 
-def load_kernels(variant):
-    """{"fwd", "bwd", "lr"}: the loaded libraries of a model variant on this GPU, built where
-    the cache has none: the three at once, under a lock (processes starting together on an
-    empty cache build once), each keyed on its own source and flags (the long range's library
-    is shared by the variants)."""
-    return _load(kernel_flags(variant))
+def load_kernels(variant, precision=None):
+    """{"geom", "fwd", "bwd", "lr"}: the loaded libraries of a model variant on this GPU, built
+    where the cache has none."""
+    libs = _load(kernel_flags(variant, precision))
+    # Opt-in dynamic shared memory up front so CUDA Graph capture never calls cudaFuncSetAttribute.
+    if hasattr(libs["fwd"], "InitPair7Smem"):
+        err = libs["fwd"].InitPair7Smem()
+        if err != 0:
+            raise BuildError(f"Flash CUDA kernels: InitPair7Smem failed with cudaError {err}")
+    if hasattr(libs["bwd"], "InitBwd7Smem"):
+        err = libs["bwd"].InitBwd7Smem()
+        if err != 0:
+            raise BuildError(f"Flash CUDA kernels: InitBwd7Smem failed with cudaError {err}")
+    if hasattr(libs["post"], "InitPostSmem"):
+        err = libs["post"].InitPostSmem()
+        if err != 0:
+            raise BuildError(f"Flash CUDA kernels: InitPostSmem failed with cudaError {err}")
+    return libs
 
 
 def load_layer0(variant, elements):
