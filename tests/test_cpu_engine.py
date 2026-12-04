@@ -43,13 +43,14 @@ def _cpu(atoms, model=None, lr=LR, charge=0.0, pme=False, kernels="jax"):
     return eng
 
 
-def _kernels():
-    """The CPU engine's kernels to test: jnp, and the C++ ones where they build."""
+def _need_cpp():
     from so3lr.flash import cpp
-    return ["jax", pytest.param("cpp", marks=pytest.mark.skipif(cpp.problem() is not None, reason=str(cpp.problem())))]
+    why = cpp.problem()
+    return pytest.mark.skipif(why is not None, reason=str(why))
 
 
-KERNELS = _kernels()
+NEED_CPP = _need_cpp()
+KERNELS = ["jax", pytest.param("cpp", marks=NEED_CPP)]
 
 
 def _standard(atoms, model=None, lr=LR, charge=0.0, pme=False):
@@ -219,6 +220,7 @@ def _boxed_cluster(nmol, side=None):
     return a
 
 
+@NEED_CPP
 @pytest.mark.parametrize("case", ["cells", "mixed", "sparse", "free"])
 def test_cpu_engine_cpp_long_range_cell_grid(case):
     """The C++ long range finds its own pairs on a cell grid (cells half the cutoff wide, each
@@ -228,11 +230,8 @@ def test_cpu_engine_cpp_long_range_cell_grid(case):
     import jax
     import jax.numpy as jnp
     from ase.io import read
-    from so3lr.flash import cpp
     from so3lr.flash.cpu import CpuSO3LR
     from so3lr.flash.loader import load_params
-    if cpp.problem() is not None:
-        pytest.skip(str(cpp.problem()))
     atoms, lr = {"cells": (read(DATA / "water_1536.xyz"), 6.0),
                  "mixed": (read(DATA / "water_1536.xyz").repeat((1, 1, 2)), 10.0),
                  "sparse": (_boxed_cluster(100, 150.0), 10.0),
@@ -268,54 +267,17 @@ def test_cpu_engine_cpp_long_range_cell_grid(case):
         assert np.abs(a - b).max() <= 1e-11 * np.abs(b).max(), (name, np.abs(a - b).max(), np.abs(b).max())
 
 
-@pytest.mark.parametrize("case", ["periodic", "small", "free"])
-def test_cpu_engine_cpp_attention_schedule(case, monkeypatch):
-    """The colour attention's pair schedule (rows.cc, sched.h) for any thread count and colours per
-    axis: every pair of the rows exactly once, as its lower atom's slot, and no atom written by two
-    blocks of one colour (what lets the threads write both atoms' sums without atomics)."""
-    from so3lr.flash import cpp
-    if cpp.problem() is not None:
-        pytest.skip(str(cpp.problem()))
-    from ase.io import read
-    atoms = {"periodic": lambda: read(DATA / "water_1536.xyz"), "small": _water,
-             "free": lambda: _boxed_cluster(200)}[case]()
-    monkeypatch.setenv("SO3LR_CPU_ATTN", "colour")
-    eng = _cpu(atoms, kernels="cpp")
-    lib = eng._lib
-    R = atoms.get_positions()
-    L = np.diag(np.asarray(atoms.cell[:])).copy() if atoms.pbc.any() else None
-    nbr, _, rev, _, cnt = (np.ascontiguousarray(v, np.int32) for v in eng.rows(R, L)[0])
-    n, K = nbr.shape
-    S = int(lib.so3lr_sched_size(n, K))
-    Rd = np.ascontiguousarray(R, np.float64)
-    box = None if L is None else np.ascontiguousarray(L, np.float64)
-    colours = set()
-    for threads in (1, 8, 48):
-        for k in ("", "1", "2", "3", "4"):
-            monkeypatch.setenv("SO3LR_ATTN_K", k)
-            s = np.full(S, -7, np.int32)
-            npairs = lib.so3lr_sched(Rd.ctypes.data, n, None if box is None else box.ctypes.data, float(eng.rc),
-                                     nbr.ctypes.data, cnt.ctypes.data, rev.ctypes.data, K, threads, s.ctypes.data, S)
-            assert npairs == int(((nbr > np.arange(n)[:, None]) & (np.arange(K)[None] < cnt[:, None])).sum())
-            assert lib.so3lr_sched_check(s.ctypes.data, S, n, K, nbr.ctypes.data, cnt.ctypes.data,
-                                         rev.ctypes.data) == 0, (threads, k)
-            colours.add(int(s[1]))
-    assert max(colours) > 1
-
-
+@NEED_CPP
 @pytest.mark.parametrize("case", ["periodic", "small", "free"])
 def test_cpu_engine_cpp_attention_halo_schedule(case, monkeypatch):
     """The halo attention's schedule (rows.cc, sched.h) for any number of threads and ranges per
     thread: every pair once, from its lower atom, the partner's halo row (partner in another range)
     one of the computing range's, added up by the partner's range; each thread's run of ranges
     the gather path's run of chunks."""
-    from so3lr.flash import cpp
-    if cpp.problem() is not None:
-        pytest.skip(str(cpp.problem()))
     from ase.io import read
     atoms = {"periodic": lambda: read(DATA / "water_1536.xyz"), "small": _water,
              "free": lambda: _boxed_cluster(200)}[case]()
-    monkeypatch.setenv("SO3LR_CPU_ATTN", "halo")
+    monkeypatch.setenv("SO3LR_CPU_ATTN", "hybrid")
     eng = _cpu(atoms, kernels="cpp")
     lib = eng._lib
     R = atoms.get_positions()
@@ -340,212 +302,91 @@ def test_cpu_engine_cpp_attention_halo_schedule(case, monkeypatch):
     assert min(rows) == 0 and max(rows) > 0               # one range: no halo rows; more: some
 
 
+@NEED_CPP
 def test_cpu_engine_cpp_attention_paths_agree(monkeypatch):
-    """The gather (keeping the filters for its backward), colour and halo attention kernels
-    (forced; each on the engine's threads; the halo path also with more atom ranges than threads,
-    so that some pairs go through halo rows), periodic water: the same energy, forces and strain to
-    rounding (the order of the sums differs). The gather path building the filters again:
-    test_cpu_engine_cpp_attention_keep_none_calls_independent."""
-    from so3lr.flash import cpp
-    if cpp.problem() is not None:
-        pytest.skip(str(cpp.problem()))
+    """The gather and hybrid attention kernels (including hybrid with multiple atom ranges per
+    thread so pairs traverse halo rows) give identical energy, forces and strain to rounding."""
     atoms = _water()
+    R = atoms.get_positions()
     out = {}
-    for mode, ranges, keep in (("gather", "", "filters"), ("colour", "", ""), ("halo", "", ""), ("halo", "5", "")):
+    for mode, ranges in (("gather", ""), ("hybrid", ""), ("hybrid", "5")):
         monkeypatch.setenv("SO3LR_CPU_ATTN", mode)
         monkeypatch.setenv("SO3LR_ATTN_RANGES", ranges)
-        monkeypatch.setenv("SO3LR_ATTN_KEEP", keep)
         eng = _cpu(atoms, kernels="cpp")
-        assert eng._attn_colour == (mode != "gather")
-        out[mode + ranges] = eng.energy_forces_strain(atoms.get_positions())
+        assert eng.hybrid == (mode == "hybrid")
+        out[mode + ranges] = eng.energy_forces_strain(R)
     e0, f0, s0 = out["gather"]
-    for mode in ("colour", "halo", "halo5"):
-        e1, f1, s1 = out[mode]
-        assert abs(e1 - e0) / len(atoms) < 1e-12, mode
-        assert np.abs(f1 - f0).max() <= 1e-11 * np.abs(f0).max(), mode
-        assert np.abs(s1 - s0).max() <= 1e-11 * np.abs(s0).max(), mode
+    for mode in ("hybrid", "hybrid5"):
+        e, f, s = out[mode]
+        assert abs(e - e0) < 1e-12
+        assert np.max(np.abs(f - f0)) < 1e-12
+        assert np.max(np.abs(s - s0)) < 1e-12
 
 
-def test_cpu_engine_cpp_attention_keep_none_calls_independent(monkeypatch):
-    """The gather path keeping no filters (B2 builds them and keeps a thread's ring of its recent
-    builds for B3's sums, attn.cc's b3_qk_chunk): on many threads, a call after calls at other
-    positions (and another engine's) gives the jnp engine's energy, forces and strain at its own
-    positions (a ring row of an earlier call or layer would give O(1) errors)."""
-    from so3lr.flash import cpp
-    if cpp.problem() is not None:
-        pytest.skip(str(cpp.problem()))
-    monkeypatch.setenv("SO3LR_CPU_ATTN", "gather")
-    monkeypatch.setenv("SO3LR_ATTN_KEEP", "none")
-    monkeypatch.setenv("SO3LR_CPU_ATOMS_PER_THREAD", "1")
-    atoms = _water()
-    R0 = atoms.get_positions()
-    R1 = R0 + np.random.default_rng(5).normal(0, 0.03, R0.shape)
-    other = _cpu(_molecule(), kernels="cpp")
-    other.energy_forces_strain(_molecule().get_positions())
-    eng = _cpu(atoms, kernels="cpp")
-    for R in (R0, R1, R0):
-        e1, f1, s1 = eng.energy_forces_strain(R)
-    e0, f0, s0 = _cpu(atoms, kernels="jax").energy_forces_strain(R0)
-    assert abs(e1 - e0) / len(atoms) < 1e-12
-    assert np.abs(f1 - f0).max() <= 1e-11 * np.abs(f0).max()
-    assert np.abs(s1 - s0).max() <= 1e-11 * np.abs(s0).max()
-
-
-def _team_and_filters(atoms):
-    """What an engine for atoms (the default model) is traced with, without building one: its
-    team's threads (cpu.team, the environment as it is now) and the gather path's keep width a
-    pair when it keeps the filters (2F, F the features: engine.model_widths)."""
+@NEED_CPP
+def test_cpu_engine_cpp_team_tuning(monkeypatch):
+    """When two candidate teams are timed (_tune), the engine settles on one and keeps exact forces."""
     from so3lr.flash import cpu
-    from so3lr.flash.engine import model_widths
-    from so3lr.flash.loader import load_params
-    params, statics = load_params(None, precision="float64", lr_cutoff=LR)
-    return cpu.team(len(atoms))[0], 2 * model_widths(params, statics)[0]
-
-
-def test_cpu_engine_cpp_attention_keep_at_run_time(monkeypatch):
-    """The gather path's keep choice made per call (an engine whose teams differ in it: attn.cc's
-    run-time keep buffer, KEEP_RUN): calls on a team that keeps the filters and on one that builds
-    them again, from one compiled program, give the fixed choices' energy, forces and strain (to
-    rounding), and each ran its team's choice."""
-    import os
-    from so3lr.flash import cpp
-    from so3lr.flash.cpu import CpuSO3LR
-    if cpp.problem() is not None:
-        pytest.skip(str(cpp.problem()))
-    cores = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
-    if cores < 2:
-        pytest.skip("one CPU")
     atoms = _water()
     R = atoms.get_positions()
-    monkeypatch.setenv("SO3LR_CPU_ATTN", "gather")
     monkeypatch.setenv("SO3LR_CPU_ATOMS_PER_THREAD", "1")
-    monkeypatch.setenv("SO3LR_CPU_SOCKETS", "all")
-    out = {}
-    for keep in ("filters", "none"):
-        monkeypatch.setenv("SO3LR_ATTN_KEEP", keep)
-        out[keep] = _cpu(atoms, kernels="cpp").energy_forces_strain(R)
-    monkeypatch.delenv("SO3LR_ATTN_KEEP")
-    plan = {}
-    monkeypatch.setattr(CpuSO3LR, "_keep_plan", lambda self: plan)
-    full, wide = _team_and_filters(atoms)
+    monkeypatch.setenv("SO3LR_CPU_SOCKETS", "auto")
+    full = max(2, min(4, cpu._workers()))
     k = max(1, full // 2)
-    if k == full:
-        pytest.skip("one thread")
-    plan.update({full: wide, k: 0})          # the full team keeps the filters, k none
+    monkeypatch.setattr(cpu, "team", lambda n: (full, full, k, False))
     eng = _cpu(atoms, kernels="cpp")
-    lib = eng._lib
-    calls = lambda: (lib.so3lr_attn_keep_calls(0), lib.so3lr_attn_keep_calls(1))
-    for team, keep, ran in ((full, "filters", 0), (k, "none", 1), (full, "filters", 0)):
-        eng._set_team(team)
-        c0 = calls()
-        e1, f1, s1 = eng.energy_forces_strain(R)
-        c1 = calls()
-        assert c1[ran] > c0[ran] and c1[1 - ran] == c0[1 - ran], (team, c0, c1)
-        e0, f0, s0 = out[keep]
-        assert abs(e1 - e0) / len(atoms) < 1e-12, (team, keep)
-        assert np.abs(f1 - f0).max() <= 1e-11 * np.abs(f0).max(), (team, keep)
-        assert np.abs(s1 - s0).max() <= 1e-11 * np.abs(s0).max(), (team, keep)
-
-
-def test_cpu_engine_cpp_attention_keep_fixed_after_tuning(monkeypatch):
-    """An engine whose two timed teams differ in the gather path's keep choice (the run-time keep
-    buffer) makes its layers again with the chosen team's fixed buffer once the teams are timed
-    (CpuSO3LR._fix_keep): the calls after give the same energy and forces as before, from a new
-    compiled program, and run the chosen team's choice."""
-    import os
-    from so3lr.flash import cpp
-    from so3lr.flash import cpu as cpu_mod
-    from so3lr.flash.cpu import CpuSO3LR
-    if cpp.problem() is not None:
-        pytest.skip(str(cpp.problem()))
-    cores = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
-    if cores < 2:
-        pytest.skip("one CPU")
-    atoms = _water()
-    R = atoms.get_positions()
-    monkeypatch.setenv("SO3LR_CPU_ATTN", "gather")
-    monkeypatch.setenv("SO3LR_CPU_ATOMS_PER_THREAD", "1")
-    monkeypatch.setenv("SO3LR_CPU_SOCKETS", "all")
-    full, wide = _team_and_filters(atoms)
-    k = max(1, full // 2)
-    if k == full:
-        pytest.skip("one thread")
-    # the full team and k timed against each other (cpu.team's other); timed, the full team keeps
-    # the filters, k none; then the team the timing chose
-    team0 = cpu_mod.team
-    monkeypatch.setattr(cpu_mod, "team", lambda n: (lambda w, t, o, c: (w, t, max(1, w // 2), c))(*team0(n)))
-    monkeypatch.setattr(CpuSO3LR, "_keep_plan", lambda self: (
-        {full: wide, k: 0} if self._tuning is not None else {self.team: wide if self.team == full else 0}))
-    eng = _cpu(atoms, kernels="cpp")
-    assert eng._tuning is not None and eng._other == k and eng._keep_mixed
-    lib = eng._lib
+    assert eng._tuning is not None and eng._cands == [full, k]
     e0, f0 = eng.energy_forces(R)
-    for _ in range(20):
-        if eng._tuning is None:
-            break
-        eng.energy_forces(R)
-    assert eng._tuning is None and eng.team in (full, k) and not eng._keep_mixed
-    ran = 0 if eng.team == full else 1
-    c0 = (lib.so3lr_attn_keep_calls(0), lib.so3lr_attn_keep_calls(1))
-    e1, f1 = eng.energy_forces(R)
-    c1 = (lib.so3lr_attn_keep_calls(0), lib.so3lr_attn_keep_calls(1))
-    assert c1[ran] > c0[ran] and c1[1 - ran] == c0[1 - ran], (eng.team, c0, c1)
-    assert abs(e1 - e0) / len(atoms) < 1e-12
-    assert np.abs(f1 - f0).max() <= 1e-11 * np.abs(f0).max()
-
-
-def test_cpu_engine_cpp_attention_keep_timed(monkeypatch):
-    """A team timed with both keep modes (CpuSO3LR._keep_plan's pairs, one team twice; _tune):
-    the timed calls run each mode on the run-time buffer, the choice is then fixed, and every call
-    gives the same energy and forces to rounding."""
-    import os
-    from so3lr.flash import cpp
-    from so3lr.flash.cpu import CpuSO3LR
-    if cpp.problem() is not None:
-        pytest.skip(str(cpp.problem()))
-    cores = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
-    if cores < 2:
-        pytest.skip("one CPU")
-    atoms = _water()
-    R = atoms.get_positions()
-    monkeypatch.setenv("SO3LR_CPU_ATTN", "gather")
-    monkeypatch.setenv("SO3LR_CPU_ATOMS_PER_THREAD", "1")
-    monkeypatch.setenv("SO3LR_CPU_SOCKETS", "all")
-    monkeypatch.delenv("SO3LR_ATTN_KEEP", raising=False)
-    full, wide = _team_and_filters(atoms)
-    monkeypatch.setattr(CpuSO3LR, "_keep_plan", lambda self: (
-        [(full, 0), (full, wide)] if self._tuning is not None else [(self.team, self._keep_fixed)]))
-    eng = _cpu(atoms, kernels="cpp")
-    assert eng._tuning is not None and eng._cands == [(full, 0), (full, wide)] and eng._keep_mixed
-    lib = eng._lib
-    calls = lambda: (lib.so3lr_attn_keep_calls(0), lib.so3lr_attn_keep_calls(1))
-    c0 = calls()
-    e0, f0 = eng.energy_forces(R)
-    for _ in range(20):
-        if eng._tuning is None:
-            break
+    for _ in range(25):
         e1, f1 = eng.energy_forces(R)
-        assert abs(e1 - e0) / len(atoms) < 1e-12 and np.abs(f1 - f0).max() <= 1e-11 * np.abs(f0).max()
-    c1 = calls()
-    assert eng._tuning is None and c1[0] > c0[0] and c1[1] > c0[1], (c0, c1)   # both modes timed
-    assert set(eng.team_times) == {(full, "none"), (full, "filters")} and not eng._keep_mixed
-    ran = 0 if eng._keep_fixed else 1
-    e2, f2 = eng.energy_forces(R)
-    c2 = calls()
-    assert c2[ran] > c1[ran] and c2[1 - ran] == c1[1 - ran], (eng._keep_fixed, c1, c2)
-    assert abs(e2 - e0) / len(atoms) < 1e-12 and np.abs(f2 - f0).max() <= 1e-11 * np.abs(f0).max()
+        assert abs(e1 - e0) < 1e-12 and np.max(np.abs(f1 - f0)) < 1e-11
+        if eng._tuning is None:
+            break
+    assert eng._tuning is None and eng.team in (full, k) and set(eng.team_times) == {full, k}
 
 
+def test_cpu_engine_team_tuner_recovers_after_kind_switch(monkeypatch):
+    """If the call kind switches mid-tuning (e.g. FIRE strain=False ends after switching to cands[1]
+    and NPT strain=True starts), _tune restarts cleanly for the new kind and chooses a team."""
+    from so3lr.flash import cpp, cpu
+    monkeypatch.setattr(cpp, "release_memory", lambda: False)
+    eng = object.__new__(cpu.CpuSO3LR)
+    eng.n = 12000
+    eng.workers = 128
+    eng.team = 64
+    eng._other = 128
+    eng._cands = [64, 128]
+    eng._tuning = {"calls": 0, "times": {}, "i": 0}
+    eng.team_times = None
+    eng.kernels = "jax"
+    # Warm-up + 3 timed calls on strain=False switches team to trial cands[1]=128 with settle=True.
+    for _ in range(cpu.TUNE_WARM + cpu.TUNE_CALLS):
+        eng._tune(0.050, strain=False, clean=True)
+    assert eng.team == 128 and eng._tuning is not None and eng._tuning.get("settle") is True
+    # Now strain=True (NPT) takes over: make 128t clearly faster than 64t on NPT.
+    for _ in range(20):
+        if eng._tuning is None:
+            break
+        eng._tune(0.040 if eng.team == 128 else 0.060, strain=True, clean=True)
+    assert eng._tuning is None and eng.team == 128 and set(eng.team_times) == {64, 128}
+
+
+@NEED_CPP
 def test_cpu_engine_cpp_kernel_server(monkeypatch):
     """The kernels on the library's own thread (serial.cc's server, SO3LR_CPU_SERIAL=server; the
-    default for large systems) give the energy, forces and strain of the kernels called directly,
-    PME's mesh included; auto takes the server from cpp.SERVER_ATOMS atoms on."""
+    default for large systems on Linux) give the energy, forces and strain of the kernels called
+    directly, PME's mesh included; auto takes the server from cpp.SERVER_ATOMS on Linux and stays
+    off on non-Linux."""
     from so3lr.flash import cpp
-    if cpp.problem() is not None:
-        pytest.skip(str(cpp.problem()))
+    monkeypatch.delenv("SO3LR_CPU_SERIAL", raising=False)
+    monkeypatch.setattr(cpp.sys, "platform", "linux")
     assert not cpp.use_server(cpp.SERVER_ATOMS - 1, 8) and cpp.use_server(cpp.SERVER_ATOMS, 8)
     assert not cpp.use_server(cpp.SERVER_ATOMS, 1)
     assert cpp.use_server(cpp.SUBSET_SERVER_ATOMS, 8, True) and not cpp.use_server(cpp.SUBSET_SERVER_ATOMS - 1, 8, True)
+    monkeypatch.setattr(cpp.sys, "platform", "darwin")
+    assert not cpp.use_server(cpp.SERVER_ATOMS, 8) and not cpp.use_server(cpp.SUBSET_SERVER_ATOMS, 8, True)
+    monkeypatch.setenv("SO3LR_CPU_SERIAL", "server")
+    assert cpp.use_server(cpp.SERVER_ATOMS, 8)
     atoms = _water()
     out = {}
     for mode in ("off", "server"):
@@ -560,14 +401,12 @@ def test_cpu_engine_cpp_kernel_server(monkeypatch):
         assert np.abs(b - a).max() <= 1e-11 * np.abs(a).max()
 
 
+@NEED_CPP
 @pytest.mark.parametrize("pme", [False, True])
 def test_so3lr_engine_on_the_cpu_engine(pme):
     """So3lrEngine(engine="cpu") gives the standard way's energy and forces, and keeps its CPU
     engine across calls in the same box (mixed precision: to float32 rounding)."""
     from so3lr import So3lrEngine
-    from so3lr.flash import cpp
-    if cpp.problem() is not None:           # engine="cpu" runs the C++ kernels, as --engine cpu does
-        pytest.skip(str(cpp.problem()))
     atoms = _water()
     kw = dict(lr_cutoff=LR, **(PME if pme else {}))
     cpu = So3lrEngine(atoms.get_atomic_numbers(), engine="cpu", **kw)
@@ -579,20 +418,18 @@ def test_so3lr_engine_on_the_cpu_engine(pme):
         e_ref, f_ref = std(R, box)
         assert cpu.backend == "cpu"
         assert abs(e - e_ref) / len(atoms) < 1e-6 and np.abs(f - f_ref).max() < 5e-3
-    # the rows sized once each (short and long range; the C++ long range has none), no rebuild
+    # short-range rows sized once, no rebuild
     inner = cpu._flash.engine.cpu           # SinglePoints' CpuEngine's CpuSO3LR
-    assert inner.builds == (1 if inner.kernels == "cpp" else 2)
+    assert inner.builds == 1
 
 
+@NEED_CPP
 def test_so3lr_engine_cpu_box_changes():
     """So3lrEngine(engine="cpu") works out the PME meshes once per box: a box a little larger with
     the same meshes keeps its CPU engine, one whose meshes differ builds it again (and so does the
     way back); each call gives what a new engine gives for that box."""
     from so3lr import So3lrEngine
-    from so3lr.flash import cpp
     from so3lr.flash.engine import pme_mesh_shape
-    if cpp.problem() is not None:
-        pytest.skip(str(cpp.problem()))
     atoms = _water()
     z, R0, box0 = atoms.get_atomic_numbers(), atoms.get_positions(), np.asarray(atoms.cell[:])
     kw = dict(lr_cutoff=LR, precision="float64", **PME)
@@ -617,45 +454,15 @@ def test_so3lr_engine_cpu_refuses_ewald():
         eng(atoms.get_positions(), np.asarray(atoms.cell[:]))
 
 
-@pytest.mark.parametrize("case", ["water pme", "molecule charge"])
-def test_cpu_engine_cpp_glue_kernels(case, monkeypatch):
-    """The per-atom glue between the C++ kernels as C++ kernels too (SO3LR_CPU_GLUE: the heads
-    with the charge equilibration, the post blocks' folded edges, the layers' slot cotangents
-    added in the geometry's backward, each PME mesh whole) gives XLA's glue's energy, forces and
-    strain (float64: to rounding)."""
-    from so3lr.flash import cpp
-    if cpp.problem() is not None:
-        pytest.skip(str(cpp.problem()))
-    atoms, charge, pme, lr = (_water(), 0.0, True, LR) if case == "water pme" else (_molecule(), -1.0, False, 12.0)
-    out = {}
-    for glue in ("", "heads,post,geo,pme", "heads,post,geo,pme,fuse"):
-        monkeypatch.setenv("SO3LR_CPU_GLUE", glue)
-        eng = _cpu(atoms, lr=lr, charge=charge, pme=pme, kernels="cpp")
-        if glue:
-            assert eng._cpp_heads is not None and eng._cpp_postx is not None and eng._geo_copies > 1
-            assert bool(eng._cpp_pme) == pme
-            # fuse: the post blocks with the projections and the heads, the geometry with layer 0
-            fused = (eng._cpp_postproj, eng._cpp_postheads, eng._cpp_geol0)
-            assert all(f is not None for f in fused) if "fuse" in glue else all(f is None for f in fused)
-        out[glue] = eng.energy_forces_strain(atoms.get_positions())
-    (e0, f0, s0), *rest = out.values()
-    for e1, f1, s1 in rest:
-        assert abs(e1 - e0) <= 1e-12 * abs(e0), (e1, e0)
-        assert np.abs(f1 - f0).max() <= 1e-11 * np.abs(f0).max()
-        assert np.abs(s1 - s0).max() <= 1e-11 * np.abs(s0).max()
-
-
+@NEED_CPP
 def test_cpu_engine_cpp_cutoff_weight_inside_the_cutoff():
     """Pairs just inside the short-range cutoff keep a positive cutoff weight in float32 (the
     kernels take a zero weight for an absent pair, without gradient): the expanded polynomial
     cancels there, to zero or below without fused multiply-adds (-mno-avx, 1e-3 eV/A of force lost
     on ala4) and closer in with them; and float32 forces of such pairs follow float64's."""
     import jax.numpy as jnp
-    from so3lr.flash import cpp
     from so3lr.flash.cpu import CpuSO3LR
     from so3lr.flash.loader import load_params
-    if cpp.problem() is not None:
-        pytest.skip(str(cpp.problem()))
     # isolated O-H pairs (100 A apart: no other partners), distances from 0.03 A to 1e-4 A inside
     rc = float(load_params(None, precision="float32", lr_cutoff=12.0)[1]["cutoff"])
     gaps = np.geomspace(0.03, 1e-4, 40)
@@ -669,8 +476,8 @@ def test_cpu_engine_cpp_cutoff_weight_inside_the_cutoff():
         params, statics = load_params(None, precision=prec, lr_cutoff=12.0)
         eng = CpuSO3LR(params, statics, z, None, kernels="cpp")
         sr, _ = eng.rows(R, None)
-        geo = eng._cpp_geo(jnp.asarray(R), jnp.zeros(3), sr[0], sr[4], sr[2])
-        ce, rr = np.asarray(geo[0]), np.asarray(geo[-1])
+        geo = eng._cpp_geol0(jnp.asarray(R), jnp.zeros(3), sr[0], sr[4], sr[2])
+        ce, rr = np.asarray(geo[0]), np.asarray(geo[-3])
         inside = (rr > 0) & (rr < rc)
         assert inside.sum() == 2 * len(gaps)                  # both slots of every pair
         assert (ce[inside] > 0).all(), (prec, rr[inside][ce[inside] <= 0])
@@ -770,6 +577,7 @@ def test_cpu_engine_team_rule(monkeypatch):
     assert cpu.team(large)[3] is False
 
 
+@NEED_CPP
 @pytest.mark.parametrize("serial", ["off", "server"])
 def test_cpu_engine_run_time_team(serial, monkeypatch):
     """Calls on a run-time team (serial.cc's: the kernels traced with more threads) give an
@@ -779,9 +587,6 @@ def test_cpu_engine_run_time_team(serial, monkeypatch):
     run-time teams too (water_64 with PME: forces up to ~5e-15 eV/A, strain ~1e-13 eV apart),
     the float32 model's 1.5k water not (the same bits on 96, 48 and 24 threads)."""
     import os
-    from so3lr.flash import cpp
-    if cpp.problem() is not None:
-        pytest.skip(str(cpp.problem()))
     cores = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
     if cores < 2:
         pytest.skip("one CPU")
@@ -790,7 +595,7 @@ def test_cpu_engine_run_time_team(serial, monkeypatch):
     monkeypatch.setenv("SO3LR_CPU_SERIAL", serial)
     monkeypatch.setenv("SO3LR_CPU_ATOMS_PER_THREAD", "1")
     monkeypatch.setenv("SO3LR_CPU_SOCKETS", "all")
-    for attn in ("auto", "halo"):
+    for attn in ("auto", "hybrid"):
         monkeypatch.setenv("SO3LR_CPU_ATTN", attn)
         monkeypatch.delenv("SO3LR_CPU_THREADS", raising=False)
         eng = _cpu(atoms, pme=True, kernels="cpp")
@@ -813,3 +618,110 @@ def test_cpu_engine_run_time_team(serial, monkeypatch):
                 assert abs(a - b) / len(atoms) < 1e-12, (attn, full, k, a, b)
             for a, b in ((f1, f2), (f1b, f2b), (s1, s2)):
                 assert np.abs(a - b).max() <= 1e-11 * np.abs(b).max(), (attn, full, k)
+
+
+def test_cpu_engine_f32_table_intervals(monkeypatch):
+    """Float32 CpuSO3LR uses 512/2048 Hermite intervals by default (overridable via env), while
+    float64 keeps FlashSO3LR's 4096/16384."""
+    from so3lr.flash import cpu, engine as E
+    from so3lr.flash.loader import load_params
+    atoms = _water()
+    box = np.asarray(atoms.cell[:])
+    p32, s32 = load_params(None, precision="float32", lr_cutoff=LR)
+    e32 = cpu.CpuSO3LR(p32, s32, atoms.get_atomic_numbers(), box, kernels="jax")
+    assert e32.m.tables[0][0].shape[0] == cpu.TABLE_INTERVALS_F32 + 1
+    assert e32.m.phi_v.shape[0] == cpu.PAIR_INTERVALS_F32 + 1
+    monkeypatch.setenv("SO3LR_CPU_TABLE_INTERVALS", "256")
+    monkeypatch.setenv("SO3LR_CPU_PAIR_INTERVALS", "1024")
+    e32_ov = cpu.CpuSO3LR(p32, s32, atoms.get_atomic_numbers(), box, kernels="jax")
+    assert e32_ov.m.tables[0][0].shape[0] == 257
+    assert e32_ov.m.phi_v.shape[0] == 1025
+    monkeypatch.delenv("SO3LR_CPU_TABLE_INTERVALS")
+    monkeypatch.delenv("SO3LR_CPU_PAIR_INTERVALS")
+    p64, s64 = load_params(None, precision="float64", lr_cutoff=LR)
+    e64 = cpu.CpuSO3LR(p64, s64, atoms.get_atomic_numbers(), box, kernels="jax")
+    assert e64.m.tables[0][0].shape[0] == E.TABLE_INTERVALS + 1
+    assert e64.m.phi_v.shape[0] == E.PAIR_INTERVALS + 1
+
+
+@NEED_CPP
+@pytest.mark.parametrize("model,mode,attn", [
+    (None, "pme", "gather"),
+    (None, "pme", "hybrid"),
+    ("so3lr-tauri-l-2606", "real", "gather"),
+    ("so3lr", "real", "gather"),
+    (None, "free", "gather"),
+])
+def test_cpu_engine_float32_matches_float64(model, mode, attn, monkeypatch):
+    """Float32 C++ engine (512/2048 Hermite tables, gather and hybrid attention, PME and free
+    space, T-M, T-L and legacy so3lr) matches the float64 neighbour-list reference within float32
+    rounding."""
+    from so3lr.flash.cpu import CpuSO3LR
+    from so3lr.flash.loader import load_params
+    monkeypatch.setenv("SO3LR_CPU_ATTN", attn)
+    if attn == "hybrid":
+        monkeypatch.setenv("SO3LR_ATTN_RANGES", "5")
+    atoms = _molecule() if mode == "free" else _water()
+    lr = 1000.0 if mode == "free" else LR
+    pme = mode == "pme"
+    params, statics = load_params(model, precision="float32", lr_cutoff=lr)
+    box = np.asarray(atoms.cell[:]) if atoms.pbc.any() else None
+    kw = dict(pme_electrostatics=(1.0, 1.0), pme_dispersion=(1.0, 1.0)) if pme else {}
+    eng = CpuSO3LR(params, statics, atoms.get_atomic_numbers(), box, kernels="cpp", **kw)
+    e, f = eng.energy_forces(atoms.get_positions())
+    e_ref, f_ref = _standard(atoms, model=model, lr=lr, pme=pme)
+    assert abs(e - e_ref) / len(atoms) < 2e-5, (model, mode, attn, abs(e - e_ref) / len(atoms))
+    assert np.abs(f - f_ref).max() < 5e-3, (model, mode, attn, float(np.abs(f - f_ref).max()))
+
+
+@NEED_CPP
+def test_cpu_engine_free_space_sparse_cell_cap():
+    """Widely separated free-space fragments cap the short-range cell grid cleanly (no 512^3
+    allocation blowup) while keeping exact float64 energy and forces."""
+    from ase import Atoms
+    # Two water molecules 1000 A apart in all three axes -> 222^3 uncapped, capped to <= 4096 cells
+    w = _water()[:6].copy()
+    R = w.get_positions().copy()
+    R[3:] += np.array([1000.0, 1000.0, 1000.0])
+    sparse = Atoms(numbers=w.get_atomic_numbers(), positions=R, pbc=False)
+    eng = _cpu(sparse, lr=12.0, kernels="cpp")
+    _close(sparse, eng.energy_forces(R), _standard(sparse, lr=12.0))
+
+
+def test_cpp_compiler_resolves_so3lr_cxx_on_path(tmp_path, monkeypatch):
+    """SO3LR_CXX resolves bare executable names on PATH, and a missing SO3LR_CXX reports an error
+    instead of silently falling back to g++."""
+    import os
+    from so3lr.flash import cpp
+    fake = tmp_path / "fake-so3lr-cxx"
+    fake.write_text("#!/bin/sh\necho 'fake-cxx 13.0.0'\n")
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ.get('PATH', '')}")
+    monkeypatch.setenv("SO3LR_CXX", "fake-so3lr-cxx")
+    assert cpp.compiler() == str(fake)
+    monkeypatch.setenv("SO3LR_CXX", "definitely-nonexistent-so3lr-cxx-999")
+    assert cpp.compiler() is None
+    why = cpp.problem()
+    assert why is not None and "SO3LR_CXX" in why and "definitely-nonexistent-so3lr-cxx-999" in why
+
+
+@NEED_CPP
+def test_cpp_unwritable_cache_falls_back_under_auto(tmp_path, monkeypatch):
+    """An unwritable kernel cache directory raises BuildError from cpp.load and falls back cleanly
+    to jnp under CpuSO3LR(kernels='auto')."""
+    from so3lr.flash import cpp
+    from so3lr.flash.cpu import CpuSO3LR
+    from so3lr.flash.loader import load_params
+    blocker = tmp_path / "not_a_dir"
+    blocker.write_text("x")
+    monkeypatch.setenv("SO3LR_CPU_CACHE", str(blocker / "cache"))
+    cpp._load.cache_clear()
+    try:
+        with pytest.raises(cpp.BuildError, match="cannot write cache"):
+            cpp.load((128, 4, 24, 32))
+        atoms = _water()
+        params, statics = load_params(None, precision="float64", lr_cutoff=LR)
+        eng = CpuSO3LR(params, statics, atoms.get_atomic_numbers(), np.asarray(atoms.cell[:]), kernels="auto")
+        assert eng.kernels == "jax"
+    finally:
+        cpp._load.cache_clear()

@@ -27,6 +27,25 @@ struct CellList {
       if (pbc && nc[a] < 3) nc[a] = 1;
       nc[a] = std::min(nc[a], 512);
     }
+    // Cap total cells at max(4096, 8n) (as LrGrid::shape) so sparse free-space systems or
+    // huge boxes never allocate millions of empty cells; wider cells remain exact.
+    const double limit = std::max(4096.0, 8.0 * (double)n);
+    const double total = (double)nc[0] * (double)nc[1] * (double)nc[2];
+    if (total > limit) {
+      const double scale = std::cbrt(limit / total);
+      for (int a = 0; a < 3; ++a) {
+        nc[a] = std::max(1, (int)std::floor(nc[a] * scale));
+        if (pbc && nc[a] < 3) nc[a] = 1;
+      }
+      while ((double)nc[0] * (double)nc[1] * (double)nc[2] > limit) {
+        int hi = 0;
+        if (nc[1] > nc[hi]) hi = 1;
+        if (nc[2] > nc[hi]) hi = 2;
+        if (nc[hi] <= 1) break;
+        --nc[hi];
+        if (pbc && nc[hi] < 3) nc[hi] = 1;
+      }
+    }
   }
   int cells() const { return nc[0] * nc[1] * nc[2]; }
 

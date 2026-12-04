@@ -83,8 +83,8 @@ from so3lr.mlff.nn.observable.dispersion_ref_data import (
     check_atomic_numbers_supported, supported_atomic_numbers_for_model)
 from so3lr.pbc import box_to_diag
 
-from .check import (NPT_BOX_MARGIN, cpu_problem, cpu_structure_problem, flash_problem, in_vacuum, model_cutoff,
-                    structure_problem, vacuum_box, vacuum_size)
+from .check import (CpuBoxLimitError, NPT_BOX_MARGIN, cpu_problem, cpu_structure_problem, flash_problem, in_vacuum,
+                    model_cutoff, structure_problem, vacuum_box, vacuum_size)
 from .engine import MODES, FlashSO3LR, lr_scratch_bytes, mode_kib, pick_mode, pme_bytes
 from .loader import load_params
 from so3lr.cli.presentation import get_reporter
@@ -261,7 +261,7 @@ class CpuEngine:
         self._build(None if self.vacuum else np.diag(np.asarray(atoms.cell[:], np.float64)).copy(), R)
         cpu = self.cpu
         team = (f"{cpu.team} threads" + (f", {cpu._other} timed against them after a few calls" if cpu._other else ""))
-        path = "halo" if getattr(cpu, "_attn_colour", False) else "gather"
+        path = "hybrid" if cpu.hybrid else "gather"
         logger.info(f"CPU engine: {len(atoms)} atoms, C++ kernels on {team}, {path} attention"
                     + (", kernels on their own thread" if cpu.server else ""))
         from so3lr.flash.cpp import numa_interleave_nodes
@@ -685,19 +685,26 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
         # several GPUs: the MD state on all of them
         position, box, geo, state, start = replicated(eng, (position, box, geo, state, start))
         # dE/d(strain) for the barostat: one number, or per axis for the flexible cell
+        ef = eng.energy_forces_staged if staged else eng.energy_forces
         strain = partial(eng.energy_forces_strain_staged if staged else eng.energy_forces_strain, diag=semi)
-        e0, F0, W0 = strain(start)
+        if npt:
+            e0, F0, W0 = strain(start)
+        else:
+            e0, F0 = ef(start)
+            W0 = None
     except Exception as exc:
         raise FlashUnavailable(f"{type(exc).__name__}: {exc}") from exc
     del start
     logger.info(f"{_label(s)} precision: {s['precision']} (model {jnp.dtype(dtype).name}, MD state {jnp.dtype(sdt).name})")
-    ef = eng.energy_forces_staged if staged else eng.energy_forces
     _, shift = jax_md.space.free() if vacuum else jax_md.space.periodic(box)
     if not restart and s.get("relax_before_run", True):
         out = Path(s["output_file"])
         position = relax_flash(eng, staged, position, shift, box, s, atoms, start=(e0, F0),
                                opt_file=relaxation_output(out))
-        e0, F0, W0 = strain(position)
+        if npt:
+            e0, F0, W0 = strain(position)
+        else:
+            e0, F0 = ef(position)
         if pysages_set_dict is not None:
             # the CVs' reference structure (neutral H counts) is the relaxed one, as in
             # perform_md (its initial_geometry takes the relaxed positions)
@@ -945,7 +952,29 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
     reporter.phase('Compiling', 'Warming up the first MD cycle')
     for cycle in range(md_cycles):
         t0 = time.time()
-        state, pe = advance(state, md_steps)
+        try:
+            state, pe = advance(state, md_steps)
+        except CpuBoxLimitError as exc:
+            if positions:
+                if output_format == "hdf5":
+                    positions, momenta, boxes, obs = write_to_hdf5(hdf5_store, momenta, positions, boxes, obs, out_idx)
+                elif output_format == "extxyz":
+                    positions, momenta, boxes, obs = write_to_extxyz(
+                        output_file, atoms, boxes, momenta, positions, obs, out_idx,
+                        fractional_coordinates=frac_out, append=append_extxyz, overwrite=overwrite)
+                    append_extxyz = True
+            if checkpointing and last_checkpoint != current_cycle:
+                checkpoint_path = save_restart_checkpoints(
+                    state, cartesian(state)[1], current_cycle, ensemble=ensemble,
+                    fractional_coordinates=npt, restart_save_path=restart_save_path,
+                    pysages_result=pysages_result, restart_pysages_save_path=pysages_save_path)
+                last_checkpoint = current_cycle
+                reporter.checkpoint(current_cycle * md_steps, checkpoint_path)
+                logger.error(f"NPT stopped cleanly at step {current_cycle * md_steps} (restart saved to "
+                             f"{checkpoint_path}): {exc}")
+            else:
+                logger.error(f"NPT stopped cleanly at step {current_cycle * md_steps}: {exc}")
+            raise
         jax.block_until_ready(state.position)
         per_step = (time.time() - t0) / md_steps
         if cycle > 0:

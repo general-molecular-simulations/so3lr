@@ -18,7 +18,6 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
-#include <memory>
 #include <vector>
 
 #include "pin.h"
@@ -44,16 +43,6 @@ static inline int interval(T r, T h, int nodes, T& uu) {
   i0f = i0f < T(0) ? T(0) : (i0f > T(nodes - 2) ? T(nodes - 2) : i0f);
   uu = t - i0f;
   return (int)i0f;
-}
-
-// Hermite value and d/dr of a scalar table (values tv, derivatives td) at interval i0, offset uu
-template <typename T>
-static inline void hermite1(const T* tv, const T* td, int i0, T uu, T h, T& v, T& dv) {
-  const T f0 = tv[i0], f1 = tv[i0 + 1], d0 = td[i0], d1 = td[i0 + 1];
-  const T u2 = uu * uu, u3 = u2 * uu;
-  v = (T(2) * u3 - T(3) * u2 + T(1)) * f0 + (T(3) * u2 - T(2) * u3) * f1 + h * ((u3 - T(2) * u2 + uu) * d0 + (u3 - u2) * d1);
-  dv = ((T(6) * u2 - T(6) * uu) * f0 + (T(6) * uu - T(6) * u2) * f1) / h + (T(3) * u2 - T(4) * uu + T(1)) * d0 +
-       (T(3) * u2 - T(2) * uu) * d1;
 }
 
 // so3lr's switching_fn(x, on, off) and its derivative
@@ -152,21 +141,6 @@ static inline void l0_atom_fwd(const L0<T>& p, const YC<T>& yk, int i, T* pe, T*
 }
 
 template <typename T>
-static void l0_forward(const L0<T>& p, T* pe, T* mev) {
-  const YC<T> yk;
-  const cpupin::Plan& pins = cpupin::plan(p.threads);
-  cpupin::Steal st(p.n, L0B, p.threads);
-#pragma omp parallel num_threads(p.threads)
-  {
-  cpupin::pin(pins);
-  st.claim([&](int blk) {
-    const int iend = std::min(p.n, (blk + 1) * L0B);
-    for (int i = blk * L0B; i < iend; ++i) l0_atom_fwd(p, yk, i, pe, mev);
-  });
-  }
-}
-
-template <typename T>
 static void l0_backward(const L0<T>& p, const T* gpe, const T* gmev, T* gce, T* grt, T* gu) {
   const YC<T> yk;
   const cpupin::Plan& pins = cpupin::plan(p.threads);
@@ -259,21 +233,22 @@ struct Geo {
 
 template <typename PT, typename T>
 struct Slot {
-  T u[3], r, ce, dce, rt, drt;
+  T u[3], r, inv_r, ce, dce, rt, drt;
   PT img[3];
   bool ok;
 };
 
 // slot (i, k) of j: its geometry as cpu._geometry, _cut, _floor (img: the minimum image's shift)
-template <typename PT, typename T>
-static inline Slot<PT, T> slot_geometry(const Geo<PT, T>& p, int i, int j, bool valid) {
+// Precomputed inv_box/inv_rc/inv_rc_nc remove 5 divisions/slot; NEED_CE=false skips ce in geo_backward.
+template <bool NEED_CE = true, typename PT, typename T>
+static inline Slot<PT, T> slot_geometry(const Geo<PT, T>& p, int i, int j, bool valid,
+                                        bool pbc, const PT* inv_box, T inv_rc, T inv_rc_nc) {
   Slot<PT, T> s;
   const T rc = p.cst[0], inv_nc = p.cst[1], W = p.cst[2];
   PT d[3];
-  const bool pbc = p.box[0] > PT(0);
   for (int a = 0; a < 3; ++a) {
     d[a] = p.R[3 * j + a] - p.R[3 * i + a];
-    s.img[a] = pbc ? std::floor(d[a] / p.box[a] + PT(0.5)) : PT(0);
+    s.img[a] = pbc ? std::floor(d[a] * inv_box[a] + PT(0.5)) : PT(0);
     d[a] -= p.box[a] * s.img[a];
   }
   const T dx = (T)d[0], dy = (T)d[1], dz = (T)d[2];
@@ -281,28 +256,24 @@ static inline Slot<PT, T> slot_geometry(const Geo<PT, T>& p, int i, int j, bool 
   s.ok = valid && r2 > T(0);
   s.r = s.ok ? std::sqrt(r2) : T(2) * rc;
   const T inv = T(1) / s.r;
+  s.inv_r = inv;
   s.u[0] = dx * inv; s.u[1] = dy * inv; s.u[2] = dz * inv;
-  const T x = s.r / rc;
+  const T x = s.r * inv_rc;
+  const T x2 = x * x, x3 = x2 * x;
   const bool in = s.ok && s.r < rc;
-  s.ce = in ? (T(1) - T(6) * x * x * x * x * x + T(15) * x * x * x * x - T(10) * x * x * x) * inv_nc : T(0);
-  // Near the cutoff the expanded polynomial cancels (terms of ~10 against a value 10 (1 - x)^3): in
-  // float32 without fused multiply-adds (-mno-avx; WebAssembly) it came out exactly 0 for pairs within
-  // ~0.03 A of a 4.5 A cutoff, and with FMA closer in. The kernels take a zero weight for an absent
-  // pair (attn.cc, l0 skip such slots, and their backward gives them no gradient, though dce is not
-  // zero there), so those pairs lost their forces: float32 against float64 forces 1.0e-3 eV/A on ala4
-  // in the generic build, 1e-4 with FMA. Where the expanded form gives no positive value inside the
-  // cutoff, the factored (1 - x)^3 (1 + 3x + 6x^2) (no cancellation; positive below x = 1) instead;
-  // elsewhere the expanded one, so the values are those of before wherever it was positive.
-  if (in && !(s.ce > T(0))) {
-    const T y = T(1) - x;
-    s.ce = y * y * y * (T(1) + T(3) * x + T(6) * x * x) * inv_nc;
+  if constexpr (NEED_CE) {
+    s.ce = in ? (T(1) - T(6) * x3 * x2 + T(15) * x2 * x2 - T(10) * x3) * inv_nc : T(0);
+    if (in && !(s.ce > T(0))) {
+      const T y = T(1) - x;
+      s.ce = y * y * y * (T(1) + T(3) * x + T(6) * x2) * inv_nc;
+    }
+  } else {
+    s.ce = T(0);
   }
-  s.dce = in ? (-T(30) * x * x * x * x + T(60) * x * x * x - T(30) * x * x) / rc * inv_nc : T(0);
+  s.dce = in ? (-T(30) * x2 * x2 + T(60) * x3 - T(30) * x2) * inv_rc_nc : T(0);
   const int za = p.z[i], zb = p.z[j];
   const int lo = (za < zb ? za : zb) - 1, hi = (za < zb ? zb : za) - 1;
   const T d_off = p.rmin[lo * p.zmax + hi] + W;
-  // the floor's exp only below it (it was evaluated for every slot, and its value then discarded
-  // above the floor: nearly every slot, and the empty ones; the results are the same)
   if (s.r >= d_off) {
     s.rt = s.r;
     s.drt = T(1);
@@ -325,34 +296,25 @@ constexpr int GB = 8;
 // atom i's slots' geometry (geo_forward's, and geo_l0_forward's)
 template <typename PT, typename T>
 static inline void geo_atom_fwd(const Geo<PT, T>& p, int i, T* ce, T* rt, T* u, T* rr) {
-  for (int k = 0; k < p.K; ++k) {
-    const size_t a = (size_t)i * p.K + k;
-    const Slot<PT, T> s = slot_geometry(p, i, p.nbr[a], k < p.cnt[i]);
+  const bool pbc = p.box[0] > PT(0);
+  const PT inv_box[3] = {pbc ? PT(1) / p.box[0] : PT(0), pbc ? PT(1) / p.box[1] : PT(0), pbc ? PT(1) / p.box[2] : PT(0)};
+  const T rc = p.cst[0], inv_rc = T(1) / rc, inv_rc_nc = p.cst[1] * inv_rc;
+  const int cnt = p.cnt[i];
+  const size_t base = (size_t)i * p.K;
+  for (int k = 0; k < cnt; ++k) {
+    const size_t a = base + k;
+    const Slot<PT, T> s = slot_geometry<true>(p, i, p.nbr[a], true, pbc, inv_box, inv_rc, inv_rc_nc);
     ce[a] = s.ce; rt[a] = s.rt; rr[a] = s.ok ? s.r : T(0);
-    for (int c = 0; c < 3; ++c) u[3 * a + c] = s.u[c];
+    u[3 * a] = s.u[0]; u[3 * a + 1] = s.u[1]; u[3 * a + 2] = s.u[2];
+  }
+  const T rt_pad = T(2) * rc;
+  for (int k = cnt; k < p.K; ++k) {
+    const size_t a = base + k;
+    ce[a] = T(0); rt[a] = rt_pad; rr[a] = T(0);
+    u[3 * a] = T(0); u[3 * a + 1] = T(0); u[3 * a + 2] = T(0);
   }
 }
 
-template <typename PT, typename T>
-static void geo_forward(const Geo<PT, T>& p, T* ce, T* rt, T* u, T* rr) {
-  const cpupin::Plan& pins = cpupin::plan(p.threads);
-  cpupin::Steal st(p.n, GB, p.threads);
-#pragma omp parallel num_threads(p.threads)
-  {
-    cpupin::pin(pins);
-    st.claim([&](int blk) {
-      const int i1 = std::min(p.n, (blk + 1) * GB);
-      for (int i = blk * GB; i < i1; ++i) geo_atom_fwd(p, i, ce, rt, u, rr);
-    });
-  }
-}
-
-// The geometry and layer 0 as one kernel (CpuSO3LR._make_cpp_geol0): each block's slots' geometry
-// written, then layer 0's sums over them while they are in the thread's cache (q.ce, q.rt, q.u are
-// the geometry's outputs). The blocks are geo_forward's and l0_forward's (GB = L0B atoms, the same
-// split and stealing), and the values theirs. 12k water MD steps (63 threads, two sockets): 0.71 ms
-// against 0.40 + 0.32 for the two kernels; 1.5k on 8 cores 0.53 against 0.29 + 0.27.
-static_assert(GB == L0B, "the geometry's and layer 0's blocks are the same");
 template <typename PT, typename T>
 static void geo_l0_forward(const Geo<PT, T>& p, const L0<T>& q, T* ce, T* rt, T* u, T* rr, T* pe, T* mev) {
   const YC<T> yk;
@@ -375,7 +337,7 @@ static inline void slot_gd(const Slot<PT, T>& s, T gce, T grt, const T* gu, T gr
   if (!s.ok) { gd[0] = gd[1] = gd[2] = 0; return; }
   const T gr = gce * s.dce + grt * s.drt + grr;
   const T gdotu = gu[0] * s.u[0] + gu[1] * s.u[1] + gu[2] * s.u[2];
-  for (int c = 0; c < 3; ++c) gd[c] = gr * s.u[c] + (gu[c] - gdotu * s.u[c]) / s.r;
+  for (int c = 0; c < 3; ++c) gd[c] = gr * s.u[c] + (gu[c] - gdotu * s.u[c]) * s.inv_r;
 }
 
 // a slot's cotangents summed over the consumers' copies (ce, rt, u go to layer 0 and to every
@@ -406,13 +368,16 @@ static void geo_backward(const Geo<PT, T>& p, const SlotCot<T>& cot, const T* gr
   cpupin::pin(pins);
   st.claim([&](int blk) {
   double l0 = 0, l1 = 0, l2 = 0;
+  const bool pbc = p.box[0] > PT(0);
+  const PT inv_box[3] = {pbc ? PT(1) / p.box[0] : PT(0), pbc ? PT(1) / p.box[1] : PT(0), pbc ? PT(1) / p.box[2] : PT(0)};
+  const T inv_rc = T(1) / p.cst[0], inv_rc_nc = p.cst[1] * inv_rc;
   const int iend = std::min(p.n, (blk + 1) * GB);
   for (int i = blk * GB; i < iend; ++i) {
     double f[3] = {0, 0, 0};
     for (int k = 0; k < p.cnt[i]; ++k) {
       const size_t a = (size_t)i * p.K + k;
       const int j = p.nbr[a];
-      const Slot<PT, T> s = slot_geometry(p, i, j, true);
+      const Slot<PT, T> s = slot_geometry<false>(p, i, j, true, pbc, inv_box, inv_rc, inv_rc_nc);
       T gd[3], gce, grt, gu[3];
       cot.at(a, gce, grt, gu);
       slot_gd(s, gce, grt, gu, grr[a], gd);
@@ -509,62 +474,6 @@ struct LR {
   int n, nodes, threads, flags;
 };
 
-// exp and log the compiler vectorizes for float32 (Cephes, ~1 ulp); float64 libm's
-static inline float vexp(float x) {
-  x = x < -87.0f ? -87.0f : (x > 88.0f ? 88.0f : x);
-  const float n = std::floor(x * 1.44269504088896341f + 0.5f);
-  float r = x - n * 0.693359375f;
-  r = r - n * -2.12194440e-4f;
-  float pz = 1.9875691500E-4f;
-  pz = pz * r + 1.3981999507E-3f;
-  pz = pz * r + 8.3334519073E-3f;
-  pz = pz * r + 4.1665795894E-2f;
-  pz = pz * r + 1.6666665459E-1f;
-  pz = pz * r + 5.0000001201E-1f;
-  return (pz * r * r + r + 1.0f) * __builtin_bit_cast(float, ((int32_t)n + 127) << 23);
-}
-static inline double vexp(double x) { return std::exp(x); }
-static inline float vlog(float x) {          // x > 0, normal
-  const int32_t bits = __builtin_bit_cast(int32_t, x);
-  int32_t e = ((bits >> 23) & 0xff) - 126;
-  float m = __builtin_bit_cast(float, (bits & 0x007fffff) | 0x3f000000);    // [0.5, 1)
-  const bool small = m < 0.707106781186547524f;
-  e -= small ? 1 : 0;
-  m = small ? m + m - 1.0f : m - 1.0f;
-  const float z = m * m;
-  float y = 7.0376836292E-2f;
-  y = y * m - 1.1514610310E-1f;
-  y = y * m + 1.1676998740E-1f;
-  y = y * m - 1.2420140846E-1f;
-  y = y * m + 1.4249322787E-1f;
-  y = y * m - 1.6668057665E-1f;
-  y = y * m + 2.0000714765E-1f;
-  y = y * m - 2.4999993993E-1f;
-  y = y * m + 3.3333331174E-1f;
-  y = y * m * z;
-  const float fe = (float)e;
-  y += -2.12194440e-4f * fe;
-  y += -0.5f * z;
-  return m + y + 0.693359375f * fe;
-}
-static inline double vlog(double x) { return std::log(x); }
-
-// switching_fn(x, on, off) and its derivative, branch-free
-template <typename T>
-static inline void vswitch(T x, T on, T off, T& f, T& df) {
-  const T inv = T(1) / (off - on);
-  const T c = (x - on) * inv, pp = T(1) - c;
-  const bool pa = pp > T(0), pb = c > T(0);
-  const T ppa = pa ? pp : T(1), cb = pb ? c : T(1);
-  const T sa = pa ? vexp(-T(1) / ppa) : T(0), sb = pb ? vexp(-T(1) / cb) : T(0);
-  const T da = -sa / (ppa * ppa) * inv, db = sb / (cb * cb) * inv;
-  const T den = sa + sb;
-  const bool ok = den > T(0);
-  const T ds = ok ? den : T(1);
-  f = ok ? sa / ds : T(0);
-  df = ok ? (da * sb - sa * db) / (ds * ds) : T(0);
-}
-
 // ---- the long range's pairs a vector of W at a time (GCC/clang vector extensions: the same on
 // either compiler, whatever its vectorizer decides) -----------------------------------------
 template <typename T> struct LVT;
@@ -590,15 +499,81 @@ template <typename T> static inline LV<T> lsel(LI<T> m, LV<T> a, LV<T> b) {     
   __builtin_memcpy(&o, &r, sizeof(o));
   return o;
 }
+#if defined(__AVX2__) && defined(__FMA__)
+#include <immintrin.h>
+#define LR_AVX2_SIMD 1
+#endif
 template <typename T> static inline LV<T> lsqrt(LV<T> x) {
+#ifdef LR_AVX2_SIMD
+  if constexpr (std::is_same<T, float>::value) {
+    __m256 v; __builtin_memcpy(&v, &x, sizeof(v));
+    v = _mm256_sqrt_ps(v);
+    LV<T> r; __builtin_memcpy(&r, &v, sizeof(r)); return r;
+  } else if constexpr (std::is_same<T, double>::value) {
+    __m256d v; __builtin_memcpy(&v, &x, sizeof(v));
+    v = _mm256_sqrt_pd(v);
+    LV<T> r; __builtin_memcpy(&r, &v, sizeof(r)); return r;
+  }
+#endif
   LV<T> r;
   for (int l = 0; l < LVT<T>::W; ++l) r[l] = std::sqrt(x[l]);
   return r;
 }
 template <typename T> static inline LV<T> lfloor(LV<T> x) {
+#ifdef LR_AVX2_SIMD
+  if constexpr (std::is_same<T, float>::value) {
+    __m256 v; __builtin_memcpy(&v, &x, sizeof(v));
+    v = _mm256_floor_ps(v);
+    LV<T> r; __builtin_memcpy(&r, &v, sizeof(r)); return r;
+  } else if constexpr (std::is_same<T, double>::value) {
+    __m256d v; __builtin_memcpy(&v, &x, sizeof(v));
+    v = _mm256_floor_pd(v);
+    LV<T> r; __builtin_memcpy(&r, &v, sizeof(r)); return r;
+  }
+#endif
   LV<T> r;
   for (int l = 0; l < LVT<T>::W; ++l) r[l] = std::floor(x[l]);
   return r;
+}
+template <typename T> static inline LV<T> lrcp(LV<T> d) {
+#ifdef LR_AVX2_SIMD
+  if constexpr (std::is_same<T, float>::value) {
+    __m256 v; __builtin_memcpy(&v, &d, sizeof(v));
+    __m256 r = _mm256_rcp_ps(v);
+    r = _mm256_mul_ps(r, _mm256_fnmadd_ps(v, r, _mm256_set1_ps(2.0f)));
+    LV<T> out; __builtin_memcpy(&out, &r, sizeof(out)); return out;
+  }
+#endif
+  return lsplat(T(1)) / d;
+}
+template <typename T> static inline void lsqrt_ir(LV<T> r2, LV<T>& r, LV<T>& ir) {
+#ifdef LR_AVX2_SIMD
+  if constexpr (std::is_same<T, float>::value) {
+    __m256 x; __builtin_memcpy(&x, &r2, sizeof(x));
+    __m256 y = _mm256_rsqrt_ps(x);
+    __m256 half_x = _mm256_mul_ps(_mm256_set1_ps(0.5f), x);
+    y = _mm256_mul_ps(y, _mm256_fnmadd_ps(half_x, _mm256_mul_ps(y, y), _mm256_set1_ps(1.5f)));
+    __m256 rv = _mm256_mul_ps(x, y);
+    __builtin_memcpy(&ir, &y, sizeof(ir));
+    __builtin_memcpy(&r, &rv, sizeof(r));
+    return;
+  }
+#endif
+  r = lsqrt<T>(r2);
+  ir = lsplat(T(1)) / r;
+}
+template <typename T> static inline bool lany(LI<T> m) {
+#ifdef LR_AVX2_SIMD
+  if constexpr (std::is_same<T, float>::value) {
+    __m256 v; __builtin_memcpy(&v, &m, sizeof(v));
+    return _mm256_movemask_ps(v) != 0;
+  } else if constexpr (std::is_same<T, double>::value) {
+    __m256d v; __builtin_memcpy(&v, &m, sizeof(v));
+    return _mm256_movemask_pd(v) != 0;
+  }
+#endif
+  for (int l = 0; l < LVT<T>::W; ++l) if (m[l]) return true;
+  return false;
 }
 static inline LV<float> lexp(LV<float> x) {                 // Cephes expf, as vexp
   x = lsel<float>(x < -87.0f, lsplat(-87.0f), x);
@@ -653,21 +628,63 @@ static inline LV<double> llog(LV<double> x) {
   for (int l = 0; l < 4; ++l) r[l] = std::log(x[l]);
   return r;
 }
+// Direct IEEE-754 x^(1/7) for normal positive float32 (max 3 ULP over [1e-30, 1e30]):
+// replaces lexp(llog(x) / 7) (~40 ops) with exponent div-7 + 8-lane vpermps + degree-7 poly (~12 ops).
+template <typename T>
+static inline LV<T> lroot7(LV<T> x) {
+#ifdef LR_AVX2_SIMD
+  if constexpr (std::is_same<T, float>::value) {
+    __m256 xv;
+    __builtin_memcpy(&xv, &x, sizeof(xv));
+    const __m256i bits = _mm256_castps_si256(xv);
+    // eu = e + 126 in [0, 253] for normal positive float32
+    const __m256i eu = _mm256_sub_epi32(_mm256_and_si256(_mm256_srli_epi32(bits, 23), _mm256_set1_epi32(0xff)),
+                                        _mm256_set1_epi32(1));
+    // exact floor(eu / 7) for eu in [0, 255]: (eu * 9363) >> 16
+    const __m256i qu = _mm256_srli_epi32(_mm256_mullo_epi32(eu, _mm256_set1_epi32(9363)), 16);
+    const __m256i rem = _mm256_sub_epi32(eu, _mm256_mullo_epi32(qu, _mm256_set1_epi32(7)));
+    const __m256i q = _mm256_sub_epi32(qu, _mm256_set1_epi32(18));
+    const __m256 scale = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(q, _mm256_set1_epi32(127)), 23));
+    const __m256 tbl = _mm256_setr_ps(1.0f, 1.1040895136738123f, 1.2190136542044754f, 1.3459001926323562f,
+                                      1.4859942891369484f, 1.6406707120152759f, 1.8114473285278132f, 2.0f);
+    const __m256 p2r = _mm256_permutevar8x32_ps(tbl, rem);
+    const __m256 mf = _mm256_castsi256_ps(
+        _mm256_or_si256(_mm256_and_si256(bits, _mm256_set1_epi32(0x007fffff)), _mm256_set1_epi32(0x3f800000)));
+    const __m256 u = _mm256_sub_ps(mf, _mm256_set1_ps(1.5f));
+    __m256 p = _mm256_set1_ps(1.066509517841041e-3f);
+    p = _mm256_fmadd_ps(p, u, _mm256_set1_ps(-1.857404364272952e-3f));
+    p = _mm256_fmadd_ps(p, u, _mm256_set1_ps(2.877038437873125e-3f));
+    p = _mm256_fmadd_ps(p, u, _mm256_set1_ps(-5.620107986032963e-3f));
+    p = _mm256_fmadd_ps(p, u, _mm256_set1_ps(1.1902211233973503e-2f));
+    p = _mm256_fmadd_ps(p, u, _mm256_set1_ps(-2.8835944831371307e-2f));
+    p = _mm256_fmadd_ps(p, u, _mm256_set1_ps(1.0091747343540192e-1f));
+    p = _mm256_fmadd_ps(p, u, _mm256_set1_ps(1.0596340894699097f));
+    const __m256 res = _mm256_mul_ps(_mm256_mul_ps(p, p2r), scale);
+    LV<T> out;
+    __builtin_memcpy(&out, &res, sizeof(out));
+    return out;
+  }
+#endif
+  return lexp(llog(x) * (T(1) / T(7)));
+}
 // switching_fn(x, on, off) and its derivative, lane-wise. With sa = exp(-1/(1 - c)) and
 // sb = exp(-1/c) (c = (x - on) / (off - on)), f = sa / (sa + sb) = 1 / (1 + e), e = sb / sa =
 // exp(1/(1 - c) - 1/c), and f' = -f (1 - f) (1/(1 - c)^2 + 1/c^2) / (off - on), 1 - f = e f:
 // one exp and one division for both reciprocals (e's argument capped: f is then 0 to rounding)
 template <typename T>
 static inline void lswitch(LV<T> x, T on, T off, LV<T>& f, LV<T>& df) {
+  const LI<T> pb = x > on;
+  if (!lany<T>(pb)) { f = lsplat(T(1)); df = LV<T>{}; return; }
   const T inv = T(1) / (off - on);
   const LV<T> c = (x - on) * inv, pp = T(1) - c;
-  const LI<T> pa = pp > T(0), pb = c > T(0);
+  const LI<T> pa = pp > T(0);
+  if (!lany<T>(pa)) { f = LV<T>{}; df = LV<T>{}; return; }
   const LV<T> one = lsplat(T(1)), zero = LV<T>{};
   const LV<T> ppa = lsel<T>(pa, pp, one), cb = lsel<T>(pb, c, one);
-  const LV<T> ipc = one / (ppa * cb), ipp = cb * ipc, icb = ppa * ipc;
+  const LV<T> ipc = lrcp<T>(ppa * cb), ipp = cb * ipc, icb = ppa * ipc;
   const T cap = sizeof(T) == 4 ? T(80) : T(700);
   const LV<T> arg = ipp - icb;
-  const LV<T> e = lexp(lsel<T>(arg > cap, lsplat(cap), arg)), fm = one / (one + e);
+  const LV<T> e = lexp(lsel<T>(arg > cap, lsplat(cap), arg)), fm = lrcp<T>(one + e);
   const LV<T> dfm = -inv * fm * (e * fm) * (ipp * ipp + icb * icb);
   f = lsel<T>(pb, lsel<T>(pa, fm, zero), one);
   df = lsel<T>(pa & pb, dfm, zero);
@@ -701,29 +718,9 @@ constexpr int LW = 8;
 // server one; called directly (small systems: under 4096 atoms) one per XLA thread that runs it,
 // at ~50 bytes an atom a team thread (only the pages written: a run's window). (A fresh mmap each
 // call would fault every page in again: 4.5 ms at 12k on 64 threads.)
-struct LrKept {
-  void* p = nullptr;
-  size_t bytes = 0;
-  template <typename X>
-  X* get(size_t count) {
-    const size_t need = std::max<size_t>(64, (count * sizeof(X) + 4095) & ~(size_t)4095);
-    if (need > bytes) {
-      if (p) munmap(p, bytes);
-      p = mmap(nullptr, need, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-      if (p == MAP_FAILED) { p = nullptr; bytes = 0; throw std::bad_alloc(); }
-      bytes = need;
-    }
-    return static_cast<X*>(p);
-  }
-  LrKept() = default;
-  LrKept(const LrKept&) = delete;
-  LrKept& operator=(const LrKept&) = delete;
-  ~LrKept() { if (p) munmap(p, bytes); }
-};
-
 template <typename X>
-struct LrBuf {                                // an array left uninitialised (an LrKept's: grown only)
-  LrKept k;
+struct LrBuf {                                // an array left uninitialised (cpupin::KeptBuf: grown only)
+  cpupin::KeptBuf k;
   X* p = nullptr;
   size_t size = 0;
   void alloc(size_t n) { if (n > size) { p = k.get<X>(n); size = n; } }
@@ -888,7 +885,7 @@ static inline unsigned lr_test(const LrGrid<PT>& g, int s, PT xi, PT yi, PT zi, 
   return bits;
 }
 
-#if defined(__AVX2__) && defined(__FMA__) && !defined(LR_NO_AVX2)
+#if defined(__AVX2__) && defined(__FMA__)
 #include <immintrin.h>
 #define LR_AVX2 1
 static inline __m256d lr_image(__m256d d, double L, double iL) {
@@ -1139,7 +1136,7 @@ static T long_range_t(const LR<PT, T>& p, T* gR, T* gW, T* gq, T* gal, T* gc6) {
   // (the kept ones are the calling thread's: the region's threads reach them through these
   // references and pointers, never by name, which in another thread is that thread's own)
   static thread_local LrGrid<PT> g_keep;      // (kept: its arrays grown only)
-  static thread_local LrKept k_by, k_own, k_eu, k_acc, k_tch;
+  static thread_local cpupin::KeptBuf k_by, k_own, k_eu, k_acc, k_tch;
   LrGrid<PT>& g = g_keep;
   g.shape(p.R, n, p.box, (double)rc);
   // the atoms' q, alpha, C6, sqrt(C6), 1 / (2 sqrt(C6)) by slot
@@ -1154,7 +1151,7 @@ static T long_range_t(const LR<PT, T>& p, T* gR, T* gW, T* gq, T* gal, T* gc6) {
   // the writer's cache: out of the single, the prep went 0.33-0.40 -> 0.26-0.28 ms on 32 + 32 cores
   // and 0.18-0.21 -> 0.17-0.18 on 16-32 (medians)
   struct Node { T v[4]; };
-  static thread_local LrKept nodes_keep;
+  static thread_local cpupin::KeptBuf nodes_keep;
   const int nrow = std::max(nodes, 0);
   Node* const rows = nodes_keep.get<Node>((size_t)nrow + 1);
   const T* tab = rows->v;
@@ -1333,7 +1330,7 @@ static T long_range_t(const LR<PT, T>& p, T* gR, T* gW, T* gq, T* gal, T* gc6) {
         __builtin_memcpy(&c6b, HC6 + t0, sizeof(c6b)); __builtin_memcpy(&sqb, HSQ + t0, sizeof(sqb));
         __builtin_memcpy(&hqb, HHQ + t0, sizeof(hqb));
         const LV<T> valid = lsel<T>(iota < (typename LrInt<T>::t)(m - t0), one, zero);
-        const LV<T> r = lsqrt<T>(r2), ir = one / r;
+        LV<T> r, ir; lsqrt_ir<T>(r2, r, ir);
         const LV<T> rt = FAR ? lsel<T>(r > rtab, lsplat(rtab), r) : r;
         LV<T> fi = lfloor<T>(rt * inv_phs);
         fi = lsel<T>(fi < T(0), zero, fi);
@@ -1368,14 +1365,14 @@ static T long_range_t(const LR<PT, T>& p, T* gR, T* gW, T* gq, T* gal, T* gc6) {
           de += ke * qa * qb * dphi;
         }
         if constexpr (DISP) {
-          const LV<T> den = al_a * al_a * c6b + alb * alb * c6_a, iden = one / den;
+          const LV<T> den = al_a * al_a * c6b + alb * alb * c6_a, iden = lrcp<T>(den);
           const LV<T> c6p = T(2) * c6_a * c6b * al_a * alb * iden;
           const LV<T> dc6_dala = (T(2) * c6_a * c6b * alb - c6p * T(2) * al_a * c6b) * iden;
           const LV<T> dc6_dalb = (T(2) * c6_a * c6b * al_a - c6p * T(2) * alb * c6_a) * iden;
           const LV<T> dc6_dc6a = (T(2) * c6b * al_a * alb - c6p * alb * alb) * iden;
           const LV<T> dc6_dc6b = (T(2) * c6_a * al_a * alb - c6p * al_a * al_a) * iden;
-          const LV<T> alp = T(0.5) * (al_a + alb), i7alp = one / (T(7) * alp);
-          const LV<T> a17 = lexp(llog(alp) * (T(1) / T(7)));
+          const LV<T> alp = T(0.5) * (al_a + alb), i7alp = lrcp<T>(T(7) * alp);
+          const LV<T> a17 = lroot7<T>(alp);
           const LV<T> rv = fs * a17;
           const LV<T> sg = ((b3 * rv + b2) * rv + b1) * rv + b0;
           const LV<T> ig = T(2) * sg * sg;
@@ -1383,7 +1380,14 @@ static T long_range_t(const LR<PT, T>& p, T* gR, T* gW, T* gq, T* gal, T* gc6) {
           const LV<T> pp = gsc * p0 * a17, dp = pp * i7alp;
           const LV<T> Rb = r * inv_bohr, Rq = Rb * Rb, R6 = Rq * Rq * Rq;
           const LV<T> p2 = pp * pp, p6 = p2 * p2 * p2;
-          const LV<T> i6 = one / (R6 + p6), i8 = one / (R6 * Rq + p6 * p2), i10 = one / (R6 * Rq * Rq + p6 * p2 * p2);
+          const LV<T> d6 = R6 + p6, d8 = R6 * Rq + p6 * p2, d10 = R6 * Rq * Rq + p6 * p2 * p2;
+          LV<T> i6, i8, i10;
+          if constexpr (std::is_same<T, float>::value) {
+            i6 = lrcp<T>(d6); i8 = lrcp<T>(d8); i10 = lrcp<T>(d10);
+          } else {
+            const LV<T> d68 = d6 * d8, inv6810 = one / (d68 * d10), inv68 = d10 * inv6810;
+            i10 = d68 * inv6810; i6 = d8 * inv68; i8 = d6 * inv68;
+          }
           const LV<T> c8 = T(5) * ig * c6p, c10 = T(245) / T(8) * ig * ig * c6p;
           LV<T> v = -c6p * i6 - c8 * i8 - c10 * i10;
           LV<T> dvr = (T(6) * Rq * Rq * Rb * c6p * i6 * i6 + T(8) * R6 * Rb * c8 * i8 * i8 +
@@ -1455,16 +1459,11 @@ static T long_range_t(const LR<PT, T>& p, T* gR, T* gW, T* gq, T* gal, T* gc6) {
       const int s0 = u * LR_RB, s1 = std::min(n, s0 + LR_RB), b = s0 / LRB, len = 6 * (s1 - s0);
       alignas(64) double sum[6 * LR_RB];
       double e4[4] = {0, 0, 0, 0};
-#ifndef LR_NO_PREFETCH
-      // the unit's spans of all the buffers that have its block, fetched at once (their lines are
-      // in the writers' caches, half of them on the other socket at 32 + 32: one at a time, each
-      // the latency of a remote line)
       for (int t = 0; t < nthr; ++t) {
         if (!touched[t][b]) continue;
         const char* q = (const char*)(bufs[t] + (size_t)s0 * 6);
         for (int o = 0; o < len * 8; o += 64) __builtin_prefetch(q + o, 0, 3);
       }
-#endif
       for (int s = s0; s < s1; ++s) {
         const double* ow = own + (size_t)s * OWN;
         double* d = sum + 6 * (s - s0);
@@ -1492,12 +1491,14 @@ static T long_range_t(const LR<PT, T>& p, T* gR, T* gW, T* gq, T* gal, T* gc6) {
   return (T)etot;
 }
 
-// long_range_t for the flags (1 electrostatics, 2 dispersion, 4 dispersion PME residual, 8 the far
-// field): each combination its own loop, without branches in it
+// long_range_t for valid flag combos (1 elec, 2 disp, 4 disp-PME residual, 8 far field);
+// impossible combos (FL=0, DPME without DISP, DPME with FAR, FAR without ELEC|DISP) are not instantiated.
 template <typename PT, typename T, int FL>
 static T lr_dispatch(const LR<PT, T>& p, T* gR, T* gW, T* gq, T* gal, T* gc6) {
   if constexpr (FL == 16) {
     return T(0);
+  } else if constexpr (((FL & 3) == 0) || ((FL & 4) && !(FL & 2)) || ((FL & 4) && (FL & 8))) {
+    return lr_dispatch<PT, T, FL + 1>(p, gR, gW, gq, gal, gc6);
   } else {
     if (p.flags == FL)
       return long_range_t<PT, T, (FL & 1) != 0, (FL & 2) != 0, (FL & 4) != 0, (FL & 8) != 0>(p, gR, gW, gq, gal, gc6);
@@ -1531,7 +1532,7 @@ static L0<ffi::NativeType<DT>> l0_params(S32 nbr, B<DT> ce, B<DT> rt, B<DT> u, S
   int E = 1;
   while (E * E < (int)C1.dimensions()[0]) ++E;
   p.E = E;
-  p.threads = threads > 0 ? (int)threads : omp_get_max_threads();
+  p.threads = cpupin::nthreads(threads);
   return p;
 }
 
@@ -1541,12 +1542,6 @@ static L0<ffi::NativeType<DT>> l0_params(S32 nbr, B<DT> ce, B<DT> rt, B<DT> u, S
 #define L0_BIND(DT) ffi::Ffi::Bind().Arg<S32>().Arg<B<DT>>().Arg<B<DT>>().Arg<B<DT>>().Arg<S32>()          \
                     .Arg<B<DT>>().Arg<B<DT>>().Arg<B<DT>>().Arg<B<DT>>().Arg<B<DT>>().Arg<B<DT>>() \
                     .Arg<S32>().Arg<S32>().Arg<B<DT>>()
-
-template <ffi::DataType DT>
-static ffi::Error L0FwdImpl(L0_ARGS(DT), RB<DT> pe, RB<DT> mev, int64_t threads) {
-  l0_forward(l0_params<DT>(L0_PASS, threads), pe->typed_data(), mev->typed_data());
-  return ffi::Error::Success();
-}
 
 template <ffi::DataType DT>
 static ffi::Error L0BwdImpl(L0_ARGS(DT), B<DT> gpe, B<DT> gmev, RB<DT> gce, RB<DT> grt, RB<DT> gu, int64_t threads) {
@@ -1561,8 +1556,7 @@ static ffi::Error RepImpl(S32 nbr, B<DT> r, S32 z, B<DT> ra, B<DT> rb, B<DT> cst
   const int n = (int)nbr.dimensions()[0], K = (int)nbr.dimensions()[1];
   const int nk = (int)(ra.element_count() / (zmax * zmax));
   e->typed_data()[0] = repulsion(nbr.typed_data(), r.typed_data(), z.typed_data(), ra.typed_data(), rb.typed_data(),
-                                 cst.typed_data(), n, K, (int)zmax, nk,
-                                 threads > 0 ? (int)threads : omp_get_max_threads(), gr->typed_data());
+                                 cst.typed_data(), n, K, (int)zmax, nk, cpupin::nthreads(threads), gr->typed_data());
   return ffi::Error::Success();
 }
 
@@ -1577,7 +1571,7 @@ static ffi::Error LrImpl(B<PD> R, B<PD> box, B<DT> q, B<DT> al, B<DT> c6, B<DT> 
   p.c6lr_d = c6lr_d.typed_data(); p.cst = cst.typed_data();
   p.n = (int)q.dimensions()[0];
   p.nodes = (int)phi_v.dimensions()[0]; p.flags = (int)flags;
-  p.threads = threads > 0 ? (int)threads : omp_get_max_threads();
+  p.threads = cpupin::nthreads(threads);
   e->typed_data()[0] = long_range(p, gR->typed_data(), gW->typed_data(), gq->typed_data(), gal->typed_data(),
                                   gc6->typed_data());
   return ffi::Error::Success();
@@ -1594,8 +1588,6 @@ DEFINE_LR(LrF64, ffi::F64, ffi::F64)
 DEFINE_LR(LrD32, ffi::F64, ffi::F32)
 
 #define DEFINE_TERMS(SFX, DT)                                                                          \
-  XLA_FFI_DEFINE_HANDLER_SYMBOL(L0Fwd##SFX, L0FwdImpl<DT>,                                             \
-      L0_BIND(DT).Ret<B<DT>>().Ret<B<DT>>().Attr<int64_t>("threads"));                                 \
   XLA_FFI_DEFINE_HANDLER_SYMBOL(L0Bwd##SFX, L0BwdImpl<DT>,                                             \
       L0_BIND(DT).Arg<B<DT>>().Arg<B<DT>>().Ret<B<DT>>().Ret<B<DT>>().Ret<B<DT>>()                     \
           .Attr<int64_t>("threads"));                                                                   \
@@ -1614,29 +1606,10 @@ static Geo<ffi::NativeType<PD>, ffi::NativeType<DT>> geo_params(B<PD> R, B<PD> b
   p.R = R.typed_data(); p.box = box.typed_data(); p.nbr = nbr.typed_data(); p.cnt = cnt.typed_data();
   p.rev = rev.typed_data(); p.z = z.typed_data(); p.rmin = rmin.typed_data(); p.cst = cst.typed_data();
   p.n = (int)nbr.dimensions()[0]; p.K = (int)nbr.dimensions()[1]; p.zmax = (int)zmax;
-  p.threads = threads > 0 ? (int)threads : omp_get_max_threads();
+  p.threads = cpupin::nthreads(threads);
   return p;
 }
 
-template <ffi::DataType PD, ffi::DataType DT>
-static ffi::Error GeoFwdImpl(B<PD> R, B<PD> box, S32 nbr, S32 cnt, S32 rev, S32 z, B<DT> rmin, B<DT> cst, RB<DT> ce,
-                             RB<DT> rt, RB<DT> u, RB<DT> rr, int64_t zmax, int64_t threads) {
-  geo_forward(geo_params<PD, DT>(R, box, nbr, cnt, rev, z, rmin, cst, zmax, threads), ce->typed_data(),
-              rt->typed_data(), u->typed_data(), rr->typed_data());
-  return ffi::Error::Success();
-}
-
-template <ffi::DataType PD, ffi::DataType DT>
-static ffi::Error GeoBwdImpl(B<PD> R, B<PD> box, S32 nbr, S32 cnt, S32 rev, S32 z, B<DT> rmin, B<DT> cst, B<DT> gce,
-                             B<DT> grt, B<DT> gu, B<DT> grr, RB<DT> gR, RB<DT> gL, int64_t zmax, int64_t threads) {
-  SlotCot<ffi::NativeType<DT>> cot;
-  cot.ce[0] = gce.typed_data(); cot.rt[0] = grt.typed_data(); cot.u[0] = gu.typed_data(); cot.nc = 1;
-  geo_backward(geo_params<PD, DT>(R, box, nbr, cnt, rev, z, rmin, cst, zmax, threads), cot, grr.typed_data(),
-               gR->typed_data(), gL->typed_data());
-  return ffi::Error::Success();
-}
-
-// the same with r's cotangent first, then each consumer's (ce, rt, u) cotangents (1 to 8 sets)
 template <ffi::DataType PD, ffi::DataType DT>
 static ffi::Error GeoXBwdImpl(B<PD> R, B<PD> box, S32 nbr, S32 cnt, S32 rev, S32 z, B<DT> rmin, B<DT> cst, B<DT> grr,
                               ffi::RemainingArgs sets, RB<DT> gR, RB<DT> gL, int64_t zmax, int64_t threads) {
@@ -1679,11 +1652,6 @@ static ffi::Error GeoL0FwdImpl(B<PD> R, B<PD> box, S32 nbr, S32 cnt, S32 rev, S3
 #define GEO_BIND(PD, DT) ffi::Ffi::Bind().Arg<B<PD>>().Arg<B<PD>>().Arg<S32>().Arg<S32>().Arg<S32>().Arg<S32>() \
                              .Arg<B<DT>>().Arg<B<DT>>()
 #define DEFINE_GEO(SFX, PD, DT)                                                                        \
-  XLA_FFI_DEFINE_HANDLER_SYMBOL(GeoFwd##SFX, (GeoFwdImpl<PD, DT>), GEO_BIND(PD, DT)                    \
-      .Ret<B<DT>>().Ret<B<DT>>().Ret<B<DT>>().Ret<B<DT>>().Attr<int64_t>("zmax").Attr<int64_t>("threads")); \
-  XLA_FFI_DEFINE_HANDLER_SYMBOL(GeoBwd##SFX, (GeoBwdImpl<PD, DT>), GEO_BIND(PD, DT)                    \
-      .Arg<B<DT>>().Arg<B<DT>>().Arg<B<DT>>().Arg<B<DT>>().Ret<B<DT>>().Ret<B<DT>>()                   \
-      .Attr<int64_t>("zmax").Attr<int64_t>("threads"));                                                \
   XLA_FFI_DEFINE_HANDLER_SYMBOL(GeoXBwd##SFX, (GeoXBwdImpl<PD, DT>), GEO_BIND(PD, DT)                  \
       .Arg<B<DT>>().RemainingArgs().Ret<B<DT>>().Ret<B<DT>>()                                         \
       .Attr<int64_t>("zmax").Attr<int64_t>("threads"));                                                \

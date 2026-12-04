@@ -99,7 +99,7 @@ default 10 Å PME cutoff) or no box, with real-space or PME long range. It compi
 kernels on first use with the system's C++ compiler (GCC 11 or newer; `SO3LR_CXX` picks
 another), which takes a minute or more once. Its threads and pinning are set by environment
 variables, which are listed in [`so3lr/flash/cpu.py`](so3lr/flash/cpu.py). From Python, use
-`So3lrEngine(numbers, engine="cpu")`.
+`So3lrEngine(numbers, engine="cpu")` (set `JAX_PLATFORMS=cpu` on GPU hosts).
 
 ## Models
 

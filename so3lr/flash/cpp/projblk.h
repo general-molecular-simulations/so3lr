@@ -1,8 +1,5 @@
-// A layer's per-head projections (proj.cc) for one block of PB atoms, forward and backward: the
-// bodies of proj.cc's kernels, and of post.cc's post blocks with the next layer's projections
-// folded in (PostProj: the block's rows of x, just written, projected while they are in the
-// thread's cache; ProjPost: the block's dE/dx from the projections computed into the thread's own
-// rows, then the post block's backward). The same arithmetic in both: the same values.
+// Layer per-head Q/K/V projections for one block of PB atoms, forward and backward, fused into
+// post.cc's PostProj / ProjPost kernels so x stays in cache between post block and projections.
 #pragma once
 #include <cmath>
 #include <cstddef>
@@ -50,11 +47,17 @@ static inline void proj_fwd_block(const T* xr, int i0, int nb, const T* Wf, int 
       if (norm) {
         const T *o0 = ob[a], *o1 = ob[a] + PG, *o3 = ob[a] + 3 * PG, *o4 = ob[a] + 4 * PG;
         T m0 = 0, m1 = 0, m3 = 0, m4 = 0;
-        for (int k = 0; k < PG; ++k) {
-          m0 += o0[k] * o0[k];
-          m1 += o1[k] * o1[k];
-          m3 += o3[k] * o3[k];
-          m4 += o4[k] * o4[k];
+        if constexpr (PG % W8<T> == 0) {
+          PV<T> v0{}, v1{}, v3{}, v4{};
+          for (int k = 0; k < PG; k += W8<T>) {
+            const PV<T> a0 = pload(o0 + k), a1 = pload(o1 + k), a3 = pload(o3 + k), a4 = pload(o4 + k);
+            v0 += a0 * a0; v1 += a1 * a1; v3 += a3 * a3; v4 += a4 * a4;
+          }
+          for (int l = 0; l < W8<T>; ++l) { m0 += v0[l]; m1 += v1[l]; m3 += v3[l]; m4 += v4[l]; }
+        } else {
+          for (int k = 0; k < PG; ++k) {
+            m0 += o0[k] * o0[k]; m1 += o1[k] * o1[k]; m3 += o3[k] * o3[k]; m4 += o4[k] * o4[k];
+          }
         }
         ri[0] = T(1) / std::sqrt(m0 / T(PG) + T(1e-6));
         ri[1] = T(1) / std::sqrt(m1 / T(PG) + T(1e-6));
@@ -76,21 +79,15 @@ static inline void proj_fwd_block(const T* xr, int i0, int nb, const T* Wf, int 
   }
 }
 
-// Atoms [i0, i0 + nb): dE/dx from the projections' cotangents g[5] (rows i, stride PF), into dst
-// (the block's first row; row stride ldd). y[5]: the forward's outputs (the normed ones read only),
-// inv their 1/rms; Wb: per head [5G][G] packed panels (row p G + i, column j: W_p[h][i][j]). whole:
-// dst has PB rows (rows past nb written too, from zeros); else only nb rows are written (through
-// gb). pfw: dst's lines taken for writing first (a kernel's output, pin.h). go, gb: the thread's
-// scratch.
+// Atoms [i0, i0 + nb): dE/dx from the projections' cotangents g[5] (rows i, stride PF), into dst0
+// (PB rows, stride PF; rows past nb are zero-padded). y[5]: the forward's outputs (the normed ones
+// read only), inv their 1/rms; Wb: per head [5G][G] packed panels (row p G + i, column j:
+// W_p[h][i][j]). go: the thread's scratch [PB][P5].
 template <typename T>
 static inline void proj_bwd_block(const T* const* y, const T* inv, const T* Wb, int i0, int nb, int norm,
-                                  const T* const* g, T* dst0, int ldd, bool whole, bool pfw, T (*go)[P5],
-                                  T (*gb)[PG]) {
+                                  const T* const* g, T* dst0, T (*go)[P5]) {
   if (nb < PB) std::memset(go[nb], 0, sizeof(T) * (PB - nb) * P5);
   for (int h = 0; h < PNH; ++h) {
-    if (pfw)
-      for (int a = 0; a < nb; ++a)                  // this head's output lines taken for writing (pin.h)
-        cpupin::prefetchw_span(dst0 + (size_t)a * ldd + h * PG, sizeof(T) * PG);
     for (int a = 0; a < nb; ++a) {
       const size_t i = (size_t)(i0 + a);
       // the four normed projections' dot products side by side, each in its order (as
@@ -101,11 +98,19 @@ static inline void proj_bwd_block(const T* const* y, const T* inv, const T* Wb, 
         const T *g0 = g[0] + o, *g1 = g[1] + o, *g3 = g[3] + o, *g4 = g[4] + o;
         const T *y0 = y[0] + o, *y1 = y[1] + o, *y3 = y[3] + o, *y4 = y[4] + o;
         T d0 = 0, d1 = 0, d3 = 0, d4 = 0;
-        for (int k = 0; k < PG; ++k) {
-          d0 += g0[k] * y0[k];
-          d1 += g1[k] * y1[k];
-          d3 += g3[k] * y3[k];
-          d4 += g4[k] * y4[k];
+        if constexpr (PG % W8<T> == 0) {
+          PV<T> v0{}, v1{}, v3{}, v4{};
+          for (int k = 0; k < PG; k += W8<T>) {
+            v0 += pload(g0 + k) * pload(y0 + k);
+            v1 += pload(g1 + k) * pload(y1 + k);
+            v3 += pload(g3 + k) * pload(y3 + k);
+            v4 += pload(g4 + k) * pload(y4 + k);
+          }
+          for (int l = 0; l < W8<T>; ++l) { d0 += v0[l]; d1 += v1[l]; d3 += v3[l]; d4 += v4[l]; }
+        } else {
+          for (int k = 0; k < PG; ++k) {
+            d0 += g0[k] * y0[k]; d1 += g1[k] * y1[k]; d3 += g3[k] * y3[k]; d4 += g4[k] * y4[k];
+          }
         }
         mean[0] = d0 / T(PG); mean[1] = d1 / T(PG); mean[2] = d3 / T(PG); mean[3] = d4 / T(PG);
       }
@@ -122,12 +127,6 @@ static inline void proj_bwd_block(const T* const* y, const T* inv, const T* Wb, 
         }
       }
     }
-    T* dst = dst0 + h * PG;
-    if (nb == PB || whole) {
-      dense_rt<T, PMR, PNB>(go[0], P5, Wb + (size_t)h * P5 * PG, P5, PG, nullptr, dst, ldd, PB);
-    } else {
-      dense_rt<T, PMR, PNB>(go[0], P5, Wb + (size_t)h * P5 * PG, P5, PG, nullptr, gb[0], PG, PB);
-      for (int a = 0; a < nb; ++a) std::memcpy(dst + (size_t)a * ldd, gb[a], sizeof(T) * PG);
-    }
+    dense_rt<T, PMR, PNB>(go[0], P5, Wb + (size_t)h * P5 * PG, P5, PG, nullptr, dst0 + h * PG, PF, PB);
   }
 }

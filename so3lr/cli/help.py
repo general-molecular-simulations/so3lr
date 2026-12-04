@@ -4,12 +4,12 @@ import click
 
 OPTION_GROUPS = (
     ('Input and output', ('input_file', 'frame', 'datafile', 'config_path', 'settings',
-                          'output_file', 'out', 'save_to', 'directory', 'workdir', 'print_only',
+                          'output_file', 'save_to', 'directory', 'workdir', 'print_only',
                           'log_file', 'overwrite', 'save_buffer')),
     ('Dynamics', ('ensemble', 'temperature', 'pressure', 'dt', 'duration', 'frame_interval',
-                  'md_cycles', 'md_steps', 'friction', 'traj_every', 'seed', 'keep_velocities')),
+                  'md_cycles', 'md_steps', 'seed', 'keep_velocities')),
     ('Relaxation', ('relax', 'force_conv', 'min_cycles', 'min_steps', 'min_start_dt',
-                    'min_max_dt', 'min_n_min', 'optimizer', 'fmax', 'opt_steps', 'opt_only')),
+                    'min_max_dt', 'min_n_min')),
     ('Checkpoints', ('restart_load', 'restart_save', 'or_start')),
     ('Values to compute', ('targets', 'observable')),
     ('Monitoring', ('once', 'interval', 'as_json')),
@@ -24,8 +24,7 @@ OPTION_GROUPS = (
                                  'kspace_npt_cycles', 'kspace_dispersion', 'kspace_dispersion_smearing',
                                  'kspace_dispersion_spacing', 'kspace_dispersion_interp_nodes')),
     ('Engine and performance', ('engine', 'flash_mode', 'flash_kernels', 'flash_devices',
-                                'flash_mixed', 'buffer_sr', 'buffer_lr', 'jit_compile', 'batch_size',
-                                'cores_per_worker', 'workers', 'smt', 'compile_cache', 'limit')),
+                                'flash_mixed', 'buffer_sr', 'buffer_lr', 'jit_compile', 'batch_size')),
 )
 
 NVT_EXAMPLE = ('so3lr nvt --input molecule.xyz --output trajectory.xyz \\\n'

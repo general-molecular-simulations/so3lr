@@ -180,17 +180,12 @@ def prepare_cpu_engine(settings):
     platform = "JAX_PLATFORMS" not in os.environ
     if platform:
         os.environ["JAX_PLATFORMS"] = "cpu"
-    from so3lr.flash.cpp import compile_cache, numa_interleave, single_arena
+    from so3lr.flash.cpp import compile_cache, jax_started, numa_interleave, single_arena
     single_arena()
     numa_interleave(_structure_atoms(settings.get("input_file")))     # several NUMA nodes: pages interleaved
     if platform:            # JAX reads $JAX_PLATFORMS when it is imported: also where it already was
         import jax
-        try:
-            from jax._src import xla_bridge
-            started = xla_bridge.backends_are_initialized()
-        except (ImportError, AttributeError):
-            started = True
-        if not started:
+        if not jax_started():
             jax.config.update("jax_platforms", "cpu")
     compile_cache()
 
@@ -210,6 +205,10 @@ def _structure_atoms(path):
     except Exception:           # unreadable here: the run reports it where it reads the file
         return None
     return None
+
+
+class CpuBoxLimitError(ValueError):
+    """The box does not satisfy the CPU engine's orthorhombic / minimum-image limits."""
 
 
 def cpu_box_problem(box, cutoff, lr_cutoff):
@@ -250,6 +249,11 @@ def cpu_problem(settings, atoms, task="md"):
         return "it has no enhanced sampling (PySAGES runs inside the flash engine's jitted loop)"
     if int(settings.get("flash_devices") or 1) > 1:
         return "it runs on the CPUs of one node (flash_devices is the flash engine's)"
+    if task == "ase":
+        import jax
+        if jax.default_backend() != "cpu":
+            return (f"it runs on JAX's CPU backend, and this process's default is "
+                    f"{jax.default_backend()} (set JAX_PLATFORMS=cpu)")
     problem = model_problem(settings.get("model_path"))
     if problem:
         return problem

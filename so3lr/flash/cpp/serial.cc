@@ -19,6 +19,7 @@
 // kernel its run-time team (g_team, so3lr_team_set).
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -47,6 +48,7 @@ int g_slot_mode[NSLOT] = {};                  // 0 direct, 1 on the server
 bool g_home = true;
 int g_spin = 2000;                            // the server's spins for the next kernel ($SO3LR_CPU_SERVER_SPIN)
 
+#if defined(__linux__)
 inline void relax() {
 #if defined(__x86_64__) || defined(__i386__)
   __builtin_ia32_pause();
@@ -54,18 +56,12 @@ inline void relax() {
   asm volatile("yield");
 #endif
 }
-
-#if defined(__linux__)
 inline void fwait(std::atomic<int>* a, int v) {
   syscall(SYS_futex, reinterpret_cast<int*>(a), FUTEX_WAIT_PRIVATE, v, nullptr, nullptr, 0);
 }
 inline void fwake(std::atomic<int>* a) {
   syscall(SYS_futex, reinterpret_cast<int*>(a), FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0);
 }
-#else
-inline void fwait(std::atomic<int>*, int) { std::this_thread::yield(); }
-inline void fwake(std::atomic<int>*) {}
-#endif
 
 // wait until *a == want: spin `spin` times, then sleep
 inline void wait_for(std::atomic<int>& a, int want, int spin) {
@@ -79,6 +75,7 @@ inline void wait_for(std::atomic<int>& a, int want, int spin) {
     fwait(&a, v);
   }
 }
+#endif
 
 // the index of the call's "threads" attribute (every kernel has one; -1: none)
 inline int64_t threads_index(const XLA_FFI_CallFrame* f) {
@@ -142,6 +139,9 @@ struct Server {
   int home = -1;                             // the CPU the server keeps to (-1: none)
 #if defined(__linux__)
   cpu_set_t mask;
+#else
+  std::mutex mu;
+  std::condition_variable cv;
 #endif
 
   Server() {
@@ -170,11 +170,24 @@ struct Server {
   }
   void loop() {
     for (;;) {
+#if defined(__linux__)
       wait_for(state, 1, g_spin);
       go_home();
       job(arg);
       state.store(2, std::memory_order_release);
       fwake(&state);
+#else
+      {
+        std::unique_lock<std::mutex> lk(mu);
+        cv.wait(lk, [&] { return state.load(std::memory_order_acquire) == 1; });
+      }
+      job(arg);
+      {
+        std::lock_guard<std::mutex> lk(mu);
+        state.store(2, std::memory_order_release);
+      }
+      cv.notify_one();
+#endif
     }
   }
   // fn() on the server, this thread asleep until it is done
@@ -183,10 +196,23 @@ struct Server {
     std::lock_guard<std::mutex> g(callers);
     job = [](void* a) { (*static_cast<Fn*>(a))(); };
     arg = &fn;
+#if defined(__linux__)
     state.store(1, std::memory_order_release);
     fwake(&state);
     wait_for(state, 2, 0);
     state.store(0, std::memory_order_relaxed);
+#else
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      state.store(1, std::memory_order_release);
+    }
+    cv.notify_one();
+    {
+      std::unique_lock<std::mutex> lk(mu);
+      cv.wait(lk, [&] { return state.load(std::memory_order_acquire) == 2; });
+    }
+    state.store(0, std::memory_order_relaxed);
+#endif
   }
   XLA_FFI_Error* run(Handler h, XLA_FFI_CallFrame* f) {
     XLA_FFI_Error* ret = nullptr;
@@ -230,7 +256,7 @@ extern "C" void* so3lr_serial_slot(int i, void* fn, int mode) {
 // home: the server keeps to the first CPU (before any kernel runs)
 extern "C" void so3lr_serial_init(int home) {
   g_home = home != 0;
-  if (const char* e = std::getenv("SO3LR_CPU_SERVER_SPIN")) g_spin = std::atoi(e);
+  g_spin = (int)cpupin::env_int("SO3LR_CPU_SERVER_SPIN", g_spin);
 }
 // teams smaller than the mask's cores pinned to its first cores (1) or left to the scheduler (0):
 // pin.h's cpupin::compact, set by cpu.py before an engine's first kernel
@@ -262,21 +288,13 @@ extern "C" void so3lr_server_warm(int threads) {
 // so that every region of the server's team then starts with its threads asleep (12k water on 88
 // cores: ~76 us a region to wake them, ~110 for the last, against ~13 warm)
 extern "C" int so3lr_rows(const double* R, int n, const double* box, double cut, int K, int threads, int32_t* nbr,
-                          int32_t* cnt);
-extern "C" int so3lr_pairs(const int32_t* nbr, const int32_t* cnt, int n, int K, int threads, int32_t* rev,
-                           int32_t* pidx);
+                          int32_t* cnt, int32_t* rev, int32_t* pidx);
 extern "C" int64_t so3lr_sched(const double* R, int n, const double* box, double cut, const int32_t* nbr,
                                const int32_t* cnt, const int32_t* rev, int K, int threads, int32_t* out, int64_t len);
 extern "C" int so3lr_rows_srv(const double* R, int n, const double* box, double cut, int K, int threads,
-                              int32_t* nbr, int32_t* cnt) {
+                              int32_t* nbr, int32_t* cnt, int32_t* rev, int32_t* pidx) {
   int r = 0;
-  Server::get().call([&] { r = so3lr_rows(R, n, box, cut, K, threads, nbr, cnt); });
-  return r;
-}
-extern "C" int so3lr_pairs_srv(const int32_t* nbr, const int32_t* cnt, int n, int K, int threads, int32_t* rev,
-                               int32_t* pidx) {
-  int r = 0;
-  Server::get().call([&] { r = so3lr_pairs(nbr, cnt, n, K, threads, rev, pidx); });
+  Server::get().call([&] { r = so3lr_rows(R, n, box, cut, K, threads, nbr, cnt, rev, pidx); });
   return r;
 }
 extern "C" int64_t so3lr_sched_srv(const double* R, int n, const double* box, double cut, const int32_t* nbr,

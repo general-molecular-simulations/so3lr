@@ -1,5 +1,5 @@
-// The CPU engine's OpenMP teams pinned (attn.cc's pin_plan / pin_self, shared by the other
-// kernels): the worker threads (not the master, XLA's thread) each to a CPU of the master's
+// The CPU engine's OpenMP teams pinned (shared by the kernels): the worker threads (not the master,
+// XLA's thread) each to a CPU of the master's
 // affinity mask (not the master's own), one per physical core first, nearby cores in a row. A
 // team that was asleep (OMP_WAIT_POLICY=PASSIVE) is woken onto CPUs near the waker, often two
 // threads on a core while others idle, for longer than a call. A team that spans the mask's cores
@@ -12,10 +12,10 @@
 // Use: by the master before the region, `const cpupin::Plan& pins = cpupin::plan(threads);`, and
 // first thing in the region `cpupin::pin(pins);`. The plan is the master's thread's, cached for its
 // mask, CPU and team size (a syscall a region).
-// Also here: cpupin::scratch, a thread's own arrays kept between calls, for the regions' per-thread
-// buffers (a malloc in a parallel region queues the team on the process's one malloc arena); the
-// atoms' split over a team that the per-atom kernels share with the attention (run_atoms,
-// my_atoms, my_blocks); a barrier of part of a team (Barrier).
+// Also here: cpupin::scratch and KeptBuf, per-thread mmap arrays kept between calls (a malloc in a
+// parallel region queues the team on the process's one malloc arena); the atoms' split over a team
+// that the per-atom kernels share with the attention (run_atoms, run_blocks); a barrier of part of
+// a team (Barrier); and small shared env/thread helpers (env_int, nthreads).
 #pragma once
 #include "omp_shim.h"
 #include "sched.h"
@@ -44,6 +44,13 @@
 #endif
 
 namespace cpupin {
+
+inline int nthreads(int64_t threads) { return threads > 0 ? (int)threads : omp_get_max_threads(); }
+
+inline int64_t env_int(const char* name, int64_t dflt) {
+  const char* e = std::getenv(name);
+  return e && *e ? (int64_t)std::atoll(e) : dflt;
+}
 
 struct Plan {
   bool on = false;
@@ -115,7 +122,7 @@ inline std::atomic<int>& compact() {
 // its last mask, CPU and team size: one sched_getaffinity a call)
 inline const Plan& plan(int threads) {
   static const Plan off;
-#if defined(__linux__) && defined(_OPENMP) && !defined(NO_CPUPIN)    // -DNO_CPUPIN: every kernel's pins off
+#if defined(__linux__) && defined(_OPENMP)
   if (threads <= 1 || !enabled()) return off;
   struct Cache {
     cpu_set_t set;
@@ -213,6 +220,31 @@ inline X* scratch(size_t n) {
   return v.data();
 }
 
+// Grow-only, page-aligned mmap buffer kept between calls (never zeroed, avoids heap fragmentation
+// around XLA's per-call scratch).
+struct KeptBuf {
+  void* p = nullptr;
+  size_t cap = 0;
+  KeptBuf() = default;
+  KeptBuf(const KeptBuf&) = delete;
+  KeptBuf& operator=(const KeptBuf&) = delete;
+  ~KeptBuf() { if (p) munmap(p, cap); }
+  void* get_bytes(size_t bytes) {
+    const size_t need = std::max<size_t>(64, (bytes + 4095) & ~(size_t)4095);
+    if (need <= cap) return p;
+    if (p) munmap(p, cap);
+    p = nullptr;
+    cap = 0;
+    void* q = mmap(nullptr, need, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (q == MAP_FAILED) throw std::bad_alloc();
+    p = q;
+    cap = need;
+    return p;
+  }
+  template <typename X>
+  X* get(size_t count) { return static_cast<X*>(get_bytes(count * sizeof(X))); }
+};
+
 // [lo, hi) of thread t of k in a static contiguous split of [0, count)
 inline void split(int count, int t, int k, int& lo, int& hi) {
   lo = (int)((int64_t)count * t / k);
@@ -239,11 +271,6 @@ inline void run_blocks(int n, int B, int t, int nt, int& b0, int& b1) {
   b0 = (run_start(n, t, nt) + B - 1) / B;
   b1 = (run_start(n, t + 1, nt) + B - 1) / B;
 }
-// the calling thread's (in a region) atoms / blocks of the split
-inline void my_atoms(int n, int& lo, int& hi) { run_atoms(n, omp_get_thread_num(), omp_get_num_threads(), lo, hi); }
-inline void my_blocks(int n, int B, int& b0, int& b1) {
-  run_blocks(n, B, omp_get_thread_num(), omp_get_num_threads(), b0, b1);
-}
 
 // The cache lines of [p, p + bytes) fetched for writing (PREFETCHW) some time before a kernel
 // stores to them: its outputs' lines are mostly still in other cores' caches (the kernels that read
@@ -255,14 +282,10 @@ inline void my_blocks(int n, int B, int& b0, int& b1) {
 // changes held) and within the noise on two: the stores are only a part of what moves, the reads
 // of the partners' rows the larger (with proj_fwd's rows not written at all, a timing-only
 // ablation, the attention's passes were ~1.5 ms a layer faster: those rows' lines then stay shared
-// in the readers' caches). -DNO_PREFETCHW: off.
+// in the readers' caches).
 inline void prefetchw_span(void* p, size_t bytes) {
-#ifndef NO_PREFETCHW
   const uintptr_t a = reinterpret_cast<uintptr_t>(p), e = a + bytes;
   for (uintptr_t c = a & ~(uintptr_t)63; c < e; c += 64) __builtin_prefetch(reinterpret_cast<void*>(c), 1, 3);
-#else
-  (void)p; (void)bytes;
-#endif
 }
 
 // The socket (package) of each thread of a team of `threads`, thread t on the t-th CPU of the
@@ -334,7 +357,6 @@ inline void steal_order(int t, int R, const int* pkg, Fn&& fn) {
 // which thread computes it (no sums across blocks in the region), so the outputs are the same bits
 // whoever takes it (12k water, float32: the same digest as without stealing). The cursors are the
 // master's, made per region (Steal st(n, B, threads) before it; st.claim(fn) in it).
-// -DNO_STEAL: the static split.
 struct Steal {
   struct alignas(64) Cur { std::atomic<int> v{0}; };
   int n, B, R;
@@ -348,13 +370,7 @@ struct Steal {
   Steal& operator=(const Steal&) = delete;
   template <typename Fn>
   void claim(Fn&& fn) {
-    const int t = omp_get_thread_num(), nt = omp_get_num_threads();
-#ifdef NO_STEAL
-    int b0, b1;
-    run_blocks(n, B, t, nt, b0, b1);
-    for (int b = b0; b < b1; ++b) fn(b);
-#else
-    (void)nt;
+    const int t = omp_get_thread_num();
     steal_order(t, R, pkg, [&](int u) {
       int b0, b1;
       run_blocks(n, B, u, R, b0, b1);
@@ -367,7 +383,6 @@ struct Steal {
         fn(b);
       }
     });
-#endif
   }
 };
 

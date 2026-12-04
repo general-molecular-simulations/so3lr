@@ -1,8 +1,5 @@
-// The heads (heads.cc) for one block of HB atoms, forward and backward: the bodies of heads.cc's
-// kernels, and of post.cc's last post block with the heads folded in (PostHeads: the block's rows
-// of x, just written, through the heads while they are in the thread's cache; HeadsPost: the
-// block's dE/dx from the heads computed into the thread's own rows, then the post block's
-// backward). The same arithmetic in both: the same values.
+// Tauri output heads for one block of HB atoms, forward and backward, fused into post.cc's
+// PostHeads / HeadsPost kernels so x stays in cache between the last post block and the heads.
 #pragma once
 #include <cmath>
 #include <cstdint>
@@ -58,8 +55,20 @@ static inline void heads_fwd_block(const Heads<T>& p, int i0, int nb, T* xb, T* 
   double se = 0, sq = 0;                              // (locals: es, qs are the team's, a line per 8 blocks)
   for (int a = 0; a < nb; ++a) {
     T* s = pre + (size_t)a * p.HP;
+#ifdef DENSE_FAST_SIG
+    if constexpr (std::is_same<T, float>::value) {
+      int u = 0;
+      for (; u + 8 <= p.H; u += 8) {
+        const __m256 z = _mm256_loadu_ps(s + u);
+        _mm256_storeu_ps(s + u, _mm256_mul_ps(z, psig8(z)));
+      }
+      for (; u < p.H; ++u) s[u] = s[u] * sigm(s[u]);
+    } else
+#endif
+    {
 #pragma omp simd
-    for (int u = 0; u < p.H; ++u) s[u] = s[u] * sigm(s[u]);
+      for (int u = 0; u < p.H; ++u) s[u] = s[u] * sigm(s[u]);
+    }
     const int i = i0 + a;
     const T* t = p.tab + 8 * p.elem[i];
     const T e = dot(s, p.w2, p.he) * t[0] + t[1];
@@ -123,9 +132,22 @@ static inline void heads_bwd_block(const Heads<T>& p, int i0, int nb, T ge, cons
     const int i = i0 + a;
     const T* t = p.tab + 8 * p.elem[i];
     // the A and C heads' signs (|.|'s derivative) need their values: s . w again
+    T* sgb = cpupin::scratch<T, struct HeadsSgB>((size_t)p.HP);
+#ifdef DENSE_FAST_SIG
+    if constexpr (std::is_same<T, float>::value) {
+      int u = 0;
+      for (; u + 8 <= p.H; u += 8) _mm256_storeu_ps(sgb + u, psig8(_mm256_loadu_ps(g + u)));
+      for (; u < p.H; ++u) sgb[u] = sigm(g[u]);
+    } else
+#endif
+    {
+      for (int u = 0; u < p.H; ++u) sgb[u] = sigm(g[u]);
+    }
     T sa = 0, sc = 0;
-    for (int u = ao; u < co; ++u) { const T z = g[u]; sa += z * sigm(z) * p.w2[u]; }
-    for (int u = co; u < p.H; ++u) { const T z = g[u]; sc += z * sigm(z) * p.w2[u]; }
+#pragma omp simd reduction(+ : sa)
+    for (int u = ao; u < co; ++u) sa += g[u] * sgb[u] * p.w2[u];
+#pragma omp simd reduction(+ : sc)
+    for (int u = co; u < p.H; ++u) sc += g[u] * sgb[u] * p.w2[u];
     const T pa = (sa + ba) + t[3], pc = (sc + bc) + t[4];
     const T C6 = t[6] * std::abs(pc);
     T gC6 = gc6[i];
@@ -134,11 +156,15 @@ static inline void heads_bwd_block(const Heads<T>& p, int i0, int nb, T ge, cons
     const T cQ = gq1[i] + (gq2 ? gq2[i] : T(0)) - gmean;
     const T cA = gal[i] * t[5] * (pa > T(0) ? T(1) : (pa < T(0) ? T(-1) : T(0)));
     const T cC = gC6 * t[6] * (pc > T(0) ? T(1) : (pc < T(0) ? T(-1) : T(0)));
+    const int bounds[5] = {0, qo, ao, co, p.H};
+    const T cs[4] = {cE, cQ, cA, cC};
+    for (int seg = 0; seg < 4; ++seg) {
+      const T c = cs[seg];
 #pragma omp simd
-    for (int u = 0; u < p.H; ++u) {
-      const T z = g[u], sg = sigm(z);
-      const T c = u < qo ? cE : (u < ao ? cQ : (u < co ? cA : cC));
-      g[u] = c * p.w2[u] * (sg * (T(1) + z * (T(1) - sg)));
+      for (int u = bounds[seg]; u < bounds[seg + 1]; ++u) {
+        const T z = g[u], sg = sgb[u];
+        g[u] = c * p.w2[u] * (sg * (T(1) + z * (T(1) - sg)));
+      }
     }
     for (int u = p.H; u < p.HP; ++u) g[u] = 0;
   }

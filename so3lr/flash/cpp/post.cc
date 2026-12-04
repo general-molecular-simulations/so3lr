@@ -1,31 +1,11 @@
 // A layer's per-atom block after the attention (engine._post for models with an RMS norm before
-// the residual MLP and no second norm: so3lr-tauri-s/m/l), fused, forward and backward, for the
-// CPU engine. Atoms in blocks of AB, OpenMP over blocks; the dense layers in register tiles of MR
-// atoms by NB vectors of columns, over weights packed in column panels.
+// the residual MLP and no second norm: so3lr-tauri-s/m/l), fused with the next layer's projections
+// (PostProj / ProjPost via projblk.h) or the output heads (PostHeads / HeadsPost via headsblk.h),
+// forward and backward, for the CPU engine. Atoms in blocks of AB, OpenMP over blocks; dense layers
+// in register tiles of MR atoms by NB vectors of columns over 2W-packed cache-line panels (cpu.py).
 //   xn = x1 / sqrt(mean(x1^2) + 1e-6);  x2 = xn + W2 silu(W1 silu(xn) + b1) + b2
 //   up = We [x2, l0(ev1)] + be;  x = x2 + up[:F];  ev = ev1 (1 + up[F + deg(m)])
-// with l0(ev)_e = sum over entry e's components of ev^2 / sqrt(2 l_e + 1). The forward keeps
-// silu'(W1 silu(xn) + b1) and up[F:] for the backward when asked to (non-empty outputs), which then
-// runs the three transposed dense layers only.
-// Weights come packed (the Python side, CpuSO3LR._make_cpp_post): W[K][N], its columns zero-padded
-// to whole vectors (W8 lanes), as panels of one vector of columns, panel p = W[0:K][p W8:(p+1) W8]
-// row-major at offset p K W8.
-// PostX (CpuSO3LR._make_cpp_postx) also takes over the XLA ops around the block (PostEdges): x1 =
-// the layer input + the attention's messages (layer 0: its input per element + the per-element
-// score sums times v1), x written as the next layer's input resid x + x0_lambda x0, and in the
-// backward the two cotangents of each output added (and pe's cotangent for layer 0).
-// PostProj / ProjPost (CpuSO3LR._make_cpp_postproj) also fold in the next layer's projections
-// (proj.cc, projblk.h): the forward projects each block's rows of x as soon as they are written (in
-// the thread's cache, not read again by another kernel), the backward computes the block's dE/dx
-// from the projections into the thread's own rows and goes on with them (not written and read
-// again). The blocks are the same (PB = AB atoms, the same split and stealing), and so are the
-// values. PostHeads / HeadsPost (CpuSO3LR._make_cpp_postheads) fold the heads (heads.cc, headsblk.h)
-// into the last layer's post block the same way. Fused (each way two post + projection kernels
-// and one post + heads kernel, unfused three post, two projection and one heads kernel), the rows
-// make no second trip through memory: T-M float32 water MD steps, the post blocks, projections
-// and heads, 12k atoms on 63 threads of two sockets, forward 2.91 ms fused against 3.44 unfused,
-// backward 2.31 against 2.95; 1.5k on 8 cores 1.43 against 1.52 and 1.52 against 1.99 (an unfused
-// heads_bwd ran at half the forward's IPC, the same arithmetic).
+// with l0(ev)_e = sum over entry e's components of ev^2 / sqrt(2 l_e + 1).
 #include "omp_shim.h"
 
 #include <cmath>
@@ -97,13 +77,8 @@ static inline void tile(const T (*in)[LI], const T* P, const T* bias, T (*out)[L
   for (int kk = 0; kk < K; ++kk) {
     PV<T> wv[V];
     for (int k = 0; k < V; ++k) {
-      PV<T> w = pload(P + ((size_t)k * K + kk) * W);
-#if defined(__AVX__) && !defined(POST_NO_WREG)
-      // in a register: GCC 11 folds the load into every row's FMA at 4 x 2 (MR loads of it, not
-      // one; the loads then bound the loop, at 60% of the speed). 6 x 2 compiles to registers
-      // without this; it guards against the compiler's choice
-      __asm__("" : "+x"(w));
-#endif
+      PV<T> w = pload(P + ((size_t)kk * V + k) * W);
+      pin_reg(w);
       wv[k] = w;
     }
     for (int b = 0; b < MR; ++b) {
@@ -129,7 +104,7 @@ static inline void dense(const T (*in)[LI], const T* Wp, const T* bias, T (*out)
 
 template <typename T>
 struct PostP {     // forward: weights packed; isn: 1/sqrt(2l+1) per entry
-  const T *x1, *ev1, *W1, *b1, *W2, *b2, *We, *be, *isn;
+  const T *W1, *b1, *W2, *b2, *We, *be, *isn;
   const int32_t* md;
   int n, threads;
 };
@@ -141,16 +116,16 @@ struct PostBP {    // backward: the forward's sp = silu'(hp), upe = up[F:FE]; th
   int n, threads;
 };
 
-// The edges the folded kernel (PostX) takes over from XLA: where x1 and ev1 come from, and what
-// x is written as.
-//   mode 0: x1, ev1 given (PostP's);  1: x1 = xa + xb, ev1 = eva + evb (the layer input plus the
-//   attention's messages);  2 (layer 0): x1 = tab0[elem] + sum_e pe[e, h] v1[e, h, :] (pe [ne, NE]
-//   per atom: layer 0's per-element score sums), ev1 = eva
+// The edges the folded kernels (PostProj, PostHeads) take over from XLA: where x1 and ev1 come
+// from, and what x is written as.
+//   mode 1: x1 = xa + xb, ev1 = eva + evb (the layer input plus the attention's messages);
+//   mode 2 (layer 0): x1 = tab0[elem] + sum_e pe[e, h] v1[e, h, :] (pe [ne, NE] per atom: layer
+//   0's per-element score sums), ev1 = eva.
 // x1k, ev1k: x1 and ev1 kept for the backward (null: not). tabx: x written as the next layer's
 // input lr x + tabx[elem] (null: x); ev null: not written (the last layer's is not used).
 template <typename T>
 struct PostEdges {
-  int mode = 0;
+  int mode = 1;
   const T *xa = nullptr, *xb = nullptr, *eva = nullptr, *evb = nullptr, *tab0 = nullptr, *v1 = nullptr;
   const T* tabx = nullptr;
   T lr = T(1);
@@ -171,13 +146,13 @@ struct PostEdges {
 
 // atom i's x1 and ev1 rows (into x1r, ev1r), kept where asked
 template <typename T>
-static inline void edge_in(const PostP<T>& p, const PostEdges<T>& g, size_t i, T* x1r, T* ev1r) {
+static inline void edge_in(const PostEdges<T>& g, size_t i, T* x1r, T* ev1r) {
   constexpr int G = F / NE;
   if (g.mode == 1) {
 #pragma omp simd
     for (int f = 0; f < F; ++f) x1r[f] = g.xa[i * F + f] + g.xb[i * F + f];
     for (int m = 0; m < M; ++m) ev1r[m] = g.eva[i * M + m] + g.evb[i * M + m];
-  } else if (g.mode == 2) {
+  } else {
     const T* t0 = g.tab0 + (size_t)g.elem[i] * F;
     const T* pe = g.xa + i * g.ne * NE;
     for (int h = 0; h < NE; ++h) {
@@ -193,9 +168,6 @@ static inline void edge_in(const PostP<T>& p, const PostEdges<T>& g, size_t i, T
       for (int k = 0; k < G; ++k) x1r[h * G + k] = t0[h * G + k] + acc[k];
     }
     std::memcpy(ev1r, g.eva + i * M, sizeof(T) * M);
-  } else {
-    std::memcpy(x1r, p.x1 + i * F, sizeof(T) * F);
-    std::memcpy(ev1r, p.ev1 + i * M, sizeof(T) * M);
   }
   if (g.x1k) std::memcpy(g.x1k + i * F, x1r, sizeof(T) * F);
   if (g.ev1k) std::memcpy(g.ev1k + i * M, ev1r, sizeof(T) * M);
@@ -219,13 +191,25 @@ static void post_forward(const PostP<T>& p, const PostEdges<T>& g, T* x, T* ev, 
     if (ev) cpupin::prefetchw_span(ev + (size_t)i0 * M, sizeof(T) * nb * M);
     for (int a = 0; a < AB; ++a) {
       if (a < nb) {
-        edge_in(p, g, (size_t)(i0 + a), x1r, ev1[a]);
+        edge_in(g, (size_t)(i0 + a), x1r, ev1[a]);
         const T ri = T(1) / std::sqrt(dotf(x1r, x1r) / T(F) + T(1e-6));
+#ifdef DENSE_FAST_SIG
+        if constexpr (std::is_same<T, float>::value && F % 8 == 0) {
+          const __m256 vri = _mm256_set1_ps(ri);
+          for (int f = 0; f < F; f += 8) {
+            const __m256 v = _mm256_mul_ps(_mm256_loadu_ps(x1r + f), vri);
+            _mm256_storeu_ps(&xn[a][f], v);
+            _mm256_storeu_ps(&s[a][f], _mm256_mul_ps(v, psig8(v)));
+          }
+        } else
+#endif
+        {
 #pragma omp simd
-        for (int f = 0; f < F; ++f) {
-          const T v = x1r[f] * ri;
-          xn[a][f] = v;
-          s[a][f] = v * sigm(v);
+          for (int f = 0; f < F; ++f) {
+            const T v = x1r[f] * ri;
+            xn[a][f] = v;
+            s[a][f] = v * sigm(v);
+          }
         }
       } else {
         std::memset(xn[a], 0, sizeof(xn[a]));
@@ -237,15 +221,37 @@ static void post_forward(const PostP<T>& p, const PostEdges<T>& g, T* x, T* ev, 
     for (int a = 0; a < AB; ++a) {
       if (sp && a < nb) {
         T* o = sp + (size_t)(i0 + a) * F;
+#ifdef DENSE_FAST_SIG
+        if constexpr (std::is_same<T, float>::value && F % 8 == 0) {
+          const __m256 one = _mm256_set1_ps(1.0f);
+          for (int f = 0; f < F; f += 8) {
+            const __m256 z = _mm256_loadu_ps(&hp[a][f]), gg = psig8(z);
+            _mm256_storeu_ps(&s[a][f], _mm256_mul_ps(z, gg));
+            _mm256_storeu_ps(o + f, _mm256_mul_ps(gg, _mm256_fmadd_ps(z, _mm256_sub_ps(one, gg), one)));
+          }
+        } else
+#endif
+        {
 #pragma omp simd
-        for (int f = 0; f < F; ++f) {
-          const T z = hp[a][f], gg = sigm(z);
-          s[a][f] = z * gg;
-          o[f] = gg * (T(1) + z * (T(1) - gg));
+          for (int f = 0; f < F; ++f) {
+            const T z = hp[a][f], gg = sigm(z);
+            s[a][f] = z * gg;
+            o[f] = gg * (T(1) + z * (T(1) - gg));
+          }
         }
       } else {
+#ifdef DENSE_FAST_SIG
+        if constexpr (std::is_same<T, float>::value && F % 8 == 0) {
+          for (int f = 0; f < F; f += 8) {
+            const __m256 z = _mm256_loadu_ps(&hp[a][f]);
+            _mm256_storeu_ps(&s[a][f], _mm256_mul_ps(z, psig8(z)));
+          }
+        } else
+#endif
+        {
 #pragma omp simd
-        for (int f = 0; f < F; ++f) s[a][f] = hp[a][f] * sigm(hp[a][f]);
+          for (int f = 0; f < F; ++f) s[a][f] = hp[a][f] * sigm(hp[a][f]);
+        }
       }
     }
     dense<T, F, F, F, FP>(s, p.W2, p.b2, feat);
@@ -290,13 +296,12 @@ static void post_forward(const PostP<T>& p, const PostEdges<T>& g, T* x, T* ev, 
 // cotangent of pe (g_pe[e, h] = g_x1[h, :] . v1[e, h, :]) in place of x1's.
 template <typename T>
 struct PostBEdges {
-  int mode = 0;
-  const T *gxa = nullptr, *gxb = nullptr, *geva = nullptr, *gevb = nullptr, *v1 = nullptr;
+  int mode = 1;
+  const T *gxb = nullptr, *geva = nullptr, *gevb = nullptr, *v1 = nullptr;
   bool affine = false;
   T lr = T(1);
   int ne = 0;
-  // dE/dx_a from the next layer's projections (ProjPost; proj false: gxa given): projblk.h's
-  // proj_bwd_block's inputs
+  // dE/dx_a from the next layer's projections (ProjPost): projblk.h's proj_bwd_block's inputs
   bool proj = false;
   const T* py[5] = {};
   const T* pg[5] = {};
@@ -324,8 +329,8 @@ static void post_backward(const PostBP<T>& p, const PostBEdges<T>& g, T* gx1, T*
     cpupin::prefetchw_span(gev1 + (size_t)i0 * M, sizeof(T) * nb * M);
     alignas(64) T gxp[AB][F];
     if (g.proj) {                             // the block's dE/dx_a from the projections (ProjPost)
-      alignas(64) T pgo[PB][P5], pgb[PB][PG];
-      proj_bwd_block(g.py, g.pinv, g.pWb, i0, nb, g.pnorm, g.pg, gxp[0], F, true, false, pgo, pgb);
+      alignas(64) T pgo[PB][P5];
+      proj_bwd_block(g.py, g.pinv, g.pWb, i0, nb, g.pnorm, g.pg, gxp[0], pgo);
     }
     if (g.hd) {                               // the block's dE/dx_a from the heads (HeadsPost)
       T* hxb = cpupin::scratch<T, struct PostHeadsXb>((size_t)HB * HF);
@@ -335,7 +340,7 @@ static void post_backward(const PostBP<T>& p, const PostBEdges<T>& g, T* gx1, T*
     for (int a = 0; a < AB; ++a) {
       const size_t i = (size_t)(i0 + a);
       if (a < nb) {
-        const T* xa = g.proj || g.hd ? gxp[a] : g.gxa + i * F;
+        const T* xa = gxp[a];
         if (g.gxb) {
 #pragma omp simd
           for (int f = 0; f < F; ++f) gup[a][f] = xa[f] + g.gxb[i * F + f];
@@ -385,10 +390,22 @@ static void post_backward(const PostBP<T>& p, const PostBEdges<T>& g, T* gx1, T*
       const T* xr = p.x1 + i * F;
       const T ri = T(1) / std::sqrt(dotf(xr, xr) / T(F) + T(1e-6));
       alignas(64) T gxn[F], gxr[F];
+#ifdef DENSE_FAST_SIG
+      if constexpr (std::is_same<T, float>::value && F % 8 == 0) {
+        const __m256 vri = _mm256_set1_ps(ri), one = _mm256_set1_ps(1.0f);
+        for (int f = 0; f < F; f += 8) {
+          const __m256 v = _mm256_mul_ps(_mm256_loadu_ps(xr + f), vri), sg = psig8(v);
+          const __m256 sd = _mm256_mul_ps(sg, _mm256_fmadd_ps(v, _mm256_sub_ps(one, sg), one));
+          _mm256_storeu_ps(gxn + f, _mm256_fmadd_ps(_mm256_loadu_ps(&gs[a][f]), sd, _mm256_loadu_ps(&gx2[a][f])));
+        }
+      } else
+#endif
+      {
 #pragma omp simd
-      for (int f = 0; f < F; ++f) {
-        const T v = xr[f] * ri, sg = sigm(v);
-        gxn[f] = gx2[a][f] + gs[a][f] * (sg * (T(1) + v * (T(1) - sg)));
+        for (int f = 0; f < F; ++f) {
+          const T v = xr[f] * ri, sg = sigm(v);
+          gxn[f] = gx2[a][f] + gs[a][f] * (sg * (T(1) + v * (T(1) - sg)));
+        }
       }
       const T c = ri * ri * ri * dotf(gxn, xr) / T(F);
       T* out = g.mode == 2 ? gxr : gx1 + i * F;
@@ -416,115 +433,10 @@ using PBf = ffi::Buffer<DT>;
 template <ffi::DataType DT>
 using PRB = ffi::ResultBuffer<DT>;
 
-static int nthreads(int64_t threads) { return threads > 0 ? (int)threads : omp_get_max_threads(); }
-
 template <typename T>
 static bool packed(size_t got, int K, int N) { return got == (size_t)K * ((N + W8<T> - 1) / W8<T> * W8<T>); }
 
-template <ffi::DataType DT>
-static ffi::Error PostFwdImpl(PBf<DT> x1, PBf<DT> ev1, PBf<DT> W1, PBf<DT> b1, PBf<DT> W2, PBf<DT> b2, PBf<DT> We,
-                              PBf<DT> be, PBf<DT> isn, ffi::Buffer<ffi::S32> md, PRB<DT> x, PRB<DT> ev,
-                              PRB<DT> sp, PRB<DT> upe, int64_t threads) {
-  using T = ffi::NativeType<DT>;
-  const int n = (int)x1.dimensions()[0];
-  if (!packed<T>(W1.element_count(), F, F) || !packed<T>(We.element_count(), FE, FE)
-      || be.element_count() != (size_t)FEP<T>)
-    return ffi::Error(ffi::ErrorCode::kInvalidArgument, "post: the weights are not packed for this build");
-  const bool keep = sp->element_count() == (size_t)n * F && upe->element_count() == (size_t)n * NE;
-  PostP<T> p{x1.typed_data(), ev1.typed_data(), W1.typed_data(), b1.typed_data(), W2.typed_data(),
-             b2.typed_data(), We.typed_data(), be.typed_data(), isn.typed_data(), md.typed_data(), n,
-             nthreads(threads)};
-  post_forward(p, PostEdges<T>{}, x->typed_data(), ev->typed_data(), keep ? sp->typed_data() : nullptr,
-               keep ? upe->typed_data() : nullptr);
-  return ffi::Error::Success();
-}
-
-template <ffi::DataType DT>
-static ffi::Error PostBwdImpl(PBf<DT> x1, PBf<DT> ev1, PBf<DT> sp, PBf<DT> upe, PBf<DT> W1t, PBf<DT> W2t, PBf<DT> Wet,
-                              PBf<DT> isn, ffi::Buffer<ffi::S32> md, PBf<DT> gx, PBf<DT> gev, PRB<DT> gx1,
-                              PRB<DT> gev1, int64_t threads) {
-  using T = ffi::NativeType<DT>;
-  const int n = (int)x1.dimensions()[0];
-  if (!packed<T>(W1t.element_count(), F, F) || !packed<T>(Wet.element_count(), FE, FE)
-      || sp.element_count() != (size_t)n * F || upe.element_count() != (size_t)n * NE)
-    return ffi::Error(ffi::ErrorCode::kInvalidArgument, "post: the weights or the forward's intermediates do not fit");
-  PostBP<T> p{x1.typed_data(), ev1.typed_data(), sp.typed_data(), upe.typed_data(), W1t.typed_data(),
-              W2t.typed_data(), Wet.typed_data(), isn.typed_data(), md.typed_data(), n, nthreads(threads)};
-  PostBEdges<T> g;
-  g.gxa = gx.typed_data();
-  g.geva = gev.typed_data();
-  post_backward(p, g, gx1->typed_data(), gev1->typed_data());
-  return ffi::Error::Success();
-}
-
-// The folded kernel (PostEdges): xa, xb, eva, evb as the mode takes them (unused: empty), tab0
-// [ne, F] and v1 [ne, NE, G] (mode 2), elem, tabx [ne, F] (empty: x as it is) and lr [1]; x1k and
-// ev1k with the backward's intermediates (rows 0: none kept), ev rows 0: not written.
-template <ffi::DataType DT>
-static ffi::Error PostXFwdImpl(PBf<DT> xa, PBf<DT> xb, PBf<DT> eva, PBf<DT> evb, PBf<DT> tab0, PBf<DT> v1,
-                               ffi::Buffer<ffi::S32> elem, PBf<DT> tabx, PBf<DT> lr, PBf<DT> W1, PBf<DT> b1, PBf<DT> W2,
-                               PBf<DT> b2, PBf<DT> We, PBf<DT> be, PBf<DT> isn, ffi::Buffer<ffi::S32> md, PRB<DT> x,
-                               PRB<DT> ev, PRB<DT> sp, PRB<DT> upe, PRB<DT> x1k, PRB<DT> ev1k, int64_t mode,
-                               int64_t threads) {
-  using T = ffi::NativeType<DT>;
-  const int n = (int)x->dimensions()[0];
-  if (!packed<T>(W1.element_count(), F, F) || !packed<T>(We.element_count(), FE, FE)
-      || be.element_count() != (size_t)FEP<T>)
-    return ffi::Error(ffi::ErrorCode::kInvalidArgument, "post: the weights are not packed for this build");
-  const bool keep = sp->element_count() == (size_t)n * F && upe->element_count() == (size_t)n * NE
-                    && x1k->element_count() == (size_t)n * F && ev1k->element_count() == (size_t)n * M;
-  PostP<T> p{nullptr, nullptr, W1.typed_data(), b1.typed_data(), W2.typed_data(), b2.typed_data(), We.typed_data(),
-             be.typed_data(), isn.typed_data(), md.typed_data(), n, nthreads(threads)};
-  PostEdges<T> g;
-  g.mode = (int)mode;
-  g.xa = xa.typed_data(); g.xb = xb.typed_data(); g.eva = eva.typed_data(); g.evb = evb.typed_data();
-  g.tab0 = tab0.typed_data(); g.v1 = v1.typed_data(); g.elem = elem.typed_data();
-  g.ne = mode == 2 ? (int)(xa.element_count() / ((size_t)n * NE)) : 0;
-  g.tabx = tabx.element_count() ? tabx.typed_data() : nullptr;
-  g.lr = lr.typed_data()[0];
-  if (keep) { g.x1k = x1k->typed_data(); g.ev1k = ev1k->typed_data(); }
-  if ((mode == 1 && (xb.element_count() != (size_t)n * F || evb.element_count() != (size_t)n * M))
-      || (mode == 2 && (g.ne < 1 || v1.element_count() != (size_t)g.ne * F || tab0.element_count() != (size_t)g.ne * F)))
-    return ffi::Error(ffi::ErrorCode::kInvalidArgument, "post: the folded inputs do not fit the mode");
-  post_forward(p, g, x->typed_data(), ev->element_count() == (size_t)n * M ? ev->typed_data() : nullptr,
-               keep ? sp->typed_data() : nullptr, keep ? upe->typed_data() : nullptr);
-  return ffi::Error::Success();
-}
-
-// gxb, geva, gevb: empty where there is none; tabx's size says whether x was the next layer's input
-// (then times lr); g1 [n, F] (modes 0, 1) or [n, ne, NE] (mode 2: pe's cotangent)
-template <ffi::DataType DT>
-static ffi::Error PostXBwdImpl(PBf<DT> x1k, PBf<DT> ev1k, PBf<DT> sp, PBf<DT> upe, PBf<DT> W1t, PBf<DT> W2t, PBf<DT> Wet,
-                               PBf<DT> isn, ffi::Buffer<ffi::S32> md, PBf<DT> v1, PBf<DT> tabx, PBf<DT> lr, PBf<DT> gxa,
-                               PBf<DT> gxb, PBf<DT> geva, PBf<DT> gevb, PRB<DT> g1, PRB<DT> gev1, int64_t mode,
-                               int64_t threads) {
-  using T = ffi::NativeType<DT>;
-  const int n = (int)x1k.dimensions()[0];
-  if (!packed<T>(W1t.element_count(), F, F) || !packed<T>(Wet.element_count(), FE, FE)
-      || sp.element_count() != (size_t)n * F || upe.element_count() != (size_t)n * NE
-      || ev1k.element_count() != (size_t)n * M || gxa.element_count() != (size_t)n * F)
-    return ffi::Error(ffi::ErrorCode::kInvalidArgument, "post: the weights or the forward's intermediates do not fit");
-  PostBP<T> p{x1k.typed_data(), ev1k.typed_data(), sp.typed_data(), upe.typed_data(), W1t.typed_data(),
-              W2t.typed_data(), Wet.typed_data(), isn.typed_data(), md.typed_data(), n, nthreads(threads)};
-  PostBEdges<T> g;
-  g.mode = (int)mode;
-  g.gxa = gxa.typed_data();
-  g.gxb = gxb.element_count() == (size_t)n * F ? gxb.typed_data() : nullptr;
-  g.geva = geva.element_count() == (size_t)n * M ? geva.typed_data() : nullptr;
-  g.gevb = gevb.element_count() == (size_t)n * M ? gevb.typed_data() : nullptr;
-  g.affine = tabx.element_count() != 0;
-  g.lr = lr.typed_data()[0];
-  g.v1 = v1.typed_data();
-  g.ne = mode == 2 ? (int)(g1->element_count() / ((size_t)n * NE)) : 0;
-  if (mode == 2 && v1.element_count() != (size_t)g.ne * F)
-    return ffi::Error(ffi::ErrorCode::kInvalidArgument, "post: layer 0's v1 does not fit pe");
-  post_backward(p, g, g1->typed_data(), gev1->typed_data());
-  return ffi::Error::Success();
-}
-
-// PostXFwd with layer li + 1's projections folded in (PostEdges' pWf): PostXFwd's arguments, then
-// Wf (ProjFwd's packed weights); PostXFwd's results, then ProjFwd's (q1 k1 v1 q2 k2 [n, F], inv [n,
-// 4 NH] or rows 0: not kept). x is the next layer's input (tabx given) and ev is written.
+// Post block with layer li + 1's projections folded in (PostEdges' pWf).
 template <ffi::DataType DT>
 static ffi::Error PostProjFwdImpl(PBf<DT> xa, PBf<DT> xb, PBf<DT> eva, PBf<DT> evb, PBf<DT> tab0, PBf<DT> v1,
                                   ffi::Buffer<ffi::S32> elem, PBf<DT> tabx, PBf<DT> lr, PBf<DT> W1, PBf<DT> b1,
@@ -539,8 +451,8 @@ static ffi::Error PostProjFwdImpl(PBf<DT> xa, PBf<DT> xb, PBf<DT> eva, PBf<DT> e
     return ffi::Error(ffi::ErrorCode::kInvalidArgument, "postproj: the weights are not packed for this build");
   const bool keep = sp->element_count() == (size_t)n * F && upe->element_count() == (size_t)n * NE
                     && x1k->element_count() == (size_t)n * F && ev1k->element_count() == (size_t)n * M;
-  PostP<T> p{nullptr, nullptr, W1.typed_data(), b1.typed_data(), W2.typed_data(), b2.typed_data(), We.typed_data(),
-             be.typed_data(), isn.typed_data(), md.typed_data(), n, nthreads(threads)};
+  PostP<T> p{W1.typed_data(), b1.typed_data(), W2.typed_data(), b2.typed_data(), We.typed_data(),
+             be.typed_data(), isn.typed_data(), md.typed_data(), n, cpupin::nthreads(threads)};
   PostEdges<T> g;
   g.mode = (int)mode;
   g.xa = xa.typed_data(); g.xb = xb.typed_data(); g.eva = eva.typed_data(); g.evb = evb.typed_data();
@@ -549,7 +461,7 @@ static ffi::Error PostProjFwdImpl(PBf<DT> xa, PBf<DT> xb, PBf<DT> eva, PBf<DT> e
   g.tabx = tabx.typed_data();
   g.lr = lr.typed_data()[0];
   if (keep) { g.x1k = x1k->typed_data(); g.ev1k = ev1k->typed_data(); }
-  if (tabx.element_count() == 0 || ev->element_count() != (size_t)n * M
+  if ((mode != 1 && mode != 2) || tabx.element_count() == 0 || ev->element_count() != (size_t)n * M
       || (mode == 1 && (xb.element_count() != (size_t)n * F || evb.element_count() != (size_t)n * M))
       || (mode == 2 && (g.ne < 1 || v1.element_count() != (size_t)g.ne * F || tab0.element_count() != (size_t)g.ne * F)))
     return ffi::Error(ffi::ErrorCode::kInvalidArgument, "postproj: the folded inputs do not fit the mode");
@@ -563,9 +475,7 @@ static ffi::Error PostProjFwdImpl(PBf<DT> xa, PBf<DT> xb, PBf<DT> eva, PBf<DT> e
   return ffi::Error::Success();
 }
 
-// PostXBwd with layer li + 1's projections' backward folded in (PostBEdges' proj): PostXBwd's
-// arguments with gxa replaced by ProjBwd's (the forward's q1 k1 q2 k2 and inv, Wb, the cotangents
-// of q1 k1 v1 q2 k2), then gxb, geva, gevb; PostXBwd's results.
+// Backward of PostProjFwdImpl: computes dE/dx from projection cotangents per block, then post bwd.
 template <ffi::DataType DT>
 static ffi::Error ProjPostBwdImpl(PBf<DT> x1k, PBf<DT> ev1k, PBf<DT> sp, PBf<DT> upe, PBf<DT> W1t, PBf<DT> W2t,
                                   PBf<DT> Wet, PBf<DT> isn, ffi::Buffer<ffi::S32> md, PBf<DT> v1, PBf<DT> tabx,
@@ -581,7 +491,7 @@ static ffi::Error ProjPostBwdImpl(PBf<DT> x1k, PBf<DT> ev1k, PBf<DT> sp, PBf<DT>
       || g1.element_count() != (size_t)n * F || (norm && pinv.element_count() != (size_t)n * 4 * PNH))
     return ffi::Error(ffi::ErrorCode::kInvalidArgument, "projpost: the weights or the forward's intermediates do not fit");
   PostBP<T> p{x1k.typed_data(), ev1k.typed_data(), sp.typed_data(), upe.typed_data(), W1t.typed_data(),
-              W2t.typed_data(), Wet.typed_data(), isn.typed_data(), md.typed_data(), n, nthreads(threads)};
+              W2t.typed_data(), Wet.typed_data(), isn.typed_data(), md.typed_data(), n, cpupin::nthreads(threads)};
   PostBEdges<T> g;
   g.mode = (int)mode;
   g.gxb = gxb.element_count() == (size_t)n * F ? gxb.typed_data() : nullptr;
@@ -604,7 +514,7 @@ static ffi::Error ProjPostBwdImpl(PBf<DT> x1k, PBf<DT> ev1k, PBf<DT> sp, PBf<DT>
   return ffi::Error::Success();
 }
 
-// the heads' sizes and checks (heads.cc's heads_params)
+// Validate and configure output head dimensions for headsblk.h.
 template <typename T>
 static bool heads_setup(Heads<T>& h, int n, size_t w1, size_t w1t, int64_t he, int64_t hq, int64_t ha, int64_t hc,
                         int threads) {
@@ -616,35 +526,30 @@ static bool heads_setup(Heads<T>& h, int n, size_t w1, size_t w1t, int64_t he, i
   return w1 == (size_t)HF * h.HP && (w1t == 0 || w1t == (size_t)h.HP * HF);
 }
 
-// The last layer's PostXFwd (mode 1: x1 = xa + xb, ev1 = eva + evb; x as it is, ev not written) with
-// the heads folded in (PostEdges' hd): PostXFwd's arguments, then HeadsFwd's weights (W1, b1, w2, tab,
-// cst; elem is PostXFwd's); PostXFwd's results, then HeadsFwd's (E as (hi, lo), q, alpha, C6, w or
-// rows 0, the hidden layer kept or rows 0).
+// Last layer's post block fused with Tauri output heads (headsblk.h).
 template <ffi::DataType DT>
-static ffi::Error PostHeadsFwdImpl(PBf<DT> xa, PBf<DT> xb, PBf<DT> eva, PBf<DT> evb, PBf<DT> tab0, PBf<DT> v1,
-                                   ffi::Buffer<ffi::S32> elem, PBf<DT> tabx, PBf<DT> lr, PBf<DT> W1, PBf<DT> b1,
-                                   PBf<DT> W2, PBf<DT> b2, PBf<DT> We, PBf<DT> be, PBf<DT> isn, ffi::Buffer<ffi::S32> md,
-                                   PBf<DT> hW1, PBf<DT> hb1, PBf<DT> hw2, PBf<DT> htab, PBf<DT> hcst, PRB<DT> x,
-                                   PRB<DT> ev, PRB<DT> sp, PRB<DT> upe, PRB<DT> x1k, PRB<DT> ev1k, PRB<DT> e2, PRB<DT> q,
-                                   PRB<DT> al, PRB<DT> c6, PRB<DT> w, PRB<DT> keep, int64_t mode, int64_t he, int64_t hq,
-                                   int64_t ha, int64_t hc, int64_t threads) {
+static ffi::Error PostHeadsFwdImpl(PBf<DT> xa, PBf<DT> xb, PBf<DT> eva, PBf<DT> evb, ffi::Buffer<ffi::S32> elem,
+                                   PBf<DT> W1, PBf<DT> b1, PBf<DT> W2, PBf<DT> b2, PBf<DT> We, PBf<DT> be,
+                                   PBf<DT> isn, ffi::Buffer<ffi::S32> md, PBf<DT> hW1, PBf<DT> hb1, PBf<DT> hw2,
+                                   PBf<DT> htab, PBf<DT> hcst, PRB<DT> x, PRB<DT> ev, PRB<DT> sp, PRB<DT> upe,
+                                   PRB<DT> x1k, PRB<DT> ev1k, PRB<DT> e2, PRB<DT> q, PRB<DT> al, PRB<DT> c6,
+                                   PRB<DT> w, PRB<DT> keep, int64_t he, int64_t hq, int64_t ha, int64_t hc,
+                                   int64_t threads) {
   using T = ffi::NativeType<DT>;
   const int n = (int)x->dimensions()[0];
   if (!packed<T>(W1.element_count(), F, F) || !packed<T>(We.element_count(), FE, FE)
       || be.element_count() != (size_t)FEP<T>)
     return ffi::Error(ffi::ErrorCode::kInvalidArgument, "postheads: the weights are not packed for this build");
-  if (mode != 1 || tabx.element_count() != 0 || xb.element_count() != (size_t)n * F
-      || evb.element_count() != (size_t)n * M)
-    return ffi::Error(ffi::ErrorCode::kInvalidArgument, "postheads: the last layer's post block (mode 1) only");
+  if (xb.element_count() != (size_t)n * F || evb.element_count() != (size_t)n * M)
+    return ffi::Error(ffi::ErrorCode::kInvalidArgument, "postheads: the folded inputs do not fit");
   const bool kp = sp->element_count() == (size_t)n * F && upe->element_count() == (size_t)n * NE
                   && x1k->element_count() == (size_t)n * F && ev1k->element_count() == (size_t)n * M;
-  PostP<T> p{nullptr, nullptr, W1.typed_data(), b1.typed_data(), W2.typed_data(), b2.typed_data(), We.typed_data(),
-             be.typed_data(), isn.typed_data(), md.typed_data(), n, nthreads(threads)};
+  PostP<T> p{W1.typed_data(), b1.typed_data(), W2.typed_data(), b2.typed_data(), We.typed_data(),
+             be.typed_data(), isn.typed_data(), md.typed_data(), n, cpupin::nthreads(threads)};
   PostEdges<T> g;
   g.mode = 1;
   g.xa = xa.typed_data(); g.xb = xb.typed_data(); g.eva = eva.typed_data(); g.evb = evb.typed_data();
-  g.tab0 = tab0.typed_data(); g.v1 = v1.typed_data(); g.elem = elem.typed_data();
-  g.lr = lr.typed_data()[0];
+  g.elem = elem.typed_data();
   if (kp) { g.x1k = x1k->typed_data(); g.ev1k = ev1k->typed_data(); }
   Heads<T> h{x->typed_data(), hW1.typed_data(), hb1.typed_data(), hw2.typed_data(), htab.typed_data(),
              hcst.typed_data(), nullptr, elem.typed_data()};
@@ -663,24 +568,22 @@ static ffi::Error PostHeadsFwdImpl(PBf<DT> xa, PBf<DT> xb, PBf<DT> eva, PBf<DT> 
   return ffi::Error::Success();
 }
 
-// The last layer's PostXBwd with the heads' backward folded in (PostBEdges' hd): PostXBwd's first
-// twelve arguments, then HeadsBwd's (elem, W1, b1, w2, tab, cst, W1t, the forward's hidden layer, and
-// the cotangents of E, q (one or two arrays), alpha, C6, w (rows 0: none)); PostXBwd's results.
+// Backward of PostHeadsFwdImpl: heads cotangents -> dE/dx -> post backward per block.
 template <ffi::DataType DT>
 static ffi::Error HeadsPostBwdImpl(PBf<DT> x1k, PBf<DT> ev1k, PBf<DT> sp, PBf<DT> upe, PBf<DT> W1t, PBf<DT> W2t,
-                                   PBf<DT> Wet, PBf<DT> isn, ffi::Buffer<ffi::S32> md, PBf<DT> v1, PBf<DT> tabx,
-                                   PBf<DT> lr, ffi::Buffer<ffi::S32> elem, PBf<DT> hW1, PBf<DT> hb1, PBf<DT> hw2,
-                                   PBf<DT> htab, PBf<DT> hcst, PBf<DT> hW1t, PBf<DT> kept, PBf<DT> ge, PBf<DT> gq1,
-                                   PBf<DT> gq2, PBf<DT> gal, PBf<DT> gc6, PBf<DT> gw, PRB<DT> go1, PRB<DT> gev1,
-                                   int64_t mode, int64_t he, int64_t hq, int64_t ha, int64_t hc, int64_t threads) {
+                                   PBf<DT> Wet, PBf<DT> isn, ffi::Buffer<ffi::S32> md, ffi::Buffer<ffi::S32> elem,
+                                   PBf<DT> hW1, PBf<DT> hb1, PBf<DT> hw2, PBf<DT> htab, PBf<DT> hcst, PBf<DT> hW1t,
+                                   PBf<DT> kept, PBf<DT> ge, PBf<DT> gq1, PBf<DT> gq2, PBf<DT> gal, PBf<DT> gc6,
+                                   PBf<DT> gw, PRB<DT> go1, PRB<DT> gev1, int64_t he, int64_t hq, int64_t ha,
+                                   int64_t hc, int64_t threads) {
   using T = ffi::NativeType<DT>;
   const int n = (int)x1k.dimensions()[0];
   if (!packed<T>(W1t.element_count(), F, F) || !packed<T>(Wet.element_count(), FE, FE)
       || sp.element_count() != (size_t)n * F || upe.element_count() != (size_t)n * NE
-      || ev1k.element_count() != (size_t)n * M || mode != 1 || tabx.element_count() != 0)
+      || ev1k.element_count() != (size_t)n * M)
     return ffi::Error(ffi::ErrorCode::kInvalidArgument, "headspost: the weights or the forward's intermediates do not fit");
   PostBP<T> p{x1k.typed_data(), ev1k.typed_data(), sp.typed_data(), upe.typed_data(), W1t.typed_data(),
-              W2t.typed_data(), Wet.typed_data(), isn.typed_data(), md.typed_data(), n, nthreads(threads)};
+              W2t.typed_data(), Wet.typed_data(), isn.typed_data(), md.typed_data(), n, cpupin::nthreads(threads)};
   Heads<T> h{nullptr, hW1.typed_data(), hb1.typed_data(), hw2.typed_data(), htab.typed_data(), hcst.typed_data(),
              hW1t.typed_data(), elem.typed_data()};
   if (!heads_setup(h, n, hW1.element_count(), hW1t.element_count(), he, hq, ha, hc, p.threads)
@@ -689,8 +592,6 @@ static ffi::Error HeadsPostBwdImpl(PBf<DT> x1k, PBf<DT> ev1k, PBf<DT> sp, PBf<DT
   h.kept = kept.typed_data();
   PostBEdges<T> g;
   g.mode = 1;
-  g.lr = lr.typed_data()[0];
-  g.v1 = v1.typed_data();
   g.hd = &h;
   g.hge = ge.typed_data()[0];
   g.hgq1 = gq1.typed_data();
@@ -703,24 +604,6 @@ static ffi::Error HeadsPostBwdImpl(PBf<DT> x1k, PBf<DT> ev1k, PBf<DT> sp, PBf<DT
 }
 
 #define PA_(DT) .Arg<PBf<DT>>()
-#define DEFINE_POST(SFX, DT)                                                                           \
-  XLA_FFI_DEFINE_HANDLER_SYMBOL(PostFwd##SFX, PostFwdImpl<DT>,                                         \
-      ffi::Ffi::Bind() PA_(DT) PA_(DT) PA_(DT) PA_(DT) PA_(DT) PA_(DT) PA_(DT) PA_(DT) PA_(DT)         \
-          .Arg<ffi::Buffer<ffi::S32>>().Ret<PBf<DT>>().Ret<PBf<DT>>().Ret<PBf<DT>>().Ret<PBf<DT>>()        \
-          .Attr<int64_t>("threads"));                                                                  \
-  XLA_FFI_DEFINE_HANDLER_SYMBOL(PostBwd##SFX, PostBwdImpl<DT>,                                         \
-      ffi::Ffi::Bind() PA_(DT) PA_(DT) PA_(DT) PA_(DT) PA_(DT) PA_(DT) PA_(DT) PA_(DT)                 \
-          .Arg<ffi::Buffer<ffi::S32>>() PA_(DT) PA_(DT) .Ret<PBf<DT>>().Ret<PBf<DT>>()                   \
-          .Attr<int64_t>("threads"));                                                                  \
-  XLA_FFI_DEFINE_HANDLER_SYMBOL(PostXFwd##SFX, PostXFwdImpl<DT>,                                       \
-      ffi::Ffi::Bind() PA_(DT) PA_(DT) PA_(DT) PA_(DT) PA_(DT) PA_(DT) .Arg<ffi::Buffer<ffi::S32>>()   \
-          PA_(DT) PA_(DT) PA_(DT) PA_(DT) PA_(DT) PA_(DT) PA_(DT) PA_(DT) PA_(DT)                      \
-          .Arg<ffi::Buffer<ffi::S32>>().Ret<PBf<DT>>().Ret<PBf<DT>>().Ret<PBf<DT>>().Ret<PBf<DT>>()        \
-          .Ret<PBf<DT>>().Ret<PBf<DT>>().Attr<int64_t>("mode").Attr<int64_t>("threads"));                \
-  XLA_FFI_DEFINE_HANDLER_SYMBOL(PostXBwd##SFX, PostXBwdImpl<DT>,                                       \
-      ffi::Ffi::Bind() PA_(DT) PA_(DT) PA_(DT) PA_(DT) PA_(DT) PA_(DT) PA_(DT) PA_(DT)                 \
-          .Arg<ffi::Buffer<ffi::S32>>() PA_(DT) PA_(DT) PA_(DT) PA_(DT) PA_(DT) PA_(DT) PA_(DT)        \
-          .Ret<PBf<DT>>().Ret<PBf<DT>>().Attr<int64_t>("mode").Attr<int64_t>("threads"));
 #define DEFINE_POSTPROJ(SFX, DT)                                                                       \
   XLA_FFI_DEFINE_HANDLER_SYMBOL(PostProjFwd##SFX, PostProjFwdImpl<DT>,                                 \
       ffi::Ffi::Bind() PA_(DT) PA_(DT) PA_(DT) PA_(DT) PA_(DT) PA_(DT) .Arg<ffi::Buffer<ffi::S32>>()   \
@@ -736,23 +619,21 @@ static ffi::Error HeadsPostBwdImpl(PBf<DT> x1k, PBf<DT> ev1k, PBf<DT> sp, PBf<DT
           PA_(DT) PA_(DT) PA_(DT) PA_(DT) PA_(DT) PA_(DT) PA_(DT) PA_(DT)                              \
           .Ret<PBf<DT>>().Ret<PBf<DT>>().Attr<int64_t>("mode").Attr<int64_t>("norm")                   \
           .Attr<int64_t>("threads"));
-DEFINE_POST(F32, ffi::F32)
-DEFINE_POST(F64, ffi::F64)
 #define DEFINE_POSTHEADS(SFX, DT)                                                                      \
   XLA_FFI_DEFINE_HANDLER_SYMBOL(PostHeadsFwd##SFX, PostHeadsFwdImpl<DT>,                               \
-      ffi::Ffi::Bind() PA_(DT) PA_(DT) PA_(DT) PA_(DT) PA_(DT) PA_(DT) .Arg<ffi::Buffer<ffi::S32>>()   \
-          PA_(DT) PA_(DT) PA_(DT) PA_(DT) PA_(DT) PA_(DT) PA_(DT) PA_(DT) PA_(DT)                      \
+      ffi::Ffi::Bind() PA_(DT) PA_(DT) PA_(DT) PA_(DT) .Arg<ffi::Buffer<ffi::S32>>()                   \
+          PA_(DT) PA_(DT) PA_(DT) PA_(DT) PA_(DT) PA_(DT) PA_(DT)                                      \
           .Arg<ffi::Buffer<ffi::S32>>() PA_(DT) PA_(DT) PA_(DT) PA_(DT) PA_(DT)                        \
           .Ret<PBf<DT>>().Ret<PBf<DT>>().Ret<PBf<DT>>().Ret<PBf<DT>>().Ret<PBf<DT>>().Ret<PBf<DT>>()   \
           .Ret<PBf<DT>>().Ret<PBf<DT>>().Ret<PBf<DT>>().Ret<PBf<DT>>().Ret<PBf<DT>>().Ret<PBf<DT>>()   \
-          .Attr<int64_t>("mode").Attr<int64_t>("he").Attr<int64_t>("hq").Attr<int64_t>("ha")           \
-          .Attr<int64_t>("hc").Attr<int64_t>("threads"));                                              \
+          .Attr<int64_t>("he").Attr<int64_t>("hq").Attr<int64_t>("ha").Attr<int64_t>("hc")             \
+          .Attr<int64_t>("threads"));                                                                  \
   XLA_FFI_DEFINE_HANDLER_SYMBOL(HeadsPostBwd##SFX, HeadsPostBwdImpl<DT>,                               \
       ffi::Ffi::Bind() PA_(DT) PA_(DT) PA_(DT) PA_(DT) PA_(DT) PA_(DT) PA_(DT) PA_(DT)                 \
-          .Arg<ffi::Buffer<ffi::S32>>() PA_(DT) PA_(DT) PA_(DT) .Arg<ffi::Buffer<ffi::S32>>()          \
+          .Arg<ffi::Buffer<ffi::S32>>() .Arg<ffi::Buffer<ffi::S32>>()                                  \
           PA_(DT) PA_(DT) PA_(DT) PA_(DT) PA_(DT) PA_(DT) PA_(DT)                                      \
           PA_(DT) PA_(DT) PA_(DT) PA_(DT) PA_(DT) PA_(DT)                                              \
-          .Ret<PBf<DT>>().Ret<PBf<DT>>().Attr<int64_t>("mode").Attr<int64_t>("he").Attr<int64_t>("hq") \
+          .Ret<PBf<DT>>().Ret<PBf<DT>>().Attr<int64_t>("he").Attr<int64_t>("hq")                       \
           .Attr<int64_t>("ha").Attr<int64_t>("hc").Attr<int64_t>("threads"));
 DEFINE_POSTPROJ(F32, ffi::F32)
 DEFINE_POSTPROJ(F64, ffi::F64)

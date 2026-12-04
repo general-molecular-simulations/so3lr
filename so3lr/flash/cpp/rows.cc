@@ -1,18 +1,12 @@
-// Neighbour rows for the CPU engine (host, ctypes): each atom's partners within a cutoff, by a
-// cell list (OpenMP over atoms), as rows of up to K indices (sorted ascending) and the counts;
-// so3lr_pairs then gives each slot its reverse (j's slot of i) and its pair's index, so3lr_sched
-// the attention's pair schedule (sched.h).
-// Periodic: an orthorhombic box at least twice the cutoff across (the minimum image); free
-// space: box null.
+// Neighbour rows for the CPU engine (FFI and ctypes): each atom's partners within a cutoff via a
+// threaded cell list, sorted ascending with counts, optional reverse slots / pair indices, and
+// optional SCH2 halo schedule (sched.h). Periodic: orthorhombic box >= 2*cut; free space: box null.
 #include "omp_shim.h"
 
 #include <algorithm>
-#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
-#include <memory>
-#include <string>
 #include <vector>
 
 #include "cells.h"
@@ -161,21 +155,8 @@ static inline int count_below(const int32_t* row, int c, int K, int32_t v) {
 }
 }  // namespace rowsk
 
-// The rows (and with rev their reverses, with pidx the pair indices: so3lr_pairs') in one pinned
-// region. The atoms ordered by cell (a stable counting sort, as the serial cell list's) by the team: each thread
-// its atoms' cells and their count per cell, the cells' starts and each thread's offset in each
-// cell (threads over cells), then each thread its atoms' places and their positions there (a
-// thread's atoms in their order: the same order as the serial sort). Each atom's row from the
-// cells around it, a run of three cells along x at a time (blocks of RUN_CHUNK atoms, pin.h's
-// Steal: the team's split first), sorted by rank. With the rows whole, the reverses and the upper
-// slots' pair indices (so3lr_pairs' numbering) of the team's split; after another barrier the
-// lower slots' (from their lower atom's numbering). Rows of more than K partners are cut short
-// (the first K found, sorted): the caller sees `most` > K and builds again with a larger K. The
-// reverses and pair indices are so3lr_pairs' on the same rows, and no output depends on the team
-// (the same digests on 8, 32 and 32 + 32 threads: periodic, unwrapped images, a free-space
-// droplet). The cell sort, the rows and the pairs share the one region, apart by barriers (a
-// region's start costs more than a barrier): 12k water on 32 cores 0.55-0.6 ms in all (per thread:
-// region wake 0.03, cells 0.03, rows 0.26, reverses 0.19-0.22, lower slots 0.02).
+// Fused cell-list neighbour rows, reverse slots, and pair indices in a single OpenMP parallel
+// region (deterministic across thread counts; returns max neighbour count so caller can widen K).
 template <typename PT>
 static int rows_fused(const PT* R, int n, const PT* box, double cut, int K, int threads, int32_t* nbr, int32_t* cnt,
                       int32_t* rev, int32_t* pidx) {
@@ -350,88 +331,15 @@ static int rows_fused(const PT* R, int n, const PT* box, double cut, int K, int 
 }
 
 extern "C" int so3lr_rows(const double* R, int n, const double* box, double cut, int K, int threads, int32_t* nbr,
-                          int32_t* cnt) {
-  return rows_fused(R, n, box, cut, K, threads, nbr, cnt, nullptr, nullptr);
-}
-
-// For rows sorted ascending (so3lr_rows): rev[i, k] = the flat slot j K + k' of i in row j (-1 if
-// j's row lacks i), pidx[i, k] = the index of the pair {i, j}, numbered by its lower atom's
-// slots (-1 if none; pidx null: rev only). Returns the number of pairs. One pinned region, its
-// passes apart by barriers (not three regions: a region's start costs more than a barrier).
-extern "C" int so3lr_pairs(const int32_t* nbr, const int32_t* cnt, int n, int K, int threads, int32_t* rev,
-                           int32_t* pidx) {
-  std::vector<int> lb(n), off(n + 1, 0);
-  const cpupin::Plan& pins = cpupin::plan(threads);
-#pragma omp parallel num_threads(threads)
-  {
-    cpupin::pin(pins);
-#pragma omp for schedule(static)
-    for (int i = 0; i < n; ++i) {
-      const int32_t* row = nbr + (size_t)i * K;
-      lb[i] = (int)(std::lower_bound(row, row + cnt[i], i) - row);       // the first partner above i
-      for (int k = 0; k < K; ++k) {
-        int r = -1;
-        if (k < cnt[i]) {
-          const int j = row[k];
-          const int32_t* rj = nbr + (size_t)j * K;
-          const int32_t* hit = std::lower_bound(rj, rj + cnt[j], i);
-          if (hit < rj + cnt[j] && *hit == i) r = (int)((size_t)j * K + (hit - rj));
-        }
-        rev[(size_t)i * K + k] = r;
-      }
-    }
-    if (pidx) {
-#pragma omp single
-      for (int i = 0; i < n; ++i) off[i + 1] = off[i] + (cnt[i] - lb[i]);
-#pragma omp for schedule(static)
-      for (int i = 0; i < n; ++i)
-        for (int k = 0; k < K; ++k) pidx[(size_t)i * K + k] = k >= lb[i] && k < cnt[i] ? off[i] + (k - lb[i]) : -1;
-#pragma omp for schedule(static)
-      for (int i = 0; i < n; ++i)
-        for (int k = 0; k < lb[i]; ++k) {
-          const int r = rev[(size_t)i * K + k];
-          pidx[(size_t)i * K + k] = r >= 0 ? pidx[r] : -1;
-        }
-    }
-  }
-  if (!pidx)
-    for (int i = 0; i < n; ++i) off[i + 1] = off[i] + (cnt[i] - lb[i]);
-  return off[n];
+                          int32_t* cnt, int32_t* rev, int32_t* pidx) {
+  return rows_fused(R, n, box, cut, K, threads, nbr, cnt, rev, pidx);
 }
 
 // ---- the attention's pair schedule (sched.h) ------------------------------------------------
-static inline uint32_t spread10(uint32_t v) {      // 10 bits -> every third of 30
-  v = (v | (v << 16)) & 0x030000FF;
-  v = (v | (v << 8)) & 0x0300F00F;
-  v = (v | (v << 4)) & 0x030C30C3;
-  return (v | (v << 2)) & 0x09249249;
-}
-
-// Blocks per axis for k colours per axis (k = 1: one colour), their number capped at cap: at least
-// cut / (k - 1) wide (k = 1: cut / 2), periodic axes a multiple of k blocks or at most k.
-static int64_t sched_grid(bool pbc, const double* ext, double cut, int k, int64_t cap, int* nc) {
-  const double bmin = (k > 1 ? cut / (k - 1) : 0.5 * cut) * (1.0 + 1e-6) + 1e-9;
-  for (int a = 0; a < 3; ++a) {
-    nc[a] = (int)std::min(1024.0, std::max(1.0, std::floor(ext[a] / bmin)));
-    if (pbc && k > 1 && nc[a] > k) nc[a] -= nc[a] % k;
-  }
-  for (;;) {
-    const int64_t nb = (int64_t)nc[0] * nc[1] * nc[2];
-    if (nb <= cap) return nb;
-    const int a = nc[0] >= nc[1] && nc[0] >= nc[2] ? 0 : (nc[1] >= nc[2] ? 1 : 2);
-    nc[a] = pbc && k > 1 && nc[a] > 2 * k ? nc[a] - k : (pbc && k > 1 && nc[a] > k ? k : nc[a] - 1);
-  }
-}
-
-static int env_int(const char* name, int dflt) {
-  const char* v = std::getenv(name);
-  return v && *v ? std::atoi(v) : dflt;
-}
-
 // The halo schedule (sched.h, SCH2) of the rows nbr/cnt/rev into out [len]: per thread a run of
 // R ranges, together its run of the atoms (sched::run_lo), sized R, R - 1, .., 1 (the last, which other
 // threads take first when done with their own runs, the smallest: a fine tail); R from
-// SO3LR_ATTN_RPT, default one range per 96 atoms of the share, 1 to 6. Or SO3LR_ATTN_RANGES
+// SO3LR_ATTN_RPT, default one range per 64 atoms of the share, 1 to 8. Or SO3LR_ATTN_RANGES
 // ranges, one a run (forced, e.g. many on one thread in a test). Each pair computed by its lower
 // atom. Returns the number of pairs, -1 if out is too small. One pass over each range's slots (its computed slots' partners outside it, sorted
 // and made unique: its halo rows, each slot's row by a binary search), then each halo row's
@@ -441,16 +349,15 @@ static int64_t hsched_impl(int n, const int32_t* nbr, const int32_t* cnt, const 
                            int32_t* out, int64_t len) {
   if (len < sched::size(n, K)) return -1;
   threads = std::max(1, std::min(threads, (n + sched::RUN_CHUNK - 1) / sched::RUN_CHUNK));
-  int T = env_int("SO3LR_ATTN_RANGES", 0), rpt = 1;
+  int T = (int)cpupin::env_int("SO3LR_ATTN_RANGES", 0), rpt = 1;
   if (T < 1) {
-    rpt = env_int("SO3LR_ATTN_RPT", 0);
-    if (rpt < 1) rpt = std::max(1, std::min(6, n / (96 * threads)));
+    rpt = (int)cpupin::env_int("SO3LR_ATTN_RPT", 0);
+    if (rpt < 1) rpt = std::max(1, std::min(8, n / (64 * threads)));
     rpt = std::max(1, std::min(rpt, sched::TMAX / threads));
     T = threads * rpt;
   } else {
     T = std::max(1, std::min({T, (n + sched::RUN_CHUNK - 1) / sched::RUN_CHUNK, sched::TMAX}));
   }
-  auto own = [](int i, int j) { return j > i; };
   int32_t *hoff = out + sched::hoff_at(), *inoff = out + sched::inoff_at(), *hdest = out + sched::hdest_at();
   int32_t *rlo = out + sched::rlo_at();
   int32_t *inrow = out + sched::inrow_at(n, K), *inatom = out + sched::inatom_at(n, K);
@@ -467,8 +374,11 @@ static int64_t hsched_impl(int n, const int32_t* nbr, const int32_t* cnt, const 
     rlo[T] = n;
   }
   // range r's partners outside it at part[rlo[r] K ..] (no more than its slots), its unique ones first
-  std::unique_ptr<int[]> part(new int[(size_t)n * K + 1]);
-  std::unique_ptr<int[]> dest;                   // each halo row's destination range
+  struct HPartTag;
+  int* const part_p = cpupin::scratch<int, HPartTag>((size_t)n * K + 1);
+  static thread_local cpupin::tvector<int> dest_buf;
+  auto& dest_vec = dest_buf;
+  int* dest_p = nullptr;                         // each halo row's destination range
   std::vector<int> uniq(T, 0), cntu(T + 1, 0);
   int64_t pairs = 0;
   int H = 0;
@@ -479,7 +389,7 @@ static int64_t hsched_impl(int n, const int32_t* nbr, const int32_t* cnt, const 
 #pragma omp for schedule(dynamic, 1)
     for (int r = 0; r < T; ++r) {
       const int i0 = rlo[r], i1 = rlo[r + 1];
-      int* b = part.get() + (size_t)i0 * K;
+      int* b = part_p + (size_t)i0 * K;
       int m = 0;
       for (int i = i0; i < i1; ++i)
         for (int k = 0; k < cnt[i]; ++k) {
@@ -487,7 +397,7 @@ static int64_t hsched_impl(int n, const int32_t* nbr, const int32_t* cnt, const 
           const int j = nbr[a];
           if (rev[a] < 0) continue;
           pairs += j > i;
-          if (own(i, j) && (j < i0 || j >= i1)) b[m++] = j;
+          if (j > i && (j < i0 || j >= i1)) b[m++] = j;
         }
       std::sort(b, b + m);
       const int u = (int)(std::unique(b, b + m) - b);
@@ -498,7 +408,7 @@ static int64_t hsched_impl(int n, const int32_t* nbr, const int32_t* cnt, const 
           int d = -1;
           if (k < cnt[i] && rev[a] >= 0) {
             const int j = nbr[a];
-            if (own(i, j) && (j < i0 || j >= i1)) d = (int)(std::lower_bound(b, b + u, j) - b);
+            if (j > i && (j < i0 || j >= i1)) d = (int)(std::lower_bound(b, b + u, j) - b);
           }
           hdest[a] = d;                          // the range's own halo row (attn.cc adds hoff[r])
         }
@@ -508,28 +418,29 @@ static int64_t hsched_impl(int n, const int32_t* nbr, const int32_t* cnt, const 
       hoff[0] = 0;
       for (int r = 0; r < T; ++r) hoff[r + 1] = hoff[r] + uniq[r];
       H = hoff[T];
-      dest.reset(new int[(size_t)H + 1]);
+      if (dest_vec.size() < (size_t)H + 1) dest_vec.resize((size_t)H + 1);
+      dest_p = dest_vec.data();
     }
 #pragma omp for schedule(dynamic, 4)
     for (int r = 0; r < T; ++r) {
       if (uniq[r] == 0) continue;
-      const int* b = part.get() + (size_t)rlo[r] * K;
+      const int* b = part_p + (size_t)rlo[r] * K;
       int u = (int)(std::upper_bound(rlo, rlo + T + 1, b[0]) - rlo) - 1;
       for (int l = 0; l < uniq[r]; ++l) {
         while (rlo[u + 1] <= b[l]) ++u;          // b sorted: the owning range only moves on
-        dest[hoff[r] + l] = u;
+        dest_p[hoff[r] + l] = u;
       }
     }
 #pragma omp single
     {
-      for (int g = 0; g < H; ++g) ++cntu[dest[g] + 1];
+      for (int g = 0; g < H; ++g) ++cntu[dest_p[g] + 1];
       inoff[0] = 0;
       for (int u = 0; u < T; ++u) inoff[u + 1] = inoff[u] + cntu[u + 1];
       for (int u = 0; u < T; ++u) cntu[u] = inoff[u];
       for (int r = 0; r < T; ++r) {
-        const int* b = part.get() + (size_t)rlo[r] * K;
+        const int* b = part_p + (size_t)rlo[r] * K;
         for (int l = 0; l < uniq[r]; ++l) {
-          const int g = hoff[r] + l, e = cntu[dest[g]]++;
+          const int g = hoff[r] + l, e = cntu[dest_p[g]]++;
           inrow[e] = g;
           inatom[e] = b[l];
         }
@@ -541,116 +452,11 @@ static int64_t hsched_impl(int n, const int32_t* nbr, const int32_t* cnt, const 
   return pairs;
 }
 
-static bool colour_requested() {
-  const char* v = std::getenv("SO3LR_CPU_ATTN");
-  return v && std::string(v) == "colour";
-}
-
-// The schedule (sched.h) of the rows nbr/cnt/rev at positions R (box null: free space) into out
-// [len]: the halo schedule (hsched_impl), or with SO3LR_CPU_ATTN=colour the colour schedule.
-// Colours per axis k (SO3LR_ATTN_K: forced) by a cost model in pairs' work: k = 1 (one
-// thread) costs NP; k > 1 costs per colour the larger of its pairs over the threads and one block
-// (a block is one thread's), plus half a block (the tail) and SO3LR_ATTN_BETA (8) pairs (the
-// barrier, the last partial batch). Few pairs per colour and thread (small systems): k = 1.
-// Returns the number of pairs, -1 if out is too small.
-template <typename PT>
-static int64_t sched_impl(const PT* R, int n, const PT* box, double cut, const int32_t* nbr, const int32_t* cnt,
-                          const int32_t* rev, int K, int threads, int32_t* out, int64_t len) {
-  if (len < sched::size(n, K)) return -1;
-  if (!colour_requested()) return hsched_impl(n, nbr, cnt, rev, K, threads, out, len);
-  const bool pbc = box != nullptr && box[0] > PT(0);
-  double lo[3], ext[3];
-  for (int a = 0; a < 3; ++a) {
-    if (pbc) {
-      lo[a] = 0.0; ext[a] = (double)box[a];
-    } else {
-      double mn = n ? (double)R[a] : 0.0, mx = mn;
-      for (int i = 1; i < n; ++i) { mn = std::min(mn, (double)R[3 * i + a]); mx = std::max(mx, (double)R[3 * i + a]); }
-      lo[a] = mn; ext[a] = std::max(mx - mn, 1e-9);
-    }
-  }
-  // the pairs {i < j} with both slots, numbered by their lower atom
-  std::vector<int> poff(n + 1, 0);
-#pragma omp parallel for schedule(static) num_threads(threads)
-  for (int i = 0; i < n; ++i) {
-    int m = 0;
-    for (int s = 0; s < cnt[i]; ++s) m += nbr[(size_t)i * K + s] > i && rev[(size_t)i * K + s] >= 0;
-    poff[i + 1] = m;
-  }
-  for (int i = 0; i < n; ++i) poff[i + 1] += poff[i];
-  const int np = poff[n];
-  const int64_t cap = sched::bmax(n);
-  int k = env_int("SO3LR_ATTN_K", 0), nc[3];
-  if (k < 1 || k > sched::KMAX) {
-    k = 1;
-    if (threads > 1) {
-      const double beta = env_int("SO3LR_ATTN_BETA", 8);
-      double best = (double)np;
-      for (int kk = 2; kk <= sched::KMAX; ++kk) {
-        const int64_t nb = sched_grid(pbc, ext, cut, kk, cap, nc);
-        const double C = (double)std::min(kk, nc[0]) * std::min(kk, nc[1]) * std::min(kk, nc[2]);
-        const double blk = (double)np / (double)nb, per = (double)np / C;
-        const double est = C * (std::max(per / threads, blk) + 0.5 * blk + beta);
-        if (est < best) { best = est; k = kk; }
-      }
-    }
-  }
-  const int64_t nb = sched_grid(pbc, ext, cut, k, cap, nc);
-  const int kc[3] = {std::min(k, nc[0]), std::min(k, nc[1]), std::min(k, nc[2])};
-  const int C = kc[0] * kc[1] * kc[2];
-  // the blocks by colour, then Morton order
-  std::vector<int64_t> key(nb);
-  std::vector<int> order(nb), rank(nb);
-  for (int64_t b = 0; b < nb; ++b) {
-    const int x = (int)(b % nc[0]), y = (int)((b / nc[0]) % nc[1]), z = (int)(b / ((int64_t)nc[0] * nc[1]));
-    const int col = x % kc[0] + kc[0] * (y % kc[1] + kc[1] * (z % kc[2]));
-    key[b] = ((int64_t)col << 32) | (spread10(x) | (spread10(y) << 1) | (spread10(z) << 2));
-    order[b] = (int)b;
-  }
-  std::sort(order.begin(), order.end(), [&](int u, int v) { return key[u] < key[v]; });
-  int32_t* coff = out + sched::coff_at();
-  int32_t* boff = out + sched::boff_at();
-  int32_t* pair = out + sched::pair_at(n);
-  for (int c = 0; c <= C; ++c) coff[c] = 0;
-  for (int64_t r = 0; r < nb; ++r) { rank[order[r]] = (int)r; ++coff[(key[order[r]] >> 32) + 1]; }
-  for (int c = 0; c < C; ++c) coff[c + 1] += coff[c];
-  // each pair to the block of its midpoint (minimum image, wrapped)
-  std::vector<int> pr(np), ps(np);
-#pragma omp parallel for schedule(dynamic, 64) num_threads(threads)
-  for (int i = 0; i < n; ++i) {
-    int e = poff[i];
-    for (int s = 0; s < cnt[i]; ++s) {
-      const size_t a = (size_t)i * K + s;
-      const int j = nbr[a];
-      if (j <= i || rev[a] < 0) continue;
-      int cc[3];
-      for (int ax = 0; ax < 3; ++ax) {
-        double d = (double)R[3 * j + ax] - (double)R[3 * i + ax];
-        if (pbc) d -= ext[ax] * std::floor(d / ext[ax] + 0.5);
-        double x = (double)R[3 * i + ax] + 0.5 * d - lo[ax];
-        if (pbc) x -= ext[ax] * std::floor(x / ext[ax]);
-        cc[ax] = std::min(std::max((int)std::floor(x / ext[ax] * nc[ax]), 0), nc[ax] - 1);
-      }
-      pr[e] = rank[((int64_t)cc[2] * nc[1] + cc[1]) * nc[0] + cc[0]];
-      ps[e] = (int)a;
-      ++e;
-    }
-  }
-  for (int64_t r = 0; r <= nb; ++r) boff[r] = 0;
-  for (int e = 0; e < np; ++e) ++boff[pr[e] + 1];
-  for (int64_t r = 0; r < nb; ++r) boff[r + 1] += boff[r];
-  std::vector<int> fill(boff, boff + nb);
-  for (int e = 0; e < np; ++e) pair[fill[pr[e]]++] = ps[e];
-  out[0] = sched::MAGIC; out[1] = C; out[2] = (int32_t)nb; out[3] = np; out[4] = k;
-  out[5] = nc[0]; out[6] = nc[1]; out[7] = nc[2];
-  return np;
-}
-
 extern "C" int64_t so3lr_sched_size(int64_t n, int64_t K) { return sched::size(n, K); }
 
-extern "C" int64_t so3lr_sched(const double* R, int n, const double* box, double cut, const int32_t* nbr,
+extern "C" int64_t so3lr_sched(const double*, int n, const double*, double, const int32_t* nbr,
                                const int32_t* cnt, const int32_t* rev, int K, int threads, int32_t* out, int64_t len) {
-  return sched_impl(R, n, box, cut, nbr, cnt, rev, K, threads, out, len);
+  return hsched_impl(n, nbr, cnt, rev, K, threads, out, len);
 }
 
 // The halo schedule's: every pair with both slots once, from the atom that computes it (by the
@@ -690,48 +496,15 @@ static int64_t hsched_check(const int32_t* s, int n, int K, const int32_t* nbr, 
   return bad;
 }
 
-// Checks a schedule against its rows. Colour: every pair {i < j} with both slots exactly once, as
-// its lower atom's slot, and (k > 1: for many threads) no atom written by two blocks of one colour.
-// Halo: hsched_check. Returns the number of violations (0: sound), -1 if the header is not a
-// schedule's.
+// Validate an SCH2 halo schedule against its rows (0 = sound, -1 = invalid header).
 extern "C" int64_t so3lr_sched_check(const int32_t* s, int64_t len, int n, int K, const int32_t* nbr,
                                      const int32_t* cnt, const int32_t* rev) {
-  if (len >= sched::size(n, K) && s[0] == sched::MAGIC2) return hsched_check(s, n, K, nbr, cnt, rev);
-  if (len < sched::size(n, K) || s[0] != sched::MAGIC) return -1;
-  const int C = s[1], nb = s[2], np = s[3], k = s[4];
-  if (C < 1 || C > sched::CMAX || nb < 0 || nb > sched::bmax(n) || np < 0 || (int64_t)np > (int64_t)n * K / 2) return -1;
-  const int32_t *coff = s + sched::coff_at(), *boff = s + sched::boff_at(), *pair = s + sched::pair_at(n);
-  int64_t bad = 0;
-  if (coff[0] != 0 || coff[C] != nb || boff[0] != 0 || boff[nb] != np) return -1;
-  std::vector<char> seen((size_t)n * K, 0);
-  std::vector<int64_t> owner(n, -1);                 // colour * (nb + 1) + block of the last write
-  for (int c = 0; c < C; ++c)
-    for (int b = coff[c]; b < coff[c + 1]; ++b)
-      for (int e = boff[b]; e < boff[b + 1]; ++e) {
-        const int a = pair[e];
-        if (a < 0 || (int64_t)a >= (int64_t)n * K) { ++bad; continue; }
-        const int i = a / K, j = nbr[a];
-        if (a % K >= cnt[i] || j <= i || rev[a] < 0 || seen[a]) { ++bad; continue; }
-        seen[a] = 1;
-        const int64_t tag = (int64_t)c * (nb + 1) + b;
-        for (int at : {i, j}) {
-          if (k > 1 && owner[at] >= 0 && owner[at] / (nb + 1) == c && owner[at] != tag) ++bad;
-          owner[at] = tag;
-        }
-      }
-  for (int i = 0; i < n; ++i)
-    for (int k = 0; k < cnt[i]; ++k) {
-      const size_t a = (size_t)i * K + k;
-      if (nbr[a] > i && rev[a] >= 0 && !seen[a]) ++bad;
-    }
-  return bad;
+  if (len < sched::size(n, K) || s[0] != sched::MAGIC2) return -1;
+  return hsched_check(s, n, K, nbr, cnt, rev);
 }
 
-// The same as an FFI call (in a jitted program): rows of K at cutoff `cut` (attribute, in the
-// positions' unit) for positions R in the box (zeros: free space), their reverses, the pair
-// indices [n, K] (the gather attention's) or the pair schedule [sched::size(n, K)] (the colour
-// attention's, sched.h; by the buffer's size), and the most partners any atom has (more than K:
-// the rows were cut short).
+// XLA FFI entry point: builds rows, reverse slots, and either pair indices [n, K] (gather) or
+// SCH2 halo schedule [sched::size(n, K)] (hybrid), plus max neighbour count.
 #include "xla/ffi/api/ffi.h"
 namespace ffi = xla::ffi;
 
@@ -741,15 +514,15 @@ static ffi::Error RowsImpl(ffi::Buffer<PD> R, ffi::Buffer<PD> box, ffi::ResultBu
                            ffi::ResultBuffer<ffi::S32> pidx, ffi::ResultBuffer<ffi::S32> most, double cut,
                            int64_t threads) {
   const int n = (int)R.dimensions()[0], K = (int)nbr->dimensions()[1];
-  const int nt = threads > 0 ? (int)threads : omp_get_max_threads();
+  const int nt = cpupin::nthreads(threads);
   const auto* b = box.typed_data();
   const bool full = pidx->element_count() == (size_t)n * K;     // the pair indices, else a schedule
   if (!full && (int64_t)pidx->element_count() != sched::size(n, K))
     return ffi::Error(ffi::ErrorCode::kInvalidArgument, "rows: the third output is neither [n, K] nor a schedule's size");
   const int m = rows_fused(R.typed_data(), n, b[0] > 0 ? b : nullptr, cut, K, nt, nbr->typed_data(), cnt->typed_data(),
                            rev->typed_data(), full ? pidx->typed_data() : nullptr);
-  if (!full && sched_impl(R.typed_data(), n, b[0] > 0 ? b : nullptr, cut, nbr->typed_data(), cnt->typed_data(),
-                          rev->typed_data(), K, nt, pidx->typed_data(), (int64_t)pidx->element_count()) < 0)
+  if (!full && hsched_impl(n, nbr->typed_data(), cnt->typed_data(), rev->typed_data(), K, nt,
+                           pidx->typed_data(), (int64_t)pidx->element_count()) < 0)
     return ffi::Error(ffi::ErrorCode::kInvalidArgument, "rows: the schedule's buffer is too small");
   most->typed_data()[0] = m;
   return ffi::Error::Success();

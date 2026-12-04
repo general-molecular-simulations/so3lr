@@ -308,12 +308,68 @@ def test_engine_cpu_raises_where_it_cannot_run():
             so3lr_md.run_on_flash(_settings(), [_water()], task, never)
 
 
-def test_tune_ewald_does_not_offer_engine_cpu():
+@pytest.mark.parametrize("cmd,flag", [
+    ("tune-ewald", "--input"),
+    ("eval", "--datafile"),
+])
+def test_unsupported_commands_do_not_offer_engine_cpu(cmd, flag):
     from click.testing import CliRunner
     from so3lr.cli import so3lr_cli
-    result = CliRunner().invoke(so3lr_cli.cli, ["tune-ewald", "--input", str(DATA / "water_64.xyz"),
-                                                "--engine", "cpu"])
+    result = CliRunner().invoke(so3lr_cli.cli, [cmd, flag, str(DATA / "water_64.xyz"), "--engine", "cpu"])
     assert result.exit_code == 2 and "'cpu' is not one of" in result.output, result.output
+
+
+def test_cpu_problem_checks_jax_backend_for_ase(monkeypatch):
+    """So3lrEngine(engine='cpu') (task='ase') rejects a non-CPU JAX backend at routing."""
+    import jax
+    from so3lr.flash import check
+    monkeypatch.setattr(jax, "default_backend", lambda: "gpu")
+    why = check.cpu_problem(_settings(), _water(), task="ase")
+    assert why is not None and "JAX_PLATFORMS=cpu" in why, why
+
+
+def test_npt_box_limit_error_saves_restart_checkpoint(tmp_path, monkeypatch):
+    """When the CPU engine's minimum-image box limit is hit mid-NPT, perform_md_flash flushes
+    buffered frames, saves a restart checkpoint at the last accepted cycle, and raises cleanly."""
+    from ase.io import write
+    from so3lr.cli.so3lr_cli import YAML_DEFAULTS
+    from so3lr.flash import check, md as flash_md
+    atoms = _water()
+    write(tmp_path / "in.xyz", atoms)
+    restart = tmp_path / "r.npz"
+
+    class ShrinkingCpu:
+        P = 1
+        device_mesh = None
+        calls = 0
+
+        def energy_forces_staged(self, R):
+            import jax.numpy as jnp
+            return jnp.zeros((), R.dtype), jnp.zeros_like(R)
+
+        def energy_forces_strain_staged(self, R, diag=False):
+            import jax.numpy as jnp
+            self.calls += 1
+            if self.calls > 3:
+                raise check.CpuBoxLimitError("CPU engine: the box shrank under twice the cutoff")
+            w = jnp.zeros((3,) if diag else (), R.dtype)
+            return jnp.zeros((), R.dtype), jnp.zeros_like(R), w
+
+        def set_box(self, box):
+            pass
+
+    monkeypatch.setattr(flash_md, "cpu_problem", lambda *a, **k: None)
+    monkeypatch.setattr(flash_md, "build_engine", lambda *a, **k: (ShrinkingCpu(), True))
+    s = dict(YAML_DEFAULTS, input_file=str(tmp_path / "in.xyz"), output_file=str(tmp_path / "out.extxyz"),
+             output_format="extxyz", log_file=str(tmp_path / "out.log"), restart_save_path=str(restart),
+             ensemble="npt", npt_coupling="isotropic", md_P=1.0, md_T=300.0, md_dt=0.5, md_cycles=4, md_steps=2,
+             save_buffer=10, precision="float64", relax_before_run=False, engine="cpu", lr_cutoff=6.0, **KSPACE)
+    with pytest.raises(check.CpuBoxLimitError, match="shrank under twice"):
+        flash_md.perform_md_flash(s)
+    assert restart.is_file()
+    with np.load(restart, allow_pickle=False) as ckpt:
+        assert int(ckpt["step"]) == 1
+    assert (tmp_path / "out.extxyz").is_file()
 
 
 def test_auto_stays_on_neighbour_lists_and_says_cpu_could_run(monkeypatch):

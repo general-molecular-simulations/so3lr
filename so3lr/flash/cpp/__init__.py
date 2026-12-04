@@ -20,15 +20,12 @@ import jax
 logger = logging.getLogger("SO3LR")
 HERE = os.path.dirname(os.path.abspath(__file__))
 FLAGS = ["-O3", "-std=c++17", "-fPIC", "-shared", "-fno-math-errno", "-fno-trapping-math", "-Wno-unknown-pragmas"]
-SOURCES = ("attn.cc", "terms.cc", "rows.cc", "pme.cc", "post.cc", "fft.cc", "proj.cc", "heads.cc", "serial.cc",
-           "attn_none.cc")
+SOURCES = ("attn.cc", "terms.cc", "rows.cc", "pme.cc", "post.cc", "serial.cc")
 HEADERS = ("cells.h", "omp_shim.h", "dense.h", "fft.h", "sched.h", "pin.h", "projblk.h", "headsblk.h",
            "ylm.h")
-SYMBOLS = {"attn_fwd": "AttnFwd", "attn_bwd": "AttnBwd", "l0_fwd": "L0Fwd", "l0_bwd": "L0Bwd", "rep": "Rep",
-           "post_fwd": "PostFwd", "post_bwd": "PostBwd", "rfft3": "Rfft3", "irfft3": "Irfft3",
-           "proj_fwd": "ProjFwd", "proj_bwd": "ProjBwd", "heads_fwd": "HeadsFwd", "heads_bwd": "HeadsBwd",
-           "postx_fwd": "PostXFwd", "postx_bwd": "PostXBwd", "postproj_fwd": "PostProjFwd",
-           "projpost_bwd": "ProjPostBwd", "postheads_fwd": "PostHeadsFwd", "headspost_bwd": "HeadsPostBwd"}
+SYMBOLS = {"attn_fwd": "AttnFwd", "attn_bwd": "AttnBwd", "l0_bwd": "L0Bwd", "rep": "Rep",
+           "postproj_fwd": "PostProjFwd", "projpost_bwd": "ProjPostBwd",
+           "postheads_fwd": "PostHeadsFwd", "headspost_bwd": "HeadsPostBwd"}
 LR_SYMBOLS = ("F32", "F64", "D32")   # the long range, geometry: positions and model float32, float64, or 64 and 32
 
 
@@ -37,8 +34,12 @@ class BuildError(RuntimeError):
 
 
 def compiler():
-    for cand in (os.environ.get("SO3LR_CXX"), shutil.which("g++"), shutil.which("c++")):
-        if cand and os.path.isfile(cand):
+    env = (os.environ.get("SO3LR_CXX") or "").strip()
+    if env:
+        return shutil.which(env)
+    for name in ("g++", "c++"):
+        cand = shutil.which(name)
+        if cand:
             return cand
     return None
 
@@ -67,19 +68,34 @@ def cpu_model():
     return "\n".join(seen.values()) or platform.processor() + platform.machine()
 
 
-@functools.cache
 def problem():
     """Why the kernels cannot be built here (None: they can)."""
+    return _problem((os.environ.get("SO3LR_CXX") or "").strip())
+
+
+@functools.cache
+def _problem(env_cxx):
     if not sys.platform.startswith(("linux", "darwin")):
         return f"the C++ kernels are built on Linux and macOS only (this is {sys.platform})"
     cxx = compiler()
     if cxx is None:
+        if env_cxx:
+            return f"SO3LR_CXX={env_cxx!r} not found (not an executable file or on PATH)"
         return "no C++ compiler (set SO3LR_CXX, or install g++)"
     major = gcc_major(cxx)
     if major is not None and major < MIN_GCC:
         return (f"{cxx} is GCC {major}, and the kernels need GCC {MIN_GCC} or newer (load a newer GCC, or point "
                 f"SO3LR_CXX at one)")
     return None
+
+
+def jax_started():
+    """Whether JAX has already initialized its backends in this process."""
+    try:
+        from jax._src import xla_bridge
+        return bool(xla_bridge.backends_are_initialized())
+    except (ImportError, AttributeError):
+        return True
 
 
 MIN_GCC = 11          # the kernels use __builtin_bit_cast, which GCC has from 11 on
@@ -195,14 +211,17 @@ def _load(variant):
     h.update((" ".join(flags) + compiler_version(cxx) + cpu_model() + jax.__version__).encode())
     key = h.hexdigest()[:16]
     root = cache_root()
-    os.makedirs(root, exist_ok=True)
     out = os.path.join(root, f"lib_cpu_{key}.so")
     if not os.path.isfile(out):
         import fcntl
-        with open(os.path.join(root, ".lock"), "w") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            if not os.path.isfile(out):
-                _build(cxx, srcs, flags, out)
+        try:
+            os.makedirs(root, exist_ok=True)
+            with open(os.path.join(root, f"{key}.lock"), "w") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                if not os.path.isfile(out):
+                    _build(cxx, srcs, flags, out)
+        except OSError as exc:
+            raise BuildError(f"CPU kernels: cannot write cache {root} ({exc})") from exc
     # OpenMP's threads sleep between calls instead of spinning (XLA's own pool runs the rest),
     # after a short spin (libgomp's GOMP_SPINCOUNT, which PASSIVE's zero gives way to; ~0.1 ms): a
     # call runs ~45 parallel regions back to back, and waking a sleeping team costs ~70 us at 32
@@ -221,8 +240,7 @@ def _load(variant):
     targets = [(f"{prefix}_{name}_{sfx}", sym + sfx) for name, sym in SYMBOLS.items() for sfx in ("F32", "F64")]
     targets += [(f"{prefix}_rows_{sfx}", "Rows" + sfx) for sfx in ("F32", "F64")]
     targets += [(f"{prefix}_{name}_{sfx}", sym + sfx) for sfx in LR_SYMBOLS
-                for name, sym in (("lr", "Lr"), ("geo_fwd", "GeoFwd"), ("geo_bwd", "GeoBwd"), ("geox_bwd", "GeoXBwd"),
-                                  ("pme_spread", "PmeSpread"), ("pme_gather", "PmeGather"), ("pme_mesh", "PmeMesh"),
+                for name, sym in (("lr", "Lr"), ("geox_bwd", "GeoXBwd"), ("pme_mesh", "PmeMesh"),
                                   ("geol0_fwd", "GeoL0Fwd"))]
     # each target twice: called directly, and on the library's own thread (serial.cc's server)
     # under SERVER_SUFFIX (CpuSO3LR takes those for large systems: use_server)
@@ -244,17 +262,9 @@ def _load(variant):
             jax.ffi.register_ffi_target(target, jax.ffi.pycapsule(fn), platform="cpu")
     lib.so3lr_rows.restype = ctypes.c_int
     lib.so3lr_rows.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_double, ctypes.c_int,
-                               ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
-    lib.so3lr_pairs.restype = ctypes.c_int
-    lib.so3lr_pairs.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-                                ctypes.c_void_p, ctypes.c_void_p]
-    lib.so3lr_attn_colour.restype = ctypes.c_int
-    lib.so3lr_attn_colour.argtypes = [ctypes.c_int, ctypes.c_int]
-    lib.so3lr_attn_keep.restype = ctypes.c_int
-    lib.so3lr_attn_keep.argtypes = [ctypes.c_int, ctypes.c_int]
-    lib.so3lr_attn_keep_team.argtypes = [ctypes.c_int, ctypes.c_int]
-    lib.so3lr_attn_keep_calls.restype = ctypes.c_longlong
-    lib.so3lr_attn_keep_calls.argtypes = [ctypes.c_int]
+                               ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+    lib.so3lr_attn_hybrid.restype = ctypes.c_int
+    lib.so3lr_attn_hybrid.argtypes = [ctypes.c_int, ctypes.c_int]
     lib.so3lr_sched_size.restype = ctypes.c_int64
     lib.so3lr_sched_size.argtypes = [ctypes.c_int64, ctypes.c_int64]
     lib.so3lr_sched.restype = ctypes.c_int64
@@ -269,7 +279,7 @@ def _load(variant):
     lib.so3lr_team_set.restype = ctypes.c_int
     lib.so3lr_team_set.argtypes = [ctypes.c_int, ctypes.c_int]
     lib.so3lr_team_calls.restype = ctypes.c_int64
-    for name in ("so3lr_rows", "so3lr_pairs", "so3lr_sched"):     # the same on the server (serial.cc)
+    for name in ("so3lr_rows", "so3lr_sched"):     # the same on the server (serial.cc)
         srv = getattr(lib, name + "_srv")
         srv.restype, srv.argtypes = getattr(lib, name).restype, getattr(lib, name).argtypes
     return prefix, lib
@@ -336,7 +346,11 @@ def use_server(n, threads, subset=False):
         raise ValueError(f"SO3LR_CPU_SERIAL must be auto, server or off (not {v!r})")
     if threads <= 1 or v in ("off", "0"):
         return False
-    return v in ("server", "1") or n >= SERVER_ATOMS or (subset and n >= SUBSET_SERVER_ATOMS)
+    if v in ("server", "1"):
+        return True
+    if not sys.platform.startswith("linux"):
+        return False
+    return n >= SERVER_ATOMS or (subset and n >= SUBSET_SERVER_ATOMS)
 
 
 _ARENA = {}
@@ -362,12 +376,7 @@ def single_arena():
     if os.environ.get("MALLOC_ARENA_MAX") or "arena_max" in os.environ.get("GLIBC_TUNABLES", ""):
         ok = True                                   # the user's own setting
     elif os.environ.get("SO3LR_CPU_KEEP_MEMORY", "1") != "0" and sys.platform.startswith("linux"):
-        try:
-            from jax._src import xla_bridge
-            started = xla_bridge.backends_are_initialized()
-        except (ImportError, AttributeError):
-            started = True
-        if started:
+        if jax_started():
             ok = False                              # too late to help: malloc left as it is
         else:
             try:
@@ -452,12 +461,11 @@ def numa_interleave(n):
         raise ValueError(f"SO3LR_CPU_INTERLEAVE must be auto, socket, all or 0 (not {mode!r})")
     if os.environ.get("SO3LR_CPU_THREADS") or os.environ.get("SO3LR_CPU_PIN", "1").strip() == "0":
         return None
+    if jax_started():
+        return None
     try:
-        from jax._src import xla_bridge
-        if xla_bridge.backends_are_initialized():
-            return None
         cpus = os.sched_getaffinity(0)
-    except (ImportError, AttributeError):
+    except AttributeError:
         return None
     topo = _cpu_topology(cpus)
     if not topo:

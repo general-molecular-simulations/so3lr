@@ -1,7 +1,6 @@
-// What the CPU engine's per-atom kernels (post.cc, heads.cc) share: 256-bit vectors of T, a
-// fast exp for float (Cephes' polynomial; double: std::exp), the logistic function, and dense
-// layers over weights packed in column panels: W[K][N], its columns zero-padded to whole vectors
-// (W8 lanes), panel p = W[0:K][p W8:(p+1) W8] row-major at offset p K W8 (CpuSO3LR._panels).
+// What the CPU engine's dense kernels (post.cc, headsblk.h, projblk.h, attn.cc) share: 256-bit
+// vectors of T, a fast exp for float (Cephes' polynomial; double: std::exp), the logistic
+// function, register pinning, and dense layers over weights packed in 2-vector column panels.
 #pragma once
 #include <cmath>
 #include <cstddef>
@@ -16,6 +15,16 @@ template <typename T>
 static inline PV<T> pload(const T* p) { PV<T> v; __builtin_memcpy(&v, p, sizeof(v)); return v; }
 template <typename T>
 static inline void pstore(T* p, PV<T> v) { __builtin_memcpy(p, &v, sizeof(v)); }
+
+// Keep a loaded weight vector in a register (prevent GCC folding the load into each FMA).
+template <typename VV>
+static inline void pin_reg(VV& v) {
+#if defined(__AVX__)
+  asm volatile("" : "+x"(v));
+#else
+  (void)v;
+#endif
+}
 
 static inline float pexp(float x) {
   x = x < -87.0f ? -87.0f : (x > 88.0f ? 88.0f : x);
@@ -34,9 +43,33 @@ static inline double pexp(double x) { return std::exp(x); }
 template <typename T>
 static inline T sigm(T z) { return T(1) / (T(1) + pexp(-z)); }
 
+#if defined(__AVX2__) && defined(__FMA__)
+#include <immintrin.h>
+#define DENSE_FAST_SIG 1
+static inline __m256 psig8(__m256 x) {
+  __m256 t = _mm256_min_ps(_mm256_max_ps(_mm256_sub_ps(_mm256_setzero_ps(), x), _mm256_set1_ps(-87.0f)),
+                           _mm256_set1_ps(88.0f));
+  const __m256 n = _mm256_floor_ps(_mm256_fmadd_ps(t, _mm256_set1_ps(1.44269504088896341f), _mm256_set1_ps(0.5f)));
+  __m256 r = _mm256_fnmadd_ps(n, _mm256_set1_ps(0.693359375f), t);
+  r = _mm256_fnmadd_ps(n, _mm256_set1_ps(-2.12194440e-4f), r);
+  __m256 pz = _mm256_set1_ps(1.9875691500E-4f);
+  pz = _mm256_fmadd_ps(pz, r, _mm256_set1_ps(1.3981999507E-3f));
+  pz = _mm256_fmadd_ps(pz, r, _mm256_set1_ps(8.3334519073E-3f));
+  pz = _mm256_fmadd_ps(pz, r, _mm256_set1_ps(4.1665795894E-2f));
+  pz = _mm256_fmadd_ps(pz, r, _mm256_set1_ps(1.6666665459E-1f));
+  pz = _mm256_fmadd_ps(pz, r, _mm256_set1_ps(5.0000001201E-1f));
+  const __m256 y = _mm256_add_ps(_mm256_fmadd_ps(_mm256_mul_ps(pz, r), r, r), _mm256_set1_ps(1.0f));
+  const __m256i e2 = _mm256_slli_epi32(_mm256_add_epi32(_mm256_cvttps_epi32(n), _mm256_set1_epi32(127)), 23);
+  const __m256 d = _mm256_fmadd_ps(y, _mm256_castsi256_ps(e2), _mm256_set1_ps(1.0f));
+  __m256 rc = _mm256_rcp_ps(d);
+  return _mm256_mul_ps(rc, _mm256_fnmadd_ps(d, rc, _mm256_set1_ps(2.0f)));
+}
+#endif
+
+
 // out[b][c:c + V W8] = bias[c:c + V W8] (or 0) + in[b][0:K] W[0:K][c:c + V W8] for MR rows (in
 // and out with row strides li, lo): V vectors of columns from the packed panels at P (panel c / W8
-// first). The sizes at run time (heads.cc's: the heads' widths are the model's).
+// first). The sizes at run time (headsblk.h / projblk.h).
 template <typename T, int MR, int V>
 static inline void tile_rt(const T* in, int li, const T* P, int K, const T* bias, T* out, int lo, int c) {
   constexpr int W = W8<T>;
@@ -48,10 +81,8 @@ static inline void tile_rt(const T* in, int li, const T* P, int K, const T* bias
   for (int kk = 0; kk < K; ++kk) {
     PV<T> wv[V];
     for (int k = 0; k < V; ++k) {
-      PV<T> w = pload(P + ((size_t)k * K + kk) * W);
-#if defined(__AVX__)
-      __asm__("" : "+x"(w));             // in a register, not folded into every row's FMA (post.cc)
-#endif
+      PV<T> w = pload(P + ((size_t)kk * V + k) * W);
+      pin_reg(w);
       wv[k] = w;
     }
     for (int b = 0; b < MR; ++b) {

@@ -5,14 +5,12 @@
 // need not be wrapped.
 #include "omp_shim.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
-#include <algorithm>
 #include <memory>
-#include <sys/mman.h>
-#include <new>
 #include <vector>
 
 #include "fft.h"
@@ -58,7 +56,7 @@ static inline void lagrange4(PT u, int n, int* idx, T* w, T* dw) {
 // more than the work) none but this one. Never a count in between: a smaller team than the
 // other kernels' makes the OpenMP runtime end its other threads and start them again after.
 static inline int pme_threads(int64_t threads, int n) {
-  return n < PME_SERIAL ? 1 : (threads > 0 ? (int)threads : omp_get_max_threads());
+  return n < PME_SERIAL ? 1 : cpupin::nthreads(threads);
 }
 
 template <ffi::DataType DT>
@@ -75,84 +73,14 @@ static inline int first_plane(const PT* r, int i, PT sc0, int n0) {
   return wrap_mod((long)std::floor(r[3 * i] * sc0) - 1, n0);
 }
 
-// slab sl of ns: its planes zeroed, then the atoms that reach into them added
-template <typename PT, typename T>
-static void spread_slab(const PT* r, const T* wt, const PT* sc, const int* first, T* m, int n, const int* N, int sl,
-                        int ns) {
-  const size_t plane = (size_t)N[1] * N[2];
-  const int p0 = (int)((long)sl * N[0] / ns), p1 = (int)((long)(sl + 1) * N[0] / ns), th = p1 - p0;
-  std::memset(m + (size_t)p0 * plane, 0, sizeof(T) * plane * th);
-  const int lo = ((p0 - 3) % N[0] + N[0]) % N[0], nb = std::min(th + 3, N[0]);   // the first planes that reach it
-  for (int i = 0; i < n; ++i) {
-    int d = first[i] - lo;
-    if (d < 0) d += N[0];
-    if (d >= nb) continue;
-    int ix[4], iy[4], iz[4];
-    T wx[4], wy[4], wz[4];
-    lagrange4<PT, T>(r[3 * i] * sc[0], N[0], ix, wx, nullptr);
-    lagrange4<PT, T>(r[3 * i + 1] * sc[1], N[1], iy, wy, nullptr);
-    lagrange4<PT, T>(r[3 * i + 2] * sc[2], N[2], iz, wz, nullptr);
-    const T q = wt[i];
-    const bool zrun = iz[0] + 3 < N[2];
-    for (int a = 0; a < 4; ++a) {
-      if ((unsigned)(ix[a] - p0) >= (unsigned)th) continue;
-      T* pl = m + (size_t)ix[a] * plane;
-      for (int b = 0; b < 4; ++b) {
-        const T qab = q * wx[a] * wy[b];
-        T* row = pl + (size_t)iy[b] * N[2];
-        if (zrun) {
-          T* rz = row + iz[0];
-          for (int c = 0; c < 4; ++c) rz[c] += qab * wz[c];
-        } else {
-          for (int c = 0; c < 4; ++c) row[iz[c]] += qab * wz[c];
-        }
-      }
-    }
-  }
-}
-
-template <typename PT, typename T>
-static void spread(const PT* r, const T* wt, const PT* box, T* m, int n, int n0, int n1, int n2, int64_t threads) {
-  const int N[3] = {n0, n1, n2};
-  const PT sc[3] = {PT(n0) / box[0], PT(n1) / box[1], PT(n2) / box[2]};
-  const int nt = pme_threads(threads, n);
-  const int ns = std::max(1, std::min(nt, N[0]));      // (more slabs than threads: slower)
-  std::unique_ptr<int[]> first(new int[n]);
-  if (nt == 1) {
-    for (int i = 0; i < n; ++i) first[i] = first_plane(r, i, sc[0], N[0]);
-    spread_slab(r, wt, sc, first.get(), m, n, N, 0, 1);
-    return;
-  }
-  const cpupin::Plan& pins = cpupin::plan(nt);
-#pragma omp parallel num_threads(nt)
-  {
-    cpupin::pin(pins);
-#pragma omp for schedule(dynamic, 1024)
-    for (int i = 0; i < n; ++i) first[i] = first_plane(r, i, sc[0], N[0]);
-#pragma omp for schedule(dynamic, 1)
-    for (int sl = 0; sl < ns; ++sl) spread_slab(r, wt, sc, first.get(), m, n, N, sl, ns);
-  }
-}
-
-template <ffi::DataType PD, ffi::DataType DT>
-static ffi::Error SpreadImpl(B<PD> R, B<DT> w, B<PD> L, RB<DT> rho, int64_t n0, int64_t n1, int64_t n2,
-                             int64_t threads) {
-  spread(R.typed_data(), w.typed_data(), L.typed_data(), rho->typed_data(), (int)w.dimensions()[0], (int)n0,
-         (int)n1, (int)n2, threads);
-  return ffi::Error::Success();
-}
-
-// phi_i = sum W pot / V and d phi / d r_i (scale_a / V sum dW_a pot); scal = [1 / V]. Per atom
-// the 4 z values of each of its 16 rows as a vector: S = sum_ab wx_a wy_b g_ab (and with dx_a,
-// dy_b), then the z weights' dot products
 template <typename T> struct V4T;
 template <> struct V4T<float> { typedef float v __attribute__((vector_size(16))); };
 template <> struct V4T<double> { typedef double v __attribute__((vector_size(32))); };
 template <typename T> using V4 = typename V4T<T>::v;
 
 template <typename PT, typename T>
-static inline void gather_atom(const PT* r, const T* m, const PT* sc, const int* N, T inv_v, int i, T* o, T* ox, T* oy,
-                               T* oz) {
+static inline void gather_one(const PT* r, const T* m, const PT* sc, const int* N, T inv_v, int i,
+                              T& o, T& ox, T& oy, T& oz) {
   int ix[4], iy[4], iz[4];
   T wx[4], wy[4], wz[4], dx[4], dy[4], dz[4];
   lagrange4<PT, T>(r[3 * i] * sc[0], N[0], ix, wx, dx);
@@ -180,111 +108,23 @@ static inline void gather_atom(const PT* r, const T* m, const PT* sc, const int*
     sy += wz[c] * Sy[c];
     sz += dz[c] * S[c];
   }
-  o[i] = s * inv_v;
-  ox[i] = sx * (T)sc[0] * inv_v;
-  oy[i] = sy * (T)sc[1] * inv_v;
-  oz[i] = sz * (T)sc[2] * inv_v;
+  o = s * inv_v;
+  ox = sx * (T)sc[0] * inv_v;
+  oy = sy * (T)sc[1] * inv_v;
+  oz = sz * (T)sc[2] * inv_v;
 }
-
-template <typename PT, typename T>
-static void gather(const PT* r, const T* m, const PT* box, T inv_v, int n, int n0, int n1, int n2, int64_t threads,
-                   T* o, T* ox, T* oy, T* oz) {
-  const int N[3] = {n0, n1, n2};
-  const PT sc[3] = {PT(n0) / box[0], PT(n1) / box[1], PT(n2) / box[2]};
-  const int nt = pme_threads(threads, n);
-  if (nt == 1) {
-    for (int i = 0; i < n; ++i) gather_atom(r, m, sc, N, inv_v, i, o, ox, oy, oz);
-    return;
-  }
-  const cpupin::Plan& pins = cpupin::plan(nt);
-#pragma omp parallel num_threads(nt)
-  {
-    cpupin::pin(pins);
-#pragma omp for schedule(dynamic, 128)
-    for (int i = 0; i < n; ++i) gather_atom(r, m, sc, N, inv_v, i, o, ox, oy, oz);
-  }
-}
-
-template <ffi::DataType PD, ffi::DataType DT>
-static ffi::Error GatherImpl(B<PD> R, B<DT> pot, B<PD> L, B<DT> scal, RB<DT> phi, RB<DT> gx, RB<DT> gy, RB<DT> gz,
-                             int64_t n0, int64_t n1, int64_t n2, int64_t threads) {
-  gather(R.typed_data(), pot.typed_data(), L.typed_data(), scal.typed_data()[0], (int)phi->dimensions()[0],
-         (int)n0, (int)n1, (int)n2, threads, phi->typed_data(), gx->typed_data(), gy->typed_data(),
-         gz->typed_data());
-  return ffi::Error::Success();
-}
-
-// One PME mesh whole (CpuSO3LR._pme_part_cpp: the spread, rfftn, the k-space products and sums,
-// irfftn, the gather and the per-atom terms after, which XLA ran as ~20 small ops between the
-// kernels). Positions R and the box L0 scaled by 1 + eps here; Lk = L / kdiv the box in the
-// potential's unit (k-vectors, volume), K and dK/dk^2 on the half spectrum (the box's). cst (as
-// so3lr's Python numbers, rounded to T where XLA's ops did): 0.5 sign, sign, -sign, self
-// correction, 2 bg, sign bg, kdiv. Out: E = sum 0.5 sign w pot2 as (hi, lo) (summed in double),
-// dE/dw = sign pot2, the forces -sign w dphi/dR [n, 3], dE/d(strain) per axis (strain 0: not
-// wanted, zeros: no virial sums, dK not read).
-// The mesh's buffers are left uninitialised (every point is written before it is read: the
-// spread's slabs zero their planes, each pass writes its lines), the potential in the charge
-// mesh's place; the k-space product and its sums inside the axis-0 pass, between its forward and
-// inverse FFTs (one pass over the spectrum, not three).
-// One parallel region for the whole mesh, its phases (positions, first planes and weights' sums;
-// the spread; each FFT pass; the gather; the per-atom terms) apart by barriers, not a region per
-// phase: ~9 regions' fork and join a mesh, each also a team woken onto both sockets, had made PME
-// slower on two sockets than on one (12k water, both meshes: 3.2 ms on 41 cores, 5.2 on 82; in one
-// region 2.1 on 82; 98k: 16.4 -> 10.5 ms). The FFTs on fewer threads (the first k of the team,
-// one socket) were slower still on both meshes at 12k and 98k.
-// 32768 points (32^3): set when every FFT pass had a parallel region of its own (262144 then). In
-// the one region the team is awake anyway, and threaded FFTs win from the smallest meshes tried:
-// both meshes' calls a step, serial vs threaded (the CLI's default dispersion spacing: its mesh
-// under 262144 points at 1.5k-6k water), 1.5k water on 8 cores 0.70 -> 0.48 ms, on
-// 32 0.60 -> 0.32; 6k on 32 cores 2.2 -> 0.86, on 34 + 34 2.57 -> 0.89 (the step 27.7 -> 25.2 ms);
-// threshold 32768 and 0 the same within noise (alternating, 2 rounds)
 #ifndef PME_FFT_SERIAL
 #define PME_FFT_SERIAL 32768
 #endif
-static inline int64_t env_int(const char* name, int64_t dflt) {
-  const char* e = std::getenv(name);
-  return e && *e ? (int64_t)std::atoll(e) : dflt;
-}
 // the FFTs on one thread for meshes under PME_FFT_SERIAL points ($SO3LR_PME_FFT_SERIAL), where
 // waking the team costs more than it saves
 static inline int64_t pme_fft_serial() {
-  static const int64_t v = env_int("SO3LR_PME_FFT_SERIAL", PME_FFT_SERIAL);
+  static const int64_t v = cpupin::env_int("SO3LR_PME_FFT_SERIAL", PME_FFT_SERIAL);
   return v;
 }
-template <typename T>
-struct Raw {                                  // an array left uninitialised
-  std::unique_ptr<T[]> p;
-  explicit Raw(size_t n) : p(new T[n > 0 ? n : 1]) {}
-  T* get() const { return p.get(); }
-};
-// The mesh and the half spectrum: the calling thread's own buffers (kept, grown, never shrunk;
-// contents left from the last call; mmap's pages, on cache lines' starts), not new ones a call
-// from the heap: nothing allocated in a call, and the pages stay where the threads that first
-// wrote them put them. With the twiddles kept too (tw_kept), 12k water, both meshes, medians of 3:
-// 1.67 -> 1.57 ms on 32 cores, 1.82 -> 1.48 on 32 + 32 (which of the three gains how much: not
-// measured). (Tried: MADV_HUGEPAGE on them, for the axis-0 pass's lines a page apart: no
-// faster.) The server's thread runs every mesh: one pair of buffers
-// (two meshes share them, one call after the other).
-struct KeptBuf {
-  void* p = nullptr;
-  size_t cap = 0;
-  KeptBuf() = default;
-  KeptBuf(const KeptBuf&) = delete;
-  KeptBuf& operator=(const KeptBuf&) = delete;
-  ~KeptBuf() { if (p) munmap(p, cap); }
-  void* get(size_t bytes) {
-    if (bytes <= cap) return p;
-    if (p) munmap(p, cap);
-    p = nullptr;
-    cap = 0;
-    void* q = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (q == MAP_FAILED) throw std::bad_alloc();
-    p = q;
-    cap = bytes;
-    return p;
-  }
-};
-// the twiddles of a length-n transform, the calling thread's (made once per length)
+// The mesh and the half spectrum use cpupin::KeptBuf (pin.h): per-thread mmap buffers kept and
+// grown across calls so nothing allocates per call and pages stay on their first-touch NUMA nodes.
+// The twiddles of a length-n transform, the calling thread's (made once per length):
 template <typename T>
 static inline const Tw<T>& tw_kept(int n) {
   static thread_local std::vector<std::unique_ptr<Tw<T>>> kept;
@@ -318,7 +158,7 @@ static ffi::Error PmeMeshImpl(B<PD> R, B<PD> eps, B<PD> L0, B<DT> w, B<DT> K, B<
   // team (the threads the region has), or for meshes under pme_fft_serial points its first one (a
   // mesh of that size has its FFTs threaded at any atom count, as before)
   const bool small_mesh = (int64_t)nm < pme_fft_serial();
-  const int nt = small_mesh ? pme_threads(threads, n) : (threads > 0 ? (int)threads : omp_get_max_threads());
+  const int nt = small_mesh ? pme_threads(threads, n) : cpupin::nthreads(threads);
   const int N[3] = {(int)n0, (int)n1, (int)n2};
   const PT* c = cst.typed_data();
   const PT* e = eps.typed_data();
@@ -331,18 +171,17 @@ static ffi::Error PmeMeshImpl(B<PD> R, B<PD> eps, B<PD> L0, B<DT> w, B<DT> K, B<
   const T inv_v = (T)(PT(1) / (Lk[0] * Lk[1] * Lk[2]));
   const PT* r = R.typed_data();
   const T* wt = w.typed_data();
-  Raw<PT> posb((size_t)3 * n);                // the positions scaled with the box (the mesh coordinates stay)
-  Raw<int> firstb(n);
-  static thread_local KeptBuf mesh_buf, spec_buf;
-  T* const mesh_p = static_cast<T*>(mesh_buf.get(sizeof(T) * nm));     // the charges, then the potential
-  T* const spec_p = static_cast<T*>(spec_buf.get(sizeof(T) * 2 * nhp)); // the half spectrum
-  Raw<T> pg((size_t)4 * n);
-  PT* pos = posb.get();
-  int* first = firstb.get();
+  static thread_local cpupin::KeptBuf mesh_buf, spec_buf, pos_buf, first_buf, pord_buf, poff_buf, phist_buf;
+  PT* const pos = pos_buf.get<PT>(3 * (size_t)std::max(n, 1));
+  int* const first = first_buf.get<int>((size_t)std::max(n, 1));
+  int* const pord = pord_buf.get<int>((size_t)std::max(n, 1));
+  int* const poff = poff_buf.get<int>((size_t)n0 + 1);
+  int* const phist = phist_buf.get<int>((size_t)nt * (size_t)n0);
+  T* const mesh_p = mesh_buf.get<T>(nm);         // the charges, then the potential
+  T* const spec_p = spec_buf.get<T>(2 * nhp);    // the half spectrum
   T* rho = mesh_p;
   T* pot = rho;                               // (the charges are spent by then)
   std::complex<T>* X = reinterpret_cast<std::complex<T>*>(spec_p);
-  T *phi = pg.get(), *gx = phi + n, *gy = gx + n, *gz = gy + n;
   const Tw<T>&w0 = tw_kept<T>((int)n0), &w1 = tw_kept<T>((int)n1), &wh = tw_kept<T>((int)n2 / 2),
               &wn = tw_kept<T>((int)n2);
   const T* Kp = K.typed_data();
@@ -355,11 +194,13 @@ static ffi::Error PmeMeshImpl(B<PD> R, B<PD> eps, B<PD> L0, B<DT> w, B<DT> K, B<
   const int lines0 = (int)(n1 * m2p);
   const size_t st0 = (size_t)n1 * m2p;
   const int nblk0 = (lines0 + FW - 1) / FW;
-  std::vector<double> part(strain ? (size_t)nblk0 * 4 : 0);
+  static thread_local cpupin::KeptBuf part_buf, wsum_buf, esum_buf;
+  double* const part = strain ? part_buf.get<double>((size_t)std::max(nblk0, 1) * 4) : nullptr;
   // the per-atom terms' sums by fixed blocks of atoms (the same sums on any threads)
   constexpr int BLK = 256;
   const int nb = (n + BLK - 1) / BLK;
-  std::vector<double> wsum(nb), esum(nb);
+  double* const wsum = wsum_buf.get<double>((size_t)std::max(nb, 1));
+  double* const esum = esum_buf.get<double>((size_t)std::max(nb, 1));
   const T half_sign = (T)c[0], sign = (T)c[1], neg_sign = (T)c[2], self = (T)c[3], two_bg = (T)c[4];
   T* og = gw->typed_data();
   T* of = frc->typed_data();
@@ -367,15 +208,24 @@ static ffi::Error PmeMeshImpl(B<PD> R, B<PD> eps, B<PD> L0, B<DT> w, B<DT> K, B<
   // one thread's FFTs, ~0.1-1 ms)
   cpupin::Barrier all;
   // the FFT passes' claim cursors (fft.h's Team: 5 passes) and the team's sockets
-  std::vector<FftCur> fcur(nt > 1 ? (size_t)5 * nt : 0);
+  static thread_local std::unique_ptr<FftCur[]> fcur_kept;
+  static thread_local size_t fcur_cap = 0;
+  const size_t nfcur = nt > 1 ? (size_t)5 * nt : 0;
+  if (nfcur > fcur_cap) { fcur_kept.reset(new FftCur[nfcur]); fcur_cap = nfcur; }
+  FftCur* const fcur = fcur_kept.get();
+  for (size_t q = 0; q < nfcur; ++q) fcur[q].v.store(0, std::memory_order_relaxed);
   const std::vector<int> fpkg = cpupin::team_pkgs(nt);
   // thread t of a team of nth (nth 1: no region, no barriers)
   auto mesh_all = [&](int t, int nth) {
     int lo, hi;
     cpupin::run_atoms(n, t, nth, lo, hi);          // (pin.h: the attention's split)
+    int* const myh = phist + (size_t)t * N[0];
+    std::memset(myh, 0, sizeof(int) * N[0]);
     for (int i = lo; i < hi; ++i) {
       for (int a = 0; a < 3; ++a) pos[3 * i + a] = r[3 * i + a] * (PT(1) + e[a]);
-      first[i] = first_plane(pos, i, sc[0], N[0]);
+      const int fp = first_plane(pos, i, sc[0], N[0]);
+      first[i] = fp;
+      ++myh[fp];
     }
     cpupin::run_blocks(n, BLK, t, nth, lo, hi);
     for (int b = lo; b < hi; ++b) {
@@ -384,13 +234,68 @@ static ffi::Error PmeMeshImpl(B<PD> R, B<PD> eps, B<PD> L0, B<DT> w, B<DT> K, B<
       wsum[b] = s;
     }
     all.wait(nth, 100000);
-    {                                         // the spread: a slab of x planes per thread
+    if (t == 0) {
+      int acc = 0;
+      for (int pl = 0; pl < N[0]; ++pl) {
+        poff[pl] = acc;
+        for (int u = 0; u < nth; ++u) {
+          int& h = phist[(size_t)u * N[0] + pl];
+          const int c_ = h;
+          h = acc;
+          acc += c_;
+        }
+      }
+      poff[N[0]] = n;
+    }
+    all.wait(nth, 100000);
+    cpupin::run_atoms(n, t, nth, lo, hi);
+    for (int i = lo; i < hi; ++i) pord[myh[first[i]]++] = i;
+    all.wait(nth, 100000);
+    {                                         // bucketed spread: only atoms reaching slab t (in order per plane)
       const int ns = std::max(1, std::min(nth, N[0]));
-      if (t < ns) spread_slab(pos, wt, sc, first, rho, n, N, t, ns);
+      if (t < ns) {
+        const size_t plane = (size_t)N[1] * N[2];
+        const int p0 = (int)((long)t * N[0] / ns), p1 = (int)((long)(t + 1) * N[0] / ns), th = p1 - p0;
+        std::memset(rho + (size_t)p0 * plane, 0, sizeof(T) * plane * th);
+        const int lo_p = ((p0 - 3) % N[0] + N[0]) % N[0], npl = std::min(th + 3, N[0]);
+        for (int d = 0; d < npl; ++d) {
+          const int fp = (lo_p + d) % N[0];
+          for (int q_ = poff[fp]; q_ < poff[fp + 1]; ++q_) {
+            const int i = pord[q_];
+            int ix[4], iy[4], iz[4];
+            T wx[4], wy[4], wz[4];
+            lagrange4<PT, T>(pos[3 * i] * sc[0], N[0], ix, wx, nullptr);
+            lagrange4<PT, T>(pos[3 * i + 1] * sc[1], N[1], iy, wy, nullptr);
+            lagrange4<PT, T>(pos[3 * i + 2] * sc[2], N[2], iz, wz, nullptr);
+            const T qv = wt[i];
+            const bool zrun = iz[0] + 3 < N[2];
+            V4<T> vwz;
+            __builtin_memcpy(&vwz, wz, sizeof(vwz));
+            for (int a = 0; a < 4; ++a) {
+              if ((unsigned)(ix[a] - p0) >= (unsigned)th) continue;
+              T* pl = rho + (size_t)ix[a] * plane;
+              const T qa = qv * wx[a];
+              for (int b = 0; b < 4; ++b) {
+                const T qab = qa * wy[b];
+                T* row = pl + (size_t)iy[b] * N[2];
+                if (zrun) {
+                  T* rz = row + iz[0];
+                  V4<T> cur;
+                  __builtin_memcpy(&cur, rz, sizeof(cur));
+                  cur += qab * vwz;
+                  __builtin_memcpy(rz, &cur, sizeof(cur));
+                } else {
+                  for (int c_ = 0; c_ < 4; ++c_) row[iz[c_]] += qab * wz[c_];
+                }
+              }
+            }
+          }
+        }
+      }
       all.wait(nth, 100000);
     }
     const int fk = small_mesh ? 1 : nth;
-    Team tm{t, fk, &all, fk > 1 ? fcur.data() : nullptr, fpkg.empty() ? nullptr : fpkg.data()};
+    Team tm{t, fk, &all, fk > 1 ? fcur : nullptr, fpkg.empty() ? nullptr : fpkg.data()};
     auto first1 = [&](int q) { return axis1_first(q, (int)n1, m2p); };
     // planes: the last axis and axis 1 one plane at a time (a task: its lines along the last axis,
     // then its columns, the plane in the thread's L2 between them), not two passes over the mesh
@@ -442,7 +347,7 @@ static ffi::Error PmeMeshImpl(B<PD> R, B<PD> eps, B<PD> L0, B<DT> w, B<DT> K, B<
             re[i0][l] = xr * kd; im[i0][l] = xi * kd;
           }
         }
-        double* pp = part.data() + (size_t)(c0 / FW) * 4;
+        double* pp = part + (size_t)(c0 / FW) * 4;
         pp[0] = ax; pp[1] = ay; pp[2] = az; pp[3] = ak;
       } else if (nv == FW) {                  // a whole vector of K a value (the same products)
         for (int i0 = 0; i0 < (int)n0; ++i0) {
@@ -472,10 +377,7 @@ static ffi::Error PmeMeshImpl(B<PD> R, B<PD> eps, B<PD> L0, B<DT> w, B<DT> K, B<
       irfft_last<T>(X, pot, (int)n0, (int)n1, (int)n2, tm, wh, wn, m2p);
     }
     if (fk < nth) all.wait(nth, 100000);      // the potential whole (fk = nth: the pass's barrier was the team's)
-    cpupin::run_atoms(n, t, nth, lo, hi);          // (pin.h: the attention's split)
-    for (int i = lo; i < hi; ++i) gather_atom(pos, pot, sc, N, inv_v, i, phi, gx, gy, gz);
-    all.wait(nth, 100000);
-    // the per-atom terms (W = sum w first, by its blocks in order: the same in every thread)
+    // fused gather + per-atom terms (wsum already complete from phase 1; no pg buffer or extra barrier)
     double Wd = 0;
     for (int b = 0; b < nb; ++b) Wd += wsum[b];
     const T W = (T)Wd;
@@ -484,11 +386,13 @@ static ffi::Error PmeMeshImpl(B<PD> R, B<PD> eps, B<PD> L0, B<DT> w, B<DT> K, B<
     for (int b = lo; b < hi; ++b) {
       double se = 0;
       for (int i = b * BLK; i < std::min(n, (b + 1) * BLK); ++i) {
-        const T p2 = phi[i] - self * wt[i] - bgw;
+        T ph, gxi, gyi, gzi;
+        gather_one(pos, pot, sc, N, inv_v, i, ph, gxi, gyi, gzi);
+        const T p2 = ph - self * wt[i] - bgw;
         se += (double)(half_sign * wt[i] * p2);
         og[i] = sign * p2;
         const T sw = neg_sign * wt[i];
-        of[3 * i] = sw * gx[i]; of[3 * i + 1] = sw * gy[i]; of[3 * i + 2] = sw * gz[i];
+        of[3 * i] = sw * gxi; of[3 * i + 1] = sw * gyi; of[3 * i + 2] = sw * gzi;
       }
       esum[b] = se;
     }
@@ -526,14 +430,7 @@ static ffi::Error PmeMeshImpl(B<PD> R, B<PD> eps, B<PD> L0, B<DT> w, B<DT> K, B<
       ffi::Ffi::Bind().Arg<B<PD>>().Arg<B<PD>>().Arg<B<PD>>().Arg<B<DT>>().Arg<B<DT>>().Arg<B<DT>>()   \
           .Arg<B<PD>>().Ret<B<DT>>().Ret<B<DT>>().Ret<B<DT>>().Ret<B<DT>>()                            \
           .Attr<int64_t>("n0").Attr<int64_t>("n1").Attr<int64_t>("n2").Attr<int64_t>("threads")        \
-          .Attr<int64_t>("strain"));                                                                   \
-  XLA_FFI_DEFINE_HANDLER_SYMBOL(PmeSpread##SFX, (SpreadImpl<PD, DT>),                                  \
-      ffi::Ffi::Bind().Arg<B<PD>>().Arg<B<DT>>().Arg<B<PD>>().Ret<B<DT>>()                             \
-          .Attr<int64_t>("n0").Attr<int64_t>("n1").Attr<int64_t>("n2").Attr<int64_t>("threads"));      \
-  XLA_FFI_DEFINE_HANDLER_SYMBOL(PmeGather##SFX, (GatherImpl<PD, DT>),                                  \
-      ffi::Ffi::Bind().Arg<B<PD>>().Arg<B<DT>>().Arg<B<PD>>().Arg<B<DT>>()                             \
-          .Ret<B<DT>>().Ret<B<DT>>().Ret<B<DT>>().Ret<B<DT>>()                                         \
-          .Attr<int64_t>("n0").Attr<int64_t>("n1").Attr<int64_t>("n2").Attr<int64_t>("threads"));
+          .Attr<int64_t>("strain"));
 DEFINE_PME(F32, ffi::F32, ffi::F32)
 DEFINE_PME(F64, ffi::F64, ffi::F64)
 DEFINE_PME(D32, ffi::F64, ffi::F32)
