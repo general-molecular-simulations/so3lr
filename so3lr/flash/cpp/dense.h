@@ -1,6 +1,7 @@
 // What the CPU engine's dense kernels (post.cc, headsblk.h, projblk.h, attn.cc) share: 256-bit
 // vectors of T, a fast exp for float (Cephes' polynomial; double: std::exp), the logistic
-// function, register pinning, and dense layers over weights packed in 2-vector column panels.
+// function, register pinning, shared block sizes, and dense layers over weights packed in
+// 2-vector column panels.
 #pragma once
 #include <cmath>
 #include <cstddef>
@@ -8,6 +9,19 @@
 #include <type_traits>
 
 #include "sme2_gemm.h"
+
+#ifndef POST_MR
+#define POST_MR (sme2::enabled<float> ? 4 : 6)
+#endif
+#ifndef POST_NB
+#define POST_NB 2
+#endif
+#ifndef POST_AB
+#define POST_AB (sme2::enabled<float> ? 32 : 24)
+#endif
+constexpr int DENSE_MR = POST_MR, DENSE_NB = POST_NB, DENSE_AB = POST_AB;
+template <typename T>
+constexpr int DENSE_BP = sizeof(T) == 4 ? (sme2::enabled<float> ? 32 : 24) : (sme2::enabled<double> ? 16 : 12);
 
 template <typename T> struct PVT;
 template <> struct PVT<float> { typedef float type __attribute__((vector_size(32))); };
@@ -69,7 +83,6 @@ static inline __m256 psig8(__m256 x) {
 }
 #elif defined(__ARM_NEON)
 #include <arm_neon.h>
-#define DENSE_NEON_SIG 1
 static inline float32x4_t psig4(float32x4_t x) {
   float32x4_t t = vminq_f32(vmaxq_f32(vnegq_f32(x), vdupq_n_f32(-87.0f)), vdupq_n_f32(88.0f));
   const float32x4_t n = vrndmq_f32(vfmaq_f32(vdupq_n_f32(0.5f), t, vdupq_n_f32(1.44269504088896341f)));
@@ -88,6 +101,30 @@ static inline float32x4_t psig4(float32x4_t x) {
 }
 #endif
 
+// Vectorized 8-lane float32 sigmoid shared across AVX2 and NEON callers.
+#if defined(DENSE_FAST_SIG) || defined(__ARM_NEON)
+#define DENSE_VEC_SIG 1
+static inline PV<float> psig(PV<float> x) {
+#if defined(DENSE_FAST_SIG)
+  __m256 v;
+  __builtin_memcpy(&v, &x, sizeof(v));
+  v = psig8(v);
+  PV<float> out;
+  __builtin_memcpy(&out, &v, sizeof(out));
+  return out;
+#else
+  float32x4_t a, b;
+  __builtin_memcpy(&a, &x, 16);
+  __builtin_memcpy(&b, reinterpret_cast<const char*>(&x) + 16, 16);
+  a = psig4(a);
+  b = psig4(b);
+  PV<float> out;
+  __builtin_memcpy(&out, &a, 16);
+  __builtin_memcpy(reinterpret_cast<char*>(&out) + 16, &b, 16);
+  return out;
+#endif
+}
+#endif
 
 // out[b][c:c + V W8] = bias[c:c + V W8] (or 0) + in[b][0:K] W[0:K][c:c + V W8] for MR rows (in
 // and out with row strides li, lo): V vectors of columns from the packed panels at P (panel c / W8
@@ -119,22 +156,7 @@ static inline void tile_rt(const T* in, int li, const T* P, int K, const T* bias
 // out[a][0:N] = (bias or 0) + in[a][0:K] W for rows a < R (R a multiple of MR; N whole vectors)
 template <typename T, int MR, int NB>
 static inline void dense_rt(const T* in, int li, const T* Wp, int K, int N, const T* bias, T* out, int lo, int R) {
-#if defined(__ARM_FEATURE_SME2)
-  if constexpr (NB == 2 && (std::is_same<T, float>::value
-#if defined(SO3LR_SME2_F64)
-                            || std::is_same<T, double>::value
-#endif
-                            )) {
-    constexpr int S2 = 2 * sme2::Ops<T>::SVL, TL = sme2::Ops<T>::TAIL;
-    if (sme2::available<T>() && (N % TL == 0)) {
-      for (int a = 0; a < R; a += S2) {
-        const int mr = (R - a) < S2 ? (R - a) : S2;
-        sme2::gemm_strided<T, false>(in + (size_t)a * li, li, Wp, K, N, bias, out + (size_t)a * lo, lo, mr);
-      }
-      return;
-    }
-  }
-#endif
+  if (NB == 2 && sme2::dense_rows(in, li, Wp, K, N, bias, out, lo, R)) return;
   constexpr int W = W8<T>, BLK = NB * W;
   const int nfull = N / BLK * BLK;
   for (int c = 0; c < nfull; c += BLK)

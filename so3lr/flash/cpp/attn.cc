@@ -35,7 +35,6 @@
 #define ATTN_NT 1                          // non-temporal stores (stream_row)
 #elif defined(__aarch64__)
 #include <arm_neon.h>
-#define ATTN_NT_ARM64 1                    // ARM64 stnp non-temporal stores (stream_row)
 #endif
 
 namespace ffi = xla::ffi;
@@ -96,7 +95,7 @@ static inline void vstore(T* p, V<T> v) { pstore(p, v); }
 template <typename T>
 static inline V<T> vsplat(T x) { return V<T>{} + x; }
 template <typename T>
-static inline T hsum(V<T> v) {                 // the lanes' sum, in lane order
+static inline T hsum(V<T> v) {                 // the lanes' sum (in lane order on non-NEON; pairwise on NEON f32)
 #if defined(__ARM_NEON)
   if constexpr (sizeof(T) == 4) {
     float32x4_t lo, hi;
@@ -217,21 +216,8 @@ static inline void gemm_h_wb_blk(const T (*h)[SH], const T* wb, T* const* w, int
 template <typename T>
 static inline void gemm_h_wb_pair(const T (*h1)[SH], const T (*h2)[SH], const T* wb1, const T* wb2,
                                   T* const* w1, T* const* w2, int np) {
-#if defined(__ARM_FEATURE_SME2)
-  if constexpr (std::is_same<T, float>::value
-#if defined(SO3LR_SME2_F64)
-                || std::is_same<T, double>::value
-#endif
-  ) {
-    constexpr int S = sme2::Ops<T>::SVL;
-    if constexpr (F % S == 0 && SH <= 256) {
-      if (sme2::available<T>() && np <= 2 * S) {
-        sme2::gemm_pair_ptrs_add<T>(&h1[0][0], &h2[0][0], SH, wb1, wb2, SH, F, w1, w2, np);
-        return;
-      }
-    }
-  }
-#endif
+  if (sme2::pair_gemm<T, true>(&h1[0][0], &h2[0][0], SH, wb1, wb2, SH, F, sme2::PtrsC<T>{w1}, sme2::PtrsC<T>{w2}, np))
+    return;
   gemm_h_wb_blk<T>(h1, wb1, w1, np);
   gemm_h_wb_blk<T>(h2, wb2, w2, np);
 }
@@ -242,23 +228,54 @@ static inline void gemm_gt_wbt_blk(const T (*gt)[F], const T* wbt, T (*gh)[SH], 
 template <typename T>
 static inline void gemm_gt_wbt_pair(const T (*gt1)[F], const T (*gt2)[F], const T* wbt1, const T* wbt2,
                                     T (*gh1)[SH], T (*gh2)[SH], int np) {
-#if defined(__ARM_FEATURE_SME2)
-  if constexpr (std::is_same<T, float>::value
-#if defined(SO3LR_SME2_F64)
-                || std::is_same<T, double>::value
-#endif
-  ) {
-    constexpr int S = sme2::Ops<T>::SVL;
-    if constexpr (SH % S == 0 && F <= 384) {
-      if (sme2::available<T>() && np <= 2 * S) {
-        sme2::gemm_pair_strided<T>(&gt1[0][0], &gt2[0][0], F, wbt1, wbt2, F, SH, &gh1[0][0], &gh2[0][0], SH, np);
-        return;
-      }
-    }
-  }
-#endif
+  if (sme2::pair_gemm<T, false>(&gt1[0][0], &gt2[0][0], F, wbt1, wbt2, F, SH,
+                                sme2::StridedC<T>{&gh1[0][0], SH}, sme2::StridedC<T>{&gh2[0][0], SH}, np))
+    return;
   gemm_gt_wbt_blk<T>(gt1, wbt1, gh1, np);
   gemm_gt_wbt_blk<T>(gt2, wbt2, gh2, np);
+}
+
+// the cache lines of `bytes` from p (a row a few slots ahead: L3/DRAM latency hidden)
+static inline void prefetch_span(const void* p, size_t bytes) {
+  const char* c = static_cast<const char*>(p);
+  for (size_t o = 0; o < bytes; o += cpupin::CACHE_LINE) __builtin_prefetch(c + o);
+}
+
+template <typename T>
+static inline __attribute__((always_inline)) void compute_ev_cin(const Params<T>& p, const T* evi, const T* evj,
+                                                                 T* diff_q, T* cin) {
+  if (p.mrun) {
+    if constexpr (M % VW<T> == 0) {
+      alignas(32) T sq[M];
+      for (int m = 0; m < M; m += VW<T>) {
+        const V<T> d = vload(evj + m) - vload(evi + m);
+        vstore(diff_q + m, d);
+        vstore(sq + m, d * d);
+      }
+      for (int e = 0; e < NH; ++e) {
+        T c2 = 0;
+        for (int m = p.moff[e]; m < p.moff[e + 1]; ++m) c2 += sq[m];
+        cin[e] = c2 * p.cdeg[e];
+      }
+    } else {
+      for (int e = 0; e < NH; ++e) {
+        T c2 = 0;
+        for (int m = p.moff[e]; m < p.moff[e + 1]; ++m) {
+          const T d = evj[m] - evi[m];
+          diff_q[m] = d;
+          c2 += d * d;
+        }
+        cin[e] = c2 * p.cdeg[e];
+      }
+    }
+  } else {
+    for (int e = 0; e < NH; ++e) cin[e] = 0;
+    for (int m = 0; m < M; ++m) {
+      diff_q[m] = evj[m] - evi[m];
+      cin[p.md[m]] += diff_q[m] * diff_q[m];
+    }
+    for (int e = 0; e < NH; ++e) cin[e] *= p.cdeg[e];
+  }
 }
 
 // Filter evaluation for up to BP pairs {i, j} (i < j): per-degree |ev_j - ev_i|^2,
@@ -282,9 +299,7 @@ struct Batch {
     const T h = p.spacing, inv_h = T(1) / h;
     int i0_a[BP];
     T uu_a[BP];
-    // Phase 1: spherical hidden layers (vectorized ev_diff + batched wa/silu) & precompute table coords + prefetch
-    alignas(64) T cin_a[BP][NH];
-    for (int q = 0; q < np; ++q) {
+    auto prep_pair = [&](int q, T* cin) {
       if constexpr (W || DERIV) {
         const T t = p.rt[a[q]] * inv_h;
         T i0f = std::floor(t);
@@ -292,53 +307,19 @@ struct Batch {
         const int i0 = (int)i0f;
         i0_a[q] = i0;
         uu_a[q] = t - i0f;
-        if (q < 3) {
-          const char* cp = reinterpret_cast<const char*>(p.tab + (size_t)i0 * 4 * F);
-          for (size_t o = 0; o < sizeof(T) * 8 * F; o += cpupin::CACHE_LINE) __builtin_prefetch(cp + o);
-        }
+        if (q < 3) prefetch_span(p.tab + (size_t)i0 * 4 * F, sizeof(T) * 8 * F);
       }
-      const T* evi = p.ev + (size_t)ii[q] * M;
-      const T* evj = p.ev + (size_t)j[q] * M;
       if constexpr (W) {
         if (wst && !stream) { w1[q] = wst + (size_t)pid[q] * 2 * F; w2[q] = w1[q] + F; }
         else { w1[q] = loc[q]; w2[q] = loc[q] + F; }
       }
-      T* cin = cin_a[q];
-      if (p.mrun) {
-        if constexpr (M % VW<T> == 0) {
-          alignas(32) T sq[M];
-          for (int m = 0; m < M; m += VW<T>) {
-            const V<T> d = vload(evj + m) - vload(evi + m);
-            vstore(diff[q] + m, d);
-            vstore(sq + m, d * d);
-          }
-          for (int e = 0; e < NH; ++e) {
-            T c2 = 0;
-            for (int m = p.moff[e]; m < p.moff[e + 1]; ++m) c2 += sq[m];
-            cin[e] = c2 * p.cdeg[e];
-          }
-        } else {
-          for (int e = 0; e < NH; ++e) {
-            T c2 = 0;
-            for (int m = p.moff[e]; m < p.moff[e + 1]; ++m) {
-              const T d = evj[m] - evi[m];
-              diff[q][m] = d;
-              c2 += d * d;
-            }
-            cin[e] = c2 * p.cdeg[e];
-          }
-        }
-      } else {
-        for (int e = 0; e < NH; ++e) cin[e] = 0;
-        for (int m = 0; m < M; ++m) {
-          diff[q][m] = evj[m] - evi[m];
-          cin[p.md[m]] += diff[q][m] * diff[q][m];
-        }
-        for (int e = 0; e < NH; ++e) cin[e] *= p.cdeg[e];
-      }
-    }
-#if defined(DENSE_NEON_SIG)
+      compute_ev_cin(p, p.ev + (size_t)ii[q] * M, p.ev + (size_t)j[q] * M, diff[q], cin);
+    };
+    // Phase 1: spherical hidden layers (vectorized ev_diff + wa/silu) & precompute table coords + prefetch
+#if defined(__ARM_NEON)
     if constexpr (std::is_same<T, float>::value && SH % 4 == 0) {
+      alignas(64) float cin_a[BP][NH];
+      for (int q = 0; q < np; ++q) prep_pair(q, cin_a[q]);
       int q = 0;
       for (; q + 4 <= np; q += 4) {
         for (int s = 0; s < SH; s += 4) {
@@ -387,7 +368,8 @@ struct Batch {
 #endif
     {
       for (int q = 0; q < np; ++q) {
-        const T* cin = cin_a[q];
+        T cin[NH];
+        prep_pair(q, cin);
 #pragma omp simd
         for (int s = 0; s < SH; ++s) {
           T x = p.ba1[s], y = p.ba2[s];
@@ -418,10 +400,7 @@ struct Batch {
     // Phase 2: radial Hermite interpolation (split Ch1 / Ch2 -> zero register spills, lookahead prefetch)
     if constexpr (W || DERIV) {
       for (int q = 0; q < np; ++q) {
-        if (q + 3 < np) {
-          const char* cp = reinterpret_cast<const char*>(p.tab + (size_t)i0_a[q + 3] * 4 * F);
-          for (size_t o = 0; o < sizeof(T) * 8 * F; o += cpupin::CACHE_LINE) __builtin_prefetch(cp + o);
-        }
+        if (q + 3 < np) prefetch_span(p.tab + (size_t)i0_a[q + 3] * 4 * F, sizeof(T) * 8 * F);
         const int i0 = i0_a[q];
         const T uu = uu_a[q], u2 = uu * uu, u3 = u2 * uu;
         const T *a0 = p.tab + (size_t)i0 * 4 * F, *b0 = a0 + F, *e0 = a0 + 2 * F, *f0 = a0 + 3 * F;
@@ -495,12 +474,6 @@ static inline T dot2(const T* a, const T* b) {
 #define LOOKAHEAD 6                        // slots ahead the scattered rows are prefetched
 #endif
 constexpr int LA = LOOKAHEAD;
-
-// the cache lines of `bytes` from p (a row a few slots ahead: L3/DRAM latency hidden)
-static inline void prefetch_span(const void* p, size_t bytes) {
-  const char* c = static_cast<const char*>(p);
-  for (size_t o = 0; o < bytes; o += cpupin::CACHE_LINE) __builtin_prefetch(c + o);
-}
 
 struct NoPre { inline void operator()(size_t, int) const {} };
 
@@ -585,7 +558,7 @@ struct Runs {
 
 // Non-temporal stores for kept Wst rows (>= 16 MiB, 32-byte aligned) to avoid RFO.
 static inline bool stream_ok(const void* w, size_t row_bytes, size_t rows) {
-#if defined(ATTN_NT) || defined(ATTN_NT_ARM64)
+#if defined(ATTN_NT) || defined(__aarch64__)
   return ((uintptr_t)w & 31) == 0 && row_bytes % 32 == 0 && row_bytes * rows >= ((size_t)16 << 20);
 #else
   (void)w; (void)row_bytes; (void)rows;
@@ -598,7 +571,7 @@ static inline void stream_row(T* dst, const T* src) {      // 2 F values (stream
   float* d = reinterpret_cast<float*>(dst);
   const float* s = reinterpret_cast<const float*>(src);
   for (size_t o = 0; o < sizeof(T) * 2 * F / sizeof(float); o += 8) _mm256_stream_ps(d + o, _mm256_load_ps(s + o));
-#elif defined(ATTN_NT_ARM64)
+#elif defined(__aarch64__)
   float* d = reinterpret_cast<float*>(dst);
   const float* s = reinterpret_cast<const float*>(src);
   for (size_t o = 0; o < sizeof(T) * 2 * F / sizeof(float); o += 8) {
@@ -613,7 +586,7 @@ static inline void stream_row(T* dst, const T* src) {      // 2 F values (stream
 static inline void stream_fence() {
 #if defined(ATTN_NT)
   _mm_sfence();
-#elif defined(ATTN_NT_ARM64)
+#elif defined(__aarch64__)
   asm volatile("dmb ishst" ::: "memory");
 #endif
 }
@@ -628,14 +601,8 @@ static void forward(const Params<T>& p, T* mx, T* mev, T* Wst, T* S) {
   const bool stream = KEEP_W && stream_ok(Wst, sizeof(T) * 2 * F, (size_t)p.n * p.K / 2 + 1);
   cpupin::Barrier bar;
   par::run(p.threads, [&](int t, int nth) {
-  cpupin::pin(pins);
-#if defined(__ARM_FEATURE_SME2) && defined(SO3LR_SME2_F64)
-  constexpr int BPG = sizeof(T) == 4 ? 32 : 16;
-#elif defined(__ARM_FEATURE_SME2)
-  constexpr int BPG = sizeof(T) == 4 ? 32 : 12;
-#else
-  constexpr int BPG = sizeof(T) == 4 ? 24 : 12;
-#endif
+  cpupin::pin(pins, t);
+  constexpr int BPG = DENSE_BP<T>;
   Batch<T, true, false, BPG> b;
   b.wst = KEEP_W ? Wst : nullptr;
   b.stream = stream;
@@ -686,7 +653,7 @@ static void forward(const Params<T>& p, T* mx, T* mev, T* Wst, T* S) {
     }, KEEP_W ? p.pidx : p.rev);
     if (b.stream) stream_fence();         // the streamed filters visible before the backward
   });
-  bar.wait(nth);
+  par::barrier(bar, nth);
   ra.claim(t, [&](int ch) {
     constexpr int KB = 64;
     for (int i = ch * CH; i < std::min(p.n, ch * CH + CH); ++i) {
@@ -898,23 +865,17 @@ static void backward_gather(const Params<T>& p, const T* Wst, const T* S, const 
                             T* GA, T* Gp) {
   const YC<T> yk;
   constexpr int S2 = 2 * NH;
-#if defined(__ARM_FEATURE_SME2) && defined(SO3LR_SME2_F64)
-  constexpr int BPG = sizeof(T) == 4 ? 32 : 16;
-#elif defined(__ARM_FEATURE_SME2)
-  constexpr int BPG = sizeof(T) == 4 ? 32 : 12;
-#else
-  constexpr int BPG = sizeof(T) == 4 ? 24 : 12;
-#endif
+  constexpr int BPG = DENSE_BP<T>;
   const cpupin::Plan& pins = cpupin::plan(p.threads);
   Runs r1(p.n, p.threads), r2(p.n, p.threads), r3(p.n, p.threads);
   cpupin::Barrier bar;
   par::run(p.threads, [&](int tid, int nth) {
-    cpupin::pin(pins);
+    cpupin::pin(pins, tid);
     r1.claim(tid, [&](int ch) {
       for (int i = ch * CH; i < std::min(p.n, ch * CH + CH); ++i)
         bwd_b1_atom(p, yk, S, gmx, gmev, i, GA, gce, grt, gu, gv1);
     });
-    bar.wait(nth);
+    par::barrier(bar, nth);
     {
       using B2Batch = Batch<T, false, true, BPG>;
       B2Batch b;
@@ -936,7 +897,11 @@ static void backward_gather(const Params<T>& p, const T* Wst, const T* S, const 
             const T c = bb.c[q], cb = p.ce[bb.b[q]];
             T ra = 0, rb = 0;
             if constexpr (G % VW<T> == 0) {
+#if defined(__ARM_NEON)
               V<T> va1{}, va2{}, vb1{}, vb2{};
+#else
+              V<T> va{}, vb{};
+#endif
               for (int h = 0; h < NH; ++h) {
                 const V<T> x1 = vsplat(c * ga[h]), x2 = vsplat(c * ga[NH + h]);
                 const V<T> y1 = vsplat(cb * gb[h]), y2 = vsplat(cb * gb[NH + h]);
@@ -947,13 +912,22 @@ static void backward_gather(const Params<T>& p, const T* Wst, const T* S, const 
                   vstore(gt1[q] + f, o1 + p1);
                   vstore(gt2[q] + f, o2 + p2);
                   const V<T> d1 = vload(bb.dr1[q] + f), d2 = vload(bb.dr2[q] + f);
+#if defined(__ARM_NEON)
                   va1 += o1 * d1; va2 += o2 * d2;
                   vb1 += p1 * d1; vb2 += p2 * d2;
+#else
+                  va += o1 * d1 + o2 * d2;
+                  vb += p1 * d1 + p2 * d2;
+#endif
                 }
               }
+#if defined(__ARM_NEON)
               T r[4];
               sum4<T>(va1, va2, vb1, vb2, r);
               ra = r[0] + r[1]; rb = r[2] + r[3];
+#else
+              ra = hsum<T>(va); rb = hsum<T>(vb);
+#endif
             } else {
               for (int h = 0; h < NH; ++h) {
                 const int o = h * G;
@@ -984,7 +958,7 @@ static void backward_gather(const Params<T>& p, const T* Wst, const T* S, const 
         });
       });
     }
-    bar.wait(nth);
+    par::barrier(bar, nth);
     r3.claim(tid, [&](int ch) {
       for (int i = ch * CH; i < std::min(p.n, ch * CH + CH); ++i) {
         alignas(64) T aq1[F], ak1[F], aq2[F], ak2[F], aev[M];
@@ -996,76 +970,29 @@ static void backward_gather(const Params<T>& p, const T* Wst, const T* S, const 
         for (int m = 0; m < M; ++m) aev[m] = 0;
         const T* evi = p.ev + (size_t)i * M;
 #if defined(__ARM_NEON)
-        if constexpr (G % VW<T> == 0) {
-          constexpr int KB3 = (F <= 128) ? 8 : 4;
-          const T *w1b[KB3], *w2b[KB3], *q1b[KB3], *k1b[KB3], *q2b[KB3], *k2b[KB3];
-          T x1b[KB3][NH], x2b[KB3][NH], y1b[KB3][NH], y2b[KB3][NH];
-          int nb3 = 0;
-          auto flush_b3 = [&]() {
-            for (int h = 0; h < NH; ++h) {
-              const int o = h * G;
-              for (int g = 0; g < G; g += VW<T>) {
-                const int f = o + g;
-                V<T> sq1 = vload(aq1 + f), sq2 = vload(aq2 + f), sk1 = vload(ak1 + f), sk2 = vload(ak2 + f);
-                for (int u = 0; u < nb3; ++u) {
-                  const V<T> w1v = vload(w1b[u] + f), w2v = vload(w2b[u] + f);
-                  sq1 += vsplat(x1b[u][h]) * w1v * vload(k1b[u] + f);
-                  sq2 += vsplat(x2b[u][h]) * w2v * vload(k2b[u] + f);
-                  sk1 += vsplat(y1b[u][h]) * vload(q1b[u] + f) * w1v;
-                  sk2 += vsplat(y2b[u][h]) * vload(q2b[u] + f) * w2v;
-                }
-                vstore(aq1 + f, sq1); vstore(aq2 + f, sq2); vstore(ak1 + f, sk1); vstore(ak2 + f, sk2);
+        constexpr bool B3_BATCH = (G % VW<T> == 0);
+        constexpr int KB3 = (F <= 128) ? 8 : 4;
+        const T *w1b[KB3], *w2b[KB3], *q1b[KB3], *k1b[KB3], *q2b[KB3], *k2b[KB3];
+        T x1b[KB3][NH], x2b[KB3][NH], y1b[KB3][NH], y2b[KB3][NH];
+        int nb3 = 0;
+        auto flush_b3 = [&]() {
+          for (int h = 0; h < NH; ++h) {
+            const int o = h * G;
+            for (int g = 0; g < G; g += VW<T>) {
+              const int f = o + g;
+              V<T> sq1 = vload(aq1 + f), sq2 = vload(aq2 + f), sk1 = vload(ak1 + f), sk2 = vload(ak2 + f);
+              for (int u = 0; u < nb3; ++u) {
+                const V<T> w1v = vload(w1b[u] + f), w2v = vload(w2b[u] + f);
+                sq1 += vsplat(x1b[u][h]) * w1v * vload(k1b[u] + f);
+                sq2 += vsplat(x2b[u][h]) * w2v * vload(k2b[u] + f);
+                sk1 += vsplat(y1b[u][h]) * vload(q1b[u] + f) * w1v;
+                sk2 += vsplat(y2b[u][h]) * vload(q2b[u] + f) * w2v;
               }
+              vstore(aq1 + f, sq1); vstore(aq2 + f, sq2); vstore(ak1 + f, sk1); vstore(ak2 + f, sk2);
             }
-            nb3 = 0;
-          };
-          for (int k = 0; k < p.K; ++k) {
-            const size_t a = (size_t)i * p.K + k;
-            if (k + LA < p.K && p.rev[a + LA] >= 0) {
-              const size_t fl = (size_t)p.nbr[a + LA] * F;
-              prefetch_span(p.q1 + fl, sizeof(T) * F); prefetch_span(p.k1 + fl, sizeof(T) * F);
-              prefetch_span(p.q2 + fl, sizeof(T) * F); prefetch_span(p.k2 + fl, sizeof(T) * F);
-              prefetch_span(GA + (size_t)p.rev[a + LA] * S2, sizeof(T) * S2);
-              prefetch_span(Wst + (size_t)p.pidx[a + LA] * 2 * F, sizeof(T) * 2 * F);
-            }
-            const T c = p.ce[a];
-            const int r = p.rev[a];
-            if (c == T(0) || r < 0) continue;
-            const int j = p.nbr[a], pid = p.pidx[a];
-            const size_t fj = (size_t)j * F;
-            const T *ga = GA + a * S2, *gr = GA + (size_t)r * S2;
-            const T cr = p.ce[r];
-            w1b[nb3] = Wst + (size_t)pid * 2 * F; w2b[nb3] = w1b[nb3] + F;
-            q1b[nb3] = p.q1 + fj; k1b[nb3] = p.k1 + fj; q2b[nb3] = p.q2 + fj; k2b[nb3] = p.k2 + fj;
-            for (int h = 0; h < NH; ++h) {
-              x1b[nb3][h] = c * ga[h]; x2b[nb3][h] = c * ga[NH + h];
-              y1b[nb3][h] = cr * gr[h]; y2b[nb3][h] = cr * gr[NH + h];
-            }
-            const T* gp = Gp + (size_t)pid * NH;
-            const T* evj = p.ev + (size_t)j * M;
-            if constexpr (std::is_same<T, float>::value && M % 4 == 0) {
-              alignas(16) float gm[M];
-              if (p.mrun) {
-                for (int e = 0; e < NH; ++e)
-                  for (int m = p.moff[e]; m < p.moff[e + 1]; ++m) gm[m] = gp[e];
-              } else {
-                for (int m = 0; m < M; ++m) gm[m] = gp[p.md[m]];
-              }
-              for (int m = 0; m < M; m += 4)
-                vst1q_f32(aev + m, vfmaq_f32(vld1q_f32(aev + m), vld1q_f32(gm + m),
-                                             vsubq_f32(vld1q_f32(evi + m), vld1q_f32(evj + m))));
-            } else if (p.mrun) {
-              for (int e = 0; e < NH; ++e) {
-                const T g = gp[e];
-                for (int m = p.moff[e]; m < p.moff[e + 1]; ++m) aev[m] += g * (evi[m] - evj[m]);
-              }
-            } else {
-              for (int m = 0; m < M; ++m) aev[m] += gp[p.md[m]] * (evi[m] - evj[m]);
-            }
-            if (++nb3 == KB3) flush_b3();
           }
-          if (nb3) flush_b3();
-        } else
+          nb3 = 0;
+        };
 #endif
         for (int k = 0; k < p.K; ++k) {
           const size_t a = (size_t)i * p.K + k;
@@ -1081,24 +1008,51 @@ static void backward_gather(const Params<T>& p, const T* Wst, const T* S, const 
           if (c == T(0) || r < 0) continue;
           const int j = p.nbr[a], pid = p.pidx[a];
           const size_t fj = (size_t)j * F;
-          const T *q1j = p.q1 + fj, *k1j = p.k1 + fj, *q2j = p.q2 + fj, *k2j = p.k2 + fj;
           const T *ga = GA + a * S2, *gr = GA + (size_t)r * S2;
           const T cr = p.ce[r];
           const T *w1 = Wst + (size_t)pid * 2 * F, *w2 = w1 + F;
-          for (int h = 0; h < NH; ++h) {
-            const int o = h * G;
-            const T x1 = c * ga[h], x2 = c * ga[NH + h], y1 = cr * gr[h], y2 = cr * gr[NH + h];
+#if defined(__ARM_NEON)
+          if constexpr (B3_BATCH) {
+            w1b[nb3] = w1; w2b[nb3] = w2;
+            q1b[nb3] = p.q1 + fj; k1b[nb3] = p.k1 + fj; q2b[nb3] = p.q2 + fj; k2b[nb3] = p.k2 + fj;
+            for (int h = 0; h < NH; ++h) {
+              x1b[nb3][h] = c * ga[h]; x2b[nb3][h] = c * ga[NH + h];
+              y1b[nb3][h] = cr * gr[h]; y2b[nb3][h] = cr * gr[NH + h];
+            }
+            if (++nb3 == KB3) flush_b3();
+          } else
+#endif
+          {
+            const T *q1j = p.q1 + fj, *k1j = p.k1 + fj, *q2j = p.q2 + fj, *k2j = p.k2 + fj;
+            for (int h = 0; h < NH; ++h) {
+              const int o = h * G;
+              const T x1 = c * ga[h], x2 = c * ga[NH + h], y1 = cr * gr[h], y2 = cr * gr[NH + h];
 #pragma omp simd
-            for (int g = 0; g < G; ++g) {
-              const int f = o + g;
-              aq1[f] += x1 * w1[f] * k1j[f];
-              aq2[f] += x2 * w2[f] * k2j[f];
-              ak1[f] += y1 * q1j[f] * w1[f];
-              ak2[f] += y2 * q2j[f] * w2[f];
+              for (int g = 0; g < G; ++g) {
+                const int f = o + g;
+                aq1[f] += x1 * w1[f] * k1j[f];
+                aq2[f] += x2 * w2[f] * k2j[f];
+                ak1[f] += y1 * q1j[f] * w1[f];
+                ak2[f] += y2 * q2j[f] * w2[f];
+              }
             }
           }
           const T* gp = Gp + (size_t)pid * NH;
           const T* evj = p.ev + (size_t)j * M;
+#if defined(__ARM_NEON)
+          if constexpr (std::is_same<T, float>::value && M % 4 == 0) {
+            alignas(16) float gm[M];
+            if (p.mrun) {
+              for (int e = 0; e < NH; ++e)
+                for (int m = p.moff[e]; m < p.moff[e + 1]; ++m) gm[m] = gp[e];
+            } else {
+              for (int m = 0; m < M; ++m) gm[m] = gp[p.md[m]];
+            }
+            for (int m = 0; m < M; m += 4)
+              vst1q_f32(aev + m, vfmaq_f32(vld1q_f32(aev + m), vld1q_f32(gm + m),
+                                           vsubq_f32(vld1q_f32(evi + m), vld1q_f32(evj + m))));
+          } else
+#endif
           if (p.mrun) {
             for (int e = 0; e < NH; ++e) {
               const T g = gp[e];
@@ -1108,6 +1062,9 @@ static void backward_gather(const Params<T>& p, const T* Wst, const T* S, const 
             for (int m = 0; m < M; ++m) aev[m] += gp[p.md[m]] * (evi[m] - evj[m]);
           }
         }
+#if defined(__ARM_NEON)
+        if constexpr (B3_BATCH) { if (nb3) flush_b3(); }
+#endif
         std::memcpy(gq1 + fo, aq1, sizeof(T) * F); std::memcpy(gk1 + fo, ak1, sizeof(T) * F);
         std::memcpy(gq2 + fo, aq2, sizeof(T) * F); std::memcpy(gk2 + fo, ak2, sizeof(T) * F);
         std::memcpy(gev + (size_t)i * M, aev, sizeof(T) * M);
@@ -1241,13 +1198,7 @@ static bool backward_hybrid(const Params<T>& p, const HSched& h, const T* S, con
                             T* gce, T* grt, T* gu, T* gq1, T* gk1, T* gv1, T* gq2, T* gk2, T* gev, T* GA) {
   const YC<T> yk;
   constexpr int S2 = 2 * NH;
-#if defined(__ARM_FEATURE_SME2) && defined(SO3LR_SME2_F64)
-  constexpr int BPH = sizeof(T) == 4 ? 32 : 16;
-#elif defined(__ARM_FEATURE_SME2)
-  constexpr int BPH = sizeof(T) == 4 ? 32 : 12;
-#else
-  constexpr int BPH = sizeof(T) == 4 ? 24 : 12;
-#endif
+  constexpr int BPH = DENSE_BP<T>;
   HaloBuf<T> hb((size_t)h.H * WB2);
   if (!hb.ok((size_t)h.H * WB2)) return false;
   T* halo = hb.p;
@@ -1257,12 +1208,12 @@ static bool backward_hybrid(const Params<T>& p, const HSched& h, const T* S, con
   Runs rr(Runs::Units(), h.T, h.T / h.R), rs(Runs::Units(), h.T, h.T / h.R);
   cpupin::Barrier bar;
   par::run(nthr, [&](int t, int nth) {
-    cpupin::pin(pins);
+    cpupin::pin(pins, t);
     r1.claim(t, [&](int ch) {
       for (int i = ch * CH; i < std::min(p.n, ch * CH + CH); ++i)
         bwd_b1_atom(p, yk, S, gmx, gmev, i, GA, gce, grt, gu, gv1);
     });
-    bar.wait(nth);
+    par::barrier(bar, nth);
     Batch<T, true, true, BPH> b;
     alignas(64) T gt1[BPH][F], gt2[BPH][F], gh1[BPH][SH], gh2[BPH][SH];
     alignas(64) T iq1[F], ik1[F], iq2[F], ik2[F];
@@ -1370,7 +1321,7 @@ static bool backward_hybrid(const Params<T>& p, const HSched& h, const T* S, con
       }, h.hdest);
       flush_i();
     });
-    bar.wait(nth);
+    par::barrier(bar, nth);
     T* const dst[4] = {gq1, gk1, gq2, gk2};
     rs.claim(t, [&](int r) {
       const int e1 = h.inoff[r + 1];
@@ -1406,12 +1357,7 @@ extern "C" int so3lr_attn_hybrid(int threads, int n) {
   if (n >= halo_atoms && !cpupin::team_pkgs(threads).empty()) return 1;
   const int64_t hyb_atoms = cpupin::env_int("SO3LR_ATTN_HYBRID_ATOMS", HYBRID_ATOMS);
   const int64_t hyb_pt = cpupin::env_int("SO3LR_ATTN_HYBRID_PER_THREAD", HYBRID_PER_THREAD);
-  const int min_thr =
-#if defined(__ARM_FEATURE_SME2)
-      8;
-#else
-      16;
-#endif
+  const int64_t min_thr = cpupin::env_int("SO3LR_ATTN_HYBRID_THREADS", sme2::enabled<float> ? 8 : 16);
   if (threads >= min_thr && n >= hyb_atoms && (int64_t)n >= hyb_pt * threads) return 1;
   return 0;
 }

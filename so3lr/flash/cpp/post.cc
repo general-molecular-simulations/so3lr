@@ -29,30 +29,13 @@ namespace ffi = xla::ffi;
 #ifndef VM
 #define VM 24
 #endif
-#ifndef POST_MR
-#if defined(__ARM_FEATURE_SME2)
-#define POST_MR 4
-#else
-#define POST_MR 6
-#endif
-#endif
-#ifndef POST_NB
-#define POST_NB 2
-#endif
-#ifndef POST_AB
-#if defined(__ARM_FEATURE_SME2)
-#define POST_AB 32
-#else
-#define POST_AB 24
-#endif
-#endif
 constexpr int F = VF, NE = VNH, M = VM, FE = VF + VNH;
 // A dense layer's register tile: MR atoms by NB vectors of columns, AB atoms per block. With AVX2
 // (float32, F = 128): 6 x 2 (12 accumulators, 2 weight vectors and a broadcast in AVX2's 16
 // registers), 5 x 2 and 4 x 2 ran the same, 4 x 3, 12 x 1 and 8 x 1 5-10% slower; blocks of 6 to
 // 48 atoms the same, and dynamic scheduling no faster.
-constexpr int MR = POST_MR, NB = POST_NB;
-constexpr int AB = POST_AB;
+constexpr int MR = DENSE_MR, NB = DENSE_NB;
+constexpr int AB = DENSE_AB;
 static_assert(AB % MR == 0, "a block is whole register tiles");
 static_assert(AB == PB && F == PF, "the folded projections' blocks are the post block's (projblk.h)");
 static_assert(AB == HB && F == HF, "the folded heads' blocks are the post block's (headsblk.h)");
@@ -102,24 +85,7 @@ static inline void tile(const T (*in)[LI], const T* P, const T* bias, T (*out)[L
 // each NB-vector panel goes through all the block's tiles before the next
 template <typename T, int K, int N, int LI, int LO>
 static inline void dense(const T (*in)[LI], const T* Wp, const T* bias, T (*out)[LO]) {
-#if defined(__ARM_FEATURE_SME2)
-  if constexpr (NB == 2 && (std::is_same<T, float>::value
-#if defined(SO3LR_SME2_F64)
-                            || std::is_same<T, double>::value
-#endif
-                            )) {
-    constexpr int S2 = 2 * sme2::Ops<T>::SVL, TL = sme2::Ops<T>::TAIL;
-    if constexpr (N % TL == 0) {
-      if (sme2::available<T>()) {
-        for (int a = 0; a < AB; a += S2) {
-          const int mr = (AB - a) < S2 ? (AB - a) : S2;
-          sme2::gemm_strided<T, false>(&in[a][0], LI, Wp, K, N, bias, &out[a][0], LO, mr);
-        }
-        return;
-      }
-    }
-  }
-#endif
+  if (NB == 2 && sme2::dense_rows(&in[0][0], LI, Wp, K, N, bias, &out[0][0], LO, AB)) return;
   constexpr int W = W8<T>, BLK = NB * W, NFULL = N / BLK * BLK;
   static_assert(N % W == 0, "the columns are padded to whole vectors");
   for (int c = 0; c < NFULL; c += BLK)
@@ -205,9 +171,9 @@ static void post_forward(const PostP<T>& p, const PostEdges<T>& g, T* x, T* ev, 
   constexpr int FP = FEP<T>;
   const cpupin::Plan& pins = cpupin::plan(p.threads);
   cpupin::Steal st(p.n, AB, p.threads);    // (pin.h: the split, then stealing)
-  par::run(p.threads, [&](int, int) {
-  cpupin::pin(pins);
-  st.claim([&](int blk) {
+  par::run(p.threads, [&](int t, int) {
+  cpupin::pin(pins, t);
+  st.claim(t, [&](int blk) {
     alignas(64) T xn[AB][F], s[AB][F], hp[AB][F], feat[AB][FP], up[AB][FP];
     alignas(64) T x1r[F];
     T ev1[AB][M];
@@ -218,22 +184,12 @@ static void post_forward(const PostP<T>& p, const PostEdges<T>& g, T* x, T* ev, 
       if (a < nb) {
         edge_in(g, (size_t)(i0 + a), x1r, ev1[a]);
         const T ri = T(1) / std::sqrt(dotf(x1r, x1r) / T(F) + T(1e-6));
-#ifdef DENSE_FAST_SIG
+#ifdef DENSE_VEC_SIG
         if constexpr (std::is_same<T, float>::value && F % 8 == 0) {
-          const __m256 vri = _mm256_set1_ps(ri);
           for (int f = 0; f < F; f += 8) {
-            const __m256 v = _mm256_mul_ps(_mm256_loadu_ps(x1r + f), vri);
-            _mm256_storeu_ps(&xn[a][f], v);
-            _mm256_storeu_ps(&s[a][f], _mm256_mul_ps(v, psig8(v)));
-          }
-        } else
-#elif defined(DENSE_NEON_SIG)
-        if constexpr (std::is_same<T, float>::value && F % 4 == 0) {
-          const float32x4_t vri = vdupq_n_f32(ri);
-          for (int f = 0; f < F; f += 4) {
-            const float32x4_t v = vmulq_f32(vld1q_f32(x1r + f), vri);
-            vst1q_f32(&xn[a][f], v);
-            vst1q_f32(&s[a][f], vmulq_f32(v, psig4(v)));
+            const PV<float> v = pload(x1r + f) * ri;
+            pstore(&xn[a][f], v);
+            pstore(&s[a][f], v * psig(v));
           }
         } else
 #endif
@@ -255,22 +211,12 @@ static void post_forward(const PostP<T>& p, const PostEdges<T>& g, T* x, T* ev, 
     for (int a = 0; a < AB; ++a) {
       if (sp && a < nb) {
         T* o = sp + (size_t)(i0 + a) * F;
-#ifdef DENSE_FAST_SIG
+#ifdef DENSE_VEC_SIG
         if constexpr (std::is_same<T, float>::value && F % 8 == 0) {
-          const __m256 one = _mm256_set1_ps(1.0f);
           for (int f = 0; f < F; f += 8) {
-            const __m256 z = _mm256_loadu_ps(&hp[a][f]), gg = psig8(z);
-            _mm256_storeu_ps(&s[a][f], _mm256_mul_ps(z, gg));
-            _mm256_storeu_ps(o + f, _mm256_mul_ps(gg, _mm256_fmadd_ps(z, _mm256_sub_ps(one, gg), one)));
-          }
-        } else
-#elif defined(DENSE_NEON_SIG)
-        if constexpr (std::is_same<T, float>::value && F % 4 == 0) {
-          const float32x4_t one = vdupq_n_f32(1.0f);
-          for (int f = 0; f < F; f += 4) {
-            const float32x4_t z = vld1q_f32(&hp[a][f]), gg = psig4(z);
-            vst1q_f32(&s[a][f], vmulq_f32(z, gg));
-            vst1q_f32(o + f, vmulq_f32(gg, vfmaq_f32(one, z, vsubq_f32(one, gg))));
+            const PV<float> z = pload(&hp[a][f]), gg = psig(z);
+            pstore(&s[a][f], z * gg);
+            pstore(o + f, gg * (1.0f + z * (1.0f - gg)));
           }
         } else
 #endif
@@ -283,18 +229,11 @@ static void post_forward(const PostP<T>& p, const PostEdges<T>& g, T* x, T* ev, 
           }
         }
       } else {
-#ifdef DENSE_FAST_SIG
+#ifdef DENSE_VEC_SIG
         if constexpr (std::is_same<T, float>::value && F % 8 == 0) {
           for (int f = 0; f < F; f += 8) {
-            const __m256 z = _mm256_loadu_ps(&hp[a][f]);
-            _mm256_storeu_ps(&s[a][f], _mm256_mul_ps(z, psig8(z)));
-          }
-        } else
-#elif defined(DENSE_NEON_SIG)
-        if constexpr (std::is_same<T, float>::value && F % 4 == 0) {
-          for (int f = 0; f < F; f += 4) {
-            const float32x4_t z = vld1q_f32(&hp[a][f]);
-            vst1q_f32(&s[a][f], vmulq_f32(z, psig4(z)));
+            const PV<float> z = pload(&hp[a][f]);
+            pstore(&s[a][f], z * psig(z));
           }
         } else
 #endif
@@ -368,9 +307,9 @@ static void post_backward(const PostBP<T>& p, const PostBEdges<T>& g, T* gx1, T*
   constexpr int FP = FEP<T>, G = F / NE;
   const cpupin::Plan& pins = cpupin::plan(p.threads);
   cpupin::Steal st(p.n, AB, p.threads);    // (pin.h: the split, then stealing)
-  par::run(p.threads, [&](int, int) {
-  cpupin::pin(pins);
-  st.claim([&](int blk) {
+  par::run(p.threads, [&](int t, int) {
+  cpupin::pin(pins, t);
+  st.claim(t, [&](int blk) {
     alignas(64) T gup[AB][FP], gfeat[AB][FP], gx2[AB][F], gh[AB][F], gs[AB][F];
     T ev1[AB][M], gev1b[AB][M];
     const int i0 = blk * AB, nb = p.n - i0 < AB ? p.n - i0 : AB;
@@ -439,22 +378,11 @@ static void post_backward(const PostBP<T>& p, const PostBEdges<T>& g, T* gx1, T*
       const T* xr = p.x1 + i * F;
       const T ri = T(1) / std::sqrt(dotf(xr, xr) / T(F) + T(1e-6));
       alignas(64) T gxn[F], gxr[F];
-#ifdef DENSE_FAST_SIG
+#ifdef DENSE_VEC_SIG
       if constexpr (std::is_same<T, float>::value && F % 8 == 0) {
-        const __m256 vri = _mm256_set1_ps(ri), one = _mm256_set1_ps(1.0f);
         for (int f = 0; f < F; f += 8) {
-          const __m256 v = _mm256_mul_ps(_mm256_loadu_ps(xr + f), vri), sg = psig8(v);
-          const __m256 sd = _mm256_mul_ps(sg, _mm256_fmadd_ps(v, _mm256_sub_ps(one, sg), one));
-          _mm256_storeu_ps(gxn + f, _mm256_fmadd_ps(_mm256_loadu_ps(&gs[a][f]), sd, _mm256_loadu_ps(&gx2[a][f])));
-        }
-      } else
-#elif defined(DENSE_NEON_SIG)
-      if constexpr (std::is_same<T, float>::value && F % 4 == 0) {
-        const float32x4_t vri = vdupq_n_f32(ri), one = vdupq_n_f32(1.0f);
-        for (int f = 0; f < F; f += 4) {
-          const float32x4_t v = vmulq_f32(vld1q_f32(xr + f), vri), sg = psig4(v);
-          const float32x4_t sd = vmulq_f32(sg, vfmaq_f32(one, v, vsubq_f32(one, sg)));
-          vst1q_f32(gxn + f, vfmaq_f32(vld1q_f32(&gx2[a][f]), vld1q_f32(&gs[a][f]), sd));
+          const PV<float> v = pload(xr + f) * ri, sg = psig(v);
+          pstore(gxn + f, pload(&gx2[a][f]) + pload(&gs[a][f]) * (sg * (1.0f + v * (1.0f - sg))));
         }
       } else
 #endif

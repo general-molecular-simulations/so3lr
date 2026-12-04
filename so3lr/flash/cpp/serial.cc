@@ -31,17 +31,11 @@
 #include "pin.h"
 #include "xla/ffi/api/c_api.h"
 #if defined(__APPLE__)
-#include <pthread.h>
-#include <pthread/qos.h>
 #include <time.h>
 #endif
 #if defined(__linux__)
-#include <climits>
-#include <linux/futex.h>
 #include <pthread.h>
 #include <sched.h>
-#include <sys/syscall.h>
-#include <unistd.h>
 #endif
 
 namespace {
@@ -56,80 +50,78 @@ int g_spin = 2000;                            // the server's spins for the next
 #ifndef _OPENMP
 // Persistent native C++ thread pool for compilers without OpenMP (Apple clang): spawns workers
 // once with 4 MiB stacks and USER_INTERACTIVE QoS, briefly spins across back-to-back kernels
-// within an MD step, and sleeps via macOS futex (os_sync_wait_on_address) when idle or waiting
-// on a preempted worker.
-thread_local int g_omp_tid = 0;
-thread_local int g_omp_nt = 1;
+// within an MD step, and sleeps via cpupin::futex_wait when idle or waiting on a preempted worker.
+// The active team size is packed into the high 16 bits of the 64-bit generation word (with a
+// 48-bit monotonic sequence counter in the low bits) so non-participating workers decide
+// participation atomically from the generation they acquired without reading cur_fn/cur_ctx.
 thread_local bool g_in_par = false;
 
-inline void mac_futex_wait(std::atomic<uint32_t>* addr, uint32_t val) {
-#if defined(CPUPIN_MAC_FUTEX)
-  if (__builtin_available(macOS 14.4, *)) {
-    os_sync_wait_on_address(addr, val, sizeof(uint32_t), OS_SYNC_WAIT_ON_ADDRESS_NONE);
-    return;
-  }
-#endif
-  (void)addr; (void)val;
-  std::this_thread::yield();
-}
-inline void mac_futex_wake_all(std::atomic<uint32_t>* addr) {
-#if defined(CPUPIN_MAC_FUTEX)
-  if (__builtin_available(macOS 14.4, *)) {
-    os_sync_wake_by_address_all(addr, sizeof(uint32_t), OS_SYNC_WAKE_BY_ADDRESS_NONE);
-    return;
-  }
-#endif
-  (void)addr;
-}
-
 struct ParPool {
+  static constexpr int NT_SHIFT = 48;
+  static constexpr uint64_t SEQ_MASK = (1ULL << NT_SHIFT) - 1ULL;
+  static constexpr int MAX_NT = 65535;
+
   std::mutex run_mu;
   int nworkers = 0;
-  alignas(cpupin::CACHE_LINE) std::atomic<uint32_t> gen{0};
+  alignas(cpupin::CACHE_LINE) std::atomic<uint64_t> gen{0};
   alignas(cpupin::CACHE_LINE) std::atomic<uint32_t> done{0};
   alignas(cpupin::CACHE_LINE) std::atomic<int> sleeping{0};
   alignas(cpupin::CACHE_LINE) std::atomic<int> master_wait{0};
   void (*cur_fn)(void*, int, int) = nullptr;
   void* cur_ctx = nullptr;
-  int cur_nt = 1;
   uint64_t spin_ns = 35000;
 
   ParPool() {
     if (const char* e = std::getenv("SO3LR_MAC_SPIN_US")) spin_ns = (uint64_t)std::max(0, std::atoi(e)) * 1000ULL;
   }
-  struct StartArg { ParPool* pool; int id; uint32_t init_gen; };
+  struct StartArg { ParPool* pool; int id; uint64_t init_gen; };
   static void* worker_entry(void* p) {
     StartArg* a = static_cast<StartArg*>(p);
     ParPool* pool = a->pool;
     const int id = a->id;
-    const uint32_t ig = a->init_gen;
+    const uint64_t ig = a->init_gen;
     delete a;
     pool->worker_loop(id, ig);
     return nullptr;
   }
-  void ensure(int nw, uint32_t init_gen) {
+  int ensure(int nw, uint64_t init_gen) {
     while (nworkers < nw) {
-      const int id = ++nworkers;
+      const int id = nworkers + 1;
+      bool ok = false;
 #if defined(__APPLE__)
       pthread_t th;
       pthread_attr_t attr;
-      pthread_attr_init(&attr);
-      pthread_attr_setstacksize(&attr, 4 * 1024 * 1024);
-      pthread_create(&th, &attr, worker_entry, new StartArg{this, id, init_gen});
-      pthread_detach(th);
-      pthread_attr_destroy(&attr);
+      if (pthread_attr_init(&attr) == 0) {
+        pthread_attr_setstacksize(&attr, 4 * 1024 * 1024);
+        auto* arg = new StartArg{this, id, init_gen};
+        if (pthread_create(&th, &attr, worker_entry, arg) == 0) {
+          pthread_detach(th);
+          ok = true;
+        } else {
+          delete arg;
+        }
+        pthread_attr_destroy(&attr);
+      }
 #else
-      std::thread([this, id, init_gen]() { worker_loop(id, init_gen); }).detach();
+      try {
+        std::thread([this, id, init_gen]() { worker_loop(id, init_gen); }).detach();
+        ok = true;
+      } catch (...) {
+        ok = false;
+      }
 #endif
+      if (!ok) break;
+      nworkers = id;
     }
+    return nworkers;
   }
-  void worker_loop(int id, uint32_t my_gen) {
+  void worker_loop(int id, uint64_t my_gen) {
 #if defined(__APPLE__)
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 #endif
     bool did_work = false;
     for (;;) {
-      uint32_t g = gen.load(std::memory_order_acquire);
+      uint64_t g = gen.load(std::memory_order_acquire);
       if (g == my_gen) {
 #if defined(__APPLE__)
         if (did_work && spin_ns > 0) {
@@ -138,9 +130,7 @@ struct ParPool {
             for (int k = 0; k < 256; ++k) {
               g = gen.load(std::memory_order_acquire);
               if (g != my_gen) break;
-#if defined(__aarch64__)
-              asm volatile("yield");
-#endif
+              cpupin::relax();
             }
           } while (g == my_gen && (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) < spin_ns);
         }
@@ -149,27 +139,25 @@ struct ParPool {
           for (int k = 0; k < 8000; ++k) {
             g = gen.load(std::memory_order_acquire);
             if (g != my_gen) break;
-#if defined(__x86_64__) || defined(__i386__)
-            __builtin_ia32_pause();
-#endif
+            cpupin::relax();
           }
         }
 #endif
         while ((g = gen.load(std::memory_order_acquire)) == my_gen) {
           sleeping.fetch_add(1, std::memory_order_seq_cst);
-          if (gen.load(std::memory_order_seq_cst) == my_gen) mac_futex_wait(&gen, my_gen);
+          if (gen.load(std::memory_order_seq_cst) == my_gen) cpupin::futex_wait(&gen, my_gen);
           sleeping.fetch_sub(1, std::memory_order_relaxed);
         }
       }
       my_gen = g;
-      const int nt = cur_nt;
+      const int nt = (int)(g >> NT_SHIFT);
       if (id < nt) {
         did_work = true;
-        g_omp_tid = id; g_omp_nt = nt; g_in_par = true;
+        g_in_par = true;
         cur_fn(cur_ctx, id, nt);
-        g_in_par = false; g_omp_tid = 0; g_omp_nt = 1;
-        if (done.fetch_add(1, std::memory_order_acq_rel) == (uint32_t)(nt - 2)) {
-          if (master_wait.load(std::memory_order_seq_cst)) mac_futex_wake_all(&done);
+        g_in_par = false;
+        if (done.fetch_add(1, std::memory_order_seq_cst) == (uint32_t)(nt - 2)) {
+          if (master_wait.load(std::memory_order_seq_cst)) cpupin::futex_wake_all(&done);
         }
       } else {
         did_work = false;
@@ -177,44 +165,37 @@ struct ParPool {
     }
   }
   void run(int nt, void (*fn)(void*, int, int), void* ctx) {
-#if defined(__APPLE__)
-    static thread_local bool qos_set = false;
-    if (!qos_set) {
-      pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
-      qos_set = true;
-    }
-#endif
+    cpupin::QosGuard qos;
     if (nt <= 1 || g_in_par) {
-      const int pt = g_omp_tid, pn = g_omp_nt;
-      g_omp_tid = 0; g_omp_nt = 1;
       fn(ctx, 0, 1);
-      g_omp_tid = pt; g_omp_nt = pn;
       return;
     }
     std::lock_guard<std::mutex> lk(run_mu);
-    const uint32_t prev_g = gen.load(std::memory_order_relaxed);
-    ensure(nt - 1, prev_g);
+    nt = std::min(nt, MAX_NT);
+    const uint64_t prev_g = gen.load(std::memory_order_relaxed);
+    const int avail = ensure(nt - 1, prev_g);
+    nt = std::min(nt, avail + 1);
+    if (nt <= 1) {
+      fn(ctx, 0, 1);
+      return;
+    }
     cur_fn = fn;
     cur_ctx = ctx;
-    cur_nt = nt;
     done.store(0, std::memory_order_relaxed);
-    gen.store(prev_g + 1, std::memory_order_seq_cst);
-    if (sleeping.load(std::memory_order_seq_cst) > 0) mac_futex_wake_all(&gen);
-    g_omp_tid = 0; g_omp_nt = nt; g_in_par = true;
+    const uint64_t next_g = (((prev_g & SEQ_MASK) + 1ULL) & SEQ_MASK) | ((uint64_t)nt << NT_SHIFT);
+    gen.store(next_g, std::memory_order_seq_cst);
+    if (sleeping.load(std::memory_order_seq_cst) > 0) cpupin::futex_wake_all(&gen);
+    g_in_par = true;
     fn(ctx, 0, nt);
-    g_in_par = false; g_omp_tid = 0; g_omp_nt = 1;
+    g_in_par = false;
     const uint32_t want = (uint32_t)(nt - 1);
     for (int k = 0; k < 4000; ++k) {
       if (done.load(std::memory_order_acquire) >= want) return;
-#if defined(__aarch64__)
-      asm volatile("yield");
-#elif defined(__x86_64__) || defined(__i386__)
-      __builtin_ia32_pause();
-#endif
+      cpupin::relax();
     }
     master_wait.store(1, std::memory_order_seq_cst);
     uint32_t d;
-    while ((d = done.load(std::memory_order_seq_cst)) < want) mac_futex_wait(&done, d);
+    while ((d = done.load(std::memory_order_seq_cst)) < want) cpupin::futex_wait(&done, d);
     master_wait.store(0, std::memory_order_relaxed);
   }
   static ParPool& get() {
@@ -222,35 +203,6 @@ struct ParPool {
     return *p;
   }
 };
-#endif
-
-#if defined(__linux__)
-inline void relax() {
-#if defined(__x86_64__) || defined(__i386__)
-  __builtin_ia32_pause();
-#elif defined(__aarch64__)
-  asm volatile("yield");
-#endif
-}
-inline void fwait(std::atomic<int>* a, int v) {
-  syscall(SYS_futex, reinterpret_cast<int*>(a), FUTEX_WAIT_PRIVATE, v, nullptr, nullptr, 0);
-}
-inline void fwake(std::atomic<int>* a) {
-  syscall(SYS_futex, reinterpret_cast<int*>(a), FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0);
-}
-
-// wait until *a == want: spin `spin` times, then sleep
-inline void wait_for(std::atomic<int>& a, int want, int spin) {
-  for (int s = 0; s < spin; ++s) {
-    if (a.load(std::memory_order_acquire) == want) return;
-    relax();
-  }
-  for (;;) {
-    const int v = a.load(std::memory_order_acquire);
-    if (v == want) return;
-    fwait(&a, v);
-  }
-}
 #endif
 
 // the index of the call's "threads" attribute (every kernel has one; -1: none)
@@ -281,13 +233,7 @@ std::atomic<int> g_team[NTEAM];
 std::atomic<int64_t> g_team_calls{0};         // kernel calls run on a run-time team (so3lr_team_calls)
 
 inline XLA_FFI_Error* run_handler(Handler h, XLA_FFI_CallFrame* f) {
-#if defined(__APPLE__)
-  static thread_local bool qos_set = false;
-  if (!qos_set) {
-    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
-    qos_set = true;
-  }
-#endif
+  cpupin::QosGuard qos;
   const int64_t i = threads_index(f);
   if (i < 0) return h(f);
   const int64_t k = *static_cast<const int64_t*>(static_cast<const XLA_FFI_Scalar*>(f->attrs.attrs[i])->value);
@@ -316,15 +262,12 @@ inline XLA_FFI_Error* run_handler(Handler h, XLA_FFI_CallFrame* f) {
 // 57.5-65 / 56.3-57.2 / 56.4-56.9).
 struct Server {
   std::mutex callers;
-  alignas(64) std::atomic<int> state{0};      // 0 idle, 1 posted, 2 done
-  void (*job)(void*) = nullptr;               // the posted work and its argument
+  alignas(cpupin::CACHE_LINE) std::atomic<uint32_t> state{0};  // 0 idle, 1 posted, 2 done
+  void (*job)(void*) = nullptr;                                // the posted work and its argument
   void* arg = nullptr;
-  int home = -1;                             // the CPU the server keeps to (-1: none)
+  int home = -1;                                               // the CPU the server keeps to (-1: none)
 #if defined(__linux__)
   cpu_set_t mask;
-#else
-  std::mutex mu;
-  std::condition_variable cv;
 #endif
 
   Server() {
@@ -353,24 +296,11 @@ struct Server {
   }
   void loop() {
     for (;;) {
-#if defined(__linux__)
-      wait_for(state, 1, g_spin);
+      cpupin::wait_for(state, 1, g_spin);
       go_home();
       job(arg);
       state.store(2, std::memory_order_release);
-      fwake(&state);
-#else
-      {
-        std::unique_lock<std::mutex> lk(mu);
-        cv.wait(lk, [&] { return state.load(std::memory_order_acquire) == 1; });
-      }
-      job(arg);
-      {
-        std::lock_guard<std::mutex> lk(mu);
-        state.store(2, std::memory_order_release);
-      }
-      cv.notify_one();
-#endif
+      cpupin::futex_wake_all(&state);
     }
   }
   // fn() on the server, this thread asleep until it is done
@@ -379,23 +309,10 @@ struct Server {
     std::lock_guard<std::mutex> g(callers);
     job = [](void* a) { (*static_cast<Fn*>(a))(); };
     arg = &fn;
-#if defined(__linux__)
     state.store(1, std::memory_order_release);
-    fwake(&state);
-    wait_for(state, 2, 0);
+    cpupin::futex_wake_all(&state);
+    cpupin::wait_for(state, 2, 0);
     state.store(0, std::memory_order_relaxed);
-#else
-    {
-      std::lock_guard<std::mutex> lk(mu);
-      state.store(1, std::memory_order_release);
-    }
-    cv.notify_one();
-    {
-      std::unique_lock<std::mutex> lk(mu);
-      cv.wait(lk, [&] { return state.load(std::memory_order_acquire) == 2; });
-    }
-    state.store(0, std::memory_order_relaxed);
-#endif
   }
   XLA_FFI_Error* run(Handler h, XLA_FFI_CallFrame* f) {
     XLA_FFI_Error* ret = nullptr;
@@ -460,13 +377,11 @@ extern "C" int64_t so3lr_team_calls() { return g_team_calls.load(); }
 extern "C" void so3lr_server_warm(int threads) {
   Server::get().call([&] {
     const cpupin::Plan& pins = cpupin::plan(threads);
-    par::run(threads, [&](int, int) { cpupin::pin(pins); });
+    par::run(threads, [&](int t, int) { cpupin::pin(pins, t); });
   });
 }
 
 #ifndef _OPENMP
-extern "C" int so3lr_omp_tid() { return g_omp_tid; }
-extern "C" int so3lr_omp_nt() { return g_omp_nt; }
 extern "C" void so3lr_par_run(int nt, void (*fn)(void*, int, int), void* ctx) { ParPool::get().run(nt, fn, ctx); }
 #endif
 

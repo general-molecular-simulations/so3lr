@@ -10,7 +10,7 @@
 // and every XLA thread.
 //
 // Use: by the master before the region, `const cpupin::Plan& pins = cpupin::plan(threads);`, and
-// first thing in the region `cpupin::pin(pins);`. The plan is the master's thread's, cached for its
+// first thing in the region `cpupin::pin(pins, t);`. The plan is the master's thread's, cached for its
 // mask, CPU and team size (a syscall a region).
 // Also here: cpupin::scratch and KeptBuf, per-thread mmap arrays kept between calls (a malloc in a
 // parallel region queues the team on the process's one malloc arena); the atoms' split over a team
@@ -25,16 +25,22 @@
 #include <algorithm>
 #include <atomic>
 #include <climits>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <mutex>
 #include <new>
 #include <thread>
 #include <vector>
-#if defined(__APPLE__) && defined(__has_include)
+#if defined(__APPLE__)
+#include <pthread.h>
+#include <pthread/qos.h>
+#if defined(__clang__) && defined(__has_include) && !defined(CPUPIN_MAC_FUTEX)
 #if __has_include(<os/os_sync_wait_on_address.h>)
 #include <os/os_sync_wait_on_address.h>
 #define CPUPIN_MAC_FUTEX 1
+#endif
 #endif
 #endif
 #if defined(__linux__)
@@ -45,8 +51,6 @@
 #if defined(__linux__) && defined(_OPENMP)
 #include <pthread.h>
 #include <sched.h>
-
-#include <mutex>
 #endif
 
 namespace cpupin {
@@ -56,6 +60,100 @@ constexpr size_t CACHE_LINE = 128;
 #else
 constexpr size_t CACHE_LINE = 64;
 #endif
+
+#if defined(__APPLE__)
+constexpr int BARRIER_SPIN = 2000;
+constexpr int PME_BARRIER_SPIN = 2000;
+#else
+constexpr int BARRIER_SPIN = 4000;
+constexpr int PME_BARRIER_SPIN = 100000;
+#endif
+
+inline void relax() {
+#if defined(__x86_64__) || defined(__i386__)
+  __builtin_ia32_pause();
+#elif defined(__aarch64__)
+  asm volatile("yield");
+#endif
+}
+
+// Striped condvar fallback for platforms without native futex (macOS < 14.4, Homebrew GCC on macOS,
+// or non-Linux non-Apple builds): zero busy-spin when idle, lost-wakeup free via bucket mutex.
+struct alignas(CACHE_LINE) WaitBucket {
+  std::mutex mu;
+  std::condition_variable cv;
+};
+inline WaitBucket& wait_bucket(const void* addr) {
+  static auto* buckets = new WaitBucket[64];
+  const size_t h = (reinterpret_cast<uintptr_t>(addr) >> 6) & 63u;
+  return buckets[h];
+}
+
+template <typename T>
+inline void futex_wait(std::atomic<T>* addr, T expected) {
+  static_assert(sizeof(T) == 4 || sizeof(T) == 8, "futex_wait supports 32- or 64-bit atomics");
+#if defined(__linux__)
+  // Linux SYS_futex waits on a 32-bit word; 64-bit callers place the changing sequence counter in
+  // the low 32 bits (little-endian).
+  syscall(SYS_futex, reinterpret_cast<uint32_t*>(addr), FUTEX_WAIT_PRIVATE, (uint32_t)expected, nullptr, nullptr, 0);
+  return;
+#elif defined(CPUPIN_MAC_FUTEX) && CPUPIN_MAC_FUTEX
+  if (__builtin_available(macOS 14.4, *)) {
+    os_sync_wait_on_address(addr, (uint64_t)expected, sizeof(T), OS_SYNC_WAIT_ON_ADDRESS_NONE);
+    return;
+  }
+#endif
+  auto& b = wait_bucket(addr);
+  std::unique_lock<std::mutex> lk(b.mu);
+  if (addr->load(std::memory_order_seq_cst) == expected) b.cv.wait(lk);
+}
+
+template <typename T>
+inline void futex_wake_all(std::atomic<T>* addr) {
+  static_assert(sizeof(T) == 4 || sizeof(T) == 8, "futex_wake_all supports 32- or 64-bit atomics");
+#if defined(__linux__)
+  syscall(SYS_futex, reinterpret_cast<uint32_t*>(addr), FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0);
+  return;
+#elif defined(CPUPIN_MAC_FUTEX) && CPUPIN_MAC_FUTEX
+  if (__builtin_available(macOS 14.4, *)) {
+    os_sync_wake_by_address_all(addr, sizeof(T), OS_SYNC_WAKE_BY_ADDRESS_NONE);
+    return;
+  }
+#endif
+  auto& b = wait_bucket(addr);
+  { std::lock_guard<std::mutex> lk(b.mu); }
+  b.cv.notify_all();
+}
+
+// Wait until *a == want: spin `spin` times, then sleep via futex_wait.
+inline void wait_for(std::atomic<uint32_t>& a, uint32_t want, int spin) {
+  for (int s = 0; s < spin; ++s) {
+    if (a.load(std::memory_order_acquire) == want) return;
+    relax();
+  }
+  for (;;) {
+    const uint32_t v = a.load(std::memory_order_acquire);
+    if (v == want) return;
+    futex_wait(&a, v);
+  }
+}
+
+// RAII USER_INTERACTIVE QoS scope for calling threads on macOS (avoids permanently mutating XLA/Python
+// thread QoS; nested guards are no-ops).
+struct QosGuard {
+#if defined(__APPLE__)
+  pthread_override_t ov = nullptr;
+  static inline int& depth() { static thread_local int d = 0; return d; }
+  QosGuard() {
+    if (depth()++ == 0) ov = pthread_override_qos_class_start_np(pthread_self(), QOS_CLASS_USER_INTERACTIVE, 0);
+  }
+  ~QosGuard() {
+    if (--depth() == 0 && ov) pthread_override_qos_class_end_np(ov);
+  }
+  QosGuard(const QosGuard&) = delete;
+  QosGuard& operator=(const QosGuard&) = delete;
+#endif
+};
 
 inline int nthreads(int64_t threads) { return threads > 0 ? (int)threads : omp_get_max_threads(); }
 
@@ -179,10 +277,9 @@ inline const Plan& plan(int threads) {
 #endif
 }
 
-// by each thread of the team, first thing in the region
-inline void pin(const Plan& pl) {
+// by each thread t of the team, first thing in the region
+inline void pin(const Plan& pl, int t) {
 #if defined(__linux__) && defined(_OPENMP)
-  const int t = omp_get_thread_num();
   if (!pl.on || t == 0) return;
   static thread_local int pinned = -1;
   const int cpu = pl.cpus[(size_t)(t - 1) % pl.cpus.size()];
@@ -192,7 +289,7 @@ inline void pin(const Plan& pl) {
   CPU_SET(cpu, &one);
   if (pthread_setaffinity_np(pthread_self(), sizeof(one), &one) == 0) pinned = cpu;
 #else
-  (void)pl;
+  (void)pl; (void)t;
 #endif
 }
 
@@ -369,7 +466,7 @@ inline void steal_order(int t, int R, const int* pkg, Fn&& fn) {
 // 3): ~2% faster on 47 cores of one socket, ~4% on 47 + 28. A block's results do not depend on
 // which thread computes it (no sums across blocks in the region), so the outputs are the same bits
 // whoever takes it (12k water, float32: the same digest as without stealing). The cursors are the
-// master's, made per region (Steal st(n, B, threads) before it; st.claim(fn) in it).
+// master's, made per region (Steal st(n, B, threads) before it; st.claim(t, fn) in it).
 struct Steal {
   struct alignas(CACHE_LINE) Cur { std::atomic<int> v{0}; };
   int n, B, R;
@@ -382,8 +479,7 @@ struct Steal {
   Steal(const Steal&) = delete;
   Steal& operator=(const Steal&) = delete;
   template <typename Fn>
-  void claim(Fn&& fn) {
-    const int t = omp_get_thread_num();
+  void claim(int t, Fn&& fn) {
     steal_order(t, R, pkg, [&](int u) {
       int b0, b1;
       run_blocks(n, B, u, R, b0, b1);
@@ -405,39 +501,24 @@ struct Steal {
 struct alignas(CACHE_LINE) Barrier {
   std::atomic<uint32_t> count{0};
   alignas(CACHE_LINE) std::atomic<uint32_t> gen{0};
-  void wait(int k, int spin = 2000) {
+  alignas(CACHE_LINE) std::atomic<uint32_t> waiters{0};
+  void wait(int k, int spin = BARRIER_SPIN) {
     if (k <= 1) return;
     const uint32_t g = gen.load(std::memory_order_acquire);
     if (count.fetch_add(1, std::memory_order_acq_rel) == (uint32_t)(k - 1)) {
       count.store(0, std::memory_order_relaxed);
-      gen.store(g + 1, std::memory_order_release);
-#if defined(__linux__)
-      syscall(SYS_futex, reinterpret_cast<uint32_t*>(&gen), FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0);
-#elif defined(CPUPIN_MAC_FUTEX)
-      if (__builtin_available(macOS 14.4, *))
-        os_sync_wake_by_address_all(&gen, sizeof(uint32_t), OS_SYNC_WAKE_BY_ADDRESS_NONE);
-#endif
+      gen.store(g + 1, std::memory_order_seq_cst);
+      if (waiters.load(std::memory_order_seq_cst) > 0) futex_wake_all(&gen);
       return;
     }
     for (int s = 0; s < spin; ++s) {
       if (gen.load(std::memory_order_acquire) != g) return;
-#if defined(__x86_64__) || defined(__i386__)
-      __builtin_ia32_pause();
-#elif defined(__aarch64__)
-      asm volatile("yield");
-#endif
+      relax();
     }
     while (gen.load(std::memory_order_acquire) == g) {
-#if defined(__linux__)
-      syscall(SYS_futex, reinterpret_cast<uint32_t*>(&gen), FUTEX_WAIT_PRIVATE, g, nullptr, nullptr, 0);
-#elif defined(CPUPIN_MAC_FUTEX)
-      if (__builtin_available(macOS 14.4, *))
-        os_sync_wait_on_address(&gen, g, sizeof(uint32_t), OS_SYNC_WAIT_ON_ADDRESS_NONE);
-      else
-        std::this_thread::yield();
-#else
-      std::this_thread::yield();
-#endif
+      waiters.fetch_add(1, std::memory_order_seq_cst);
+      if (gen.load(std::memory_order_seq_cst) == g) futex_wait(&gen, g);
+      waiters.fetch_sub(1, std::memory_order_relaxed);
     }
   }
 };

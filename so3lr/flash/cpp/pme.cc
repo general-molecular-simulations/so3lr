@@ -205,12 +205,8 @@ static ffi::Error PmeMeshImpl(B<PD> R, B<PD> eps, B<PD> L0, B<DT> w, B<DT> K, B<
   T* og = gw->typed_data();
   T* of = frc->typed_data();
   // the team's barrier (its waits spin a while: under pme_fft_serial points the others wait for the
-  // one thread's FFTs, ~0.1-1 ms). Shorter spin on macOS where os_sync futex wakes are cheap.
-#ifdef __APPLE__
-  constexpr int PME_SPIN = 2000;
-#else
-  constexpr int PME_SPIN = 100000;
-#endif
+  // one thread's FFTs, ~0.1-1 ms).
+  constexpr int PME_SPIN = cpupin::PME_BARRIER_SPIN;
   cpupin::Barrier all;
   // the FFT passes' claim cursors (fft.h's Team: 5 passes) and the team's sockets
   static thread_local std::unique_ptr<FftCur[]> fcur_kept;
@@ -407,7 +403,7 @@ static ffi::Error PmeMeshImpl(B<PD> R, B<PD> eps, B<PD> L0, B<DT> w, B<DT> K, B<
   } else {
     const cpupin::Plan& pins = cpupin::plan(nt);
     par::run(nt, [&](int t, int nth) {
-      cpupin::pin(pins);
+      cpupin::pin(pins, t);
       mesh_all(t, nth);
     });
   }

@@ -20,7 +20,6 @@
 #define ROWS_AVX2 1
 #elif defined(__ARM_NEON)
 #include <arm_neon.h>
-#define ROWS_NEON 1
 #endif
 
 namespace rowsk {
@@ -95,14 +94,15 @@ static inline int scan(const double* xs, const double* ys, const double* zs, con
     _mm_storeu_si128((__m128i*)(cand + std::min(m, cap)), jv);
     m += __builtin_popcount((unsigned)bits);
   }
-#elif defined(ROWS_NEON)
-  (void)i;
+  return m;
+#else
+  int s = a;
+#if defined(__ARM_NEON)
   const float64x2_t vxi = vdupq_n_f64(xi), vyi = vdupq_n_f64(yi), vzi = vdupq_n_f64(zi);
   const float64x2_t vc2 = vdupq_n_f64(cut2), zero = vdupq_n_f64(0.0), half = vdupq_n_f64(0.5);
   float64x2_t vb[3], vib[3];
   if (PBC)
     for (int q = 0; q < 3; ++q) { vb[q] = vdupq_n_f64(bx[q]); vib[q] = vdupq_n_f64(ib[q]); }
-  int s = a;
   for (; s + 2 <= b; s += 2) {
     float64x2_t d[3] = {vsubq_f64(vld1q_f64(xs + s), vxi), vsubq_f64(vld1q_f64(ys + s), vyi),
                         vsubq_f64(vld1q_f64(zs + s), vzi)};
@@ -123,18 +123,10 @@ static inline int scan(const double* xs, const double* ys, const double* zs, con
     if (vgetq_lane_u64(ok, 0)) { if (m < cap) cand[m] = js[s]; ++m; }
     if (vgetq_lane_u64(ok, 1)) { if (m < cap) cand[m] = js[s + 1]; ++m; }
   }
-  if (s < b) {
-    double dx = xs[s] - xi, dy = ys[s] - yi, dz = zs[s] - zi;
-    if (PBC) {
-      dx -= bx[0] * std::floor(dx / bx[0] + 0.5);
-      dy -= bx[1] * std::floor(dy / bx[1] + 0.5);
-      dz -= bx[2] * std::floor(dz / bx[2] + 0.5);
-    }
-    const double r2 = dx * dx + dy * dy + dz * dz;
-    if (r2 < cut2 && r2 > 0.0) { if (m < cap) cand[m] = js[s]; ++m; }
-  }
 #else
-  for (int s = a; s < b; ++s) {
+  (void)ib;
+#endif
+  for (; s < b; ++s) {
     const int j = js[s];
     double dx = xs[s] - xi, dy = ys[s] - yi, dz = zs[s] - zi;
     if (PBC) {
@@ -148,9 +140,8 @@ static inline int scan(const double* xs, const double* ys, const double* zs, con
       ++m;
     }
   }
-  (void)ib;
-#endif
   return m;
+#endif
 }
 
 // row[0, c) = cand[0, c) sorted (distinct values), and the number of them below v. AVX2, c <= 64:
@@ -173,7 +164,7 @@ static inline int sort_into(int32_t* cand, int c, int32_t* row, int32_t v) {
     for (int k = 0; k < c; ++k) row[rank(cand[k])] = cand[k];
     return rank(v);
   }
-#elif defined(ROWS_NEON)
+#elif defined(__ARM_NEON)
   if (c <= 64) {
     const int nv = (c + 3) / 4;
     for (int k = c; k < 4 * nv; ++k) cand[k] = INT32_MAX;
@@ -206,7 +197,7 @@ static inline int count_below(const int32_t* row, int c, int K, int32_t v) {
         (unsigned)_mm256_movemask_ps(_mm256_castsi256_ps(_mm256_cmpgt_epi32(vv, _mm256_loadu_si256((const __m256i*)(row + k))))));
   for (; k < K; ++k) p += row[k] < v;
   return p - (K - c);
-#elif defined(ROWS_NEON)
+#elif defined(__ARM_NEON)
   if (v <= 0) return 0;
   const int32x4_t vv = vdupq_n_s32(v);
   int32x4_t acc = vdupq_n_s32(0);
@@ -311,7 +302,7 @@ static int rows_fused(const PT* R, int n, const PT* box, double cut, int K, int 
     bar.wait(nth);
     int most = 0;
     int32_t* cand = cpupin::scratch<int32_t, CandTag>((size_t)K + 72);
-    st.claim([&](int b) {
+    st.claim(t, [&](int b) {
       int sum = 0;
       for (int i = b * B; i < std::min(n, (b + 1) * B); ++i) {
         const int c = cell_of[i];
@@ -388,7 +379,7 @@ static int rows_fused(const PT* R, int n, const PT* box, double cut, int K, int 
   } else {
     const cpupin::Plan& pins = cpupin::plan(nt);
     par::run(nt, [&](int t, int nth) {
-      cpupin::pin(pins);
+      cpupin::pin(pins, t);
       body(t, nth);
     });
   }
@@ -453,11 +444,9 @@ static int64_t hsched_impl(int n, const int32_t* nbr, const int32_t* cnt, const 
   int H = 0;
   const cpupin::Plan& pins = cpupin::plan(threads);
   par::run(threads, [&](int tid, int nth) {
-    cpupin::pin(pins);
+    cpupin::pin(pins, tid);
     int64_t lp = 0;
-    for (;;) {
-      const int r = cur1.fetch_add(1, std::memory_order_relaxed);
-      if (r >= T) break;
+    par::for_dynamic<1>(T, cur1, bar, nth, [&](int r) {
       const int i0 = rlo[r], i1 = rlo[r + 1];
       int* b = part_p + (size_t)i0 * K;
       int m = 0;
@@ -482,32 +471,25 @@ static int64_t hsched_impl(int n, const int32_t* nbr, const int32_t* cnt, const 
           }
           hdest[a] = d;                          // the range's own halo row (attn.cc adds hoff[r])
         }
-    }
+    });
     pairs_a.fetch_add(lp, std::memory_order_relaxed);
-    bar.wait(nth);
-    if (tid == 0) {
+    par::single(tid, bar, nth, [&] {
       hoff[0] = 0;
       for (int r = 0; r < T; ++r) hoff[r + 1] = hoff[r] + uniq[r];
       H = hoff[T];
       if (dest_vec.size() < (size_t)H + 1) dest_vec.resize((size_t)H + 1);
       dest_p = dest_vec.data();
-    }
-    bar.wait(nth);
-    for (;;) {
-      const int r0 = cur2.fetch_add(4, std::memory_order_relaxed);
-      if (r0 >= T) break;
-      for (int r = r0; r < std::min(T, r0 + 4); ++r) {
-        if (uniq[r] == 0) continue;
-        const int* b = part_p + (size_t)rlo[r] * K;
-        int u = (int)(std::upper_bound(rlo, rlo + T + 1, b[0]) - rlo) - 1;
-        for (int l = 0; l < uniq[r]; ++l) {
-          while (rlo[u + 1] <= b[l]) ++u;          // b sorted: the owning range only moves on
-          dest_p[hoff[r] + l] = u;
-        }
+    });
+    par::for_dynamic<4>(T, cur2, bar, nth, [&](int r) {
+      if (uniq[r] == 0) return;
+      const int* b = part_p + (size_t)rlo[r] * K;
+      int u = (int)(std::upper_bound(rlo, rlo + T + 1, b[0]) - rlo) - 1;
+      for (int l = 0; l < uniq[r]; ++l) {
+        while (rlo[u + 1] <= b[l]) ++u;          // b sorted: the owning range only moves on
+        dest_p[hoff[r] + l] = u;
       }
-    }
-    bar.wait(nth);
-    if (tid == 0) {
+    });
+    par::single(tid, bar, nth, [&] {
       for (int g = 0; g < H; ++g) ++cntu[dest_p[g] + 1];
       inoff[0] = 0;
       for (int u = 0; u < T; ++u) inoff[u + 1] = inoff[u] + cntu[u + 1];
@@ -520,7 +502,7 @@ static int64_t hsched_impl(int n, const int32_t* nbr, const int32_t* cnt, const 
           inatom[e] = b[l];
         }
       }
-    }
+    });
   });
   const int64_t pairs = pairs_a.load();
   out[0] = sched::MAGIC2; out[1] = T; out[2] = H; out[3] = 0; out[4] = (int32_t)pairs; out[5] = rpt;

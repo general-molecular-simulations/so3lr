@@ -15,11 +15,7 @@
 #define VNH 4
 #endif
 constexpr int PF = VF, PNH = VNH, PG = VF / VNH, P5 = 5 * PG;
-#if defined(__ARM_FEATURE_SME2)
-constexpr int PMR = 4, PNB = 2, PB = 32;            // post.cc's register tile and block (SME2)
-#else
-constexpr int PMR = 6, PNB = 2, PB = 24;            // post.cc's register tile and block
-#endif
+constexpr int PMR = DENSE_MR, PNB = DENSE_NB, PB = DENSE_AB;
 static_assert(PB % PMR == 0, "a block is whole register tiles");
 // the normed projections' slot in inv (q1 k1 . q2 k2 -> 0 1 . 2 3)
 constexpr int QSLOT[5] = {0, 1, -1, 2, 3};

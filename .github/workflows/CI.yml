@@ -103,11 +103,23 @@ jobs:
             name: "cpu-engine"
             sync_extra: ""
             # The CPU engine (so3lr.flash.cpu, --engine cpu): its C++ kernels are built with the
-            # runner's g++ on first use (a library per model width, cached under ~/.cache for the
-            # job), then checked against the neighbour-list potential.
+            # runner's compiler on first use (a library per model width, cached under ~/.cache),
+            # then checked against the neighbour-list potential.
             run_short: "uv run --no-sync pytest tests/test_cpu_engine.py tests/test_cpu_cli.py -v --tb=short"
             run_full: "uv run --no-sync pytest tests/test_cpu_engine.py tests/test_cpu_cli.py -v --tb=short --full"
-    runs-on: ubuntu-latest
+          - group: 10
+            name: "cpu-engine-arm64"
+            os: "ubuntu-24.04-arm"
+            sync_extra: ""
+            run_short: "uv run --no-sync pytest tests/test_cpu_engine.py tests/test_cpu_cli.py -v --tb=short"
+            run_full: "uv run --no-sync pytest tests/test_cpu_engine.py tests/test_cpu_cli.py -v --tb=short --full"
+          - group: 11
+            name: "cpu-engine-macos"
+            os: "macos-15"
+            sync_extra: ""
+            run_short: "uv run --no-sync pytest tests/test_cpu_engine.py tests/test_cpu_cli.py -v --tb=short"
+            run_full: "uv run --no-sync pytest tests/test_cpu_engine.py tests/test_cpu_cli.py -v --tb=short --full"
+    runs-on: ${{ matrix.os || 'ubuntu-latest' }}
     name: "${{ matrix.name }}"
     # The full md-regressions lane launches every drift case in a fresh Python
     # process. Jitting the drift loop cut those cases from about 61 minutes on
@@ -126,9 +138,23 @@ jobs:
       - name: Install the locked test environment
         run: uv sync --locked --group dev ${{ matrix.sync_extra }}
 
+      - name: Cache compiled CPU kernels
+        if: startsWith(matrix.name, 'cpu-engine')
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/so3lr/flash_cpu
+          key: flash-cpu-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('so3lr/flash/cpp/**') }}
+          restore-keys: |
+            flash-cpu-${{ runner.os }}-${{ runner.arch }}-
+
       - name: Runner facts (for stalls that only reproduce here)
         run: |
-          nproc; free -g | head -2; lscpu | grep -E 'Model name|Flags' | cut -c1-200
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            sysctl -n machdep.cpu.brand_string hw.ncpu hw.perflevel0.physicalcpu 2>/dev/null || true
+            sysctl -n hw.optional.arm.FEAT_SME2 hw.optional.arm.FEAT_SME_F64F64 2>/dev/null || true
+          else
+            nproc; free -g | head -2; lscpu | grep -E 'Model name|Flags' | cut -c1-200
+          fi
       - name: Test with pytest
         # TEST_MODE / HEAD_COMMIT_MESSAGE are passed through the environment
         # rather than interpolated into the script body: a commit message
@@ -149,40 +175,6 @@ jobs:
           else
             echo "Running SHORT test suite"
             ${{ matrix.run_short }}
-          fi
-
-  cpu-engine-macos:
-    name: "cpu-engine-macos"
-    runs-on: macos-15
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-
-      - uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff # v6
-        with:
-          version: "0.11.26"
-          python-version: "3.12"
-          enable-cache: true
-          cache-dependency-glob: "uv.lock"
-
-      - name: Install the locked test environment
-        run: uv sync --locked --group dev
-
-      - name: Runner facts
-        run: |
-          sysctl -n machdep.cpu.brand_string hw.ncpu hw.perflevel0.physicalcpu 2>/dev/null || true
-          sysctl -n hw.optional.arm.FEAT_SME2 hw.optional.arm.FEAT_SME_F64F64 2>/dev/null || true
-
-      - name: Test CPU engine on macOS
-        env:
-          TEST_MODE: ${{ github.event.inputs.test_mode }}
-          PYTEST_ADDOPTS: "-o faulthandler_timeout=900"
-          HEAD_COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
-        run: |
-          if [ "$TEST_MODE" = "full" ] || [[ "$HEAD_COMMIT_MESSAGE" == *"[full tests]"* ]]; then
-            uv run --no-sync pytest tests/test_cpu_engine.py tests/test_cpu_cli.py -v --tb=short --full
-          else
-            uv run --no-sync pytest tests/test_cpu_engine.py tests/test_cpu_cli.py -v --tb=short
           fi
 
   package:
