@@ -6,7 +6,10 @@ FIRE with the flash engine.
 box or none (the gas phase), nve / nvt / nvt-langevin / isotropic or semi-isotropic npt, no
 k-space other than PME, so3lr-tauri-s, -m, -l or the legacy so3lr), else the neighbour-list
 potential of ``perform_md``; ``perform_min`` (``so3lr opt``) likewise runs ``perform_min_flash``.
-``--engine flash`` or ``--engine standard`` forces one.
+``--engine flash`` or ``--engine standard`` forces one. ``--engine cpu`` runs the same loops on
+the CPU engine (``CpuEngine``: ``so3lr.flash.cpu``'s C++ kernels, a step at a time as the staged
+modes run; ``check.cpu_problem`` says where it cannot), as ``SinglePoints`` runs
+``So3lrEngine(engine="cpu")``.
 
 Same settings, units, log lines, trajectory and restart files as ``perform_md``; the
 forces come from ``FlashSO3LR`` instead of the neighbour-list potential. NVE and NVT
@@ -80,7 +83,8 @@ from so3lr.mlff.nn.observable.dispersion_ref_data import (
     check_atomic_numbers_supported, supported_atomic_numbers_for_model)
 from so3lr.pbc import box_to_diag
 
-from .check import NPT_BOX_MARGIN, flash_problem, in_vacuum, model_cutoff, structure_problem, vacuum_box, vacuum_size
+from .check import (CpuBoxLimitError, NPT_BOX_MARGIN, cpu_problem, cpu_structure_problem, flash_problem, in_vacuum,
+                    model_cutoff, structure_problem, vacuum_box, vacuum_size)
 from .engine import MODES, FlashSO3LR, lr_scratch_bytes, mode_kib, pick_mode, pme_bytes
 from .loader import load_params
 from so3lr.cli.presentation import get_reporter
@@ -103,13 +107,44 @@ def _pme(settings):
     return el, disp
 
 
+def _engine_inputs(settings, dtype):
+    """What both engines (FlashSO3LR, CpuSO3LR) take from settings: (params, statics) of the model
+    in dtype's precision, and their keywords total_charge (what the charge embedding sees),
+    equilibration_charge (what the charges sum to; each the total charge unless the settings
+    override it), total_spin (the unpaired electrons) and PME's (smearing, spacing) for
+    electrostatics and dispersion (None where off)."""
+    precision = "float64" if dtype == jnp.float64 else "float32"
+    params, statics = load_params(settings.get("model_path"), precision=precision,
+                                  lr_cutoff=settings.get("lr_cutoff", 12.0),
+                                  dispersion_damping=settings.get("dispersion_damping", 2.0))
+    total_charge = float(settings.get("total_charge") or 0)
+    embed, equil = settings.get("charge_embed_total_charge"), settings.get("charge_equilibration_total_charge")
+    pme_el, pme_disp = _pme(settings)
+    return params, statics, dict(total_charge=total_charge if embed is None else float(embed),
+                                 total_spin=float(settings.get("num_unpaired_electrons") or 0),
+                                 equilibration_charge=total_charge if equil is None else float(equil),
+                                 pme_electrostatics=pme_el, pme_dispersion=pme_disp)
+
+
+def _log_pme(label, pme, meshes, statics):
+    """The engines' log of their PME meshes, and the legacy model's warning for k-space."""
+    for what, p, mesh in zip(("electrostatics", "dispersion"), pme, meshes):
+        if p:
+            logger.info(f"{label}: PME {what}, smearing {p[0]} A, mesh {tuple(mesh)}")
+    if statics["legacy"] and pme[0]:
+        warn_legacy_kspace("pme")
+
+
 def build_engine(atoms, settings, dtype, box_margin=None, positions=None):
     """FlashSO3LR for ``atoms`` with the model, charges, PME and memory mode of
     ``settings``; the cell grid laid out for a box ``box_margin`` smaller (default: NPT's
     margin in NPT, else none). Atoms in free space (``check.in_vacuum``): the engine's box
     laid out for them at ``positions`` (default the atoms'). The forces minus their mean
     with PME as ``remove_kspace_net_force(settings)`` says (MD and opt; SinglePoints turns
-    it off: single points keep the model's forces)."""
+    it off: single points keep the model's forces). With ``engine: cpu`` the CPU engine
+    (``CpuEngine``, staged; no cell grid, so no box_margin)."""
+    if _cpu(settings):
+        return CpuEngine(atoms, settings, dtype, run_dtypes(settings)[1], positions=positions), True
     if box_margin is None:
         box_margin = NPT_BOX_MARGIN if settings.get("ensemble") == "npt" else 0.0
     from so3lr.model_registry import display_name
@@ -117,13 +152,10 @@ def build_engine(atoms, settings, dtype, box_margin=None, positions=None):
     reporter.update_info(model=display_name(settings.get("model_path") or None),
                          precision=settings.get("precision", "mixed"), engine='flash', atoms=len(atoms))
     reporter.phase('Loading', 'Loading the Flash force field')
-    precision = "float64" if dtype == jnp.float64 else "float32"
-    params, statics = load_params(settings.get("model_path"), precision=precision,
-                                  lr_cutoff=settings.get("lr_cutoff", 12.0),
-                                  dispersion_damping=settings.get("dispersion_damping", 2.0))
+    params, statics, inputs = _engine_inputs(settings, dtype)
     n = len(atoms)
     L = [float(v) for v in np.diag(np.asarray(atoms.cell[:]))]
-    pme_el, pme_disp = _pme(settings)
+    pme_el, pme_disp = inputs["pme_electrostatics"], inputs["pme_dispersion"]
     vacuum = in_vacuum(atoms)
     size = vacuum_size(np.asarray(atoms.get_positions() if positions is None else positions, np.float64)) \
         if vacuum else None
@@ -156,17 +188,10 @@ def build_engine(atoms, settings, dtype, box_margin=None, positions=None):
             raise RuntimeError(f"Flash: flash_kernels cuda: the CUDA kernels do not serve this run ({why}), and "
                                f"the memory mode it fits in, {mode}, is the Pallas kernels' own "
                                f"(flash_kernels auto or pallas)")
-    total_charge = float(settings.get("total_charge") or 0)
-    embed = settings.get("charge_embed_total_charge")
-    equil = settings.get("charge_equilibration_total_charge")
 
     def make(kw, staged, kernels):
         # the sides only: structure_problem takes a cell with off-diagonals up to 1e-9 as orthorhombic
-        return FlashSO3LR(params, statics, atoms.get_atomic_numbers(), None if vacuum else np.diag(L),
-                          total_charge=total_charge if embed is None else float(embed),
-                          total_spin=float(settings.get("num_unpaired_electrons") or 0),
-                          equilibration_charge=total_charge if equil is None else float(equil),
-                          pme_electrostatics=pme_el, pme_dispersion=pme_disp,
+        return FlashSO3LR(params, statics, atoms.get_atomic_numbers(), None if vacuum else np.diag(L), **inputs,
                           box_margin=box_margin, devices=devices,
                           size=size, **kw,
                           kernels=kernels, staged=staged, remove_net_force=remove_kspace_net_force(settings))
@@ -195,12 +220,125 @@ def build_engine(atoms, settings, dtype, box_margin=None, positions=None):
         if alone != "fast":
             logger.warning(f"Flash: {n} atoms may not fit the fast mode each of the {eng.P} GPUs runs "
                            f"(one GPU would run {alone})")
-    for what, p, mesh in (("electrostatics", pme_el, eng.mesh_el), ("dispersion", pme_disp, eng.mesh_disp)):
-        if p:
-            logger.info(f"Flash: PME {what}, smearing {p[0]} A, mesh {mesh}")
-    if statics["legacy"] and pme_el:
-        warn_legacy_kspace("pme")
+    _log_pme("Flash", (pme_el, pme_disp), (eng.mesh_el, eng.mesh_disp), statics)
     return eng, staged
+
+
+class CpuEngine:
+    """The CPU engine (``so3lr.flash.cpu.CpuSO3LR``: C++/OpenMP kernels on the host) behind the
+    calls perform_md_flash, relax_flash, perform_min_flash and SinglePoints make of a staged flash
+    engine (``engine: cpu``; ``build_engine`` builds it): every MD or FIRE step runs as two small
+    jitted calls around one force call from Python, so the integrators, thermostats, barostats,
+    logs, trajectories and restart files are flash's (and perform_md's). Its forces are the
+    model's minus their mean with PME where ``remove_kspace_net_force`` says so, as on the other
+    engines. The box is an argument of every call; under NPT the engine keeps its PME meshes
+    while each side stays within NPT_BOX_MARGIN of the box they were made for, and outside that
+    is built again where the box's meshes differ (a compile), as flash lays out a box again."""
+    device_mesh = None              # (one host: replicated() leaves the MD state as it is)
+
+    def __init__(self, atoms, settings, dtype, position_dtype, positions=None):
+        from so3lr.model_registry import display_name
+        reporter = get_reporter()
+        reporter.update_info(model=display_name(settings.get("model_path") or None),
+                             precision=settings.get("precision", "mixed"), engine="cpu", atoms=len(atoms),
+                             device_count=1, kernels="C++")
+        reporter.phase("Loading", "Loading the CPU engine")
+        if jax.default_backend() != "cpu":
+            raise RuntimeError(f"the CPU engine runs on JAX's CPU backend, and this process's default is "
+                               f"{jax.default_backend()} (set JAX_PLATFORMS=cpu)")
+        self.params, self.statics, self._kw = _engine_inputs(settings, dtype)
+        self.numbers = atoms.get_atomic_numbers()
+        self.vacuum = in_vacuum(atoms)
+        self.rc = float(self.statics["cutoff"])
+        self.builds = 0
+        if self.vacuum:
+            self._kw.update(pme_electrostatics=None, pme_dispersion=None)
+        self._kw.update(position_dtype=np.dtype(position_dtype), kernels="cpp")
+        self.pme = (self._kw["pme_electrostatics"], self._kw["pme_dispersion"])
+        self.net_free = remove_kspace_net_force(settings) and any(self.pme)
+        self._dtype = position_dtype
+        self._last_R = R = np.asarray(atoms.get_positions() if positions is None else positions, np.float64)
+        self._build(None if self.vacuum else np.diag(np.asarray(atoms.cell[:], np.float64)).copy(), R)
+        cpu = self.cpu
+        team = (f"{cpu.team} threads" + (f", {cpu._other} timed against them after a few calls" if cpu._other else ""))
+        path = "hybrid" if cpu.hybrid else "gather"
+        logger.info(f"CPU engine: {len(atoms)} atoms, C++ kernels on {team}, {path} attention"
+                    + (", kernels on their own thread" if cpu.server else ""))
+        from so3lr.flash.cpp import numa_interleave_nodes
+        if numa_interleave_nodes():
+            logger.info(f"CPU engine: memory interleaved over NUMA nodes {numa_interleave_nodes()} "
+                        "(SO3LR_CPU_INTERLEAVE=0: first touch)")
+        if self.vacuum:
+            logger.info(f"CPU engine: no box, long-range partners within {cpu.rc_lr:g} A")
+        _log_pme("CPU engine", self.pme, (cpu.m.mesh_el, cpu.m.mesh_disp), self.statics)
+
+    def _build(self, L, R):
+        """The engine for the box of sides L (None: free space), its atoms in a spatial order of R."""
+        from .cpu import CpuSO3LR
+        self.cpu = None
+        gc.collect()                                # the last engine's arrays, before the next one's
+        self.cpu = CpuSO3LR(self.params, self.statics, self.numbers, None if L is None else np.diag(L),
+                            positions=R, **self._kw)
+        self.L0 = self.box = L
+        self.builds += 1
+
+    def _meshes(self, L):
+        from .engine import pme_mesh_shape
+        return tuple(None if p is None else tuple(pme_mesh_shape(list(L), p[1])) for p in self.pme)
+
+    def set_box(self, L, exact_mesh=False):
+        """The box of sides L for the next calls (an NPT step; exact_mesh: its own PME meshes, as
+        SinglePoints asks for); see the class."""
+        L = np.asarray(L, np.float64).reshape(-1)[:3].copy()
+        if exact_mesh or np.abs(L / self.L0 - 1.0).max() > NPT_BOX_MARGIN:
+            if self._meshes(L) != self._meshes(self.L0):
+                logger.info(f"CPU engine: box {np.round(L, 3).tolist()} A, PME meshes {self._meshes(L)}: built again")
+                self._build(L, self._last_R)
+            self.L0 = L
+        self.box = L
+
+    def _call(self, R, strain):
+        R = np.asarray(R, np.float64)
+        self._last_R = R
+        box = None if self.box is None else np.diag(self.box)
+        e, F, w = self.cpu.energy_forces_strain(R, box) if strain else (*self.cpu.energy_forces(R, box), None)
+        if self.net_free:
+            F = F - F.mean(0, keepdims=True)
+        return e, jnp.asarray(F, self._dtype), w
+
+    def energy_forces_staged(self, R):
+        """(energy in eV, forces in eV/A) at positions R (A) in the current box."""
+        return self._call(R, False)[:2]
+
+    def energy_forces_strain_staged(self, R, diag=False):
+        """(energy, forces, dE/d(strain)): box and positions scaled together, per axis with diag
+        (shape [3], semi-isotropic NPT), else their sum (isotropic)."""
+        e, F, w = self._call(R, True)
+        return e, F, jnp.asarray(w if diag else w.sum(), self._dtype)
+
+    energy_forces, energy_forces_strain = energy_forces_staged, energy_forces_strain_staged
+
+
+def _cpu(settings):
+    return settings.get("engine") == "cpu"
+
+
+def _label(settings):
+    return "CPU engine" if _cpu(settings) else "Flash"
+
+
+def _named(settings, problem):
+    return problem and f"{'cpu engine' if _cpu(settings) else 'flash'}: {problem}"
+
+
+def _problem(settings, atoms, task="md"):
+    """Why the engine settings ask for (flash, or the CPU engine) cannot run task on atoms."""
+    return _named(settings, (cpu_problem if _cpu(settings) else flash_problem)(settings, atoms, task=task))
+
+
+def _structure_problem(settings, atoms, rc):
+    """Why the engine settings ask for cannot take this structure (SinglePoints: each new one)."""
+    return _named(settings, (cpu_structure_problem if _cpu(settings) else structure_problem)(settings, atoms, rc))
 
 
 def replicated(eng, tree):
@@ -332,7 +470,7 @@ def relax_flash(eng, staged, position, shift, box, settings, atoms, start, opt_f
     e, F = start
     state = jax.jit(lambda R, F: init(R, F=F))(position, F)
     f_max = float(jnp.abs(F).max())
-    logger.info("Starting minimization (flash engine)...")
+    logger.info(f"Starting minimization ({'CPU' if _cpu(s) else 'flash'} engine)...")
     logger.info("Step\tE [eV]\tF_max [eV/Å]")
     report_opt_step(reporter, 0, e, f_max, total_steps=min_cycles * min_steps,
                     force_target=fconv)
@@ -376,9 +514,9 @@ def perform_min_flash(all_settings, atoms):
     positions in A. Raises ``FlashUnavailable`` if the engine fails before the run starts."""
     s = all_settings
     check_atomic_numbers_supported(atoms.numbers, supported_atomic_numbers_for_model(s.get("model_path")))
-    problem = flash_problem(s, atoms, task="opt")
+    problem = _problem(s, atoms, task="opt")
     if problem:
-        raise ValueError(f"flash: {problem}")
+        raise ValueError(problem)
     # perform_min's cell checks (None: no box)
     vacuum = cell_from_atoms_boundary_conditions(atoms, s.get("lr_cutoff", 12.0), s.get("kspace_electrostatics"),
                                                  s.get("kspace_smearing")) is None
@@ -392,7 +530,7 @@ def perform_min_flash(all_settings, atoms):
         start = (eng.energy_forces_staged if staged else eng.energy_forces)(position)
     except Exception as exc:
         raise FlashUnavailable(f"{type(exc).__name__}: {exc}") from exc
-    logger.info(f"Flash precision: {s.get('precision', 'mixed')} (model {jnp.dtype(dtype).name}, "
+    logger.info(f"{_label(s)} precision: {s.get('precision', 'mixed')} (model {jnp.dtype(dtype).name}, "
                 f"positions {jnp.dtype(sdt).name})")
     _, shift = jax_md.space.free() if vacuum else jax_md.space.periodic(box)
     # as perform_min: a trajectory only for an extxyz (or hdf5, renamed .xyz) output
@@ -402,7 +540,8 @@ def perform_min_flash(all_settings, atoms):
 
 
 class SinglePoints:
-    """Energy and forces of one structure after another (so3lr eval, the ASE calculator). The
+    """Energy and forces of one structure after another (so3lr eval, the ASE calculator,
+    So3lrEngine), on flash or, with ``engine: cpu``, the CPU engine. The
     engine is built for the atoms, charge and spin of the structure and kept while they stay
     the same; a new box is laid out again only outside the cell grid's margin or for another
     PME mesh (so each box gets the mesh a single point of it builds). The settings, model and
@@ -411,9 +550,9 @@ class SinglePoints:
     nothing; none for a box that stays the same, which keeps every cell)."""
 
     def __init__(self, settings, task, matmul_precision="highest", box_margin=0.0):
-        problem = flash_problem(settings, [], task=task)
+        problem = _problem(settings, [], task=task)
         if problem:
-            raise ValueError(f"flash: {problem}")
+            raise ValueError(problem)
         self.settings, self.matmul_precision, self.box_margin = settings, matmul_precision, box_margin
         self.dtype, self.position_dtype = run_dtypes(settings)
         self.supported = supported_atomic_numbers_for_model(settings.get("model_path"))
@@ -429,9 +568,9 @@ class SinglePoints:
         cell = np.asarray(atoms.cell[:])
         box = (cell.tobytes(), tuple(bool(p) for p in atoms.pbc))
         if key != self._key or box != self._box:
-            problem = structure_problem(self.settings, atoms, self.rc)
+            problem = _structure_problem(self.settings, atoms, self.rc)
             if problem:
-                raise ValueError(f"flash: {problem}")
+                raise ValueError(problem)
         with jax.default_matmul_precision(self.matmul_precision):
             if key != self._key:
                 check_atomic_numbers_supported(atoms.numbers, self.supported)
@@ -466,9 +605,9 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
     # process_model's element check: past the trained elements the tables are gathered
     # out of bounds under jit
     check_atomic_numbers_supported(atoms.numbers, supported_atomic_numbers_for_model(s.get("model_path")))
-    problem = flash_problem(s, atoms)
+    problem = _problem(s, atoms)
     if problem:
-        raise ValueError(f"flash: {problem}")
+        raise ValueError(problem)
     ensemble = s.get("ensemble")
     npt = ensemble == "npt"
     coupling = s.get("npt_coupling") or "isotropic"
@@ -546,19 +685,26 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
         # several GPUs: the MD state on all of them
         position, box, geo, state, start = replicated(eng, (position, box, geo, state, start))
         # dE/d(strain) for the barostat: one number, or per axis for the flexible cell
+        ef = eng.energy_forces_staged if staged else eng.energy_forces
         strain = partial(eng.energy_forces_strain_staged if staged else eng.energy_forces_strain, diag=semi)
-        e0, F0, W0 = strain(start)
+        if npt:
+            e0, F0, W0 = strain(start)
+        else:
+            e0, F0 = ef(start)
+            W0 = None
     except Exception as exc:
         raise FlashUnavailable(f"{type(exc).__name__}: {exc}") from exc
     del start
-    logger.info(f"Flash precision: {s['precision']} (model {jnp.dtype(dtype).name}, MD state {jnp.dtype(sdt).name})")
-    ef = eng.energy_forces_staged if staged else eng.energy_forces
+    logger.info(f"{_label(s)} precision: {s['precision']} (model {jnp.dtype(dtype).name}, MD state {jnp.dtype(sdt).name})")
     _, shift = jax_md.space.free() if vacuum else jax_md.space.periodic(box)
     if not restart and s.get("relax_before_run", True):
         out = Path(s["output_file"])
         position = relax_flash(eng, staged, position, shift, box, s, atoms, start=(e0, F0),
                                opt_file=relaxation_output(out))
-        e0, F0, W0 = strain(position)
+        if npt:
+            e0, F0, W0 = strain(position)
+        else:
+            e0, F0 = ef(position)
         if pysages_set_dict is not None:
             # the CVs' reference structure (neutral H counts) is the relaxed one, as in
             # perform_md (its initial_geometry takes the relaxed positions)
@@ -790,7 +936,7 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
     drift_warmup = float(s.get("drift_warmup_ps", 5.0))
     drift_ref, drift_warned = None, False
 
-    logger.info("Starting MD simulation (flash engine)...")
+    logger.info(f"Starting MD simulation ({'CPU' if _cpu(s) else 'flash'} engine)...")
     if ensemble == 'nvt-langevin':
         logger.info('For NVT-Langevin, H is the total energy E, not a conserved quantity.')
     logger.info("Step\tE [eV]\tKE\tPE\tH\tTemp [K]" + ("\tP [bar] (xx,yy,zz)" if semi else "")
@@ -806,7 +952,29 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
     reporter.phase('Compiling', 'Warming up the first MD cycle')
     for cycle in range(md_cycles):
         t0 = time.time()
-        state, pe = advance(state, md_steps)
+        try:
+            state, pe = advance(state, md_steps)
+        except CpuBoxLimitError as exc:
+            if positions:
+                if output_format == "hdf5":
+                    positions, momenta, boxes, obs = write_to_hdf5(hdf5_store, momenta, positions, boxes, obs, out_idx)
+                elif output_format == "extxyz":
+                    positions, momenta, boxes, obs = write_to_extxyz(
+                        output_file, atoms, boxes, momenta, positions, obs, out_idx,
+                        fractional_coordinates=frac_out, append=append_extxyz, overwrite=overwrite)
+                    append_extxyz = True
+            if checkpointing and last_checkpoint != current_cycle:
+                checkpoint_path = save_restart_checkpoints(
+                    state, cartesian(state)[1], current_cycle, ensemble=ensemble,
+                    fractional_coordinates=npt, restart_save_path=restart_save_path,
+                    pysages_result=pysages_result, restart_pysages_save_path=pysages_save_path)
+                last_checkpoint = current_cycle
+                reporter.checkpoint(current_cycle * md_steps, checkpoint_path)
+                logger.error(f"NPT stopped cleanly at step {current_cycle * md_steps} (restart saved to "
+                             f"{checkpoint_path}): {exc}")
+            else:
+                logger.error(f"NPT stopped cleanly at step {current_cycle * md_steps}: {exc}")
+            raise
         jax.block_until_ready(state.position)
         per_step = (time.time() - t0) / md_steps
         if cycle > 0:

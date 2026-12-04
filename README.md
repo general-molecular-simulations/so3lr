@@ -85,6 +85,22 @@ electrostatics and dispersion with a 10 Å real-space cutoff (2 Å smearing,
 up to 12 Å, as in v0.1.0. The Python calculators default to 12 Å without k-space. For
 gas-phase simulations, we suggest using `--lr-cutoff 100`.
 
+### Without a GPU
+
+On CPU-only machines, `--engine cpu` runs MD and geometry optimization on SO3LR's
+C++/OpenMP CPU engine, which is usually much faster there than the default engine:
+
+```shell
+so3lr nvt --input box.xyz --temperature 300 --md-cycles 100 --md-steps 100 --engine cpu
+```
+
+It takes orthorhombic boxes at least twice the long-range cutoff across (20 Å with the
+default 10 Å PME cutoff) or no box, with real-space or PME long range. It compiles its
+kernels on first use with the system's C++ compiler (GCC 11 or newer; `SO3LR_CXX` picks
+another), which takes a minute or more once. Its threads and pinning are set by environment
+variables, which are listed in [`so3lr/flash/cpu.py`](so3lr/flash/cpu.py). From Python, use
+`So3lrEngine(numbers, engine="cpu")` (set `JAX_PLATFORMS=cpu` on GPU hosts).
+
 ## Models
 
 The models are bundled with the package and selected by name. The SO3LR Tauri

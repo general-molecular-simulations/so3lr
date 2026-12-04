@@ -1,0 +1,1665 @@
+// The CPU engine's other per-pair terms as C++ (OpenMP over atoms; see attn.cc for the
+// conventions): layer 0 on its element-pair tables, so3lr's short-range repulsion and the long
+// range (tabulated electrostatics, the dispersion with its optional PME residual).
+//
+// Layer 0 sees ev = 0 and x0 per element, so each slot's two scores per head are functions of
+// the element pair and rt only: s_c = ce (C_c[pair] + Hermite(P_c[pair], rt)). The forward
+// returns pe[i, e, h] = sum over i's partners of element e of s_1, and mev_i[m] = sum s_2[deg m]
+// Y_m(u); the backward the cotangents of ce, rt and u (each slot's own: nothing crosses atoms).
+//
+// The repulsion is a sum over slots of half a pair's energy each, returned with its gradient
+// in the same pass (per slot d/dr, its half). The long range finds its own pairs (a cell grid of
+// its own, cells half the cutoff wide), each once, and returns the energy with dE/dR,
+// dE/d(strain) and per atom dE/dq, dE/dalpha, dE/dC6 (the partners' shares through per-thread
+// buffers).
+#include "omp_shim.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <vector>
+
+#include "pin.h"
+#include "xla/ffi/api/ffi.h"
+
+namespace ffi = xla::ffi;
+
+#ifndef VNH
+#define VNH 4
+#endif
+#ifndef VM
+#define VM 24
+#endif
+constexpr int NH = VNH, M = VM, NY = 24;
+
+#include "ylm.h"                           // the real spherical harmonics (YC, ylm_s, ylm_vjp_s)
+
+// the interval of a table of `nodes` nodes and spacing h that t = r / h is in, and the offset
+template <typename T>
+static inline int interval(T r, T h, int nodes, T& uu) {
+  const T t = r / h;
+  T i0f = std::floor(t);
+  i0f = i0f < T(0) ? T(0) : (i0f > T(nodes - 2) ? T(nodes - 2) : i0f);
+  uu = t - i0f;
+  return (int)i0f;
+}
+
+// so3lr's switching_fn(x, on, off) and its derivative
+template <typename T>
+static inline void switching(T x, T on, T off, T& f, T& df) {
+  const T c = (x - on) / (off - on), pp = T(1) - c;
+  const T sa = pp > T(0) ? std::exp(-T(1) / pp) : T(0), sb = c > T(0) ? std::exp(-T(1) / c) : T(0);
+  const T da = (pp > T(0) ? -sa / (pp * pp) : T(0)) / (off - on);
+  const T db = (c > T(0) ? sb / (c * c) : T(0)) / (off - on);
+  const T den = sa + sb;
+  const bool ok = den > T(0);
+  const T ds = ok ? den : T(1);
+  f = ok ? sa / ds : T(0);
+  df = ok ? (da * sb - sa * db) / (ds * ds) : T(0);
+}
+
+// ===================================================================================== //
+// layer 0
+// ===================================================================================== //
+template <typename T>
+struct L0 {
+  const int32_t *nbr, *elem, *md, *yc;
+  const T *ce, *rt, *u, *C1, *P1v, *P1d, *C2, *P2v, *P2d;
+  T spacing;
+  int n, K, E, nodes, threads;     // E: elements (the tables' pairs E x E)
+};
+
+// the two scores' table parts (and d/drt) for a slot of element pair `pair`
+template <typename T, bool DERIV>
+static inline void l0_tables(const L0<T>& p, int pair, T rt, T* t1, T* t2, T* d1, T* d2) {
+  T uu;
+  const int i0 = interval(rt, p.spacing, p.nodes, uu);
+  const T h = p.spacing, u2 = uu * uu, u3 = u2 * uu;
+  const T c0 = T(2) * u3 - T(3) * u2 + T(1), c1 = T(3) * u2 - T(2) * u3;
+  const T c2 = h * (u3 - T(2) * u2 + uu), c3 = h * (u3 - u2);
+  const T g0 = (T(6) * u2 - T(6) * uu) / h, g1 = -g0, g2 = T(3) * u2 - T(4) * uu + T(1), g3 = T(3) * u2 - T(2) * uu;
+  const size_t base = ((size_t)pair * p.nodes + i0) * NH;
+  const T *a0 = p.P1v + base, *a1 = a0 + NH, *b0 = p.P1d + base, *b1 = b0 + NH;
+  const T *e0 = p.P2v + base, *e1 = e0 + NH, *f0 = p.P2d + base, *f1 = f0 + NH;
+  for (int hh = 0; hh < NH; ++hh) {
+    t1[hh] = p.C1[pair * NH + hh] + (c0 * a0[hh] + c1 * a1[hh] + c2 * b0[hh] + c3 * b1[hh]);
+    t2[hh] = p.C2[pair * NH + hh] + (c0 * e0[hh] + c1 * e1[hh] + c2 * f0[hh] + c3 * f1[hh]);
+    if constexpr (DERIV) {
+      d1[hh] = g0 * a0[hh] + g1 * a1[hh] + g2 * b0[hh] + g3 * b1[hh];
+      d2[hh] = g0 * e0[hh] + g1 * e1[hh] + g2 * f0[hh] + g3 * f1[hh];
+    }
+  }
+}
+
+// Layer 0's atoms in blocks of L0B, claimed as the other per-atom kernels' (pin.h's Steal: the
+// attention's split, then stealing). Before, an omp for (dynamic, 16), against which the static split
+// alone had made the backward 30-50% slower (12k water on 78 cores 1.05 -> 1.57 ms, 98k on 39 7.9 ->
+// 10.9): the cores are not equally fast (pin.h). Each atom's outputs are its own: the same bits
+// whoever computes it. 12k water MD steps (T-M float32, 63-64 threads on two sockets), against the
+// omp for: l0_fwd 0.53 -> 0.32 ms, l0_bwd 1.02 -> 0.82; 1.5k on 8 cores 0.29 -> 0.27, 0.60 -> 0.57.
+constexpr int L0B = 8;
+
+// atom i's pe and mev rows from its slots (l0_forward's, and geo_l0_forward's after the geometry)
+template <typename T>
+static inline void l0_atom_fwd(const L0<T>& p, const YC<T>& yk, int i, T* pe, T* mev) {
+    constexpr int KB = 64;
+    T* pei = pe + (size_t)i * p.E * NH;
+    for (int t = 0; t < p.E * NH; ++t) pei[t] = 0;
+    alignas(64) T ux[KB], uy[KB], uz[KB], w2[NH][KB], Yc[NY][KB];
+    T aev[M], t1[NH], t2[NH];
+    for (int m = 0; m < M; ++m) aev[m] = 0;
+    const int ei = p.elem[i];
+    int nb = 0;
+    auto flush = [&]() {                  // the ev messages of a block of slots, vectorized over them
+#pragma omp simd
+      for (int t = 0; t < nb; ++t) ylm_s(yk, ux[t], uy[t], uz[t], &Yc[0][t], KB);
+      for (int m = 0; m < M; ++m) {
+        const T* w = w2[p.md[m]];
+        const T* Yr = Yc[p.yc[m]];
+        T acc = 0;
+#pragma omp simd reduction(+ : acc)
+        for (int t = 0; t < nb; ++t) acc += w[t] * Yr[t];
+        aev[m] += acc;
+      }
+      nb = 0;
+    };
+    for (int k = 0; k < p.K; ++k) {
+      const size_t slot = (size_t)i * p.K + k;
+      const T c = p.ce[slot];
+      if (c == T(0)) continue;
+      const int eb = p.elem[p.nbr[slot]];
+      l0_tables<T, false>(p, ei * p.E + eb, p.rt[slot], t1, t2, nullptr, nullptr);
+      for (int hh = 0; hh < NH; ++hh) pei[eb * NH + hh] += c * t1[hh];
+      const T* uv = p.u + 3 * slot;
+      ux[nb] = uv[0]; uy[nb] = uv[1]; uz[nb] = uv[2];
+      for (int hh = 0; hh < NH; ++hh) w2[hh][nb] = c * t2[hh];
+      if (++nb == KB) flush();
+    }
+    if (nb) flush();
+    std::memcpy(mev + (size_t)i * M, aev, sizeof(T) * M);
+}
+
+template <typename T>
+static void l0_backward(const L0<T>& p, const T* gpe, const T* gmev, T* gce, T* grt, T* gu) {
+  const YC<T> yk;
+  const cpupin::Plan& pins = cpupin::plan(p.threads);
+  cpupin::Steal st(p.n, L0B, p.threads);      // (as l0_forward's)
+#pragma omp parallel num_threads(p.threads)
+  {
+  cpupin::pin(pins);
+  st.claim([&](int blk) {
+  const int iend = std::min(p.n, (blk + 1) * L0B);
+  for (int i = blk * L0B; i < iend; ++i) {
+    constexpr int KB = 64;
+    alignas(64) T ux[KB], uy[KB], uz[KB], cc[KB], t2c[NH][KB], g2[NH][KB], Yc[NY][KB], gYc[NY][KB];
+    alignas(64) T gx[KB], gy[KB], gz[KB], aa[KB], bb[KB];
+    T t1[NH], t2[NH], d1[NH], d2[NH];
+    T d2c[NH][KB];
+    int slots[KB];
+    const int ei = p.elem[i];
+    const T *gpei = gpe + (size_t)i * p.E * NH, *gEi = gmev + (size_t)i * M;
+    int nb = 0;
+    // a block of slots' harmonics part, vectorized over the slots
+    auto flush = [&]() {
+#pragma omp simd
+      for (int t = 0; t < nb; ++t) ylm_s(yk, ux[t], uy[t], uz[t], &Yc[0][t], KB);
+      for (int hh = 0; hh < NH; ++hh)
+        for (int t = 0; t < nb; ++t) g2[hh][t] = 0;
+      for (int y = 0; y < NY; ++y)
+        for (int t = 0; t < nb; ++t) gYc[y][t] = 0;
+      for (int m = 0; m < M; ++m) {
+        const int e = p.md[m], yc = p.yc[m];
+        const T g = gEi[m];
+#pragma omp simd
+        for (int t = 0; t < nb; ++t) {
+          g2[e][t] += g * Yc[yc][t];
+          gYc[yc][t] += cc[t] * t2c[e][t] * g;
+        }
+      }
+#pragma omp simd
+      for (int t = 0; t < nb; ++t) ylm_vjp_s(yk, ux[t], uy[t], uz[t], &gYc[0][t], KB, gx[t], gy[t], gz[t]);
+      for (int t = 0; t < nb; ++t) {
+        T a = aa[t], b = bb[t];
+        for (int hh = 0; hh < NH; ++hh) { a += g2[hh][t] * t2c[hh][t]; b += g2[hh][t] * d2c[hh][t]; }
+        const size_t slot = (size_t)slots[t];
+        gce[slot] = a;
+        grt[slot] = cc[t] * b;
+        gu[3 * slot] = gx[t]; gu[3 * slot + 1] = gy[t]; gu[3 * slot + 2] = gz[t];
+      }
+      nb = 0;
+    };
+    for (int k = 0; k < p.K; ++k) {
+      const size_t slot = (size_t)i * p.K + k;
+      const T c = p.ce[slot];
+      if (c == T(0)) {
+        gce[slot] = 0; grt[slot] = 0; gu[3 * slot] = gu[3 * slot + 1] = gu[3 * slot + 2] = 0;
+        continue;
+      }
+      const int eb = p.elem[p.nbr[slot]];
+      l0_tables<T, true>(p, ei * p.E + eb, p.rt[slot], t1, t2, d1, d2);
+      // channel 1's share now (its cotangents per element come in gpe); channel 2's in the block
+      T a = 0, b = 0;
+      for (int hh = 0; hh < NH; ++hh) {
+        const T g1 = gpei[eb * NH + hh];
+        a += g1 * t1[hh];
+        b += g1 * d1[hh];
+        t2c[hh][nb] = t2[hh];
+        d2c[hh][nb] = d2[hh];
+      }
+      const T* uv = p.u + 3 * slot;
+      slots[nb] = (int)slot; ux[nb] = uv[0]; uy[nb] = uv[1]; uz[nb] = uv[2]; cc[nb] = c; aa[nb] = a; bb[nb] = b;
+      if (++nb == KB) flush();
+    }
+    if (nb) flush();
+  }
+  });
+  }
+}
+
+// ===================================================================================== //
+// short-range geometry: per slot the cutoff weight ce, the descriptor floor's distance rt, the
+// unit vector u and r (0 on empty slots), from the positions; its backward to the positions and
+// the box by each atom's own slots and their reverses (no scatter)
+// ===================================================================================== //
+// gm: cst = [rc, inv_nc, floor width]; rmin [zmax * zmax] (pair lo * zmax + hi, 1-based z)
+template <typename PT, typename T>
+struct Geo {
+  const PT *R, *box;
+  const int32_t *nbr, *cnt, *rev, *z;
+  const T *rmin, *cst;
+  int n, K, zmax, threads;
+};
+
+template <typename PT, typename T>
+struct Slot {
+  T u[3], r, inv_r, ce, dce, rt, drt;
+  PT img[3];
+  bool ok;
+};
+
+// slot (i, k) of j: its geometry as cpu._geometry, _cut, _floor (img: the minimum image's shift)
+// Precomputed inv_box/inv_rc/inv_rc_nc remove 5 divisions/slot; NEED_CE=false skips ce in geo_backward.
+template <bool NEED_CE = true, typename PT, typename T>
+static inline Slot<PT, T> slot_geometry(const Geo<PT, T>& p, int i, int j, bool valid,
+                                        bool pbc, const PT* inv_box, T inv_rc, T inv_rc_nc) {
+  Slot<PT, T> s;
+  const T rc = p.cst[0], inv_nc = p.cst[1], W = p.cst[2];
+  PT d[3];
+  for (int a = 0; a < 3; ++a) {
+    d[a] = p.R[3 * j + a] - p.R[3 * i + a];
+    s.img[a] = pbc ? std::floor(d[a] * inv_box[a] + PT(0.5)) : PT(0);
+    d[a] -= p.box[a] * s.img[a];
+  }
+  const T dx = (T)d[0], dy = (T)d[1], dz = (T)d[2];
+  const T r2 = dx * dx + dy * dy + dz * dz;
+  s.ok = valid && r2 > T(0);
+  s.r = s.ok ? std::sqrt(r2) : T(2) * rc;
+  const T inv = T(1) / s.r;
+  s.inv_r = inv;
+  s.u[0] = dx * inv; s.u[1] = dy * inv; s.u[2] = dz * inv;
+  const T x = s.r * inv_rc;
+  const T x2 = x * x, x3 = x2 * x;
+  const bool in = s.ok && s.r < rc;
+  if constexpr (NEED_CE) {
+    s.ce = in ? (T(1) - T(6) * x3 * x2 + T(15) * x2 * x2 - T(10) * x3) * inv_nc : T(0);
+    if (in && !(s.ce > T(0))) {
+      const T y = T(1) - x;
+      s.ce = y * y * y * (T(1) + T(3) * x + T(6) * x2) * inv_nc;
+    }
+  } else {
+    s.ce = T(0);
+  }
+  s.dce = in ? (-T(30) * x2 * x2 + T(60) * x3 - T(30) * x2) * inv_rc_nc : T(0);
+  const int za = p.z[i], zb = p.z[j];
+  const int lo = (za < zb ? za : zb) - 1, hi = (za < zb ? zb : za) - 1;
+  const T d_off = p.rmin[lo * p.zmax + hi] + W;
+  if (s.r >= d_off) {
+    s.rt = s.r;
+    s.drt = T(1);
+  } else {
+    const T t = std::exp(-T(2) * std::max((d_off - s.r) / W, T(0)));
+    const T th = (T(1) - t) / (T(1) + t);
+    s.rt = d_off - W * th;
+    s.drt = T(1) - th * th;
+  }
+  return s;
+}
+
+// The geometry's atoms in blocks of GB, claimed as the other per-atom kernels' (pin.h's Steal: the
+// attention's split, then stealing; the static split alone before). The box's gradient by block,
+// summed in block order (an OpenMP reduction before: the threads' sums in any order). With the
+// floor's exp only below the floor (slot_geometry), 12k water MD steps (as layer 0's above): geo_fwd
+// 0.60 -> 0.42 ms, geox_bwd 1.02 -> 0.85; 1.5k on 8 cores 0.34 -> 0.30, 0.47 -> 0.39.
+constexpr int GB = 8;
+
+// atom i's slots' geometry (geo_forward's, and geo_l0_forward's)
+template <typename PT, typename T>
+static inline void geo_atom_fwd(const Geo<PT, T>& p, int i, T* ce, T* rt, T* u, T* rr) {
+  const bool pbc = p.box[0] > PT(0);
+  const PT inv_box[3] = {pbc ? PT(1) / p.box[0] : PT(0), pbc ? PT(1) / p.box[1] : PT(0), pbc ? PT(1) / p.box[2] : PT(0)};
+  const T rc = p.cst[0], inv_rc = T(1) / rc, inv_rc_nc = p.cst[1] * inv_rc;
+  const int cnt = p.cnt[i];
+  const size_t base = (size_t)i * p.K;
+  for (int k = 0; k < cnt; ++k) {
+    const size_t a = base + k;
+    const Slot<PT, T> s = slot_geometry<true>(p, i, p.nbr[a], true, pbc, inv_box, inv_rc, inv_rc_nc);
+    ce[a] = s.ce; rt[a] = s.rt; rr[a] = s.ok ? s.r : T(0);
+    u[3 * a] = s.u[0]; u[3 * a + 1] = s.u[1]; u[3 * a + 2] = s.u[2];
+  }
+  const T rt_pad = T(2) * rc;
+  for (int k = cnt; k < p.K; ++k) {
+    const size_t a = base + k;
+    ce[a] = T(0); rt[a] = rt_pad; rr[a] = T(0);
+    u[3 * a] = T(0); u[3 * a + 1] = T(0); u[3 * a + 2] = T(0);
+  }
+}
+
+template <typename PT, typename T>
+static void geo_l0_forward(const Geo<PT, T>& p, const L0<T>& q, T* ce, T* rt, T* u, T* rr, T* pe, T* mev) {
+  const YC<T> yk;
+  const cpupin::Plan& pins = cpupin::plan(p.threads);
+  cpupin::Steal st(p.n, GB, p.threads);
+#pragma omp parallel num_threads(p.threads)
+  {
+    cpupin::pin(pins);
+    st.claim([&](int blk) {
+      const int i1 = std::min(p.n, (blk + 1) * GB);
+      for (int i = blk * GB; i < i1; ++i) geo_atom_fwd(p, i, ce, rt, u, rr);
+      for (int i = blk * GB; i < i1; ++i) l0_atom_fwd(q, yk, i, pe, mev);
+    });
+  }
+}
+
+// dE/dd of a slot from its cotangents (d = R_j - R_i in the slot's frame)
+template <typename PT, typename T>
+static inline void slot_gd(const Slot<PT, T>& s, T gce, T grt, const T* gu, T grr, T* gd) {
+  if (!s.ok) { gd[0] = gd[1] = gd[2] = 0; return; }
+  const T gr = gce * s.dce + grt * s.drt + grr;
+  const T gdotu = gu[0] * s.u[0] + gu[1] * s.u[1] + gu[2] * s.u[2];
+  for (int c = 0; c < 3; ++c) gd[c] = gr * s.u[c] + (gu[c] - gdotu * s.u[c]) * s.inv_r;
+}
+
+// a slot's cotangents summed over the consumers' copies (ce, rt, u go to layer 0 and to every
+// attention layer; their cotangents arrive apart and add here, not in XLA)
+template <typename T>
+struct SlotCot {
+  static constexpr int MAXC = 8;
+  const T *ce[MAXC], *rt[MAXC], *u[MAXC];
+  int nc = 0;
+  inline void at(size_t a, T& gce, T& grt, T* gu) const {
+    gce = ce[0][a]; grt = rt[0][a];
+    for (int c = 0; c < 3; ++c) gu[c] = u[0][3 * a + c];
+    for (int k = 1; k < nc; ++k) {
+      gce += ce[k][a]; grt += rt[k][a];
+      for (int c = 0; c < 3; ++c) gu[c] += u[k][3 * a + c];
+    }
+  }
+};
+
+template <typename PT, typename T>
+static void geo_backward(const Geo<PT, T>& p, const SlotCot<T>& cot, const T* grr, T* gR, T* gL) {
+  const int nblk = (p.n + GB - 1) / GB;
+  std::vector<double> lsum((size_t)3 * nblk);
+  const cpupin::Plan& pins = cpupin::plan(p.threads);
+  cpupin::Steal st(p.n, GB, p.threads);
+#pragma omp parallel num_threads(p.threads)
+  {
+  cpupin::pin(pins);
+  st.claim([&](int blk) {
+  double l0 = 0, l1 = 0, l2 = 0;
+  const bool pbc = p.box[0] > PT(0);
+  const PT inv_box[3] = {pbc ? PT(1) / p.box[0] : PT(0), pbc ? PT(1) / p.box[1] : PT(0), pbc ? PT(1) / p.box[2] : PT(0)};
+  const T inv_rc = T(1) / p.cst[0], inv_rc_nc = p.cst[1] * inv_rc;
+  const int iend = std::min(p.n, (blk + 1) * GB);
+  for (int i = blk * GB; i < iend; ++i) {
+    double f[3] = {0, 0, 0};
+    for (int k = 0; k < p.cnt[i]; ++k) {
+      const size_t a = (size_t)i * p.K + k;
+      const int j = p.nbr[a];
+      const Slot<PT, T> s = slot_geometry<false>(p, i, j, true, pbc, inv_box, inv_rc, inv_rc_nc);
+      T gd[3], gce, grt, gu[3];
+      cot.at(a, gce, grt, gu);
+      slot_gd(s, gce, grt, gu, grr[a], gd);
+      // the box: d = R_j - R_i - L img (each slot once, as its own atom's)
+      for (int c = 0; c < 3; ++c) f[c] -= gd[c];
+      l0 -= (double)gd[0] * (double)s.img[0];
+      l1 -= (double)gd[1] * (double)s.img[1];
+      l2 -= (double)gd[2] * (double)s.img[2];
+      const int r = p.rev[a];
+      if (r >= 0) {
+        // j's slot of i: its d is -d (its geometry the same; u the opposite way)
+        Slot<PT, T> sr = s;
+        for (int c = 0; c < 3; ++c) sr.u[c] = -s.u[c];
+        T gdr[3], rce, rrt, ru[3];
+        cot.at((size_t)r, rce, rrt, ru);
+        slot_gd(sr, rce, rrt, ru, grr[r], gdr);
+        for (int c = 0; c < 3; ++c) f[c] += gdr[c];
+      }
+    }
+    for (int c = 0; c < 3; ++c) gR[3 * i + c] = (T)f[c];
+  }
+  lsum[(size_t)3 * blk] = l0; lsum[(size_t)3 * blk + 1] = l1; lsum[(size_t)3 * blk + 2] = l2;
+  });
+  }
+  double l0 = 0, l1 = 0, l2 = 0;
+  for (int b = 0; b < nblk; ++b) { l0 += lsum[(size_t)3 * b]; l1 += lsum[(size_t)3 * b + 1]; l2 += lsum[(size_t)3 * b + 2]; }
+  gL[0] = (T)l0; gL[1] = (T)l1; gL[2] = (T)l2;
+}
+
+// ===================================================================================== //
+// repulsion (short-range rows) and the long range (long-range rows)
+// ===================================================================================== //
+// rep: cst = [ke, rc]; tables rep_a, rep_b [zmax * zmax * nk] (pair lo * zmax + hi, 1-based z)
+template <typename T>
+static T repulsion(const int32_t* nbr, const T* r, const int32_t* z, const T* ra, const T* rb, const T* cst, int n,
+                   int K, int zmax, int nk, int threads, T* gr) {
+  const T ke = cst[0], rc = cst[1];
+  // atoms in blocks of GB claimed as the geometry's (Steal), the energy by block, summed in block order
+  const int nblk = (n + GB - 1) / GB;
+  std::vector<double> esum(nblk);
+  const cpupin::Plan& pins = cpupin::plan(threads);
+  cpupin::Steal st(n, GB, threads);
+#pragma omp parallel num_threads(threads)
+  {
+  cpupin::pin(pins);
+  st.claim([&](int blk) {
+  double etot = 0;
+  const int iend = std::min(n, (blk + 1) * GB);
+  for (int i = blk * GB; i < iend; ++i) {
+    double ei = 0;
+    for (int k = 0; k < K; ++k) {
+      const size_t slot = (size_t)i * K + k;
+      const T rr = r[slot];
+      gr[slot] = 0;
+      if (!(rr > T(0)) || rr >= T(1.5) || rr >= rc) continue;     // the switch is zero from 1.5 A
+      const int za = z[i], zb = z[nbr[slot]];
+      const int lo = (za < zb ? za : zb) - 1, hi = (za < zb ? zb : za) - 1;
+      const T *a = ra + (size_t)(lo * zmax + hi) * nk, *b = rb + (size_t)(lo * zmax + hi) * nk;
+      T scr = 0, dscr = 0;
+      for (int q = 0; q < nk; ++q) {
+        const T ex = a[q] * std::exp(-b[q] * rr);
+        scr += ex;
+        dscr -= b[q] * ex;
+      }
+      T sw, dsw;
+      switching(rr, T(0), T(1.5), sw, dsw);
+      const T x = rr / rc;
+      const T cut = T(1) - T(6) * x * x * x * x * x + T(15) * x * x * x * x - T(10) * x * x * x;
+      const T dcut = (-T(30) * x * x * x * x + T(60) * x * x * x - T(30) * x * x) / rc;
+      const T pref = ke * (T)(za * zb);
+      const T e = sw * cut * pref / rr * scr;
+      ei += 0.5 * (double)e;
+      gr[slot] = T(0.5) * pref * ((dsw * cut + sw * dcut) * scr / rr - sw * cut * scr / (rr * rr) + sw * cut * dscr / rr);
+    }
+    etot += ei;
+  }
+  esum[blk] = etot;
+  });
+  }
+  double etot = 0;
+  for (int b = 0; b < nblk; ++b) etot += esum[b];
+  return (T)etot;
+}
+
+// lr: from the positions R (PT: float64, or float32) in the box (orthorhombic, the minimum image;
+// box[0] = 0: free space), every pair within rc by its own cell list; cst = [rc, phs, ke,
+// dstart, gsc, fs, hartree, bohr, r_tab]; flags: 1 electrostatics, 2 dispersion, 4 dispersion PME
+// residual, 8 phi past its table in closed form. Returns the energy; dE/dR [n, 3] and dE/d(strain)
+// per axis [3] (positions and box scaled together); per atom dE/dq, dE/dalpha, dE/dC6.
+template <typename PT, typename T>
+struct LR {
+  const PT *R, *box;
+  const T *q, *al, *c6, *phi_v, *phi_d, *c6lr_v, *c6lr_d, *cst;
+  int n, nodes, threads, flags;
+};
+
+// ---- the long range's pairs a vector of W at a time (GCC/clang vector extensions: the same on
+// either compiler, whatever its vectorizer decides) -----------------------------------------
+template <typename T> struct LVT;
+template <> struct LVT<float> {
+  typedef float v __attribute__((vector_size(32)));
+  typedef int32_t i __attribute__((vector_size(32)));
+  static constexpr int W = 8;
+};
+template <> struct LVT<double> {
+  typedef double v __attribute__((vector_size(32)));
+  typedef int64_t i __attribute__((vector_size(32)));
+  static constexpr int W = 4;
+};
+template <typename T> using LV = typename LVT<T>::v;
+template <typename T> using LI = typename LVT<T>::i;
+
+template <typename T> static inline LV<T> lsplat(T x) { return LV<T>{} + x; }
+template <typename T> static inline LV<T> lsel(LI<T> m, LV<T> a, LV<T> b) {      // m ? a : b, lane-wise
+  LI<T> ai, bi;
+  __builtin_memcpy(&ai, &a, sizeof(a)); __builtin_memcpy(&bi, &b, sizeof(b));
+  const LI<T> r = (ai & m) | (bi & ~m);
+  LV<T> o;
+  __builtin_memcpy(&o, &r, sizeof(o));
+  return o;
+}
+#if defined(__AVX2__) && defined(__FMA__)
+#include <immintrin.h>
+#define LR_AVX2_SIMD 1
+#endif
+template <typename T> static inline LV<T> lsqrt(LV<T> x) {
+#ifdef LR_AVX2_SIMD
+  if constexpr (std::is_same<T, float>::value) {
+    __m256 v; __builtin_memcpy(&v, &x, sizeof(v));
+    v = _mm256_sqrt_ps(v);
+    LV<T> r; __builtin_memcpy(&r, &v, sizeof(r)); return r;
+  } else if constexpr (std::is_same<T, double>::value) {
+    __m256d v; __builtin_memcpy(&v, &x, sizeof(v));
+    v = _mm256_sqrt_pd(v);
+    LV<T> r; __builtin_memcpy(&r, &v, sizeof(r)); return r;
+  }
+#endif
+  LV<T> r;
+  for (int l = 0; l < LVT<T>::W; ++l) r[l] = std::sqrt(x[l]);
+  return r;
+}
+template <typename T> static inline LV<T> lfloor(LV<T> x) {
+#ifdef LR_AVX2_SIMD
+  if constexpr (std::is_same<T, float>::value) {
+    __m256 v; __builtin_memcpy(&v, &x, sizeof(v));
+    v = _mm256_floor_ps(v);
+    LV<T> r; __builtin_memcpy(&r, &v, sizeof(r)); return r;
+  } else if constexpr (std::is_same<T, double>::value) {
+    __m256d v; __builtin_memcpy(&v, &x, sizeof(v));
+    v = _mm256_floor_pd(v);
+    LV<T> r; __builtin_memcpy(&r, &v, sizeof(r)); return r;
+  }
+#endif
+  LV<T> r;
+  for (int l = 0; l < LVT<T>::W; ++l) r[l] = std::floor(x[l]);
+  return r;
+}
+template <typename T> static inline LV<T> lrcp(LV<T> d) {
+#ifdef LR_AVX2_SIMD
+  if constexpr (std::is_same<T, float>::value) {
+    __m256 v; __builtin_memcpy(&v, &d, sizeof(v));
+    __m256 r = _mm256_rcp_ps(v);
+    r = _mm256_mul_ps(r, _mm256_fnmadd_ps(v, r, _mm256_set1_ps(2.0f)));
+    LV<T> out; __builtin_memcpy(&out, &r, sizeof(out)); return out;
+  }
+#endif
+  return lsplat(T(1)) / d;
+}
+template <typename T> static inline void lsqrt_ir(LV<T> r2, LV<T>& r, LV<T>& ir) {
+#ifdef LR_AVX2_SIMD
+  if constexpr (std::is_same<T, float>::value) {
+    __m256 x; __builtin_memcpy(&x, &r2, sizeof(x));
+    __m256 y = _mm256_rsqrt_ps(x);
+    __m256 half_x = _mm256_mul_ps(_mm256_set1_ps(0.5f), x);
+    y = _mm256_mul_ps(y, _mm256_fnmadd_ps(half_x, _mm256_mul_ps(y, y), _mm256_set1_ps(1.5f)));
+    __m256 rv = _mm256_mul_ps(x, y);
+    __builtin_memcpy(&ir, &y, sizeof(ir));
+    __builtin_memcpy(&r, &rv, sizeof(r));
+    return;
+  }
+#endif
+  r = lsqrt<T>(r2);
+  ir = lsplat(T(1)) / r;
+}
+template <typename T> static inline bool lany(LI<T> m) {
+#ifdef LR_AVX2_SIMD
+  if constexpr (std::is_same<T, float>::value) {
+    __m256 v; __builtin_memcpy(&v, &m, sizeof(v));
+    return _mm256_movemask_ps(v) != 0;
+  } else if constexpr (std::is_same<T, double>::value) {
+    __m256d v; __builtin_memcpy(&v, &m, sizeof(v));
+    return _mm256_movemask_pd(v) != 0;
+  }
+#endif
+  for (int l = 0; l < LVT<T>::W; ++l) if (m[l]) return true;
+  return false;
+}
+static inline LV<float> lexp(LV<float> x) {                 // Cephes expf, as vexp
+  x = lsel<float>(x < -87.0f, lsplat(-87.0f), x);
+  x = lsel<float>(x > 88.0f, lsplat(88.0f), x);
+  const LV<float> n = lfloor<float>(x * 1.44269504088896341f + 0.5f);
+  LV<float> r = x - n * 0.693359375f;
+  r = r - n * -2.12194440e-4f;
+  LV<float> pz = lsplat(1.9875691500E-4f);
+  pz = pz * r + 1.3981999507E-3f;
+  pz = pz * r + 8.3334519073E-3f;
+  pz = pz * r + 4.1665795894E-2f;
+  pz = pz * r + 1.6666665459E-1f;
+  pz = pz * r + 5.0000001201E-1f;
+  const LI<float> bits = (__builtin_convertvector(n, LI<float>) + 127) << 23;
+  LV<float> sc;
+  __builtin_memcpy(&sc, &bits, sizeof(sc));
+  return (pz * r * r + r + 1.0f) * sc;
+}
+static inline LV<double> lexp(LV<double> x) {
+  LV<double> r;
+  for (int l = 0; l < 4; ++l) r[l] = std::exp(x[l]);
+  return r;
+}
+static inline LV<float> llog(LV<float> x) {                 // Cephes logf, as vlog (x > 0, normal)
+  LI<float> bits;
+  __builtin_memcpy(&bits, &x, sizeof(x));
+  LI<float> e = ((bits >> 23) & 0xff) - 126;
+  const LI<float> mb = (bits & 0x007fffff) | 0x3f000000;
+  LV<float> m;
+  __builtin_memcpy(&m, &mb, sizeof(m));
+  const LI<float> small = m < 0.707106781186547524f;          // -1 where true
+  e = e + small;
+  m = lsel<float>(small, m + m - 1.0f, m - 1.0f);
+  const LV<float> z = m * m;
+  LV<float> y = lsplat(7.0376836292E-2f);
+  y = y * m - 1.1514610310E-1f;
+  y = y * m + 1.1676998740E-1f;
+  y = y * m - 1.2420140846E-1f;
+  y = y * m + 1.4249322787E-1f;
+  y = y * m - 1.6668057665E-1f;
+  y = y * m + 2.0000714765E-1f;
+  y = y * m - 2.4999993993E-1f;
+  y = y * m + 3.3333331174E-1f;
+  y = y * m * z;
+  const LV<float> fe = __builtin_convertvector(e, LV<float>);
+  y += -2.12194440e-4f * fe;
+  y += -0.5f * z;
+  return m + y + 0.693359375f * fe;
+}
+static inline LV<double> llog(LV<double> x) {
+  LV<double> r;
+  for (int l = 0; l < 4; ++l) r[l] = std::log(x[l]);
+  return r;
+}
+// Direct IEEE-754 x^(1/7) for normal positive float32 (max 3 ULP over [1e-30, 1e30]):
+// replaces lexp(llog(x) / 7) (~40 ops) with exponent div-7 + 8-lane vpermps + degree-7 poly (~12 ops).
+template <typename T>
+static inline LV<T> lroot7(LV<T> x) {
+#ifdef LR_AVX2_SIMD
+  if constexpr (std::is_same<T, float>::value) {
+    __m256 xv;
+    __builtin_memcpy(&xv, &x, sizeof(xv));
+    const __m256i bits = _mm256_castps_si256(xv);
+    // eu = e + 126 in [0, 253] for normal positive float32
+    const __m256i eu = _mm256_sub_epi32(_mm256_and_si256(_mm256_srli_epi32(bits, 23), _mm256_set1_epi32(0xff)),
+                                        _mm256_set1_epi32(1));
+    // exact floor(eu / 7) for eu in [0, 255]: (eu * 9363) >> 16
+    const __m256i qu = _mm256_srli_epi32(_mm256_mullo_epi32(eu, _mm256_set1_epi32(9363)), 16);
+    const __m256i rem = _mm256_sub_epi32(eu, _mm256_mullo_epi32(qu, _mm256_set1_epi32(7)));
+    const __m256i q = _mm256_sub_epi32(qu, _mm256_set1_epi32(18));
+    const __m256 scale = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(q, _mm256_set1_epi32(127)), 23));
+    const __m256 tbl = _mm256_setr_ps(1.0f, 1.1040895136738123f, 1.2190136542044754f, 1.3459001926323562f,
+                                      1.4859942891369484f, 1.6406707120152759f, 1.8114473285278132f, 2.0f);
+    const __m256 p2r = _mm256_permutevar8x32_ps(tbl, rem);
+    const __m256 mf = _mm256_castsi256_ps(
+        _mm256_or_si256(_mm256_and_si256(bits, _mm256_set1_epi32(0x007fffff)), _mm256_set1_epi32(0x3f800000)));
+    const __m256 u = _mm256_sub_ps(mf, _mm256_set1_ps(1.5f));
+    __m256 p = _mm256_set1_ps(1.066509517841041e-3f);
+    p = _mm256_fmadd_ps(p, u, _mm256_set1_ps(-1.857404364272952e-3f));
+    p = _mm256_fmadd_ps(p, u, _mm256_set1_ps(2.877038437873125e-3f));
+    p = _mm256_fmadd_ps(p, u, _mm256_set1_ps(-5.620107986032963e-3f));
+    p = _mm256_fmadd_ps(p, u, _mm256_set1_ps(1.1902211233973503e-2f));
+    p = _mm256_fmadd_ps(p, u, _mm256_set1_ps(-2.8835944831371307e-2f));
+    p = _mm256_fmadd_ps(p, u, _mm256_set1_ps(1.0091747343540192e-1f));
+    p = _mm256_fmadd_ps(p, u, _mm256_set1_ps(1.0596340894699097f));
+    const __m256 res = _mm256_mul_ps(_mm256_mul_ps(p, p2r), scale);
+    LV<T> out;
+    __builtin_memcpy(&out, &res, sizeof(out));
+    return out;
+  }
+#endif
+  return lexp(llog(x) * (T(1) / T(7)));
+}
+// switching_fn(x, on, off) and its derivative, lane-wise. With sa = exp(-1/(1 - c)) and
+// sb = exp(-1/c) (c = (x - on) / (off - on)), f = sa / (sa + sb) = 1 / (1 + e), e = sb / sa =
+// exp(1/(1 - c) - 1/c), and f' = -f (1 - f) (1/(1 - c)^2 + 1/c^2) / (off - on), 1 - f = e f:
+// one exp and one division for both reciprocals (e's argument capped: f is then 0 to rounding)
+template <typename T>
+static inline void lswitch(LV<T> x, T on, T off, LV<T>& f, LV<T>& df) {
+  const LI<T> pb = x > on;
+  if (!lany<T>(pb)) { f = lsplat(T(1)); df = LV<T>{}; return; }
+  const T inv = T(1) / (off - on);
+  const LV<T> c = (x - on) * inv, pp = T(1) - c;
+  const LI<T> pa = pp > T(0);
+  if (!lany<T>(pa)) { f = LV<T>{}; df = LV<T>{}; return; }
+  const LV<T> one = lsplat(T(1)), zero = LV<T>{};
+  const LV<T> ppa = lsel<T>(pa, pp, one), cb = lsel<T>(pb, c, one);
+  const LV<T> ipc = lrcp<T>(ppa * cb), ipp = cb * ipc, icb = ppa * ipc;
+  const T cap = sizeof(T) == 4 ? T(80) : T(700);
+  const LV<T> arg = ipp - icb;
+  const LV<T> e = lexp(lsel<T>(arg > cap, lsplat(cap), arg)), fm = lrcp<T>(one + e);
+  const LV<T> dfm = -inv * fm * (e * fm) * (ipp * ipp + icb * icb);
+  f = lsel<T>(pb, lsel<T>(pa, fm, zero), one);
+  df = lsel<T>(pa & pb, dfm, zero);
+}
+
+// ---- the long range's pairs: a cell grid of its own ----------------------------------------
+// Atoms sorted by cell and their positions in that order (wrapped into the box on the periodic
+// axes of several cells). A cell is at least rc / k wide along an axis and an atom's partners
+// are within k cells of its own (k = LR_REACH, or less where the box has fewer than 2k + 1 such
+// cells; a periodic axis of one cell takes the minimum image per pair, as the reference does).
+// Each pair once: half of an atom's own cell (the next (c - 1) / 2 atoms after it, cyclically,
+// and in a cell of even c the one c / 2 on from the first half's atoms: every atom the same
+// share) and the atoms of the half shell of cells around it (the offsets after (0, 0, 0) in z,
+// y, x order; a cell across a periodic edge shifted by the box), offsets whose cells are rc
+// apart or more skipped. Candidates are tested LW at a time (the displacement in the positions'
+// precision, r^2 in the model's, as before).
+#ifndef LR_REACH
+#define LR_REACH 2
+#endif
+constexpr int LW = 8;
+
+// An array the calling thread keeps between calls: mmap'd, grown only, never initialised (its
+// pages placed where first written: each thread's partner buffer on its socket, and the same pages
+// every call), for the long range's per-call arrays (LrBuf's too: the grid is kept with them).
+// Before, they were malloc'd each call and freed (the team's partner buffers deliberately not kept:
+// every thread that starts teams keeps its own set); the shape and the allocations took 0.04 ms of
+// the call on 32 + 32 cores at 12k, now 0.006. Not malloc'd: kept heap blocks split XLA's freed
+// scratch, and the heap then grows by most of a scratch (pin.h's MmapAlloc; with the grid's
+// arrays on the heap, 12 GiB RSS against 6.8 at 98k on 32 + 32 cores in one of two runs). One set
+// per thread that calls the kernel: on the kernel
+// server one; called directly (small systems: under 4096 atoms) one per XLA thread that runs it,
+// at ~50 bytes an atom a team thread (only the pages written: a run's window). (A fresh mmap each
+// call would fault every page in again: 4.5 ms at 12k on 64 threads.)
+template <typename X>
+struct LrBuf {                                // an array left uninitialised (cpupin::KeptBuf: grown only)
+  cpupin::KeptBuf k;
+  X* p = nullptr;
+  size_t size = 0;
+  void alloc(size_t n) { if (n > size) { p = k.get<X>(n); size = n; } }
+  X* get() const { return p; }
+  X* data() const { return p; }
+  X& operator[](size_t i) const { return p[i]; }
+};
+
+template <typename PT>
+struct LrGrid {
+  int n = 0, nc[3] = {1, 1, 1}, k[3] = {0, 0, 0}, ncell = 1;
+  bool pbc = false, mi = false;               // mi: an axis by the minimum image
+  PT L[3] = {0, 0, 0}, iL[3] = {0, 0, 0};     // the box; 1 / L on the minimum-image axes (else 0)
+  double lo[3] = {0, 0, 0}, ext[3] = {1, 1, 1}, cs[3] = {1, 1, 1};   // cs: cells per unit length
+  PT iB[3] = {0, 0, 0};                       // 1 / L (periodic)
+  cpupin::tvector<int> start;                 // each cell's first slot
+  LrBuf<int> order, cell, cof;                // order: the atom at each slot; cell: each slot's
+  LrBuf<PT> x[3], pos;                        // positions by slot (LW zeros past the end); by atom
+  cpupin::tvector<int> offs;                  // the half shell: (x, y, z) offset triples
+
+  // the cells, the reach and the half shell (one thread)
+  void shape(const PT* R, int n_, const PT* box, double rc) {
+    n = n_;
+    pbc = box != nullptr && box[0] > PT(0);
+    double w[3];
+    for (int a = 0; a < 3; ++a) {
+      if (pbc) {
+        lo[a] = 0.0; ext[a] = (double)box[a]; L[a] = box[a];
+      } else {
+        double mn = n ? (double)R[a] : 0.0, mx = mn;
+        for (int i = 1; i < n; ++i) { mn = std::min(mn, (double)R[3 * i + a]); mx = std::max(mx, (double)R[3 * i + a]); }
+        lo[a] = mn; ext[a] = std::max(mx - mn, 1e-9);
+      }
+    }
+    // cells per axis: rc / k wide (a hair more: rounding never makes them narrower), at most
+    // max(4096, 8n) of them (else k = 1, then fewer)
+    const double rce = rc * (1.0 + 1e-9), limit = std::max(4096.0, 8.0 * n);
+    for (int reach = LR_REACH; reach >= 1; --reach) {
+      double total = 1.0;
+      for (int a = 0; a < 3; ++a) {
+        k[a] = 0; nc[a] = 1;
+        for (int kk = reach; kk >= 1 && k[a] == 0; --kk) {
+          const double v = std::floor(ext[a] * kk / rce);
+          if (!pbc || v >= 2 * kk + 1) { k[a] = kk; nc[a] = (int)std::min(std::max(v, 1.0), 1024.0); }
+        }
+        total *= nc[a];
+      }
+      if (total <= limit) break;
+      if (reach == 1) {
+        const int cap = std::max(3, (int)std::cbrt(limit));
+        for (int a = 0; a < 3; ++a) nc[a] = std::min(nc[a], cap);
+      }
+    }
+    mi = false;
+    for (int a = 0; a < 3; ++a) {
+      w[a] = ext[a] / nc[a];
+      cs[a] = nc[a] / ext[a];
+      iB[a] = pbc ? PT(1) / L[a] : PT(0);
+      const bool by_image = pbc && k[a] == 0;
+      iL[a] = by_image ? PT(1) / L[a] : PT(0);
+      mi |= by_image;
+      if (!pbc) k[a] = std::min(k[a], nc[a] - 1);
+    }
+    ncell = nc[0] * nc[1] * nc[2];
+    start.assign(ncell + 1, 0);
+    order.alloc(n); cell.alloc(n); cof.alloc(n); pos.alloc((size_t)3 * n);
+    for (int a = 0; a < 3; ++a) {
+      x[a].alloc((size_t)n + LW);
+      for (int l = 0; l < LW; ++l) x[a][n + l] = PT(0);
+    }
+    // the half shell, without the offsets whose cells are at least rc apart
+    offs.clear();
+    const double rc2 = rc * rc * (1.0 + 1e-6);
+    for (int oz = -k[2]; oz <= k[2]; ++oz)
+      for (int oy = -k[1]; oy <= k[1]; ++oy)
+        for (int ox = -k[0]; ox <= k[0]; ++ox) {
+          if (oz < 0 || (oz == 0 && (oy < 0 || (oy == 0 && ox <= 0)))) continue;
+          const int o[3] = {ox, oy, oz};
+          double g2 = 0.0;
+          for (int a = 0; a < 3; ++a) {
+            const double gap = std::max(std::abs(o[a]) - 1, 0) * w[a];
+            g2 += gap * gap;
+          }
+          if (g2 > rc2) continue;
+          offs.push_back(ox); offs.push_back(oy); offs.push_back(oz);
+        }
+  }
+
+  // atom i's cell and position (wrapped on the periodic axes of several cells: any position
+  // within its cell's rounding of it serves, the displacements are of the stored positions)
+  void bin(const PT* R, int i) {
+    int c[3];
+    for (int a = 0; a < 3; ++a) {
+      PT v = R[3 * i + a];
+      double u;
+      if (pbc) {
+        const PT vw = v - L[a] * std::floor(v * iB[a]);
+        if (k[a] > 0) v = vw;
+        u = (double)vw;
+      } else {
+        u = (double)v - lo[a];
+      }
+      c[a] = std::min(std::max((int)std::floor(u * cs[a]), 0), nc[a] - 1);
+      pos[3 * (size_t)i + a] = v;
+    }
+    cof[i] = (c[2] * nc[1] + c[1]) * nc[0] + c[0];
+  }
+
+  // the atoms by cell, stable (one thread)
+  void sort() {
+    for (int i = 0; i < n; ++i) ++start[cof[i] + 1];
+    for (int c = 0; c < ncell; ++c) start[c + 1] += start[c];
+    std::vector<int> fill(start.begin(), start.end() - 1);
+    for (int i = 0; i < n; ++i) order[fill[cof[i]]++] = i;
+  }
+
+  // slot s's position and cell; any thread
+  void place(int s) {
+    const int i = order[s];
+    cell[s] = cof[i];
+    for (int a = 0; a < 3; ++a) x[a][s] = pos[3 * (size_t)i + a];
+  }
+};
+
+// a slot's partners: their slots and per partner x, y, z (the displacement, model precision),
+// r^2, q, alpha, C6, sqrt(C6), 1 / (2 sqrt(C6)) (0 where C6 is 0); the row's last partner
+// copied W times past its end (a block's lanes past the row are copies, masked out)
+constexpr int LRV = 9;
+template <typename T>
+struct LrHits {
+  cpupin::tvector<int> j;                     // (mmap's: kept by each thread, pin.h)
+  cpupin::tvector<T> v[LRV];
+  int cap = 0;
+  void ensure(int need) {
+    if (cap < need) {
+      cap = 2 * need;
+      j.resize(cap);
+      for (auto& a : v) a.resize(cap);
+    }
+  }
+};
+
+template <typename T> struct LrInt;
+template <> struct LrInt<float> { typedef int32_t t; };
+template <> struct LrInt<double> { typedef int64_t t; };
+
+// LW candidates from slot s: their displacements from (xi, yi, zi) (the positions' precision,
+// then the model's; the minimum image on the grid's axes that take it) and r^2 into o (x, y, z,
+// r^2 by LW); the lanes within rc as bits
+template <typename PT, typename T>
+static inline unsigned lr_test(const LrGrid<PT>& g, int s, PT xi, PT yi, PT zi, T rc2, T* o) {
+  unsigned bits = 0;
+  for (int l = 0; l < LW; ++l) {
+    PT d[3] = {g.x[0][s + l] - xi, g.x[1][s + l] - yi, g.x[2][s + l] - zi};
+    if (g.mi)
+      for (int a = 0; a < 3; ++a) d[a] -= g.L[a] * std::floor(d[a] * g.iL[a] + PT(0.5));
+    const T tx = (T)d[0], ty = (T)d[1], tz = (T)d[2];
+    const T r2 = tx * tx + ty * ty + tz * tz;
+    o[l] = tx; o[LW + l] = ty; o[2 * LW + l] = tz; o[3 * LW + l] = r2;
+    bits |= (unsigned)(r2 < rc2 && r2 > T(0)) << l;
+  }
+  return bits;
+}
+
+#if defined(__AVX2__) && defined(__FMA__)
+#include <immintrin.h>
+#define LR_AVX2 1
+static inline __m256d lr_image(__m256d d, double L, double iL) {
+  const __m256d k = _mm256_floor_pd(_mm256_add_pd(_mm256_mul_pd(d, _mm256_set1_pd(iL)), _mm256_set1_pd(0.5)));
+  return _mm256_sub_pd(d, _mm256_mul_pd(_mm256_set1_pd(L), k));
+}
+static inline __m256 lr_image(__m256 d, float L, float iL) {
+  const __m256 k = _mm256_floor_ps(_mm256_add_ps(_mm256_mul_ps(d, _mm256_set1_ps(iL)), _mm256_set1_ps(0.5f)));
+  return _mm256_sub_ps(d, _mm256_mul_ps(_mm256_set1_ps(L), k));
+}
+// float64 positions, float32 model: each axis two halves of 4, converted
+static inline unsigned lr_test(const LrGrid<double>& g, int s, double xi, double yi, double zi, float rc2, float* o) {
+  const double c[3] = {xi, yi, zi};
+  __m256 t[3];
+  for (int a = 0; a < 3; ++a) {
+    const double* P = g.x[a].data() + s;
+    const __m256d ca = _mm256_set1_pd(c[a]);
+    __m256d lo = _mm256_sub_pd(_mm256_loadu_pd(P), ca), hi = _mm256_sub_pd(_mm256_loadu_pd(P + 4), ca);
+    if (g.mi) { lo = lr_image(lo, g.L[a], g.iL[a]); hi = lr_image(hi, g.L[a], g.iL[a]); }
+    t[a] = _mm256_set_m128(_mm256_cvtpd_ps(hi), _mm256_cvtpd_ps(lo));
+  }
+  const __m256 r2 = _mm256_fmadd_ps(t[2], t[2], _mm256_fmadd_ps(t[0], t[0], _mm256_mul_ps(t[1], t[1])));
+  _mm256_store_ps(o, t[0]); _mm256_store_ps(o + 8, t[1]); _mm256_store_ps(o + 16, t[2]); _mm256_store_ps(o + 24, r2);
+  const __m256 ok = _mm256_and_ps(_mm256_cmp_ps(r2, _mm256_set1_ps(rc2), _CMP_LT_OQ),
+                                  _mm256_cmp_ps(r2, _mm256_setzero_ps(), _CMP_GT_OQ));
+  return (unsigned)_mm256_movemask_ps(ok);
+}
+// float64 throughout: two halves of 4
+static inline unsigned lr_test(const LrGrid<double>& g, int s, double xi, double yi, double zi, double rc2, double* o) {
+  const double c[3] = {xi, yi, zi};
+  unsigned bits = 0;
+  for (int h = 0; h < 2; ++h) {
+    __m256d t[3];
+    for (int a = 0; a < 3; ++a) {
+      t[a] = _mm256_sub_pd(_mm256_loadu_pd(g.x[a].data() + s + 4 * h), _mm256_set1_pd(c[a]));
+      if (g.mi) t[a] = lr_image(t[a], g.L[a], g.iL[a]);
+    }
+    const __m256d r2 = _mm256_fmadd_pd(t[2], t[2], _mm256_fmadd_pd(t[0], t[0], _mm256_mul_pd(t[1], t[1])));
+    _mm256_store_pd(o + 4 * h, t[0]); _mm256_store_pd(o + 8 + 4 * h, t[1]); _mm256_store_pd(o + 16 + 4 * h, t[2]);
+    _mm256_store_pd(o + 24 + 4 * h, r2);
+    const __m256d ok = _mm256_and_pd(_mm256_cmp_pd(r2, _mm256_set1_pd(rc2), _CMP_LT_OQ),
+                                     _mm256_cmp_pd(r2, _mm256_setzero_pd(), _CMP_GT_OQ));
+    bits |= (unsigned)_mm256_movemask_pd(ok) << (4 * h);
+  }
+  return bits;
+}
+// float32 throughout
+static inline unsigned lr_test(const LrGrid<float>& g, int s, float xi, float yi, float zi, float rc2, float* o) {
+  const float c[3] = {xi, yi, zi};
+  __m256 t[3];
+  for (int a = 0; a < 3; ++a) {
+    t[a] = _mm256_sub_ps(_mm256_loadu_ps(g.x[a].data() + s), _mm256_set1_ps(c[a]));
+    if (g.mi) t[a] = lr_image(t[a], g.L[a], g.iL[a]);
+  }
+  const __m256 r2 = _mm256_fmadd_ps(t[2], t[2], _mm256_fmadd_ps(t[0], t[0], _mm256_mul_ps(t[1], t[1])));
+  _mm256_store_ps(o, t[0]); _mm256_store_ps(o + 8, t[1]); _mm256_store_ps(o + 16, t[2]); _mm256_store_ps(o + 24, r2);
+  const __m256 ok = _mm256_and_ps(_mm256_cmp_ps(r2, _mm256_set1_ps(rc2), _CMP_LT_OQ),
+                                  _mm256_cmp_ps(r2, _mm256_setzero_ps(), _CMP_GT_OQ));
+  return (unsigned)_mm256_movemask_ps(ok);
+}
+#endif
+
+// the slots [s0, s1) within rc of (xi, yi, zi) (the cell's shift already in it) appended to h
+// from m, with their per-slot values (by: LRV - 4 arrays by slot); the new count
+template <typename PT, typename T>
+static inline int lr_filter(const LrGrid<PT>& g, const T* const* by, int s0, int s1, PT xi, PT yi, PT zi, T rc2,
+                            LrHits<T>& h, int m) {
+  h.ensure(m + (s1 - s0) + 2 * LW);
+  int* J = h.j.data();
+  T* V[LRV];
+  for (int k = 0; k < LRV; ++k) V[k] = h.v[k].data();
+  alignas(64) T o[4 * LW];
+  for (int s = s0; s < s1; s += LW) {
+    unsigned bits = lr_test(g, s, xi, yi, zi, rc2, o);
+    if (s1 - s < LW) bits &= (1u << (s1 - s)) - 1u;
+    while (bits) {
+      const int l = __builtin_ctz(bits);
+      bits &= bits - 1;
+      J[m] = s + l;
+      V[0][m] = o[l]; V[1][m] = o[LW + l]; V[2][m] = o[2 * LW + l]; V[3][m] = o[3 * LW + l];
+      for (int k = 4; k < LRV; ++k) V[k][m] = by[k - 4][s + l];
+      ++m;
+    }
+  }
+  return m;
+}
+
+#ifdef LR_AVX2
+// the lanes of each 8-bit mask, in order, first: a test's hits packed to the front of a vector
+struct LrPack {
+  alignas(32) int32_t idx[256][8];
+  LrPack() {
+    for (int b = 0; b < 256; ++b) {
+      int k = 0;
+      for (int l = 0; l < 8; ++l)
+        if (b >> l & 1) idx[b][k++] = l;
+      for (; k < 8; ++k) idx[b][k] = 0;
+    }
+  }
+};
+static const LrPack lr_pack;
+
+// the float32 model's filter: each test's hits packed (one permutation) and stored 8 lanes at a
+// time, the count advanced by their number; no branch per hit
+template <typename PT>
+static inline int lr_filter(const LrGrid<PT>& g, const float* const* by, int s0, int s1, PT xi, PT yi, PT zi,
+                            float rc2, LrHits<float>& h, int m) {
+  h.ensure(m + (s1 - s0) + 2 * LW);
+  int* J = h.j.data();
+  float* V[LRV];
+  for (int k = 0; k < LRV; ++k) V[k] = h.v[k].data();
+  alignas(32) float o[4 * LW];
+  const __m256i lane = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+  for (int s = s0; s < s1; s += LW) {
+    unsigned bits = lr_test(g, s, xi, yi, zi, rc2, o);
+    if (s1 - s < LW) bits &= (1u << (s1 - s)) - 1u;
+    if (!bits) continue;
+    const __m256i idx = _mm256_load_si256((const __m256i*)lr_pack.idx[bits]);
+    _mm256_storeu_si256((__m256i*)(J + m), _mm256_permutevar8x32_epi32(_mm256_add_epi32(lane, _mm256_set1_epi32(s)), idx));
+    for (int k = 0; k < 4; ++k) _mm256_storeu_ps(V[k] + m, _mm256_permutevar8x32_ps(_mm256_load_ps(o + 8 * k), idx));
+    for (int k = 4; k < LRV; ++k)
+      _mm256_storeu_ps(V[k] + m, _mm256_permutevar8x32_ps(_mm256_loadu_ps(by[k - 4] + s), idx));
+    m += __builtin_popcount(bits);
+  }
+  return m;
+}
+#endif
+
+// the half shell of cell c as slot ranges, each with its shift: consecutive cells (along x) of
+// one shift are one range; empty cells left out. Their number (at most the offsets').
+template <typename PT>
+struct LrRun {
+  int s0, s1;
+  PT sh[3];
+};
+template <typename PT>
+static int lr_runs(const LrGrid<PT>& g, int c, LrRun<PT>* out) {
+  const int cc[3] = {c % g.nc[0], (c / g.nc[0]) % g.nc[1], c / (g.nc[0] * g.nc[1])};
+  const int no = (int)g.offs.size() / 3;
+  int nr = 0;
+  for (int o = 0; o < no; ++o) {
+    int nb[3];
+    PT sh[3];
+    bool skip = false;
+    for (int a = 0; a < 3; ++a) {
+      int v = cc[a] + g.offs[3 * o + a];
+      sh[a] = PT(0);
+      if (v < 0) {
+        if (!g.pbc) { skip = true; break; }
+        v += g.nc[a]; sh[a] = -g.L[a];
+      } else if (v >= g.nc[a]) {
+        if (!g.pbc) { skip = true; break; }
+        v -= g.nc[a]; sh[a] = g.L[a];
+      }
+      nb[a] = v;
+    }
+    if (skip) continue;
+    const int cn = (nb[2] * g.nc[1] + nb[1]) * g.nc[0] + nb[0];
+    const int r0 = g.start[cn], r1 = g.start[cn + 1];
+    if (r0 == r1) continue;
+    if (nr > 0 && out[nr - 1].s1 == r0 && out[nr - 1].sh[0] == sh[0] && out[nr - 1].sh[1] == sh[1] &&
+        out[nr - 1].sh[2] == sh[2]) {
+      out[nr - 1].s1 = r1;
+    } else {
+      out[nr].s0 = r0; out[nr].s1 = r1;
+      for (int a = 0; a < 3; ++a) out[nr].sh[a] = sh[a];
+      ++nr;
+    }
+  }
+  return nr;
+}
+
+// the tables' 8 values of each lane's interval: the nodes are 4 values each (phi v, phi d, then
+// the dispersion residual's v, d), and a lane's interval i reads nodes i and i + 1 (8 contiguous
+// values at tab + 4 ti[l]: v0 d0 c0 e0 v1 d1 c1 e1) to 8 vectors. (Rows of 8 a node before, each
+// value twice: twice the lines, and at 12k atoms on 64 threads each thread's ~40k pairs read most
+// of the table's lines; the table's reads are ~5% of the pairs' time)
+template <typename T>
+static inline void lr_rows(const T* tab, const int* ti, LV<T>* out) {
+  constexpr int W = LVT<T>::W;
+  for (int l = 0; l < W; ++l) {
+    const T* rec = tab + 4 * (size_t)ti[l];
+    for (int k = 0; k < 8; ++k) out[k][l] = rec[k];
+  }
+}
+#ifdef LR_AVX2
+template <>
+inline void lr_rows<float>(const float* tab, const int* ti, LV<float>* out) {
+  __m256 r[8], t[8], u[8];
+  for (int l = 0; l < 8; ++l) r[l] = _mm256_loadu_ps(tab + 4 * (size_t)ti[l]);
+  for (int l = 0; l < 8; l += 2) { t[l] = _mm256_unpacklo_ps(r[l], r[l + 1]); t[l + 1] = _mm256_unpackhi_ps(r[l], r[l + 1]); }
+  for (int b = 0; b < 8; b += 4) {
+    u[b] = _mm256_shuffle_ps(t[b], t[b + 2], _MM_SHUFFLE(1, 0, 1, 0));
+    u[b + 1] = _mm256_shuffle_ps(t[b], t[b + 2], _MM_SHUFFLE(3, 2, 3, 2));
+    u[b + 2] = _mm256_shuffle_ps(t[b + 1], t[b + 3], _MM_SHUFFLE(1, 0, 1, 0));
+    u[b + 3] = _mm256_shuffle_ps(t[b + 1], t[b + 3], _MM_SHUFFLE(3, 2, 3, 2));
+  }
+  for (int k = 0; k < 4; ++k) {
+    const __m256 a = _mm256_permute2f128_ps(u[k], u[k + 4], 0x20), b = _mm256_permute2f128_ps(u[k], u[k + 4], 0x31);
+    __builtin_memcpy(&out[k], &a, sizeof(a));
+    __builtin_memcpy(&out[k + 4], &b, sizeof(b));
+  }
+}
+#endif
+
+// The pairs' schedule: each thread its run of the slots (pin.h's split), LR_SB slots at a time,
+// then what is left of the other runs (pin.h's Steal: its socket's first). The slots are in cell
+// order (z, y, x) and a slot's partners (the half shell) are in its own cell and the next k cell
+// layers, so the blocks of its buffer a run writes to (zeroed, written, summed by the reduce) are a
+// window of the next few layers. With the guided schedule before, each thread's chunks were spread
+// over the box and it touched ~45% of all blocks (29 x n at 12k water on 32 + 32 cores; 9.6 x n on
+// 16), and the reduce (dynamic, 4 blocks a chunk: 48 chunks for 64 threads) waited on the threads
+// that had one: srv_lr 2.3-2.5 ms there against 4.7-4.9 on 16 cores, pairs 36-37 ns a pair a
+// thread against 27. The runs: 14-15 x n touched, srv_lr 1.5 ms (with the prep's and the reduce's
+// changes below). On 16 cores the pairs take ~2% longer than under guided, less than the reduce
+// gains.
+// slots a block of the per-thread buffers (a block zeroed where its thread first writes to it,
+// summed in the reduce where its thread wrote to it): 16, the reduce's unit. 64 before: a run's
+// window of partners is a few stretches of cells, and their ends rounded out to blocks of 64
+// slots were ~25% of what was zeroed and summed (12k water on 32 + 32 cores: 19-20 x n slots
+// touched against 15 with 16, the reduce 0.27 -> 0.23 ms)
+#ifndef LR_LRB
+#define LR_LRB 16
+#endif
+constexpr int LRB = LR_LRB;
+// slots a block of the pairs' runs (claimed one at a time): 4, ~25 us at 12k on 64 threads. 16 left
+// the last thread 0.07-0.09 ms after the mean; 2 and 8 no better (more pieces stolen: more blocks
+// touched)
+#ifndef LR_SB
+#define LR_SB 4
+#endif
+#ifndef LR_RB
+#define LR_RB 16                              // slots a unit of the reduce (divides LRB)
+#endif
+static_assert(LRB % LR_RB == 0, "LR_RB divides LRB");
+#ifndef LR_PREP_PAR
+#define LR_PREP_PAR 4096
+#endif
+static inline bool par_prep_n(int nt, int n) { return nt > 1 && n >= LR_PREP_PAR; }
+
+template <typename PT, typename T, bool ELEC, bool DISP, bool DPME, bool FAR>
+static T long_range_t(const LR<PT, T>& p, T* gR, T* gW, T* gq, T* gal, T* gc6) {
+  const T rc = p.cst[0], phs = p.cst[1], ke = p.cst[2], dstart = p.cst[3], gsc = p.cst[4], fs = p.cst[5],
+          hartree = p.cst[6], bohr = p.cst[7], rtab = p.cst[8];
+  const T b0 = T(-0.00433008), b1 = T(0.24428889), b2 = T(0.04125273), b3 = T(-0.00078893), p0 = T(5.08);
+  const T rc2 = rc * rc, hmax = T(p.nodes - 2), inv_phs = T(1) / phs, inv_bohr = T(1) / bohr;
+  const int n = p.n, nt = p.threads;
+  // (the kept ones are the calling thread's: the region's threads reach them through these
+  // references and pointers, never by name, which in another thread is that thread's own)
+  static thread_local LrGrid<PT> g_keep;      // (kept: its arrays grown only)
+  static thread_local cpupin::KeptBuf k_by, k_own, k_eu, k_acc, k_tch;
+  LrGrid<PT>& g = g_keep;
+  g.shape(p.R, n, p.box, (double)rc);
+  // the atoms' q, alpha, C6, sqrt(C6), 1 / (2 sqrt(C6)) by slot
+  T *Q = k_by.get<T>((size_t)5 * n + LW), *AL = Q + n, *C6 = AL + n, *SQ = C6 + n, *HQ = SQ + n;
+  const T* const by[LRV - 4] = {Q, AL, C6, SQ, HQ};
+  const int nodes = p.nodes;
+  // the tables' nodes (lr_rows), kept by the calling thread between calls and rewritten only where
+  // they differ from the tables (each thread its share, in the prep): the tables are the same every
+  // call. Rows written anew every call (by one thread, in the omp single, before: 12k water, 16384
+  // rows, their lines in every reader's cache from the call before, each write an invalidation)
+  // kept the team waiting, most on two sockets, and each reader then fetched them all again from
+  // the writer's cache: out of the single, the prep went 0.33-0.40 -> 0.26-0.28 ms on 32 + 32 cores
+  // and 0.18-0.21 -> 0.17-0.18 on 16-32 (medians)
+  struct Node { T v[4]; };
+  static thread_local cpupin::KeptBuf nodes_keep;
+  const int nrow = std::max(nodes, 0);
+  Node* const rows = nodes_keep.get<Node>((size_t)nrow + 1);
+  const T* tab = rows->v;
+  // each pair once (from the slot that finds it): its own gradients (dE/dR, dE/dq, dE/dalpha,
+  // dE/dC6) into own by slot, the partners' into the thread's buffer (by slot, a block of LRB slots
+  // zeroed where the thread first writes to it), summed over the threads at the end.
+  // The parallel prep's sort: per thread its count of atoms (in its share of the cells), padded
+  struct alignas(64) LrCnt { int v; };
+  static thread_local cpupin::tvector<LrCnt> cnt_keep;
+  if ((int)cnt_keep.size() < nt) cnt_keep.resize(nt);
+  LrCnt* const cnt_t = cnt_keep.data();
+  const int nblk = (n + LRB - 1) / LRB;
+  // own: per slot its 6 gradients, then its energy and virial (ei, wx, wy, wz), summed by the reduce
+  // per unit in slot order (eu), the units' sums by the caller in unit order: the same bits whoever
+  // computed a slot (an OpenMP reduction sums the threads' in any order)
+  constexpr int OWN = 10;
+  const int nunit = (n + LR_RB - 1) / LR_RB;
+  double* const own = k_own.get<double>((size_t)OWN * n);
+  double* const eu = k_eu.get<double>((size_t)4 * nunit + 4);
+  // each thread's partner buffer and its blocks' touched flags: one array for the team, from this
+  // thread (no malloc in the region, where the team would queue on the one malloc arena), kept
+  const size_t accn = (size_t)6 * nblk * LRB;
+  double* const acc_team = k_acc.get<double>(accn * nt);
+  uint8_t* const tch_team = k_tch.get<uint8_t>((size_t)nblk * nt);
+  static thread_local cpupin::tvector<double*> bufs_keep;   // (mmap'd, as every kept array here)
+  static thread_local cpupin::tvector<uint8_t*> tch_keep;
+  bufs_keep.assign(nt, nullptr);
+  tch_keep.assign(nt, nullptr);
+  double** const bufs = bufs_keep.data();
+  uint8_t** const touched = tch_keep.data();
+  int nthr = 0;                               // the threads the region has
+  const int no = (int)g.offs.size() / 3;
+  double etot = 0, w0 = 0, w1 = 0, w2 = 0;
+  auto place = [&](int s) {                   // slot s's position, cell and per-slot values
+    g.place(s);
+    const int i = g.order[s];
+    Q[s] = p.q[i]; AL[s] = p.al[i]; C6[s] = p.c6[i];
+    const T sq = std::sqrt(C6[s] > T(0) ? C6[s] : T(0));
+    SQ[s] = sq; HQ[s] = C6[s] > T(0) ? T(0.5) / sq : T(0);
+  };
+  auto table = [&](int i0, int i1) {          // nodes [i0, i1): rewritten where they differ (bits)
+    for (int i = i0; i < i1; ++i) {
+      const T r[4] = {p.phi_v[i], p.phi_d[i], p.c6lr_v[i], p.c6lr_d[i]};
+      if (std::memcmp(r, rows[i].v, sizeof(r)) != 0) std::memcpy(rows[i].v, r, sizeof(r));
+    }
+  };
+  // the grid, the per-slot values and the tables' nodes: on the team from LR_PREP_PAR atoms, below
+  // on one thread (where they cost less than the barriers)
+  const bool par_prep = par_prep_n(nt, n);
+  if (!par_prep) {
+    for (int i = 0; i < n; ++i) g.bin(p.R, i);
+    g.sort();
+    for (int s = 0; s < n; ++s) place(s);
+    table(0, nrow);
+  }
+  const cpupin::Plan& pins = cpupin::plan(nt);
+  cpupin::Steal steal_red(n, LR_RB, nt);
+  cpupin::Steal steal_pairs(n, LR_SB, nt);
+#pragma omp parallel num_threads(nt)
+  {
+    cpupin::pin(pins);
+    const int tid = omp_get_thread_num();
+#pragma omp atomic
+    ++nthr;
+    double* A = acc_team + accn * tid;
+    uint8_t* tch = tch_team + (size_t)nblk * tid;
+    std::memset(tch, 0, nblk);
+    bufs[tid] = A;
+    touched[tid] = tch;
+    static thread_local LrHits<T> h;
+    static thread_local cpupin::tvector<T> tg, tq, tal, tc6;
+    static thread_local cpupin::tvector<LrRun<PT>> runs;
+    if ((int)runs.size() < no + 1) runs.resize(no + 1);
+    if (par_prep) {
+#pragma omp for schedule(static) nowait
+      for (int i = 0; i < n; ++i) g.bin(p.R, i);
+      {
+        int i0, i1;
+        cpupin::split(nrow, tid, omp_get_num_threads(), i0, i1);
+        table(i0, i1);
+      }
+#pragma omp barrier
+      // the sort on the team (one omp single before: 0.09 ms at 12k on 16-32 cores, 0.14-0.16 on
+      // 32 + 32, a chain of increments of the same few counters, the prep 0.17 -> 0.09 and 0.26-0.28
+      // -> 0.14-0.16 ms): each thread takes a share of the cells
+      // (cells [c0, c1), a slab: the slots it places are about those of its pairs' run), finds
+      // their atoms in a pass over all atoms' cells (in atom order: stable, as the serial sort),
+      // and after one barrier (the threads' counts: its first slot) writes their slots and places
+      // them. The same order and slots as the serial sort.
+      const int nth = omp_get_num_threads();
+      int c0, c1;
+      cpupin::split(g.ncell, tid, nth, c0, c1);
+      static thread_local cpupin::tvector<int> mine, ccnt;
+      if ((int)mine.size() < n) mine.resize(n);
+      if ((int)ccnt.size() < c1 - c0 + 1) ccnt.resize(c1 - c0 + 1);
+      int* cc = ccnt.data();
+      for (int c = 0; c < c1 - c0; ++c) cc[c] = 0;
+      int nm = 0;
+      {
+        const int* cof = g.cof.get();
+        int* mi_ = mine.data();
+        for (int i = 0; i < n; ++i) {
+          const unsigned d = (unsigned)(cof[i] - c0);
+          if (d < (unsigned)(c1 - c0)) { mi_[nm++] = i; ++cc[d]; }
+        }
+      }
+      cnt_t[tid].v = nm;
+#pragma omp barrier
+      {
+        int base = 0;
+        for (int u = 0; u < tid; ++u) base += cnt_t[u].v;
+        const int first = base;
+        for (int c = c0; c < c1; ++c) {     // each cell's first slot; then its next free one
+          const int k = cc[c - c0];
+          g.start[c] = base;
+          cc[c - c0] = base;
+          base += k;
+        }
+        if (c1 == g.ncell) g.start[g.ncell] = n;
+        const int* cof = g.cof.get();
+        for (int k = 0; k < nm; ++k) {
+          const int i = mine[k];
+          g.order[cc[cof[i] - c0]++] = i;
+        }
+        for (int s = first; s < base; ++s) place(s);
+      }
+#pragma omp barrier
+    }
+    int run_cell = -1, nrun = 0;
+    constexpr int W = LVT<T>::W;
+    LI<T> iota;
+    for (int l = 0; l < W; ++l) iota[l] = l;
+    auto slot = [&](int si) {
+      const PT xi = g.x[0][si], yi = g.x[1][si], zi = g.x[2][si];
+      const int c = g.cell[si];
+      if (c != run_cell) {
+        nrun = lr_runs(g, c, runs.data());
+        run_cell = c;
+      }
+      // half of its own cell, cyclically from it
+      const int c0 = g.start[c], c1 = g.start[c + 1], cnt = c1 - c0, ps = si - c0;
+      const int half = (cnt - 1) / 2 + ((cnt % 2 == 0 && ps < cnt / 2) ? 1 : 0);
+      int m = lr_filter(g, by, si + 1, std::min(si + 1 + half, c1), xi, yi, zi, rc2, h, 0);
+      if (si + 1 + half > c1) m = lr_filter(g, by, c0, c0 + (si + 1 + half - c1), xi, yi, zi, rc2, h, m);
+      for (int r = 0; r < nrun; ++r) {
+        const LrRun<PT>& u = runs[r];
+        m = lr_filter(g, by, u.s0, u.s1, xi - u.sh[0], yi - u.sh[1], zi - u.sh[2], rc2, h, m);
+      }
+      if (m == 0) {
+        double* ai = own + (size_t)si * OWN;
+        for (int k = 0; k < OWN; ++k) ai[k] = 0.0;
+        return;
+      }
+      h.ensure(m + W);
+      int* J = h.j.data();
+      for (int t = m; t < m + W; ++t) {       // the block past the row: copies of its last
+        J[t] = J[m - 1];
+        for (int k = 0; k < LRV; ++k) h.v[k][t] = h.v[k][m - 1];
+      }
+      if (tg.size() < (size_t)(m + W)) {     // (grown only: a resize up zeroes what it adds)
+        tg.resize(2 * (m + W)); tq.resize(2 * (m + W)); tal.resize(2 * (m + W)); tc6.resize(2 * (m + W));
+      }
+      const T *X = h.v[0].data(), *Yv = h.v[1].data(), *Z = h.v[2].data(), *R2 = h.v[3].data(), *HQb = h.v[4].data(),
+              *HAL = h.v[5].data(), *HC6 = h.v[6].data(), *HSQ = h.v[7].data(), *HHQ = h.v[8].data();
+      T *G = tg.data(), *GQ = tq.data(), *GAL = tal.data(), *GC6 = tc6.data();
+      const T qa = Q[si], al_a = AL[si], c6_a = C6[si], sq_a = SQ[si], hq_a = HQ[si];
+      T ei = 0, aq = 0, aal = 0, ac6 = 0, fx = 0, fy = 0, fz = 0, wx = 0, wy = 0, wz = 0;
+      LV<T> vei{}, vaq{}, vaal{}, vac6{}, vfx{}, vfy{}, vfz{}, vwx{}, vwy{}, vwz{};
+      const LV<T> zero{}, one = lsplat(T(1));
+      for (int t0 = 0; t0 < m; t0 += W) {
+        // a block of W pairs (past m: copies of the last pair, their contributions masked out)
+        LV<T> x, y, z, r2, qb, alb, c6b, sqb, hqb;
+        __builtin_memcpy(&x, X + t0, sizeof(x)); __builtin_memcpy(&y, Yv + t0, sizeof(y));
+        __builtin_memcpy(&z, Z + t0, sizeof(z)); __builtin_memcpy(&r2, R2 + t0, sizeof(r2));
+        __builtin_memcpy(&qb, HQb + t0, sizeof(qb)); __builtin_memcpy(&alb, HAL + t0, sizeof(alb));
+        __builtin_memcpy(&c6b, HC6 + t0, sizeof(c6b)); __builtin_memcpy(&sqb, HSQ + t0, sizeof(sqb));
+        __builtin_memcpy(&hqb, HHQ + t0, sizeof(hqb));
+        const LV<T> valid = lsel<T>(iota < (typename LrInt<T>::t)(m - t0), one, zero);
+        LV<T> r, ir; lsqrt_ir<T>(r2, r, ir);
+        const LV<T> rt = FAR ? lsel<T>(r > rtab, lsplat(rtab), r) : r;
+        LV<T> fi = lfloor<T>(rt * inv_phs);
+        fi = lsel<T>(fi < T(0), zero, fi);
+        fi = lsel<T>(fi > hmax, lsplat(hmax), fi);
+        const LV<T> uu = rt * inv_phs - fi, u2 = uu * uu, u3 = u2 * uu;
+        const LV<T> h00 = T(2) * u3 - T(3) * u2 + T(1), h01 = T(3) * u2 - T(2) * u3;
+        const LV<T> h10 = phs * (u3 - T(2) * u2 + uu), h11 = phs * (u3 - u2);
+        const LV<T> g00 = (T(6) * u2 - T(6) * uu) * inv_phs, g10 = T(3) * u2 - T(4) * uu + T(1),
+                    g11 = T(3) * u2 - T(2) * uu;
+        int ti[W];
+        for (int l = 0; l < W; ++l) ti[l] = (int)fi[l];
+        LV<T> tr[8];
+        if constexpr (ELEC || DPME) lr_rows<T>(tab, ti, tr);
+        LV<T> de{}, e2{}, gqb{}, galb{}, gc6b{};
+        if constexpr (ELEC) {
+          const LV<T> f0 = tr[0], f1 = tr[4], d0 = tr[1], d1 = tr[5];
+          LV<T> phi = h00 * f0 + h01 * f1 + h10 * d0 + h11 * d1;
+          LV<T> dphi = g00 * (f0 - f1) + g10 * d0 + g11 * d1;
+          if constexpr (FAR) {
+            const T fc = -T(1) / (rc * rc);
+            LV<T> f, df;
+            lswitch<T>(r, T(0.45) * rc, rc, f, df);
+            const LV<T> phf = ir - T(1) / rc - (T(1) - f) * fc * (r - rc);
+            const LV<T> dpf = -ir * ir - (T(1) - f) * fc + df * fc * (r - rc);
+            const LI<T> far = r > rtab;
+            phi = lsel<T>(far, phf, phi);
+            dphi = lsel<T>(far, dpf, dphi);
+          }
+          e2 += ke * qa * qb * phi;
+          vaq += valid * (ke * qb * phi);
+          gqb = ke * qa * phi;
+          de += ke * qa * qb * dphi;
+        }
+        if constexpr (DISP) {
+          const LV<T> den = al_a * al_a * c6b + alb * alb * c6_a, iden = lrcp<T>(den);
+          const LV<T> c6p = T(2) * c6_a * c6b * al_a * alb * iden;
+          const LV<T> dc6_dala = (T(2) * c6_a * c6b * alb - c6p * T(2) * al_a * c6b) * iden;
+          const LV<T> dc6_dalb = (T(2) * c6_a * c6b * al_a - c6p * T(2) * alb * c6_a) * iden;
+          const LV<T> dc6_dc6a = (T(2) * c6b * al_a * alb - c6p * alb * alb) * iden;
+          const LV<T> dc6_dc6b = (T(2) * c6_a * al_a * alb - c6p * al_a * al_a) * iden;
+          const LV<T> alp = T(0.5) * (al_a + alb), i7alp = lrcp<T>(T(7) * alp);
+          const LV<T> a17 = lroot7<T>(alp);
+          const LV<T> rv = fs * a17;
+          const LV<T> sg = ((b3 * rv + b2) * rv + b1) * rv + b0;
+          const LV<T> ig = T(2) * sg * sg;
+          const LV<T> dig = T(4) * sg * ((T(3) * b3 * rv + T(2) * b2) * rv + b1) * rv * i7alp;
+          const LV<T> pp = gsc * p0 * a17, dp = pp * i7alp;
+          const LV<T> Rb = r * inv_bohr, Rq = Rb * Rb, R6 = Rq * Rq * Rq;
+          const LV<T> p2 = pp * pp, p6 = p2 * p2 * p2;
+          const LV<T> d6 = R6 + p6, d8 = R6 * Rq + p6 * p2, d10 = R6 * Rq * Rq + p6 * p2 * p2;
+          LV<T> i6, i8, i10;
+          if constexpr (std::is_same<T, float>::value) {
+            i6 = lrcp<T>(d6); i8 = lrcp<T>(d8); i10 = lrcp<T>(d10);
+          } else {
+            const LV<T> d68 = d6 * d8, inv6810 = one / (d68 * d10), inv68 = d10 * inv6810;
+            i10 = d68 * inv6810; i6 = d8 * inv68; i8 = d6 * inv68;
+          }
+          const LV<T> c8 = T(5) * ig * c6p, c10 = T(245) / T(8) * ig * ig * c6p;
+          LV<T> v = -c6p * i6 - c8 * i8 - c10 * i10;
+          LV<T> dvr = (T(6) * Rq * Rq * Rb * c6p * i6 * i6 + T(8) * R6 * Rb * c8 * i8 * i8 +
+                       T(10) * R6 * Rq * Rb * c10 * i10 * i10) * inv_bohr;
+          const LV<T> dv_c6 = -i6 - T(5) * ig * i8 - T(245) / T(8) * ig * ig * i10;
+          const LV<T> dv_ig = -T(5) * c6p * i8 - T(2) * T(245) / T(8) * ig * c6p * i10;
+          const LV<T> dv_p = T(6) * p2 * p2 * pp * c6p * i6 * i6 + T(8) * p6 * pp * c8 * i8 * i8 +
+                             T(10) * p6 * p2 * pp * c10 * i10 * i10;
+          LV<T> w, dw;
+          lswitch<T>(r, dstart, rc, w, dw);
+          const LV<T> hw = hartree * w;
+          const LV<T> shared = T(0.5) * (dv_ig * dig + dv_p * dp);
+          LV<T> g6a = hw * dv_c6 * dc6_dc6a, g6b = hw * dv_c6 * dc6_dc6b;
+          if constexpr (DPME) {
+            const LV<T> f0 = tr[2], f1 = tr[6], d0 = tr[3], d1 = tr[7];
+            const LV<T> c6g = sq_a * sqb;                  // sqrt(C6_a C6_b)
+            const LV<T> lr6 = h00 * f0 + h01 * f1 + h10 * d0 + h11 * d1;
+            const LV<T> dlr6 = g00 * (f0 - f1) + g10 * d0 + g11 * d1;
+            v += c6g * lr6;
+            dvr += c6g * dlr6;
+            g6a += hw * lr6 * sqb * hq_a;                   // its d/dC6: sqrt(C6_b) / (2 sqrt(C6_a))
+            g6b += hw * lr6 * sq_a * hqb;
+          }
+          e2 += hw * v;
+          vaal += valid * (hw * (dv_c6 * dc6_dala + shared));
+          galb = hw * (dv_c6 * dc6_dalb + shared);
+          vac6 += valid * g6a;
+          gc6b = g6b;
+          de += hartree * (w * dvr + dw * v);
+        }
+        vei += valid * e2;                       // the pair's energy (once)
+        const LV<T> g = valid * de * ir;
+        vfx -= g * x; vfy -= g * y; vfz -= g * z;
+        vwx += g * x * x; vwy += g * y * y; vwz += g * z * z;
+        __builtin_memcpy(G + t0, &g, sizeof(g)); __builtin_memcpy(GQ + t0, &gqb, sizeof(g));
+        __builtin_memcpy(GAL + t0, &galb, sizeof(g)); __builtin_memcpy(GC6 + t0, &gc6b, sizeof(g));
+      }
+      for (int l = 0; l < W; ++l) {
+        ei += vei[l]; aq += vaq[l]; aal += vaal[l]; ac6 += vac6[l];
+        fx += vfx[l]; fy += vfy[l]; fz += vfz[l]; wx += vwx[l]; wy += vwy[l]; wz += vwz[l];
+      }
+      for (int t = 0; t < m; ++t) {         // the partners' shares (each once per row)
+        const int j = J[t], bj = j / LRB;
+        if (!tch[bj]) {
+          tch[bj] = 1;
+          std::memset(A + (size_t)bj * LRB * 6, 0, sizeof(double) * LRB * 6);
+        }
+        double* aj = A + (size_t)j * 6;
+        aj[0] += (double)(G[t] * X[t]); aj[1] += (double)(G[t] * Yv[t]); aj[2] += (double)(G[t] * Z[t]);
+        aj[3] += (double)GQ[t]; aj[4] += (double)GAL[t]; aj[5] += (double)GC6[t];
+      }
+      double* ai = own + (size_t)si * OWN;
+      ai[0] = fx; ai[1] = fy; ai[2] = fz; ai[3] = aq; ai[4] = aal; ai[5] = ac6;
+      ai[6] = (double)ei; ai[7] = (double)wx; ai[8] = (double)wy; ai[9] = (double)wz;
+    };
+    // each thread its run of the slots (pin.h's split: a compact slab of cells, whose partners, in
+    // the half shell ahead, are the next few cell layers: the buffer's blocks it touches are few),
+    // LR_SB at a time, then what is left of the other runs (its socket's first)
+    steal_pairs.claim([&](int b) {
+      const int e = std::min(n, (b + 1) * LR_SB);
+      for (int si = b * LR_SB; si < e; ++si) slot(si);
+    });
+#pragma omp barrier
+    // units of LR_RB slots (the split, then stealing): own, then each thread's buffer that has the
+    // unit's block, one buffer's span at a time (contiguous: streamed, not one line of each of the
+    // buffers per slot); the slots' sums in the same order as before (own, then threads 0, 1, ...).
+    // The unit's energy and virial: its slots' in order
+    steal_red.claim([&](int u) {
+      const int s0 = u * LR_RB, s1 = std::min(n, s0 + LR_RB), b = s0 / LRB, len = 6 * (s1 - s0);
+      alignas(64) double sum[6 * LR_RB];
+      double e4[4] = {0, 0, 0, 0};
+      for (int t = 0; t < nthr; ++t) {
+        if (!touched[t][b]) continue;
+        const char* q = (const char*)(bufs[t] + (size_t)s0 * 6);
+        for (int o = 0; o < len * 8; o += 64) __builtin_prefetch(q + o, 0, 3);
+      }
+      for (int s = s0; s < s1; ++s) {
+        const double* ow = own + (size_t)s * OWN;
+        double* d = sum + 6 * (s - s0);
+        for (int k = 0; k < 6; ++k) d[k] = ow[k];
+        for (int k = 0; k < 4; ++k) e4[k] += ow[6 + k];
+      }
+      for (int k = 0; k < 4; ++k) eu[(size_t)4 * u + k] = e4[k];
+      for (int t = 0; t < nthr; ++t) {
+        if (!touched[t][b]) continue;
+        const double* bt = bufs[t] + (size_t)s0 * 6;
+        for (int k = 0; k < len; ++k) sum[k] += bt[k];
+      }
+      for (int s = s0; s < s1; ++s) {
+        const double* v = sum + 6 * (s - s0);
+        const int i = g.order[s];
+        gR[3 * i] = (T)v[0]; gR[3 * i + 1] = (T)v[1]; gR[3 * i + 2] = (T)v[2];
+        gq[i] = (T)v[3]; gal[i] = (T)v[4]; gc6[i] = (T)v[5];
+      }
+    });
+  }
+  for (int u = 0; u < nunit; ++u) {
+    etot += eu[(size_t)4 * u]; w0 += eu[(size_t)4 * u + 1]; w1 += eu[(size_t)4 * u + 2]; w2 += eu[(size_t)4 * u + 3];
+  }
+  gW[0] = (T)w0; gW[1] = (T)w1; gW[2] = (T)w2;
+  return (T)etot;
+}
+
+// long_range_t for valid flag combos (1 elec, 2 disp, 4 disp-PME residual, 8 far field);
+// impossible combos (FL=0, DPME without DISP, DPME with FAR, FAR without ELEC|DISP) are not instantiated.
+template <typename PT, typename T, int FL>
+static T lr_dispatch(const LR<PT, T>& p, T* gR, T* gW, T* gq, T* gal, T* gc6) {
+  if constexpr (FL == 16) {
+    return T(0);
+  } else if constexpr (((FL & 3) == 0) || ((FL & 4) && !(FL & 2)) || ((FL & 4) && (FL & 8))) {
+    return lr_dispatch<PT, T, FL + 1>(p, gR, gW, gq, gal, gc6);
+  } else {
+    if (p.flags == FL)
+      return long_range_t<PT, T, (FL & 1) != 0, (FL & 2) != 0, (FL & 4) != 0, (FL & 8) != 0>(p, gR, gW, gq, gal, gc6);
+    return lr_dispatch<PT, T, FL + 1>(p, gR, gW, gq, gal, gc6);
+  }
+}
+
+template <typename PT, typename T>
+static T long_range(const LR<PT, T>& p, T* gR, T* gW, T* gq, T* gal, T* gc6) {
+  return lr_dispatch<PT, T, 0>(p, gR, gW, gq, gal, gc6);
+}
+
+// ---- FFI ----------------------------------------------------------------------------------
+template <ffi::DataType DT>
+using B = ffi::Buffer<DT>;
+template <ffi::DataType DT>
+using RB = ffi::ResultBuffer<DT>;
+using S32 = ffi::Buffer<ffi::S32>;
+
+template <ffi::DataType DT>
+static L0<ffi::NativeType<DT>> l0_params(S32 nbr, B<DT> ce, B<DT> rt, B<DT> u, S32 elem, B<DT> C1, B<DT> P1v,
+                                         B<DT> P1d, B<DT> C2, B<DT> P2v, B<DT> P2d, S32 md, S32 yc, B<DT> scal,
+                                         int64_t threads) {
+  L0<ffi::NativeType<DT>> p;
+  p.nbr = nbr.typed_data(); p.ce = ce.typed_data(); p.rt = rt.typed_data(); p.u = u.typed_data();
+  p.elem = elem.typed_data(); p.C1 = C1.typed_data(); p.P1v = P1v.typed_data(); p.P1d = P1d.typed_data();
+  p.C2 = C2.typed_data(); p.P2v = P2v.typed_data(); p.P2d = P2d.typed_data();
+  p.md = md.typed_data(); p.yc = yc.typed_data(); p.spacing = scal.typed_data()[0];
+  p.n = (int)nbr.dimensions()[0]; p.K = (int)nbr.dimensions()[1];
+  p.nodes = (int)P1v.dimensions()[1];
+  int E = 1;
+  while (E * E < (int)C1.dimensions()[0]) ++E;
+  p.E = E;
+  p.threads = cpupin::nthreads(threads);
+  return p;
+}
+
+#define L0_ARGS(DT) S32 nbr, B<DT> ce, B<DT> rt, B<DT> u, S32 elem, B<DT> C1, B<DT> P1v, B<DT> P1d, B<DT> C2, \
+                    B<DT> P2v, B<DT> P2d, S32 md, S32 yc, B<DT> scal
+#define L0_PASS nbr, ce, rt, u, elem, C1, P1v, P1d, C2, P2v, P2d, md, yc, scal
+#define L0_BIND(DT) ffi::Ffi::Bind().Arg<S32>().Arg<B<DT>>().Arg<B<DT>>().Arg<B<DT>>().Arg<S32>()          \
+                    .Arg<B<DT>>().Arg<B<DT>>().Arg<B<DT>>().Arg<B<DT>>().Arg<B<DT>>().Arg<B<DT>>() \
+                    .Arg<S32>().Arg<S32>().Arg<B<DT>>()
+
+template <ffi::DataType DT>
+static ffi::Error L0BwdImpl(L0_ARGS(DT), B<DT> gpe, B<DT> gmev, RB<DT> gce, RB<DT> grt, RB<DT> gu, int64_t threads) {
+  l0_backward(l0_params<DT>(L0_PASS, threads), gpe.typed_data(), gmev.typed_data(), gce->typed_data(),
+              grt->typed_data(), gu->typed_data());
+  return ffi::Error::Success();
+}
+
+template <ffi::DataType DT>
+static ffi::Error RepImpl(S32 nbr, B<DT> r, S32 z, B<DT> ra, B<DT> rb, B<DT> cst, RB<DT> e, RB<DT> gr,
+                          int64_t zmax, int64_t threads) {
+  const int n = (int)nbr.dimensions()[0], K = (int)nbr.dimensions()[1];
+  const int nk = (int)(ra.element_count() / (zmax * zmax));
+  e->typed_data()[0] = repulsion(nbr.typed_data(), r.typed_data(), z.typed_data(), ra.typed_data(), rb.typed_data(),
+                                 cst.typed_data(), n, K, (int)zmax, nk, cpupin::nthreads(threads), gr->typed_data());
+  return ffi::Error::Success();
+}
+
+template <ffi::DataType PD, ffi::DataType DT>
+static ffi::Error LrImpl(B<PD> R, B<PD> box, B<DT> q, B<DT> al, B<DT> c6, B<DT> phi_v, B<DT> phi_d,
+                         B<DT> c6lr_v, B<DT> c6lr_d, B<DT> cst, RB<DT> e, RB<DT> gR, RB<DT> gW, RB<DT> gq, RB<DT> gal,
+                         RB<DT> gc6, int64_t flags, int64_t threads) {
+  LR<ffi::NativeType<PD>, ffi::NativeType<DT>> p;
+  p.R = R.typed_data(); p.box = box.typed_data();
+  p.q = q.typed_data(); p.al = al.typed_data(); p.c6 = c6.typed_data();
+  p.phi_v = phi_v.typed_data(); p.phi_d = phi_d.typed_data(); p.c6lr_v = c6lr_v.typed_data();
+  p.c6lr_d = c6lr_d.typed_data(); p.cst = cst.typed_data();
+  p.n = (int)q.dimensions()[0];
+  p.nodes = (int)phi_v.dimensions()[0]; p.flags = (int)flags;
+  p.threads = cpupin::nthreads(threads);
+  e->typed_data()[0] = long_range(p, gR->typed_data(), gW->typed_data(), gq->typed_data(), gal->typed_data(),
+                                  gc6->typed_data());
+  return ffi::Error::Success();
+}
+
+#define DEFINE_LR(NAME, PD, DT)                                                                        \
+  XLA_FFI_DEFINE_HANDLER_SYMBOL(NAME, (LrImpl<PD, DT>),                                                \
+      ffi::Ffi::Bind().Arg<B<PD>>().Arg<B<PD>>().Arg<B<DT>>().Arg<B<DT>>()                             \
+          .Arg<B<DT>>().Arg<B<DT>>().Arg<B<DT>>().Arg<B<DT>>().Arg<B<DT>>().Arg<B<DT>>()               \
+          .Ret<B<DT>>().Ret<B<DT>>().Ret<B<DT>>().Ret<B<DT>>().Ret<B<DT>>().Ret<B<DT>>()               \
+          .Attr<int64_t>("flags").Attr<int64_t>("threads"));
+DEFINE_LR(LrF32, ffi::F32, ffi::F32)
+DEFINE_LR(LrF64, ffi::F64, ffi::F64)
+DEFINE_LR(LrD32, ffi::F64, ffi::F32)
+
+#define DEFINE_TERMS(SFX, DT)                                                                          \
+  XLA_FFI_DEFINE_HANDLER_SYMBOL(L0Bwd##SFX, L0BwdImpl<DT>,                                             \
+      L0_BIND(DT).Arg<B<DT>>().Arg<B<DT>>().Ret<B<DT>>().Ret<B<DT>>().Ret<B<DT>>()                     \
+          .Attr<int64_t>("threads"));                                                                   \
+  XLA_FFI_DEFINE_HANDLER_SYMBOL(Rep##SFX, RepImpl<DT>,                                                 \
+      ffi::Ffi::Bind().Arg<S32>().Arg<B<DT>>().Arg<S32>().Arg<B<DT>>().Arg<B<DT>>().Arg<B<DT>>()       \
+          .Ret<B<DT>>().Ret<B<DT>>().Attr<int64_t>("zmax").Attr<int64_t>("threads"));
+
+DEFINE_TERMS(F32, ffi::F32)
+DEFINE_TERMS(F64, ffi::F64)
+
+template <ffi::DataType PD, ffi::DataType DT>
+static Geo<ffi::NativeType<PD>, ffi::NativeType<DT>> geo_params(B<PD> R, B<PD> box, S32 nbr, S32 cnt, S32 rev,
+                                                               S32 z, B<DT> rmin, B<DT> cst, int64_t zmax,
+                                                               int64_t threads) {
+  Geo<ffi::NativeType<PD>, ffi::NativeType<DT>> p;
+  p.R = R.typed_data(); p.box = box.typed_data(); p.nbr = nbr.typed_data(); p.cnt = cnt.typed_data();
+  p.rev = rev.typed_data(); p.z = z.typed_data(); p.rmin = rmin.typed_data(); p.cst = cst.typed_data();
+  p.n = (int)nbr.dimensions()[0]; p.K = (int)nbr.dimensions()[1]; p.zmax = (int)zmax;
+  p.threads = cpupin::nthreads(threads);
+  return p;
+}
+
+template <ffi::DataType PD, ffi::DataType DT>
+static ffi::Error GeoXBwdImpl(B<PD> R, B<PD> box, S32 nbr, S32 cnt, S32 rev, S32 z, B<DT> rmin, B<DT> cst, B<DT> grr,
+                              ffi::RemainingArgs sets, RB<DT> gR, RB<DT> gL, int64_t zmax, int64_t threads) {
+  using T = ffi::NativeType<DT>;
+  SlotCot<T> cot;
+  const size_t m = sets.size();
+  if (m == 0 || m % 3 || m / 3 > (size_t)SlotCot<T>::MAXC)
+    return ffi::Error(ffi::ErrorCode::kInvalidArgument, "geo: 1 to 8 sets of (ce, rt, u) cotangents");
+  const size_t slots = nbr.element_count();
+  for (size_t k = 0; k < m; ++k) {
+    auto b = sets.get<B<DT>>(k);
+    if (b.has_error()) return b.error();
+    if (b->element_count() != (k % 3 == 2 ? 3 * slots : slots))
+      return ffi::Error(ffi::ErrorCode::kInvalidArgument, "geo: a cotangent does not fit the rows");
+    const T* d = b->typed_data();
+    (k % 3 == 0 ? cot.ce : k % 3 == 1 ? cot.rt : cot.u)[k / 3] = d;
+  }
+  cot.nc = (int)(m / 3);
+  geo_backward(geo_params<PD, DT>(R, box, nbr, cnt, rev, z, rmin, cst, zmax, threads), cot, grr.typed_data(),
+               gR->typed_data(), gL->typed_data());
+  return ffi::Error::Success();
+}
+
+template <ffi::DataType PD, ffi::DataType DT>
+static ffi::Error GeoL0FwdImpl(B<PD> R, B<PD> box, S32 nbr, S32 cnt, S32 rev, S32 z, B<DT> rmin, B<DT> cst, S32 elem,
+                               B<DT> C1, B<DT> P1v, B<DT> P1d, B<DT> C2, B<DT> P2v, B<DT> P2d, S32 md, S32 yc,
+                               B<DT> scal, RB<DT> ce, RB<DT> rt, RB<DT> u, RB<DT> rr, RB<DT> pe, RB<DT> mev,
+                               int64_t zmax, int64_t threads) {
+  const auto gp = geo_params<PD, DT>(R, box, nbr, cnt, rev, z, rmin, cst, zmax, threads);
+  // layer 0 reads the geometry's outputs (l0_params takes buffers: its ce, rt, u set after)
+  auto q = l0_params<DT>(nbr, B<DT>(*ce), B<DT>(*rt), B<DT>(*u), elem, C1, P1v, P1d, C2, P2v, P2d, md, yc, scal,
+                         threads);
+  if ((size_t)q.E * q.E != C1.dimensions()[0] || pe->element_count() != (size_t)q.n * q.E * NH)
+    return ffi::Error(ffi::ErrorCode::kInvalidArgument, "geol0: the tables do not fit");
+  geo_l0_forward(gp, q, ce->typed_data(), rt->typed_data(), u->typed_data(), rr->typed_data(), pe->typed_data(),
+                 mev->typed_data());
+  return ffi::Error::Success();
+}
+
+#define GEO_BIND(PD, DT) ffi::Ffi::Bind().Arg<B<PD>>().Arg<B<PD>>().Arg<S32>().Arg<S32>().Arg<S32>().Arg<S32>() \
+                             .Arg<B<DT>>().Arg<B<DT>>()
+#define DEFINE_GEO(SFX, PD, DT)                                                                        \
+  XLA_FFI_DEFINE_HANDLER_SYMBOL(GeoXBwd##SFX, (GeoXBwdImpl<PD, DT>), GEO_BIND(PD, DT)                  \
+      .Arg<B<DT>>().RemainingArgs().Ret<B<DT>>().Ret<B<DT>>()                                         \
+      .Attr<int64_t>("zmax").Attr<int64_t>("threads"));                                                \
+  XLA_FFI_DEFINE_HANDLER_SYMBOL(GeoL0Fwd##SFX, (GeoL0FwdImpl<PD, DT>), GEO_BIND(PD, DT)                \
+      .Arg<S32>().Arg<B<DT>>().Arg<B<DT>>().Arg<B<DT>>().Arg<B<DT>>().Arg<B<DT>>().Arg<B<DT>>()        \
+      .Arg<S32>().Arg<S32>().Arg<B<DT>>()                                                              \
+      .Ret<B<DT>>().Ret<B<DT>>().Ret<B<DT>>().Ret<B<DT>>().Ret<B<DT>>().Ret<B<DT>>()                   \
+      .Attr<int64_t>("zmax").Attr<int64_t>("threads"));
+DEFINE_GEO(F32, ffi::F32, ffi::F32)
+DEFINE_GEO(F64, ffi::F64, ffi::F64)
+DEFINE_GEO(D32, ffi::F64, ffi::F32)

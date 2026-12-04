@@ -22,7 +22,7 @@ from ..finetuning_strategies import FINETUNING_STRATEGY_NAMES, REMOVED_FINETUNIN
 from ..md_observables import MD_OBSERVABLES
 from ..md_settings_validation import (
     DEFAULT_PRECISION, DEFAULT_PRESSURE, PRECISIONS, load_settings_yaml, resolve_ensemble, validate_md_counts)
-from ..flash.check import ENGINES, FLASH_MODES, KERNELS, reserve_gpu
+from ..flash.check import ENGINES, FLASH_MODES, KERNELS, prepare_cpu_engine, reserve_gpu
 # Import-cheap (standard library only); the --model help is built from it so the
 # listed names and the default cannot go stale when a release lands.
 from ..model_registry import DEFAULT_MODEL, available_models
@@ -425,34 +425,42 @@ def langevin_options(f: Callable) -> Callable:
     return f
 
 
-def flash_options(f: Callable) -> Callable:
+def flash_options(f: Optional[Callable] = None, *, allow_cpu: bool = True) -> Callable:
     """The engine: SO3LR-Flash (millions of atoms) or the neighbour-list potential."""
-    f = click.option('--engine', 'engine', default='auto', type=click.Choice(list(ENGINES)),
-                     help='auto: the flash engine (GPU kernels with their own cell grid and '
-                          'no per-edge arrays: 2.5x faster, and tens of millions of atoms on one '
-                          'GPU) whenever it computes what the other options ask for -- an NVIDIA '
-                          'GPU or an AMD MI355X, a periodic orthorhombic box or none (gas phase), '
-                          'real-space long range or PME, '
-                          'so3lr-tauri-s/m/l or the legacy so3lr; for MD nve/nvt/nvt-langevin/isotropic or '
-                          'semi-isotropic npt, for eval the targets energy and forces -- else the neighbour-list potential; the '
-                          'log says which and why. flash or standard forces one. [default: auto]')(f)
-    f = click.option('--flash-mode', 'flash_mode', default='auto',
-                     type=click.Choice(list(FLASH_MODES)),
-                     help='SO3LR-Flash memory mode, fastest first; auto picks the fastest that fits. '
-                          '[default: auto]')(f)
-    f = click.option('--flash-mixed/--no-flash-mixed', 'flash_mixed', default=None,
-                     help='Deprecated: --precision mixed (on) or float32 (off).')(f)
-    f = click.option('--flash-kernels', 'flash_kernels', default='auto',
-                     type=click.Choice(list(KERNELS)),
-                     help='SO3LR-Flash kernels: cuda (so3lr-tauri-s/m/l and so3lr, fast mode, a GPU of compute '
-                          'capability 8.0 or newer with nvcc: tensor-core attention, 3x faster, built on first '
-                          'use) or pallas (Triton, any GPU); auto takes cuda where it applies, else pallas, and '
-                          'says which. [default: auto]')(f)
-    f = click.option('--flash-devices', 'flash_devices', default=1, type=click.IntRange(min=1),
-                     help='SO3LR-Flash on this many GPUs of the node: each computes an equal share '
-                          'of the atoms, for systems that fit on one GPU but should run faster. '
-                          '[default: 1]')(f)
-    return f
+    def decorator(fn: Callable) -> Callable:
+        choices = list(ENGINES) if allow_cpu else [e for e in ENGINES if e != 'cpu']
+        fn = click.option('--engine', 'engine', default='auto', type=click.Choice(choices),
+                          help='auto: the flash engine (GPU kernels with their own cell grid and '
+                               'no per-edge arrays: 2.5x faster, and tens of millions of atoms on one '
+                               'GPU) whenever it computes what the other options ask for -- an NVIDIA '
+                               'GPU or an AMD MI355X, a periodic orthorhombic box or none (gas phase), '
+                               'real-space long range or PME, '
+                               'so3lr-tauri-s/m/l or the legacy so3lr; for MD nve/nvt/nvt-langevin/isotropic or '
+                               'semi-isotropic npt, for eval the targets energy and forces -- else the neighbour-list potential; the '
+                               'log says which and why. flash or standard forces one.'
+                               + (' cpu (md and opt): the CPU engine, '
+                                  'C++/OpenMP kernels on the host (orthorhombic boxes at least twice the cutoff across or none, '
+                                  'real space or PME; built with the system C++ compiler on first use, GCC 11 or newer), '
+                                  'usually much faster than the neighbour-list potential on CPU-only nodes.' if allow_cpu else '')
+                               + ' [default: auto]')(fn)
+        fn = click.option('--flash-mode', 'flash_mode', default='auto',
+                          type=click.Choice(list(FLASH_MODES)),
+                          help='SO3LR-Flash memory mode, fastest first; auto picks the fastest that fits. '
+                               '[default: auto]')(fn)
+        fn = click.option('--flash-mixed/--no-flash-mixed', 'flash_mixed', default=None,
+                          help='Deprecated: --precision mixed (on) or float32 (off).')(fn)
+        fn = click.option('--flash-kernels', 'flash_kernels', default='auto',
+                          type=click.Choice(list(KERNELS)),
+                          help='SO3LR-Flash kernels: cuda (so3lr-tauri-s/m/l and so3lr, fast mode, a GPU of compute '
+                               'capability 8.0 or newer with nvcc: tensor-core attention, 3x faster, built on first '
+                               'use) or pallas (Triton, any GPU); auto takes cuda where it applies, else pallas, and '
+                               'says which. [default: auto]')(fn)
+        fn = click.option('--flash-devices', 'flash_devices', default=1, type=click.IntRange(min=1),
+                          help='SO3LR-Flash on this many GPUs of the node: each computes an equal share '
+                               'of the atoms, for systems that fit on one GPU but should run faster. '
+                               '[default: 1]')(fn)
+        return fn
+    return decorator(f) if f is not None else decorator
 
 
 KSPACE_AUTO_HELP = ('auto: PME for a periodic structure (none for the original so3lr model), '
@@ -1188,7 +1196,15 @@ def _record_run_failure(exc, message, log_file):
 def _execute_md(settings: Dict[str, Any], settings_source=None, long_range_note='') -> None:
     """Share presentation lifetime between YAML and flag-based MD invocations."""
     # The display starts before the lazy MD import initializes JAX.
+    # engine cpu: before the display, whose logger imports so3lr_md (jax_md starts JAX's CPU client)
+    prep_err = None
+    try:
+        prepare_cpu_engine(settings)
+    except Exception as exc:
+        prep_err = exc
     with _command_display(settings, failure='Simulation failed', log_file=settings.get('log_file'), record=True):
+        if prep_err is not None:
+            raise prep_err
         if settings_source is not None:
             logger.info(f'Loading settings from {settings_source}')
         log_simulation_settings(settings, long_range_note)
@@ -1580,8 +1596,15 @@ def fire_optimization(
     _refuse_existing_outputs(settings, task='opt')
     long_range_note = _resolve_long_range(settings, input_file)
 
+    prep_err = None
+    try:
+        prepare_cpu_engine(settings)    # engine cpu: before the display starts JAX (see _execute_md)
+    except Exception as exc:
+        prep_err = exc
     with _command_display(settings, failure='Optimization failed', log_file=log_file, record=True,
                           operation='optimization'):
+        if prep_err is not None:
+            raise prep_err
         logger.info("=" * 60)
         logger.info(f"SO3LR Geometry Optimization (v{__version__})")
         logger.info("=" * 60)
@@ -1769,7 +1792,7 @@ def nve_md(**kwargs) -> None:
                    '--charge-embed-total-charge.')
 @kspace_electrostatics_options
 @kspace_dispersion_options
-@flash_options
+@flash_options(allow_cpu=False)
 # Help option
 @click.option('--help', '-h', is_flag=True, help='Show command help.')
 def eval_model(
@@ -2094,7 +2117,7 @@ def train_model(
 @_kspace(automatic=False)
 @click.option('--jit-compile/--no-jit-compile', 'jit_compile', default=True,
               help='Use JIT compilation for speed. [default: enabled]')
-@click.option('--engine', 'engine', default='auto', type=click.Choice(list(ENGINES)),
+@click.option('--engine', 'engine', default='auto', type=click.Choice([e for e in ENGINES if e != 'cpu']),
               help='auto: tune PME on the flash engine (its charges, and timings of its force calls, '
                    'with no per-edge arrays: tens of thousands of atoms fit a GPU) whenever flash takes the '
                    'structure, else on the neighbour-list potential; the log says which and why. standard '
