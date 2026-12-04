@@ -224,6 +224,18 @@ def _far_field(r, rc, switch=True):
     return inv - 1.0 / rc - (1.0 - f) * fc * (r - rc), -inv * inv - (1.0 - f) * fc + df * fc * (r - rc)
 
 
+def _cutoff(r, rc):
+    """Quintic polynomial cutoff (1 - x)^3 (1 + 3x + 6x^2) and its derivative -30 x^2 (1 - x)^2 / rc
+    in factored form (avoids float32 cancellation near x = r / rc -> 1)."""
+    x = r / rc
+    y = 1.0 - x
+    y2 = y * y
+    inside = r < rc
+    cut = jnp.where(inside, (y2 * y) * (1.0 + x * (3.0 + 6.0 * x)), 0.0)
+    dcut = jnp.where(inside, (-30.0 * x * x * y2) / rc, 0.0)
+    return cut, dcut
+
+
 def _geometry(px, py, pz, jj, emask, ax, ay, az, Lx, Ly, Lz, rc, sh=None):
     """Unit vector, distance, cutoff and its derivative for edges a <- jj (masked lanes:
     r = 2 rc, cut = 0): the minimum image, or (sh, ``_edge``) jj's image shifted by sh boxes
@@ -243,12 +255,7 @@ def _geometry(px, py, pz, jj, emask, ax, ay, az, Lx, Ly, Lz, rc, sh=None):
     ux = jnp.where(ok, dx * inv, 1.0)
     uy = jnp.where(ok, dy * inv, 0.0)
     uz = jnp.where(ok, dz * inv, 0.0)
-    x = r / rc
-    y = 1.0 - x
-    y2 = y * y
-    inside = r < rc
-    cut = jnp.where(inside, (y2 * y) * (1.0 + x * (3.0 + 6.0 * x)), 0.0)
-    dcut = jnp.where(inside, (-30.0 * x * x * y2) / rc, 0.0)
+    cut, dcut = _cutoff(r, rc)
     return ux, uy, uz, r, cut, dcut
 
 
@@ -1154,6 +1161,15 @@ def pme_mesh_shape(L, spacing):
     return kspace_grid_shape("pme", spacing, np.diag(np.asarray(L, np.float64)))
 
 
+def check_pme_meshes(meshes):
+    """Validate PME mesh shapes (each < 2^31 points) and return them as a 2-tuple."""
+    el, disp = meshes
+    for m in (el, disp):
+        if m and math.prod(m) >= 2 ** 31:
+            raise ValueError(f"PME mesh {m} has 2^31 points or more: a larger spacing")
+    return (None if el is None else tuple(el), None if disp is None else tuple(disp))
+
+
 def _pme_potential(kind):
     """jaxpme's potential (lr, with k = 0 masked) and raw potential (the self and
     background corrections) for Coulomb or so3lr's C6 dispersion."""
@@ -1587,10 +1603,7 @@ class FlashSO3LR:
         # images as many as the density gives within the reach (more than n - 1 in a box
         # smaller than the reach)
         self.maxh = max(self.maxh, self.lr_scratch) if self.images else min(self.maxh, self.n)
-        self.mesh_el, self.mesh_disp = self._meshes(L)
-        for m in (self.mesh_el, self.mesh_disp):
-            if m and math.prod(m) >= 2 ** 31:
-                raise ValueError(f"PME mesh {m} has 2^31 points or more: a larger spacing")
+        self.mesh_el, self.mesh_disp = check_pme_meshes(self._meshes(L))
 
     def _meshes(self, L):
         """The PME meshes (electrostatics, dispersion) for a box of sides L, None where off."""

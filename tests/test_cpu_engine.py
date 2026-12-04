@@ -258,7 +258,8 @@ def test_cpu_engine_cpp_long_range_cell_grid(case):
 
     def e_cpp(R, eps, q, a0, c6):
         m = ec.m
-        return ec._cpp_lr(R, eps, jnp.zeros(3) if Lj is None else Lj, q, m.alphas[ec.z - 1] * a0, m.c6tab[ec.z - 1] * c6)
+        return ec._cpp_lr(R, eps, jnp.zeros(3) if Lj is None else Lj, q, m.alphas[ec.z - 1] * a0,
+                          m.c6tab[ec.z - 1] * c6, ec._state["lr"])
     args = (jnp.asarray(R), jnp.zeros(3), jnp.asarray(rng.normal(0, 0.3, n)), jnp.asarray(rng.uniform(0.8, 1.2, n)),
             jnp.asarray(rng.uniform(0.8, 1.2, n)))
     ej_, gj = jax.jit(jax.value_and_grad(e_jnp, argnums=range(5)))(*args)
@@ -480,7 +481,8 @@ def test_cpu_engine_cpp_cutoff_weight_inside_the_cutoff():
         params, statics = load_params(None, precision=prec, lr_cutoff=12.0)
         eng = CpuSO3LR(params, statics, z, None, kernels="cpp")
         sr, _ = eng.rows(R, None)
-        geo = eng._cpp_geol0(jnp.asarray(R), jnp.zeros(3), sr[0], sr[4], sr[2])
+        geo = eng._cpp_geol0(jnp.asarray(R), jnp.zeros(3), sr[0], sr[4], sr[2],
+                             (eng._state["geol0"], eng._state["common"]))
         ce, rr = np.asarray(geo[0]), np.asarray(geo[-3])
         inside = (rr > 0) & (rr < rc)
         assert inside.sum() == 2 * len(gaps)                  # both slots of every pair
@@ -733,10 +735,11 @@ def test_cpp_unwritable_cache_falls_back_under_auto(tmp_path, monkeypatch):
 
 @NEED_CPP
 def test_cpp_per_source_object_cache_shares_objects(tmp_path):
-    """Per-source object caching shares width-independent objects (rows, pme, serial) across all
-    variants (T-M + T-L compile 9 unique objects instead of 12) and terms.o across variants with
-    the same (nh, M) (11 unique objects across 3 variants instead of 18)."""
+    """Derived per-source defines cover every width macro referenced in each source and its
+    transitive local headers, sharing width-independent objects (rows, pme, serial) across all
+    variants and terms.o across variants with the same (nh, M)."""
     import os
+    import re
     from so3lr.flash import cpp
     cxx = cpp.compiler()
     pflags = cpp.platform_flags(cxx)
@@ -745,54 +748,50 @@ def test_cpp_per_source_object_cache_shares_objects(tmp_path):
         "tl": (256, 8, 48, 64),
         "wide_f": (256, 4, 24, 32),
     }
-    plans = {k: {os.path.basename(s): obj for s, _, obj, _ in cpp._object_plan(v, cxx, pflags, [], str(tmp_path))[0]}
-             for k, v in variants.items()}
+    plans = {}
+    for k, v in variants.items():
+        raw = cpp._object_plan(v, cxx, pflags, [], str(tmp_path))[0]
+        plans[k] = {os.path.basename(s): (cflags, obj) for s, cflags, obj in raw}
+    # Every object's -D defines must cover all width macros referenced in its source + headers.
+    for name in cpp.SOURCES:
+        src = os.path.join(cpp.HERE, name)
+        used = set()
+        for path in cpp._local_deps(src):
+            used.update(re.findall(r"\b(?:VF|VNH|VM|VSH)\b", pathlib.Path(path).read_text()))
+        defs = {f.split("=", 1)[0][2:] for f in plans["tm"][name][0] if f.startswith("-D")}
+        assert used <= defs, (name, used, defs)
     for src in ("rows.cc", "pme.cc", "serial.cc"):
-        assert plans["tm"][src] == plans["tl"][src] == plans["wide_f"][src], src
-    assert plans["tm"]["terms.cc"] == plans["wide_f"]["terms.cc"]
-    assert plans["tm"]["terms.cc"] != plans["tl"]["terms.cc"]
-    assert len({obj for k in ("tm", "tl") for obj in plans[k].values()}) == 9
-    all_objs = {obj for p in plans.values() for obj in p.values()}
-    assert len(all_objs) == 11, len(all_objs)
+        assert plans["tm"][src][1] == plans["tl"][src][1] == plans["wide_f"][src][1], src
+    assert plans["tm"]["terms.cc"][1] == plans["wide_f"]["terms.cc"][1]
+    assert plans["tm"]["terms.cc"][1] != plans["tl"]["terms.cc"][1]
 
 
 @NEED_CPP
-def test_cpu_engine_compile_cache_hits_across_different_geometries(tmp_path):
+def test_cpu_engine_compile_cache_hits_across_different_geometries():
     """Weights, tables, z, elem and Hilbert permutation are passed as explicit call inputs, so
-    SO3LR_CPU_COMPILE_CACHE hits across different starting coordinates (0 new cache files)."""
-    import os
-    import subprocess
-    import sys
-    script = f"""
-import os, sys
-os.environ["JAX_PLATFORMS"] = "cpu"
-import numpy as np
-from ase.io import read
-from so3lr.flash.cpu import CpuSO3LR
-from so3lr.flash.loader import load_params
-
-atoms = read({str(DATA / "water_64.xyz")!r})
-R = atoms.get_positions()
-if sys.argv[1] == "shifted":
-    R = R + np.array([3.7, 5.1, 2.3])
-p, s = load_params(None, precision="float32", lr_cutoff={LR!r})
-eng = CpuSO3LR(p, s, atoms.get_atomic_numbers(), np.asarray(atoms.cell[:]), positions=R, kernels="cpp")
-e, f = eng.energy_forces(R)
-print(f"{{e:.6f}}", f"{{float(np.abs(f).max()):.6f}}", int(eng.perm[0]))
-"""
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("JAX_COMPILATION_CACHE", "JAX_PERSISTENT_CACHE"))}
-    env["SO3LR_CPU_COMPILE_CACHE"] = str(tmp_path)
-    env["JAX_PLATFORMS"] = "cpu"
-    r1 = subprocess.run([sys.executable, "-c", script, "orig"], capture_output=True, text=True, env=env)
-    assert r1.returncode == 0, r1.stderr[-2000:]
-    files1 = {p for p in tmp_path.rglob("*") if p.is_file()}
-    r2 = subprocess.run([sys.executable, "-c", script, "shifted"], capture_output=True, text=True, env=env)
-    assert r2.returncode == 0, r2.stderr[-2000:]
-    files2 = {p for p in tmp_path.rglob("*") if p.is_file()}
-    o1, o2 = r1.stdout.split()[-3:], r2.stdout.split()[-3:]
-    assert o1[2] != o2[2], "expected different Hilbert permutations for shifted coordinates"
-    assert abs(float(o1[0]) - float(o2[0])) < 1e-4 and abs(float(o1[1]) - float(o2[1])) < 1e-3, (o1, o2)
-    assert files2 == files1, f"compile cache missed on shifted geometry: {len(files1)} -> {len(files2)}"
+    two engines with different jittered coordinates and Hilbert permutations (at the same K) lower
+    to identical HLO text (guaranteeing SO3LR_CPU_COMPILE_CACHE hits with zero baked constants)."""
+    import jax.numpy as jnp
+    from so3lr.flash.cpu import CpuSO3LR
+    from so3lr.flash.loader import load_params
+    atoms = _water()
+    box = np.asarray(atoms.cell[:])
+    R1 = atoms.get_positions()
+    R2 = R1 + np.array([3.7, 5.1, 2.3]) + np.random.default_rng(7).normal(0, 0.05, R1.shape)
+    p, s = load_params(None, precision="float32", lr_cutoff=LR)
+    z = atoms.get_atomic_numbers()
+    e1 = CpuSO3LR(p, s, z, box, positions=R1, kernels="cpp")
+    e2 = CpuSO3LR(p, s, z, box, positions=R2, kernels="cpp")
+    assert not np.array_equal(e1.perm, e2.perm)
+    K = 48
+    pd = e1.position_dtype
+    L = jnp.asarray(np.diag(box), pd)
+    eps = jnp.zeros(3, pd)
+    hlo1 = e1._call_cpp(K, False, e1.meshes).lower(
+        np.ascontiguousarray(R1, pd), L, eps, (None, None), e1._state).as_text()
+    hlo2 = e2._call_cpp(K, False, e2.meshes).lower(
+        np.ascontiguousarray(R2, pd), L, eps, (None, None), e2._state).as_text()
+    assert hlo1 == hlo2
 
 
 @NEED_CPP
@@ -804,9 +803,46 @@ def test_cpu_engine_remove_net_force_inside_jit():
     atoms = _water()
     R, box = atoms.get_positions(), np.asarray(atoms.cell[:])
     params, statics = load_params(None, precision="float64", lr_cutoff=LR)
-    kw = dict(pme_electrostatics=(1.0, 1.0), pme_dispersion=(1.0, 1.0), kernels="cpp", positions=R)
-    e0, f0 = CpuSO3LR(params, statics, atoms.get_atomic_numbers(), box, remove_net_force=False, **kw).energy_forces(R)
-    e1, f1 = CpuSO3LR(params, statics, atoms.get_atomic_numbers(), box, remove_net_force=True, **kw).energy_forces(R)
-    assert abs(e1 - e0) < 1e-12
-    assert np.abs(f1.mean(0)).max() < 1e-13
-    assert np.abs(f1 - (f0 - f0.mean(0, keepdims=True))).max() < 1e-12
+    for pos in (R, None):
+        kw = dict(pme_electrostatics=(1.0, 1.0), pme_dispersion=(1.0, 1.0), kernels="cpp", positions=pos)
+        e0, f0 = CpuSO3LR(params, statics, atoms.get_atomic_numbers(), box, remove_net_force=False, **kw).energy_forces(R)
+        e1, f1 = CpuSO3LR(params, statics, atoms.get_atomic_numbers(), box, remove_net_force=True, **kw).energy_forces(R)
+        assert abs(e1 - e0) < 1e-12
+        assert np.abs(f1.mean(0)).max() < 1e-13
+        assert np.abs(f1 - (f0 - f0.mean(0, keepdims=True))).max() < 1e-12
+
+
+def test_cpu_engine_set_meshes_guard_jnp_and_eviction():
+    """set_meshes enforces the 2^31-point PME guard, updates the jnp path's compiled mesh, and
+    CpuEngine.builds reflects re-compiles when returning to a mesh evicted by row widening."""
+    import jax.numpy as jnp
+    from so3lr.cli import so3lr_md
+    from so3lr.flash import md as flash_md
+    atoms = _water()
+    R, box = atoms.get_positions(), np.asarray(atoms.cell[:])
+    eng_j = _cpu(atoms, pme=True, kernels="jax")
+    with pytest.raises(ValueError, match="2\\^31"):
+        eng_j.set_meshes(((2048, 2048, 2048), None))
+    # jnp path switches PME meshes cleanly and matches a fresh engine evaluated on that mesh.
+    eng_j.energy_forces(R)
+    alt = ((12, 12, 12), (12, 12, 12))
+    eng_j.set_meshes(alt)
+    e1, f1 = eng_j.energy_forces(R)
+    fresh = _cpu(atoms, pme=True, kernels="jax")
+    fresh.set_meshes(alt)
+    e0, f0 = fresh.energy_forces(R)
+    assert abs(e1 - e0) / len(atoms) < 1e-12 and np.abs(f1 - f0).max() < 1e-11
+    # CpuEngine.builds counts re-compiles after row widening evicts an earlier mesh.
+    from so3lr.flash import cpp
+    if cpp.problem() is not None:
+        return
+    s = so3lr_md.setup_run(dict(engine="cpu", lr_cutoff=LR, precision="float64", **PME))
+    ce, _ = flash_md.build_engine(atoms, s, jnp.float64)
+    L0 = np.diag(box).copy()
+    L1 = L0 * 1.4
+    ce.energy_forces_staged(jnp.asarray(R, jnp.float64))
+    ce.set_box(L1, exact_mesh=True)
+    assert ce.builds == 2
+    ce.cpu._widen("sr", ce.cpu.K["sr"] + 4)          # evicts L0's compiled program
+    ce.set_box(L0, exact_mesh=True)
+    assert ce.builds == 3

@@ -71,10 +71,8 @@ __global__ void pair_prep(PrepParams p) {
   bool ok = r2 > 0.f;
   float rr = ok ? sqrtf(r2) : 2.f * rc;
   float inv = 1.f / rr;
-  float x = rr / rc, y = 1.f - x, y2 = y * y;
-  bool inside = rr < rc;
-  float ce = inside ? (y2 * y) * (1.f + x * (3.f + 6.f * x)) : 0.f;
-  float dce = inside ? (-30.f * x * x * y2) / rc : 0.f;
+  float ce, dce;
+  cutoff_poly(rr, rc, ce, dce);
   int za = p.z[a], zb = p.z[b];
   int l0 = min(za, zb) - 1, h0 = max(za, zb) - 1;
   float d_off = p.rmin[l0 * p.zmax + h0] + FLOOR_W;

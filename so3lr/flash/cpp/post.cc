@@ -20,14 +20,8 @@
 
 namespace ffi = xla::ffi;
 
-#ifndef VF
-#define VF 128
-#endif
-#ifndef VNH
-#define VNH 4
-#endif
-#ifndef VM
-#define VM 24
+#if !defined(VF) || !defined(VNH) || !defined(VM)
+#error "VF, VNH and VM must be defined"
 #endif
 #ifndef POST_MR
 #define POST_MR 6
