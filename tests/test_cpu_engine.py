@@ -126,7 +126,7 @@ def test_cpu_engine_strain_follows_the_energy(pme, kernels):
             assert np.abs(f1 - f0).max() <= 1e-13 * np.abs(f0).max()
             assert np.abs(st).max() > 0
         K = eng.K["sr"]
-        assert K in eng._calls and (K, False) in eng._calls     # each call compiled once, apart
+        assert (K, True, eng.meshes) in eng._calls and (K, False, eng.meshes) in eng._calls     # each compiled apart
 
 
 @pytest.mark.parametrize("kernels", KERNELS)
@@ -177,6 +177,8 @@ def test_cpu_engine_rows_widen(kernels):
     box, R = np.asarray(atoms.cell[:]) * 0.9, atoms.get_positions() * 0.9
     e, f = eng.energy_forces(R, box)
     assert eng.builds > builds and any((eng.K[w] or 0) > (K[w] or 0) for w in ("sr", "lr"))
+    if kernels == "cpp":
+        assert all(k[0] == eng.K["sr"] for k in eng._calls)     # old-K compiled programs dropped on widen
     dense = atoms.copy()
     dense.set_cell(box)
     dense.set_positions(R)
@@ -425,9 +427,9 @@ def test_so3lr_engine_on_the_cpu_engine(pme):
 
 @NEED_CPP
 def test_so3lr_engine_cpu_box_changes():
-    """So3lrEngine(engine="cpu") works out the PME meshes once per box: a box a little larger with
-    the same meshes keeps its CPU engine, one whose meshes differ builds it again (and so does the
-    way back); each call gives what a new engine gives for that box."""
+    """So3lrEngine(engine="cpu") caches compiled programs by PME mesh: crossing to a new mesh
+    reuses the same CpuSO3LR (tables, weights, K and team intact), and returning to an earlier
+    mesh does zero new compiles; each call matches a fresh engine."""
     from so3lr import So3lrEngine
     from so3lr.flash.engine import pme_mesh_shape
     atoms = _water()
@@ -437,13 +439,15 @@ def test_so3lr_engine_cpu_box_changes():
     assert meshes[1.0] == meshes[1.002] and meshes[1.4] != meshes[1.0]
     eng = So3lrEngine(z, engine="cpu", **kw)
     built = []
+    ref1 = So3lrEngine(z, engine="cpu", **kw)(R0, box0)
     for s in (1.0, 1.002, 1.4, 1.0):
         e, f = eng(R0 * s, box0 * s)
-        built.append(eng._flash.engine.cpu)     # (kept: an id could be reused once the engine is freed)
-        e_ref, f_ref = So3lrEngine(z, engine="cpu", **kw)(R0 * s, box0 * s)
+        built.append(eng._flash.engine.cpu)
+        e_ref, f_ref = ref1 if s == 1.0 else So3lrEngine(z, engine="cpu", **kw)(R0 * s, box0 * s)
         assert abs(e - e_ref) <= 1e-10 * abs(e_ref), (s, e, e_ref)
         assert np.abs(f - f_ref).max() <= 1e-10 * np.abs(f_ref).max(), s
-    assert built[0] is built[1] and built[2] is not built[1] and built[3] is not built[2]
+    assert built[0] is built[1] is built[2] is built[3]
+    assert eng._flash.engine.builds == 2 and len(built[0]._calls) == 2
 
 
 def test_so3lr_engine_cpu_refuses_ewald():
@@ -725,3 +729,84 @@ def test_cpp_unwritable_cache_falls_back_under_auto(tmp_path, monkeypatch):
         assert eng.kernels == "jax"
     finally:
         cpp._load.cache_clear()
+
+
+@NEED_CPP
+def test_cpp_per_source_object_cache_shares_objects(tmp_path):
+    """Per-source object caching shares width-independent objects (rows, pme, serial) across all
+    variants (T-M + T-L compile 9 unique objects instead of 12) and terms.o across variants with
+    the same (nh, M) (11 unique objects across 3 variants instead of 18)."""
+    import os
+    from so3lr.flash import cpp
+    cxx = cpp.compiler()
+    pflags = cpp.platform_flags(cxx)
+    variants = {
+        "tm": (128, 4, 24, 32),
+        "tl": (256, 8, 48, 64),
+        "wide_f": (256, 4, 24, 32),
+    }
+    plans = {k: {os.path.basename(s): obj for s, _, obj, _ in cpp._object_plan(v, cxx, pflags, [], str(tmp_path))[0]}
+             for k, v in variants.items()}
+    for src in ("rows.cc", "pme.cc", "serial.cc"):
+        assert plans["tm"][src] == plans["tl"][src] == plans["wide_f"][src], src
+    assert plans["tm"]["terms.cc"] == plans["wide_f"]["terms.cc"]
+    assert plans["tm"]["terms.cc"] != plans["tl"]["terms.cc"]
+    assert len({obj for k in ("tm", "tl") for obj in plans[k].values()}) == 9
+    all_objs = {obj for p in plans.values() for obj in p.values()}
+    assert len(all_objs) == 11, len(all_objs)
+
+
+@NEED_CPP
+def test_cpu_engine_compile_cache_hits_across_different_geometries(tmp_path):
+    """Weights, tables, z, elem and Hilbert permutation are passed as explicit call inputs, so
+    SO3LR_CPU_COMPILE_CACHE hits across different starting coordinates (0 new cache files)."""
+    import os
+    import subprocess
+    import sys
+    script = f"""
+import os, sys
+os.environ["JAX_PLATFORMS"] = "cpu"
+import numpy as np
+from ase.io import read
+from so3lr.flash.cpu import CpuSO3LR
+from so3lr.flash.loader import load_params
+
+atoms = read({str(DATA / "water_64.xyz")!r})
+R = atoms.get_positions()
+if sys.argv[1] == "shifted":
+    R = R + np.array([3.7, 5.1, 2.3])
+p, s = load_params(None, precision="float32", lr_cutoff={LR!r})
+eng = CpuSO3LR(p, s, atoms.get_atomic_numbers(), np.asarray(atoms.cell[:]), positions=R, kernels="cpp")
+e, f = eng.energy_forces(R)
+print(f"{{e:.6f}}", f"{{float(np.abs(f).max()):.6f}}", int(eng.perm[0]))
+"""
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("JAX_COMPILATION_CACHE", "JAX_PERSISTENT_CACHE"))}
+    env["SO3LR_CPU_COMPILE_CACHE"] = str(tmp_path)
+    env["JAX_PLATFORMS"] = "cpu"
+    r1 = subprocess.run([sys.executable, "-c", script, "orig"], capture_output=True, text=True, env=env)
+    assert r1.returncode == 0, r1.stderr[-2000:]
+    files1 = {p for p in tmp_path.rglob("*") if p.is_file()}
+    r2 = subprocess.run([sys.executable, "-c", script, "shifted"], capture_output=True, text=True, env=env)
+    assert r2.returncode == 0, r2.stderr[-2000:]
+    files2 = {p for p in tmp_path.rglob("*") if p.is_file()}
+    o1, o2 = r1.stdout.split()[-3:], r2.stdout.split()[-3:]
+    assert o1[2] != o2[2], "expected different Hilbert permutations for shifted coordinates"
+    assert abs(float(o1[0]) - float(o2[0])) < 1e-4 and abs(float(o1[1]) - float(o2[1])) < 1e-3, (o1, o2)
+    assert files2 == files1, f"compile cache missed on shifted geometry: {len(files1)} -> {len(files2)}"
+
+
+@NEED_CPP
+def test_cpu_engine_remove_net_force_inside_jit():
+    """CpuSO3LR(remove_net_force=True) removes net force inside the jitted program and matches
+    explicit F - F.mean(0) to rounding (both permuted and unpermuted)."""
+    from so3lr.flash.cpu import CpuSO3LR
+    from so3lr.flash.loader import load_params
+    atoms = _water()
+    R, box = atoms.get_positions(), np.asarray(atoms.cell[:])
+    params, statics = load_params(None, precision="float64", lr_cutoff=LR)
+    kw = dict(pme_electrostatics=(1.0, 1.0), pme_dispersion=(1.0, 1.0), kernels="cpp", positions=R)
+    e0, f0 = CpuSO3LR(params, statics, atoms.get_atomic_numbers(), box, remove_net_force=False, **kw).energy_forces(R)
+    e1, f1 = CpuSO3LR(params, statics, atoms.get_atomic_numbers(), box, remove_net_force=True, **kw).energy_forces(R)
+    assert abs(e1 - e0) < 1e-12
+    assert np.abs(f1.mean(0)).max() < 1e-13
+    assert np.abs(f1 - (f0 - f0.mean(0, keepdims=True))).max() < 1e-12

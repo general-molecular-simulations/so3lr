@@ -19,8 +19,16 @@ import jax
 
 logger = logging.getLogger("SO3LR")
 HERE = os.path.dirname(os.path.abspath(__file__))
-FLAGS = ["-O3", "-std=c++17", "-fPIC", "-shared", "-fno-math-errno", "-fno-trapping-math", "-Wno-unknown-pragmas"]
+FLAGS = ["-O3", "-std=c++17", "-fPIC", "-fno-math-errno", "-fno-trapping-math", "-Wno-unknown-pragmas"]
 SOURCES = ("attn.cc", "terms.cc", "rows.cc", "pme.cc", "post.cc", "serial.cc")
+SOURCE_DEFINES = {
+    "attn.cc": ("VF", "VNH", "VM", "VSH"),
+    "post.cc": ("VF", "VNH", "VM"),
+    "terms.cc": ("VNH", "VM"),
+    "rows.cc": (),
+    "pme.cc": (),
+    "serial.cc": (),
+}
 HEADERS = ("cells.h", "omp_shim.h", "dense.h", "fft.h", "sched.h", "pin.h", "projblk.h", "headsblk.h",
            "ylm.h")
 SYMBOLS = {"attn_fwd": "AttnFwd", "attn_bwd": "AttnBwd", "l0_bwd": "L0Bwd", "rep": "Rep",
@@ -198,30 +206,109 @@ def load(variant):
 
 
 @functools.cache
-def _load(variant):
+def _local_deps(src):
+    """Local headers in HERE transitively included by src (src first, headers sorted)."""
+    seen, stack = {src}, [src]
+    while stack:
+        path = stack.pop()
+        with open(path) as f:
+            for ln in f:
+                s = ln.lstrip()
+                if s.startswith('#include "'):
+                    inc = s.split('"', 2)[1]
+                    cand = os.path.join(HERE, inc)
+                    if cand not in seen and os.path.isfile(cand):
+                        seen.add(cand)
+                        stack.append(cand)
+    return (src,) + tuple(sorted(seen - {src}))
+
+
+@functools.cache
+def _ffi_header_hash():
+    """Hash of JAX's XLA FFI C++ headers (stable across JAX patch releases that do not change FFI)."""
+    try:
+        inc_dir = jax.ffi.include_dir()
+        files = []
+        for base, _, names in os.walk(inc_dir):
+            for n in names:
+                if n.endswith((".h", ".hpp")):
+                    p = os.path.join(base, n)
+                    files.append((os.path.relpath(p, inc_dir), p))
+        if files:
+            h = hashlib.sha256()
+            for rel, p in sorted(files):
+                h.update(rel.encode())
+                with open(p, "rb") as f:
+                    h.update(f.read())
+            return h.hexdigest()
+    except Exception:
+        pass
+    return jax.__version__
+
+
+@functools.cache
+def _target_key(cxx, pflags):
+    """Resolved CPU codegen target for the cache key (avoids kernel-only /proc/cpuinfo flags)."""
+    if "-march=native" in pflags:
+        try:
+            r = subprocess.run([cxx, "-march=native", "-Q", "--help=target"], capture_output=True, text=True)
+            if r.returncode == 0 and r.stdout.strip():
+                return r.stdout
+        except OSError:
+            pass
+    return cpu_model()
+
+
+def _object_plan(variant, cxx, pflags, extra_flags, root):
+    """Per-source (src, compile_flags, obj_path, obj_key) and shared-library key for variant."""
     F, NH, M, SH = variant
+    vmap = {"VF": F, "VNH": NH, "VM": M, "VSH": SH}
+    base_flags = FLAGS + list(pflags)
+    ver = compiler_version(cxx)
+    target = _target_key(cxx, pflags)
+    ffi_h = _ffi_header_hash()
+    obj_dir = os.path.join(root, "obj")
+    plan = []
+    lh = hashlib.sha256()
+    for name in SOURCES:
+        src = os.path.join(HERE, name)
+        defs = [f"-D{k}={vmap[k]}" for k in SOURCE_DEFINES[name]]
+        cflags = base_flags + defs + extra_flags
+        h = hashlib.sha256()
+        for path in _local_deps(src):
+            h.update(os.path.basename(path).encode())
+            with open(path, "rb") as f:
+                h.update(f.read())
+        h.update((" ".join(cflags) + ver + target + ffi_h).encode())
+        okey = h.hexdigest()[:16]
+        obj = os.path.join(obj_dir, f"{os.path.splitext(name)[0]}_{okey}.o")
+        plan.append((src, cflags, obj, okey))
+        lh.update(f"{name}:{okey}:".encode())
+    link_flags = base_flags + ["-shared"] + extra_flags
+    lh.update((" ".join(link_flags) + ver + target).encode())
+    return plan, link_flags, lh.hexdigest()[:16]
+
+
+_REGISTERED = {}
+
+
+@functools.cache
+def _load(variant):
     cxx = compiler()
-    flags = FLAGS + list(platform_flags(cxx)) + [f"-DVF={F}", f"-DVNH={NH}", f"-DVM={M}", f"-DVSH={SH}"] + \
-        os.environ.get("SO3LR_CPU_FLAGS", "").split()
-    srcs = [os.path.join(HERE, name) for name in SOURCES]
-    h = hashlib.sha256()
-    for path in srcs + [os.path.join(HERE, h) for h in HEADERS]:
-        with open(path, "rb") as f:
-            h.update(f.read())
-    h.update((" ".join(flags) + compiler_version(cxx) + cpu_model() + jax.__version__).encode())
-    key = h.hexdigest()[:16]
+    pflags = platform_flags(cxx)
+    extra_flags = os.environ.get("SO3LR_CPU_FLAGS", "").split()
     root = cache_root()
+    plan, link_flags, key = _object_plan(variant, cxx, pflags, extra_flags, root)
     out = os.path.join(root, f"lib_cpu_{key}.so")
     if not os.path.isfile(out):
         import fcntl
         try:
-            os.makedirs(root, exist_ok=True)
-            with open(os.path.join(root, f"{key}.lock"), "w") as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX)
-                if not os.path.isfile(out):
-                    _build(cxx, srcs, flags, out)
+            os.makedirs(os.path.join(root, "obj"), exist_ok=True)
+            _build(cxx, plan, link_flags, out, os.path.join(root, f"{key}.lock"), fcntl)
         except OSError as exc:
             raise BuildError(f"CPU kernels: cannot write cache {root} ({exc})") from exc
+    if key in _REGISTERED:
+        return _REGISTERED[key]
     # OpenMP's threads sleep between calls instead of spinning (XLA's own pool runs the rest),
     # after a short spin (libgomp's GOMP_SPINCOUNT, which PASSIVE's zero gives way to; ~0.1 ms): a
     # call runs ~45 parallel regions back to back, and waking a sleeping team costs ~70 us at 32
@@ -282,6 +369,7 @@ def _load(variant):
     for name in ("so3lr_rows", "so3lr_sched"):     # the same on the server (serial.cc)
         srv = getattr(lib, name + "_srv")
         srv.restype, srv.argtypes = getattr(lib, name).restype, getattr(lib, name).argtypes
+    _REGISTERED[key] = (prefix, lib)
     return prefix, lib
 
 
@@ -513,41 +601,51 @@ def numa_interleave_wide():
     return _INTERLEAVE.get("sockets", 0) > 1
 
 
-def _build(cxx, srcs, flags, out):
-    """The library at out: each source compiled to an object by a compiler process of its own, as
-    many at once as this process has CPUs, then linked (the same flags throughout: the same library
-    as one compiler call on all the sources, in about the time of the slowest source)."""
-    import tempfile
-    tmp = f"{out}.{os.getpid()}.tmp"
-    inc = f"-I{jax.ffi.include_dir()}"
-    logger.info("CPU engine: building the C++ kernels (once), each source as `%s -c SOURCE`, then "
-                "linked to %s: %s", " ".join([cxx, *flags, inc]), out, " ".join(srcs))
-    with tempfile.TemporaryDirectory(dir=os.path.dirname(out)) as d:
-        procs = []                              # (process, source, object, its stderr: a file, never a full pipe)
+def _compile_one(cxx, src, cflags, inc, obj, fcntl):
+    """Compile src -> obj once, guarded by a per-object lock and atomic rename."""
+    if os.path.isfile(obj):
+        return
+    with open(f"{obj}.lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if os.path.isfile(obj):
+            return
+        tmp = f"{obj}.{os.getpid()}.tmp"
         try:
-            cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
-            for i in range(0, len(srcs), cpus):
-                batch = []
-                for src in srcs[i:i + cpus]:
-                    obj, log = (os.path.join(d, os.path.basename(src) + ext) for ext in (".o", ".err"))
-                    with open(log, "w") as err:
-                        batch.append((subprocess.Popen([cxx, *flags, inc, "-c", src, "-o", obj],
-                                                       stdout=subprocess.DEVNULL, stderr=err), src, obj, log))
-                    procs.append(batch[-1])           # killed in the finally block if a later start fails
-                for proc, src, _, log in batch:
-                    if proc.wait() != 0:
-                        with open(log) as err:
-                            raise BuildError(f"CPU kernels: the compiler failed on {os.path.basename(src)}:\n"
-                                             f"{err.read()[-4000:]}")
-            link = subprocess.run([cxx, *flags, *(obj for _, _, obj, _ in procs), "-o", tmp], capture_output=True,
-                                  text=True)
+            res = subprocess.run([cxx, *cflags, inc, "-c", src, "-o", tmp], capture_output=True, text=True)
+            if res.returncode != 0:
+                raise BuildError(f"CPU kernels: the compiler failed on {os.path.basename(src)}:\n"
+                                 f"{res.stderr[-4000:]}")
+            os.replace(tmp, obj)
+        finally:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+
+
+def _build(cxx, plan, link_flags, out, lock_path, fcntl):
+    """Compile any missing per-source objects in a rolling pool (shared across variants), then
+    link into out atomically under its per-library lock."""
+    from concurrent.futures import ThreadPoolExecutor
+    inc = f"-I{jax.ffi.include_dir()}"
+    missing = [(src, cflags, obj) for src, cflags, obj, _ in plan if not os.path.isfile(obj)]
+    if missing:
+        logger.info("CPU engine: building %d/%d C++ kernel objects for %s: %s",
+                    len(missing), len(plan), out, " ".join(os.path.basename(s) for s, _, _ in missing))
+        cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
+        with ThreadPoolExecutor(max_workers=min(cpus, len(missing))) as pool:
+            futs = [pool.submit(_compile_one, cxx, src, cflags, inc, obj, fcntl) for src, cflags, obj in missing]
+            for fut in futs:
+                fut.result()
+    with open(lock_path, "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if os.path.isfile(out):
+            return
+        tmp = f"{out}.{os.getpid()}.tmp"
+        objs = [obj for _, _, obj, _ in plan]
+        try:
+            link = subprocess.run([cxx, *link_flags, *objs, "-o", tmp], capture_output=True, text=True)
             if link.returncode != 0:
                 raise BuildError(f"CPU kernels: the link failed:\n{link.stderr[-4000:]}")
             os.replace(tmp, out)
         finally:
-            for proc, _, _, _ in procs:
-                if proc.poll() is None:
-                    proc.kill()
-                    proc.wait()
             if os.path.exists(tmp):
                 os.remove(tmp)

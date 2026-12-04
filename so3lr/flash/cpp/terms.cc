@@ -259,18 +259,14 @@ static inline Slot<PT, T> slot_geometry(const Geo<PT, T>& p, int i, int j, bool 
   s.inv_r = inv;
   s.u[0] = dx * inv; s.u[1] = dy * inv; s.u[2] = dz * inv;
   const T x = s.r * inv_rc;
-  const T x2 = x * x, x3 = x2 * x;
+  const T x2 = x * x, y = T(1) - x, y2 = y * y;
   const bool in = s.ok && s.r < rc;
   if constexpr (NEED_CE) {
-    s.ce = in ? (T(1) - T(6) * x3 * x2 + T(15) * x2 * x2 - T(10) * x3) * inv_nc : T(0);
-    if (in && !(s.ce > T(0))) {
-      const T y = T(1) - x;
-      s.ce = y * y * y * (T(1) + T(3) * x + T(6) * x2) * inv_nc;
-    }
+    s.ce = in ? (y2 * y) * (T(1) + x * (T(3) + T(6) * x)) * inv_nc : T(0);
   } else {
     s.ce = T(0);
   }
-  s.dce = in ? (-T(30) * x2 * x2 + T(60) * x3 - T(30) * x2) * inv_rc_nc : T(0);
+  s.dce = in ? (-T(30) * x2 * y2) * inv_rc_nc : T(0);
   const int za = p.z[i], zb = p.z[j];
   const int lo = (za < zb ? za : zb) - 1, hi = (za < zb ? zb : za) - 1;
   const T d_off = p.rmin[lo * p.zmax + hi] + W;
@@ -444,9 +440,9 @@ static T repulsion(const int32_t* nbr, const T* r, const int32_t* z, const T* ra
       }
       T sw, dsw;
       switching(rr, T(0), T(1.5), sw, dsw);
-      const T x = rr / rc;
-      const T cut = T(1) - T(6) * x * x * x * x * x + T(15) * x * x * x * x - T(10) * x * x * x;
-      const T dcut = (-T(30) * x * x * x * x + T(60) * x * x * x - T(30) * x * x) / rc;
+      const T x = rr / rc, y = T(1) - x, y2 = y * y;
+      const T cut = (y2 * y) * (T(1) + x * (T(3) + T(6) * x));
+      const T dcut = (-T(30) * x * x * y2) / rc;
       const T pref = ke * (T)(za * zb);
       const T e = sw * cut * pref / rr * scr;
       ei += 0.5 * (double)e;
