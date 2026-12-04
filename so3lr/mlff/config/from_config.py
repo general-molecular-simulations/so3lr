@@ -25,13 +25,14 @@ from flax.core.frozen_dict import unfreeze
 
 from ..utils.console import say
 from ..utils import checkpoint_utils
+from ..utils import lora_utils
 from ..utils.param_utils import (
     count_params,
     count_trainable_params,
     print_param_shapes,
     unmatched_param_keys,
 )
-from ...finetuning_strategies import resolve_finetuning_strategy
+from ...finetuning_strategies import LORA_STRATEGY, resolve_finetuning_strategy
 from ...pbc import is_fully_periodic
 from .unit_parser import parse_unit_expression
 from .wandb_utils import initialize_wandb
@@ -912,6 +913,20 @@ def run_fine_tuning(
     }
     if long_range_overrides:
         fine_tuning_record['long_range'] = long_range_overrides
+
+    # LoRA (--strategy lora): low-rank factors on the message-passing blocks, merged into
+    # every saved checkpoint; see so3lr/mlff/utils/lora_utils.py.
+    use_lora = strategy == LORA_STRATEGY
+    lora_settings = config.training.get('lora', None)
+    if lora_settings and not use_lora:
+        logger.warning(
+            'training.lora is set but --strategy is %r; it applies to --strategy %s only and is ignored.',
+            strategy, LORA_STRATEGY
+        )
+    if use_lora:
+        lora_rank, lora_alpha = lora_utils.parse_lora_settings(lora_settings)
+        lora_scale = lora_alpha / lora_rank
+        fine_tuning_record['lora'] = {'rank': lora_rank, 'alpha': lora_alpha}
     pending_metadata['fine_tuning.json'] = json.dumps(fine_tuning_record)
 
     # Robust loss configuration. Read before the parameters are counted: the
@@ -957,6 +972,14 @@ def run_fine_tuning(
     # Shared with fit()/fit_from_iterator() so the three call sites cannot drift.
     params = training_utils.expand_observables_to_theory_levels(params)
 
+    if use_lora:
+        params, adapted = lora_utils.init_lora(params, rank=lora_rank, seed=config.training.model_seed)
+        for path, shape, rank in adapted:
+            logger.debug('LoRA rank %d on %s %s', rank, '/'.join(path), shape)
+        n_factors = sum(int(np.prod(v.shape)) for v in jax.tree_util.tree_leaves(params[lora_utils.LORA_COLLECTION]))
+        say(f'LoRA: rank {lora_rank}, alpha {lora_alpha:g} (scale {lora_scale:g}) on {len(adapted)} matrices '
+            f'of {len({p[1] for p, _, _ in adapted})} message-passing blocks; {n_factors:,} factor parameters.')
+
     # A selection key that matches nothing is never intentional. As a whitelist
     # it contributes no trainable parameters -- and if NO key matches, every
     # parameter is frozen, so training runs to completion, writes checkpoints
@@ -965,8 +988,8 @@ def run_fine_tuning(
     if selection_keys:
         available_modules = sorted(params.get('params', params).keys())
         unmatched = unmatched_param_keys(params, selection_keys)
-        if has_residual_readout:
-            # Created (zero-initialised) below, once a batch is at hand.
+        if has_residual_readout or use_lora:
+            # Created (zero-initialised) below, once a batch is at hand; optional with LoRA.
             unmatched = [k for k in unmatched if 'energy_residual' not in k]
         if unmatched:
             logger.warning(
@@ -1028,6 +1051,12 @@ def run_fine_tuning(
 
     # Create a loader and check if tf records are present.
     loader, tf_record_present = data_loader_from_config(config=config)
+    if use_lora and tf_record_present:
+        # The TFDS loop (fit_from_iterator) saves its own training state, which does not
+        # yet keep the factors apart from the merged weights.
+        raise NotImplementedError(
+            '--strategy lora is not supported with TFDS fine-tuning data yet; use an extxyz/npz data file.'
+        )
 
     # Prepare training and validation data and load the data set statistics.
     training_data, validation_data, data_stats = prepare_training_and_validation_data(
@@ -1063,8 +1092,13 @@ def run_fine_tuning(
             f'{model=} is not a valid model.'
         )
 
+    obs_fn = get_energy_and_force_fn_sparse(net)
+    if use_lora:
+        # Training and validation both differentiate/evaluate W0 + scale * A @ B.
+        obs_fn = lora_utils.with_merged_lora(obs_fn, lora_scale)
+
     loss_fn = training_utils.make_loss_fn(
-        get_energy_and_force_fn_sparse(net),
+        obs_fn,
         weights=loss_weights,
         use_robust_loss=use_robust_loss,
         robust_loss_alpha=robust_loss_alpha,
@@ -1072,7 +1106,7 @@ def run_fine_tuning(
     )
 
     val_fn = training_utils.make_val_fn(
-        get_energy_and_force_fn_sparse(net),
+        obs_fn,
         weights=loss_weights,
         use_robust_loss=config.training.get('use_robust_loss_validation', use_robust_loss),
         robust_loss_alpha=config.training.get('robust_loss_alpha_validation', robust_loss_alpha),
@@ -1179,9 +1213,12 @@ def run_fine_tuning(
             )
 
     if anchor_weights:
+        # The teacher is the pretrained model: the weights without the LoRA factors.
         _graph_to_batch_fn = _with_long_range_anchor(
-            _graph_to_batch_fn, net, params, list(anchor_weights)
+            _graph_to_batch_fn, net, lora_utils.strip_lora(params), list(anchor_weights)
         )
+
+    checkpointing = lora_utils.LoraCheckpointing(params, lora_scale) if use_lora else None
 
     data_parallel = _data_parallel(config, tf_record_present)
     if tf_record_present is True:
@@ -1246,6 +1283,7 @@ def run_fine_tuning(
             adaptive_robust_loss_init_alpha=adaptive_robust_loss_init_alpha,
             adaptive_robust_loss_init_scale=adaptive_robust_loss_init_scale,
             **_reduce_lr_kwargs(config),
+            checkpointing=checkpointing,
         )
     logger.info('Training has finished!')
 
