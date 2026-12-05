@@ -42,7 +42,7 @@ def cuda_precision(precision=None, default="strict"):
 # one channel per CTA (two CTAs an SM where they fit) and the backward both channels in one
 # CTA; eight heads (so3lr-tauri-l) run a channel per CTA in both, the backward's two channel
 # CTAs writing two copies of the per-pair forces and ev gradients (``bwd_copies``). In fast
-# mode (FP16 tensor cores, FP16 Wst/QKV/SC, rank 32), both channels fit in one CTA on GPUs
+# mode (FP16 tensor cores, FP16 Wst, FP32 QKV/SC, rank 32), both channels fit in one CTA on GPUs
 # with enough shared memory, falling back to channel-split tiles on smaller-smem GPUs
 # (``fast_tiles``). Where the shared memory is smaller, the tiles are (``tiles``). The
 # gather: two warps per atom (four with eight heads). The long range: fast math.
@@ -61,13 +61,13 @@ def kernel_flags(variant, precision=None):
         NH = variant[1]
         tf = fast_tiles(variant)
         vf = _variant_defines(variant[:5] + (32,))
-        fwd_f = vf + tf["fwd"].flags() + ["-DPREC=3", "-DWST_FMT=1", "-DQKV16=1", "-DCHUNK_SCHED=8"] + extra
+        fwd_f = vf + tf["fwd"].flags() + ["-DPREC=3", "-DWST_FMT=1", "-DQKV16=0", "-DCHUNK_SCHED=8"] + extra
         bwd_extra = []
         if NH == 4 and not tf["bwd"].split:
             bwd_extra += ["-DUSE_BWD_V4", "-DGUNROLL=2", "-DGMINBLK=3"]
         elif NH == 8 and not tf["bwd"].split:
             bwd_extra += (["-DUSE_BWD_V4"] if tf["bwd"].smem >= 220000 else []) + ["-DNPW=8", "-DGUNROLL=2", "-DGMINBLK=3"]
-        bwd_f = vf + tf["bwd"].flags() + ["-DPREC=3", "-DWST_FMT=1", "-DQKV16=1", "-DSC16=1",
+        bwd_f = vf + tf["bwd"].flags() + ["-DPREC=3", "-DWST_FMT=1", "-DQKV16=0", "-DSC16=0",
                                           "-DGFV16=0", "-DGSPLIT=2"] + bwd_extra + extra
     return {
         "geom": ("geom.cu", extra),

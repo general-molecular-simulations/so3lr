@@ -18,7 +18,7 @@ static_assert(PREC >= 0 && PREC <= 3, "PREC must be 0 (TF32x3), 1 (TF32x1), 2 (B
 #define WST_FMT (PREC >= 2 ? 1 : 0)
 #endif
 #ifndef QKV16
-#define QKV16 (PREC >= 2 ? 1 : 0)
+#define QKV16 0
 #endif
 #ifndef TP
 #define TP (PREC >= 2 ? 32 : 64)
@@ -460,10 +460,10 @@ __global__ void __launch_bounds__(NTH, CTAS) att_pair_v3(PairV3Params p) {
         const int4 pi0 = S.pi[r0], pi1 = S.pi[r1];
         const float ce0 = S.ce[r0], ce1 = S.ce[r1];
         float sab0 = 0.f, sab1 = 0.f, sba0 = 0.f, sba1 = 0.f;
+#if QKV16
 #if WST_FMT >= 1
         uint32_t h0_pk[4], h1_pk[4];
 #endif
-#if QKV16
         // Process r0 then r1 sequentially to reuse the 16 QK registers -> ZERO register spills!
         {
           uint32_t ae[4], ao[4], be[4], bo[4];
@@ -514,44 +514,79 @@ __global__ void __launch_bounds__(NTH, CTAS) att_pair_v3(PairV3Params p) {
             }
           }
         }
-#else
-        const float* qa0_p = qk_base + (size_t)pi0.x * (2 * F) + 4 * tig;
-        const float* qb0_p = qk_base + (size_t)pi0.y * (2 * F) + 4 * tig;
-        const float* qa1_p = qk_base + (size_t)pi1.x * (2 * F) + 4 * tig;
-        const float* qb1_p = qk_base + (size_t)pi1.y * (2 * F) + 4 * tig;
-#pragma unroll
-        for (int ntl = 0; ntl < 4; ++ntl) {
-          const int off_f = ntl * 16;
-          const float2 bq = bias[ntl];
-          const float w00 = cf[mt][ntl][0] + bq.x, w01 = cf[mt][ntl][1] + bq.y;
-          const float w10 = cf[mt][ntl][2] + bq.x, w11 = cf[mt][ntl][3] + bq.y;
-          const float4 fa0 = __ldg(reinterpret_cast<const float4*>(qa0_p + off_f));
-          const float4 fb0 = __ldg(reinterpret_cast<const float4*>(qb0_p + off_f));
-          const float4 fa1 = __ldg(reinterpret_cast<const float4*>(qa1_p + off_f));
-          const float4 fb1 = __ldg(reinterpret_cast<const float4*>(qb1_p + off_f));
-          sab0 = fmaf(fa0.x * fb0.y, w00, fmaf(fa0.z * fb0.w, w01, sab0));
-          sba0 = fmaf(fb0.x * fa0.y, w00, fmaf(fb0.z * fa0.w, w01, sba0));
-          sab1 = fmaf(fa1.x * fb1.y, w10, fmaf(fa1.z * fb1.w, w11, sab1));
-          sba1 = fmaf(fb1.x * fa1.y, w10, fmaf(fb1.z * fa1.w, w11, sba1));
-          if constexpr (KEEPW) {
-#if WST_FMT >= 1
-            h0_pk[ntl] = v3_pack_h2(w00, w01);
-            h1_pk[ntl] = v3_pack_h2(w10, w11);
-#else
-            wst_t* wst0_p = wst_head + (size_t)(t * TP + r0) * (2 * F) + 2 * tig + ntl * 8;
-            wst_t* wst1_p = wst_head + (size_t)(t * TP + r1) * (2 * F) + 2 * tig + ntl * 8;
-            if (pi0.z >= 0) __stcs(reinterpret_cast<float2*>(wst0_p), make_float2(w00, w01));
-            if (pi1.z >= 0) __stcs(reinterpret_cast<float2*>(wst1_p), make_float2(w10, w11));
-#endif
-          }
-        }
-#endif
 #if WST_FMT >= 1
         if constexpr (KEEPW) {
           const uint4 w0_8 = v3_transpose_4x4(h0_pk[0], h0_pk[1], h0_pk[2], h0_pk[3], tig);
           const uint4 w1_8 = v3_transpose_4x4(h1_pk[0], h1_pk[1], h1_pk[2], h1_pk[3], tig);
           if (pi0.z >= 0) v3_store_wst8(wst_head + (size_t)(t * TP + r0) * (2 * F), tig, w0_8);
           if (pi1.z >= 0) v3_store_wst8(wst_head + (size_t)(t * TP + r1) * (2 * F), tig, w1_8);
+        }
+#endif
+#else
+        // Add bias in-place and emit Wst BEFORE loading QK -> zero reg overlap with QK loads!
+#pragma unroll
+        for (int ntl = 0; ntl < 4; ++ntl) {
+          const float2 bq = bias[ntl];
+          cf[mt][ntl][0] += bq.x; cf[mt][ntl][1] += bq.y;
+          cf[mt][ntl][2] += bq.x; cf[mt][ntl][3] += bq.y;
+        }
+        if constexpr (KEEPW) {
+#if WST_FMT >= 1
+          {
+            const uint4 w0_8 = v3_transpose_4x4(
+                v3_pack_h2(cf[mt][0][0], cf[mt][0][1]), v3_pack_h2(cf[mt][1][0], cf[mt][1][1]),
+                v3_pack_h2(cf[mt][2][0], cf[mt][2][1]), v3_pack_h2(cf[mt][3][0], cf[mt][3][1]), tig);
+            if (pi0.z >= 0) v3_store_wst8(wst_head + (size_t)(t * TP + r0) * (2 * F), tig, w0_8);
+          }
+          {
+            const uint4 w1_8 = v3_transpose_4x4(
+                v3_pack_h2(cf[mt][0][2], cf[mt][0][3]), v3_pack_h2(cf[mt][1][2], cf[mt][1][3]),
+                v3_pack_h2(cf[mt][2][2], cf[mt][2][3]), v3_pack_h2(cf[mt][3][2], cf[mt][3][3]), tig);
+            if (pi1.z >= 0) v3_store_wst8(wst_head + (size_t)(t * TP + r1) * (2 * F), tig, w1_8);
+          }
+#else
+#pragma unroll
+          for (int ntl = 0; ntl < 4; ++ntl) {
+            wst_t* wst0_p = wst_head + (size_t)(t * TP + r0) * (2 * F) + 2 * tig + ntl * 8;
+            wst_t* wst1_p = wst_head + (size_t)(t * TP + r1) * (2 * F) + 2 * tig + ntl * 8;
+            if (pi0.z >= 0) __stcs(reinterpret_cast<float2*>(wst0_p), make_float2(cf[mt][ntl][0], cf[mt][ntl][1]));
+            if (pi1.z >= 0) __stcs(reinterpret_cast<float2*>(wst1_p), make_float2(cf[mt][ntl][2], cf[mt][ntl][3]));
+          }
+#endif
+        }
+        const float* qa0_p = qk_base + (size_t)pi0.x * (2 * F) + 4 * tig;
+        const float* qb0_p = qk_base + (size_t)pi0.y * (2 * F) + 4 * tig;
+        const float* qb1_p = qk_base + (size_t)pi1.y * (2 * F) + 4 * tig;
+        if (__all_sync(0xffffffff, pi1.x == pi0.x)) {
+#pragma unroll
+          for (int ntl = 0; ntl < 4; ++ntl) {
+            const int off_f = ntl * 16;
+            const float4 fa0 = __ldg(reinterpret_cast<const float4*>(qa0_p + off_f));
+            const float4 fb0 = __ldg(reinterpret_cast<const float4*>(qb0_p + off_f));
+            const float4 fb1 = __ldg(reinterpret_cast<const float4*>(qb1_p + off_f));
+            sab0 = fmaf(fa0.x * fb0.y, cf[mt][ntl][0], fmaf(fa0.z * fb0.w, cf[mt][ntl][1], sab0));
+            sba0 = fmaf(fb0.x * fa0.y, cf[mt][ntl][0], fmaf(fb0.z * fa0.w, cf[mt][ntl][1], sba0));
+            sab1 = fmaf(fa0.x * fb1.y, cf[mt][ntl][2], fmaf(fa0.z * fb1.w, cf[mt][ntl][3], sab1));
+            sba1 = fmaf(fb1.x * fa0.y, cf[mt][ntl][2], fmaf(fb1.z * fa0.w, cf[mt][ntl][3], sba1));
+          }
+        } else {
+          const float* qa1_p = qk_base + (size_t)pi1.x * (2 * F) + 4 * tig;
+#pragma unroll
+          for (int ntl = 0; ntl < 4; ++ntl) {
+            const int off_f = ntl * 16;
+            const float4 fa0 = __ldg(reinterpret_cast<const float4*>(qa0_p + off_f));
+            const float4 fb0 = __ldg(reinterpret_cast<const float4*>(qb0_p + off_f));
+            sab0 = fmaf(fa0.x * fb0.y, cf[mt][ntl][0], fmaf(fa0.z * fb0.w, cf[mt][ntl][1], sab0));
+            sba0 = fmaf(fb0.x * fa0.y, cf[mt][ntl][0], fmaf(fb0.z * fa0.w, cf[mt][ntl][1], sba0));
+          }
+#pragma unroll
+          for (int ntl = 0; ntl < 4; ++ntl) {
+            const int off_f = ntl * 16;
+            const float4 fa1 = __ldg(reinterpret_cast<const float4*>(qa1_p + off_f));
+            const float4 fb1 = __ldg(reinterpret_cast<const float4*>(qb1_p + off_f));
+            sab1 = fmaf(fa1.x * fb1.y, cf[mt][ntl][2], fmaf(fa1.z * fb1.w, cf[mt][ntl][3], sab1));
+            sba1 = fmaf(fb1.x * fa1.y, cf[mt][ntl][2], fmaf(fb1.z * fa1.w, cf[mt][ntl][3], sba1));
+          }
         }
 #endif
         sab0 += __shfl_xor_sync(0xffffffff, sab0, 1); sab0 += __shfl_xor_sync(0xffffffff, sab0, 2);
@@ -635,8 +670,7 @@ __global__ void __launch_bounds__(MW_V3 * 32, 3) att_msg_v3(MsgV3Params p) {
     __syncwarp();
     const int cn = min(32, n_a - c0);
     int j = 0;
-#if QKV16
-    // 4-way raw uint2 prefetch for 4x memory-level parallelism on v1!
+    // 4-way raw prefetch for 4x memory-level parallelism on v1 (both FP16 and FP32)!
     for (; j + 3 < cn; j += 4) {
       const int b0 = __shfl_sync(0xffffffff, nbc, j + 0);
       const int b1 = __shfl_sync(0xffffffff, nbc, j + 1);
@@ -648,14 +682,15 @@ __global__ void __launch_bounds__(MW_V3 * 32, 3) att_msg_v3(MsgV3Params p) {
       const qkv_t* vr3 = p.v1 + (size_t)b3 * F + h_loc * 32 + f_loc;
 #pragma unroll
       for (int g = 0; g < MSG_HG; ++g) {
-        const uint2 r0v = __ldg(reinterpret_cast<const uint2*>(vr0 + g * 128));
-        const uint2 r1v = __ldg(reinterpret_cast<const uint2*>(vr1 + g * 128));
-        const uint2 r2v = __ldg(reinterpret_cast<const uint2*>(vr2 + g * 128));
-        const uint2 r3v = __ldg(reinterpret_cast<const uint2*>(vr3 + g * 128));
         const float sc0 = sm_sc[warp][j + 0][g * 4 + h_loc];
         const float sc1 = sm_sc[warp][j + 1][g * 4 + h_loc];
         const float sc2 = sm_sc[warp][j + 2][g * 4 + h_loc];
         const float sc3 = sm_sc[warp][j + 3][g * 4 + h_loc];
+#if QKV16
+        const uint2 r0v = __ldg(reinterpret_cast<const uint2*>(vr0 + g * 128));
+        const uint2 r1v = __ldg(reinterpret_cast<const uint2*>(vr1 + g * 128));
+        const uint2 r2v = __ldg(reinterpret_cast<const uint2*>(vr2 + g * 128));
+        const uint2 r3v = __ldg(reinterpret_cast<const uint2*>(vr3 + g * 128));
         auto fma_u2 = [](float sc, uint2 r, float4& a4) {
           const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&r.x));
           const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&r.y));
@@ -664,9 +699,20 @@ __global__ void __launch_bounds__(MW_V3 * 32, 3) att_msg_v3(MsgV3Params p) {
         };
         fma_u2(sc0, r0v, acc[g]); fma_u2(sc1, r1v, acc[g]);
         fma_u2(sc2, r2v, acc[g]); fma_u2(sc3, r3v, acc[g]);
+#else
+        const float4 r0v = __ldg(reinterpret_cast<const float4*>(vr0 + g * 128));
+        const float4 r1v = __ldg(reinterpret_cast<const float4*>(vr1 + g * 128));
+        const float4 r2v = __ldg(reinterpret_cast<const float4*>(vr2 + g * 128));
+        const float4 r3v = __ldg(reinterpret_cast<const float4*>(vr3 + g * 128));
+        auto fma_f4 = [](float sc, float4 r, float4& a4) {
+          a4.x = fmaf(sc, r.x, a4.x); a4.y = fmaf(sc, r.y, a4.y);
+          a4.z = fmaf(sc, r.z, a4.z); a4.w = fmaf(sc, r.w, a4.w);
+        };
+        fma_f4(sc0, r0v, acc[g]); fma_f4(sc1, r1v, acc[g]);
+        fma_f4(sc2, r2v, acc[g]); fma_f4(sc3, r3v, acc[g]);
+#endif
       }
     }
-#endif
     for (; j < cn; ++j) {
       const int b = __shfl_sync(0xffffffff, nbc, j);
       const qkv_t* vr = p.v1 + (size_t)b * F + h_loc * 32 + f_loc;

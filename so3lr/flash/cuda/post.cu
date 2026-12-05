@@ -1,8 +1,8 @@
-// Fused Tensor-Core per-atom kernels for FlashSO3LR fast mode (sm_80+):
-//   1. FusedPostFwd/Bwd (F=128, FP16x3 = 22-bit mantissa on m16n8k16.f16):
+// Fused Tensor-Core per-atom kernels for FlashSO3LR (sm_80+):
+//   1. FusedPostFwd/Bwd (F=128, fast mode, FP16x3 = 22-bit mantissa on m16n8k16.f16):
 //      W1_hi, W2_hi, Wxs_hi pinned once per CTA in SMEM; W_lo pre-packed into coalesced uint4 bursts.
-//   2. FusedProjectFwd/Bwd (NH=4 or NH=8, TF32x3, F16 output): fuses 5x per-head
-//      projections + 4x QK RMSNorm + interleaved (q,k) FP16 packing with full FP32 dynamic range.
+//   2. FusedProjectFwd/Bwd (NH=4 or NH=8, TF32x3, F32 output, both strict and fast): fuses 5x per-head
+//      projections + 4x QK RMSNorm + interleaved (q,k) FP32 packing with full FP32 precision.
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <math.h>
@@ -801,7 +801,7 @@ static ffi::Error FusedPostBwdImpl(
 // ===================================================================================== //
 // 2. Per-Head 2D-Grid FusedProjectFwd & FusedProjectBwd (ANY NH, 0B stack, 3-4x occ!)
 // ===================================================================================== //
-constexpr int JSTR = 36, JNW = 8, JBT = JNW * 16;
+constexpr int JSTR = 36, JSTR_QK = 68, JNW = 8, JBT = JNW * 16;
 constexpr float INV_32 = 1.f / 32.f;
 
 template <bool TF32_X3>
@@ -877,33 +877,35 @@ __device__ __forceinline__ void load_a_tf32(
   }
 }
 
-__device__ __forceinline__ void store_qk_f16(
-    float sm_io[16][JSTR], __half* __restrict__ qk, const float q[4][4], const float k[4][4],
+__device__ __forceinline__ void store_qk_f32(
+    float sm_io[16][JSTR], float* __restrict__ qk, const float q[4][4], const float k[4][4],
     int base_row, int n, int F, int h, int lane, int g, int tig) {
-  auto sm_qk = reinterpret_cast<uint32_t(*)[36]>(&sm_io[0][0]);
-#pragma unroll
-  for (int nt = 0; nt < 4; ++nt) {
-    const int c = nt * 8 + 2 * tig;
-    __half2 p00 = __floats2half2_rn(q[nt][0], k[nt][0]), p01 = __floats2half2_rn(q[nt][1], k[nt][1]);
-    __half2 p10 = __floats2half2_rn(q[nt][2], k[nt][2]), p11 = __floats2half2_rn(q[nt][3], k[nt][3]);
-    sm_qk[g][c] = *reinterpret_cast<uint32_t*>(&p00);     sm_qk[g][c + 1] = *reinterpret_cast<uint32_t*>(&p01);
-    sm_qk[g + 8][c] = *reinterpret_cast<uint32_t*>(&p10); sm_qk[g + 8][c + 1] = *reinterpret_cast<uint32_t*>(&p11);
-  }
-  __syncwarp();
   const int rr0 = lane >> 3, c4 = (lane & 7) << 2;
 #pragma unroll
-  for (int kk = 0; kk < 4; ++kk) {
-    const int rr = kk * 4 + rr0, gr = base_row + rr;
-    if (gr < n)
-      *reinterpret_cast<uint4*>(qk + ((size_t)gr * F + h * 32 + c4) * 2) = *reinterpret_cast<const uint4*>(&sm_qk[rr][c4]);
+  for (int half = 0; half < 2; ++half) {
+#pragma unroll
+    for (int nt = 0; nt < 2; ++nt) {
+      const int nti = half * 2 + nt;
+      const int c = nt * 16 + 4 * tig;
+      *reinterpret_cast<float4*>(&sm_io[g][c])     = make_float4(q[nti][0], k[nti][0], q[nti][1], k[nti][1]);
+      *reinterpret_cast<float4*>(&sm_io[g + 8][c]) = make_float4(q[nti][2], k[nti][2], q[nti][3], k[nti][3]);
+    }
+    __syncwarp();
+#pragma unroll
+    for (int kk = 0; kk < 4; ++kk) {
+      const int rr = kk * 4 + rr0, gr = base_row + rr;
+      if (gr < n)
+        *reinterpret_cast<float4*>(qk + ((size_t)gr * F + h * 32) * 2 + half * 32 + c4) =
+            *reinterpret_cast<const float4*>(&sm_io[rr][c4]);
+    }
+    __syncwarp();
   }
-  __syncwarp();
 }
 
 template <bool TF32_X3>
-__global__ void __launch_bounds__(JNW * 32, 2) fused_project_fwd_f16(
+__global__ void __launch_bounds__(JNW * 32, 2) fused_project_fwd_f32(
     const float *__restrict__ xt, const float *__restrict__ W_qkv,
-    __half *__restrict__ qk1, __half *__restrict__ v1, __half *__restrict__ qk2,
+    float *__restrict__ qk1, float *__restrict__ v1, float *__restrict__ qk2,
     float *__restrict__ inv_rms, int n, int nh, int do_norm) {
   extern __shared__ uint8_t raw[];
   float* smW = reinterpret_cast<float*>(raw);  // [160, JSTR] for single head h = blockIdx.y (22.5 KB!)
@@ -930,28 +932,29 @@ __global__ void __launch_bounds__(JNW * 32, 2) fused_project_fwd_f16(
     float q[4][4], k[4][4], ir0_0, ir0_1, ir1_0, ir1_1, ir2_0, ir2_1, ir3_0, ir3_1;
     proj_mm32_fwd<TF32_X3>(q, ahi, alo, smW + 0 * JSTR, lane);  rmsnorm32_fwd(q, ir0_0, ir0_1, do_norm);
     proj_mm32_fwd<TF32_X3>(k, ahi, alo, smW + 32 * JSTR, lane); rmsnorm32_fwd(k, ir1_0, ir1_1, do_norm);
-    store_qk_f16(sm_io[warp], qk1, q, k, base_row, n, F, h, lane, g, tig);
+    store_qk_f32(sm_io[warp], qk1, q, k, base_row, n, F, h, lane, g, tig);
 
     proj_mm32_fwd<TF32_X3>(q, ahi, alo, smW + 64 * JSTR, lane);
-    auto sm_v = reinterpret_cast<__half2(*)[16]>(&sm_io[warp][0][0]);
 #pragma unroll
     for (int nt = 0; nt < 4; ++nt) {
-      sm_v[g][nt * 4 + tig] = __floats2half2_rn(q[nt][0], q[nt][1]);
-      sm_v[g + 8][nt * 4 + tig] = __floats2half2_rn(q[nt][2], q[nt][3]);
+      const int c = nt * 8 + 2 * tig;
+      *reinterpret_cast<float2*>(&sm_io[warp][g][c])     = make_float2(q[nt][0], q[nt][1]);
+      *reinterpret_cast<float2*>(&sm_io[warp][g + 8][c]) = make_float2(q[nt][2], q[nt][3]);
     }
     __syncwarp();
-    const int rv0 = lane >> 2, cv4 = (lane & 3) << 2;
+    const int rr0 = lane >> 3, c4 = (lane & 7) << 2;
 #pragma unroll
-    for (int kk = 0; kk < 2; ++kk) {
-      const int rr = kk * 8 + rv0, gr = base_row + rr;
+    for (int kk = 0; kk < 4; ++kk) {
+      const int rr = kk * 4 + rr0, gr = base_row + rr;
       if (gr < n)
-        *reinterpret_cast<uint4*>(v1 + (size_t)gr * F + h * 32 + cv4 * 2) = *reinterpret_cast<const uint4*>(&sm_v[rr][cv4]);
+        *reinterpret_cast<float4*>(v1 + (size_t)gr * F + h * 32 + c4) =
+            *reinterpret_cast<const float4*>(&sm_io[warp][rr][c4]);
     }
     __syncwarp();
 
     proj_mm32_fwd<TF32_X3>(q, ahi, alo, smW + 96 * JSTR, lane);  rmsnorm32_fwd(q, ir2_0, ir2_1, do_norm);
     proj_mm32_fwd<TF32_X3>(k, ahi, alo, smW + 128 * JSTR, lane); rmsnorm32_fwd(k, ir3_0, ir3_1, do_norm);
-    store_qk_f16(sm_io[warp], qk2, q, k, base_row, n, F, h, lane, g, tig);
+    store_qk_f32(sm_io[warp], qk2, q, k, base_row, n, F, h, lane, g, tig);
 
     if (tig == 0) {
       if (v0) *reinterpret_cast<float4*>(inv_rms + ((size_t)r0 * nh + h) * 4) = make_float4(ir0_0, ir1_0, ir2_0, ir3_0);
@@ -960,22 +963,22 @@ __global__ void __launch_bounds__(JNW * 32, 2) fused_project_fwd_f16(
   }
 }
 
-__device__ __forceinline__ void load_qk_f16_smem(
-    uint32_t sm_qk[16][JSTR], const __half* __restrict__ qk_src, int base_row, int n, int F, int h, int lane) {
-  const int rr0 = lane >> 3, c4 = (lane & 7) << 2;
+__device__ __forceinline__ void load_qk_f32_smem(
+    float sm_qk[16][JSTR_QK], const float* __restrict__ qk_src, int base_row, int n, int F, int h, int lane) {
+  const int rr0 = lane >> 4, c4 = (lane & 15) << 2;
 #pragma unroll
-  for (int kk = 0; kk < 4; ++kk) {
-    const int rr = kk * 4 + rr0, gr = base_row + rr;
-    *reinterpret_cast<uint4*>(&sm_qk[rr][c4]) =
-        (gr < n) ? __ldg(reinterpret_cast<const uint4*>(qk_src + ((size_t)gr * F + h * 32 + c4) * 2))
-                 : make_uint4(0u, 0u, 0u, 0u);
+  for (int kk = 0; kk < 8; ++kk) {
+    const int rr = kk * 2 + rr0, gr = base_row + rr;
+    *reinterpret_cast<float4*>(&sm_qk[rr][c4]) =
+        (gr < n) ? __ldg(reinterpret_cast<const float4*>(qk_src + ((size_t)gr * F + h * 32) * 2 + c4))
+                 : make_float4(0.f, 0.f, 0.f, 0.f);
   }
   __syncwarp();
 }
 
 template <bool TF32_X3, bool DO_NORM_M, bool TAKE_K>
-__device__ __forceinline__ void proj_bwd_step(
-    float gx[4][4], float sm_io[16][JSTR], const uint32_t sm_qk[16][JSTR],
+__device__ __forceinline__ void proj_bwd_step_f32(
+    float gx[4][4], float sm_io[16][JSTR], const float sm_qk[16][JSTR_QK],
     const float* __restrict__ g_ptr, const float* smW_m,
     float ir0, float ir1, int base_row, int n, int F, int h, int lane, int g, int tig, int do_norm) {
   load_head32_f4(sm_io, g_ptr, base_row, n, F, h, lane);
@@ -989,14 +992,10 @@ __device__ __forceinline__ void proj_bwd_step(
         const float2 f0 = *reinterpret_cast<const float2*>(&sm_io[g][c]);
         const float2 f1 = *reinterpret_cast<const float2*>(&sm_io[g + 8][c]);
         gm[nt][0] = f0.x; gm[nt][1] = f0.y; gm[nt][2] = f1.x; gm[nt][3] = f1.y;
-        const uint2 q0 = *reinterpret_cast<const uint2*>(&sm_qk[g][c]);
-        const uint2 q1 = *reinterpret_cast<const uint2*>(&sm_qk[g + 8][c]);
-        const float2 p00 = __half22float2(*reinterpret_cast<const __half2*>(&q0.x));
-        const float2 p01 = __half22float2(*reinterpret_cast<const __half2*>(&q0.y));
-        const float2 p10 = __half22float2(*reinterpret_cast<const __half2*>(&q1.x));
-        const float2 p11 = __half22float2(*reinterpret_cast<const __half2*>(&q1.y));
-        const float u00 = TAKE_K ? p00.y : p00.x, u01 = TAKE_K ? p01.y : p01.x;
-        const float u10 = TAKE_K ? p10.y : p10.x, u11 = TAKE_K ? p11.y : p11.x;
+        const float4 q0 = *reinterpret_cast<const float4*>(&sm_qk[g][2 * c]);
+        const float4 q1 = *reinterpret_cast<const float4*>(&sm_qk[g + 8][2 * c]);
+        const float u00 = TAKE_K ? q0.y : q0.x, u01 = TAKE_K ? q0.w : q0.z;
+        const float u10 = TAKE_K ? q1.y : q1.x, u11 = TAKE_K ? q1.w : q1.z;
         um[nt][0] = u00; um[nt][1] = u01; um[nt][2] = u10; um[nt][3] = u11;
         d0 = fmaf(f0.x, u00, fmaf(f0.y, u01, d0));
         d1 = fmaf(f1.x, u10, fmaf(f1.y, u11, d1));
@@ -1019,15 +1018,15 @@ __device__ __forceinline__ void proj_bwd_step(
 }
 
 template <bool TF32_X3>
-__global__ void __launch_bounds__(JNW * 32, 2) fused_project_bwd(
-    const __half *__restrict__ qk1, const __half *__restrict__ qk2, const float *__restrict__ inv_rms,
+__global__ void __launch_bounds__(JNW * 32, 2) fused_project_bwd_f32(
+    const float *__restrict__ qk1, const float *__restrict__ qk2, const float *__restrict__ inv_rms,
     const float *__restrict__ gq1, const float *__restrict__ gk1, const float *__restrict__ gv1,
     const float *__restrict__ gq2, const float *__restrict__ gk2,
     const float *__restrict__ W_qkv, float *__restrict__ gx_out, int n, int nh, int do_norm) {
   extern __shared__ uint8_t raw[];
   float* smW = reinterpret_cast<float*>(raw);
   auto sm_io = reinterpret_cast<float(*)[16][JSTR]>(smW + (size_t)160 * JSTR);
-  auto sm_qk = reinterpret_cast<uint32_t(*)[16][JSTR]>(sm_io + JNW);
+  auto sm_qk = reinterpret_cast<float(*)[16][JSTR_QK]>(sm_io + JNW);
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, tig = lane & 3;
   const int h = (int)blockIdx.y, F = nh * 32;
 
@@ -1051,13 +1050,13 @@ __global__ void __launch_bounds__(JNW * 32, 2) fused_project_bwd(
 #pragma unroll
     for (int nt = 0; nt < 4; ++nt) gx[nt][0] = gx[nt][1] = gx[nt][2] = gx[nt][3] = 0.f;
 
-    if (do_norm) load_qk_f16_smem(sm_qk[warp], qk1, base_row, n, F, h, lane);
-    proj_bwd_step<TF32_X3, true, false>(gx, sm_io[warp], sm_qk[warp], gq1, smW + 0 * JSTR,  ir0_v.x, ir1_v.x, base_row, n, F, h, lane, g, tig, do_norm);
-    proj_bwd_step<TF32_X3, true, true> (gx, sm_io[warp], sm_qk[warp], gk1, smW + 32 * JSTR, ir0_v.y, ir1_v.y, base_row, n, F, h, lane, g, tig, do_norm);
-    proj_bwd_step<TF32_X3, false, false>(gx, sm_io[warp], sm_qk[warp], gv1, smW + 64 * JSTR, 1.f,     1.f,     base_row, n, F, h, lane, g, tig, do_norm);
-    if (do_norm) load_qk_f16_smem(sm_qk[warp], qk2, base_row, n, F, h, lane);
-    proj_bwd_step<TF32_X3, true, false>(gx, sm_io[warp], sm_qk[warp], gq2, smW + 96 * JSTR, ir0_v.z, ir1_v.z, base_row, n, F, h, lane, g, tig, do_norm);
-    proj_bwd_step<TF32_X3, true, true> (gx, sm_io[warp], sm_qk[warp], gk2, smW + 128 * JSTR,ir0_v.w, ir1_v.w, base_row, n, F, h, lane, g, tig, do_norm);
+    if (do_norm) load_qk_f32_smem(sm_qk[warp], qk1, base_row, n, F, h, lane);
+    proj_bwd_step_f32<TF32_X3, true, false>(gx, sm_io[warp], sm_qk[warp], gq1, smW + 0 * JSTR,  ir0_v.x, ir1_v.x, base_row, n, F, h, lane, g, tig, do_norm);
+    proj_bwd_step_f32<TF32_X3, true, true> (gx, sm_io[warp], sm_qk[warp], gk1, smW + 32 * JSTR, ir0_v.y, ir1_v.y, base_row, n, F, h, lane, g, tig, do_norm);
+    proj_bwd_step_f32<TF32_X3, false, false>(gx, sm_io[warp], sm_qk[warp], gv1, smW + 64 * JSTR, 1.f,     1.f,     base_row, n, F, h, lane, g, tig, do_norm);
+    if (do_norm) load_qk_f32_smem(sm_qk[warp], qk2, base_row, n, F, h, lane);
+    proj_bwd_step_f32<TF32_X3, true, false>(gx, sm_io[warp], sm_qk[warp], gq2, smW + 96 * JSTR, ir0_v.z, ir1_v.z, base_row, n, F, h, lane, g, tig, do_norm);
+    proj_bwd_step_f32<TF32_X3, true, true> (gx, sm_io[warp], sm_qk[warp], gk2, smW + 128 * JSTR,ir0_v.w, ir1_v.w, base_row, n, F, h, lane, g, tig, do_norm);
 
 #pragma unroll
     for (int nt = 0; nt < 4; ++nt) {
@@ -1078,31 +1077,30 @@ __global__ void __launch_bounds__(JNW * 32, 2) fused_project_bwd(
 }
 
 template <bool TF32_X3>
-static ffi::Error FusedProjectFwdF16Impl(
+static ffi::Error FusedProjectFwdF32Impl(
     cudaStream_t stream, F32 xt, F32 W_qkv,
-    ffi::ResultBuffer<ffi::F16> qk1, ffi::ResultBuffer<ffi::F16> v1, ffi::ResultBuffer<ffi::F16> qk2,
-    RF32 inv_rms, int64_t nh, int64_t do_norm) {
+    RF32 qk1, RF32 v1, RF32 qk2, RF32 inv_rms, int64_t nh, int64_t do_norm) {
   const int n = (int)xt.dimensions()[0];
   const size_t smem = ((size_t)160 * JSTR + (size_t)JNW * 16 * JSTR) * sizeof(float);
   const int total_tiles = (n + JBT - 1) / JBT;
   const int gx = min(max(1, 264 / (int)nh), total_tiles);
-  fused_project_fwd_f16<TF32_X3><<<dim3(gx, (unsigned)nh), JNW * 32, smem, stream>>>(
+  fused_project_fwd_f32<TF32_X3><<<dim3(gx, (unsigned)nh), JNW * 32, smem, stream>>>(
       xt.typed_data(), W_qkv.typed_data(),
-      reinterpret_cast<__half*>(qk1->typed_data()), reinterpret_cast<__half*>(v1->typed_data()),
-      reinterpret_cast<__half*>(qk2->typed_data()), inv_rms->typed_data(), n, (int)nh, (int)do_norm);
+      qk1->typed_data(), v1->typed_data(), qk2->typed_data(),
+      inv_rms->typed_data(), n, (int)nh, (int)do_norm);
   return launch_status();
 }
 
 template <bool TF32_X3>
-static ffi::Error FusedProjectBwdImpl(
-    cudaStream_t stream, F16Buf qk1, F16Buf qk2, F32 inv_rms, F32 gq1, F32 gk1, F32 gv1, F32 gq2, F32 gk2, F32 W_qkv,
+static ffi::Error FusedProjectBwdF32Impl(
+    cudaStream_t stream, F32 qk1, F32 qk2, F32 inv_rms, F32 gq1, F32 gk1, F32 gv1, F32 gq2, F32 gk2, F32 W_qkv,
     RF32 gx_out, int64_t nh, int64_t do_norm) {
   const int n = (int)gq1.dimensions()[0];
-  const size_t smem = ((size_t)160 * JSTR + (size_t)2 * JNW * 16 * JSTR) * sizeof(float);
+  const size_t smem = ((size_t)160 * JSTR + (size_t)JNW * 16 * (JSTR + JSTR_QK)) * sizeof(float);
   const int total_tiles = (n + JBT - 1) / JBT;
   const int gx = min(max(1, 264 / (int)nh), total_tiles);
-  fused_project_bwd<TF32_X3><<<dim3(gx, (unsigned)nh), JNW * 32, smem, stream>>>(
-      reinterpret_cast<const __half*>(qk1.typed_data()), reinterpret_cast<const __half*>(qk2.typed_data()),
+  fused_project_bwd_f32<TF32_X3><<<dim3(gx, (unsigned)nh), JNW * 32, smem, stream>>>(
+      qk1.typed_data(), qk2.typed_data(),
       inv_rms.typed_data(), gq1.typed_data(), gk1.typed_data(), gv1.typed_data(),
       gq2.typed_data(), gk2.typed_data(), W_qkv.typed_data(), gx_out->typed_data(), n, (int)nh, (int)do_norm);
   return launch_status();
@@ -1122,7 +1120,7 @@ extern "C" int InitPostSmem(int dev) {
   const int pf_smem = (int)sizeof(PostFwdSmem);
   const int pb_smem = (int)sizeof(PostBwdSmem);
   const int pjf_smem = (int)((160 * JSTR + JNW * 16 * JSTR) * sizeof(float));
-  const int pjb_smem = (int)((160 * JSTR + 2 * JNW * 16 * JSTR) * sizeof(float));
+  const int pjb_smem = (int)((160 * JSTR + JNW * 16 * (JSTR + JSTR_QK)) * sizeof(float));
   int max_optin = 0;
   cudaError_t e = cudaDeviceGetAttribute(&max_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev >= 0 ? dev : orig);
   if (e != cudaSuccess) {
@@ -1137,8 +1135,8 @@ extern "C" int InitPostSmem(int dev) {
   check(opt(fused_post_fwd_f128<true,  false>, pf_smem));
   check(opt(fused_post_bwd_f128<true,  true>,  pb_smem));
   check(opt(fused_post_bwd_f128<true,  false>, pb_smem));
-  check(opt(fused_project_fwd_f16<true>, pjf_smem));
-  check(opt(fused_project_bwd<true>,     pjb_smem));
+  check(opt(fused_project_fwd_f32<true>, pjf_smem));
+  check(opt(fused_project_bwd_f32<true>, pjb_smem));
   if (sw) cudaSetDevice(orig);
   return (int)err;
 }
@@ -1160,12 +1158,12 @@ using F16Arg = ffi::Buffer<ffi::F16>;
 SO3LR_FFI_HANDLER(FusedPostFwdFP16X3, post_proj::FusedPostFwdImpl<true>, POST_FWD_BIND());
 SO3LR_FFI_HANDLER(FusedPostBwdFP16X3, post_proj::FusedPostBwdImpl<true>, POST_BWD_BIND());
 
-SO3LR_FFI_HANDLER(FusedProjectFwdTF32X3_F16, post_proj::FusedProjectFwdF16Impl<true>,
+SO3LR_FFI_HANDLER(FusedProjectFwdTF32X3_F32, post_proj::FusedProjectFwdF32Impl<true>,
     ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>().Arg<F32>().Arg<F32>()
-        .Ret<ffi::Buffer<ffi::F16>>().Ret<ffi::Buffer<ffi::F16>>().Ret<ffi::Buffer<ffi::F16>>().Ret<F32>()
+        .Ret<F32>().Ret<F32>().Ret<F32>().Ret<F32>()
         .Attr<int64_t>("nh").Attr<int64_t>("do_norm"));
 
-SO3LR_FFI_HANDLER(FusedProjectBwdTF32X3, post_proj::FusedProjectBwdImpl<true>,
+SO3LR_FFI_HANDLER(FusedProjectBwdTF32X3_F32, post_proj::FusedProjectBwdF32Impl<true>,
     ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>()
-        .Arg<F16Arg>().Arg<F16Arg>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>()
+        .Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>()
         .Ret<F32>().Attr<int64_t>("nh").Attr<int64_t>("do_norm"));

@@ -1829,7 +1829,7 @@ def test_cuda_kernels_follow_float64(model):
     eng = _engine(model, atoms, "float32", keep_attention=True, kernels="cuda")
     e, f, w = eng.energy_forces_strain(jnp.asarray(R, jnp.float32), diag=True)
     assert eng.cuda_kernels is not None and eng.kernel_precision == "strict"
-    assert eng.cuda_kernels._fused_post_kind is None and not eng.cuda_kernels._use_fused_proj
+    assert eng.cuda_kernels._fused_post_kind is None
     _check("energy", e, e_ref, 1e-6)
     _check("forces", f, f_ref, 1e-4)
     _check("dE/d(strain) per axis", w, w_ref, 1e-4)

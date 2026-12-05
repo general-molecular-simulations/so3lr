@@ -14,8 +14,8 @@ Precision modes (``kernel_precision`` / ``$SO3LR_CUDA_PRECISION`` / ``$SO3LR_FLA
 - ``strict`` (default for direct library calls, ``nve``, ``opt``, ``eval``): TF32 x3
   tensor-core attention and per-atom MLPs with float32 pair buffers (float32-level accuracy).
 - ``fast`` (default for thermostatted MD: ``nvt``, ``nvt-langevin``, ``npt``): FP16 tensor-core
-  attention with packed FP16 Q/K/V/gdx, FP16 head-major filters ``Wst`` (rank 32) and pair
-  scalars ``SC_pair``, plus fused 22-bit FP16x3 post-attention and TF32x3 QKV projection
+  attention with FP32 Q/K/V/gdx and pair scalars ``SC_pair``, FP16 head-major filters ``Wst``
+  (rank 32), plus fused 22-bit FP16x3 post-attention (``F=128``) and TF32x3 FP32-QKV projection
   kernels where shared memory allows.
 
 ``attach(eng)`` replaces the engine's methods on the instance; the kernels are built with nvcc
@@ -293,13 +293,12 @@ def _register(prefix, var, prec):
         "grid": (libs["geom"], "BuildGridFast"),
         "ell": (libs["geom"], "EllSort"),
         "prep": (libs["geom"], "PairPrepV2"),
-        "qk_pack_f16": (libs["geom"], "FusedQKNormPackF16"),
         "qk_pack_f32": (libs["geom"], "FusedQKNormPackF32"),
         "qk_bwd": (libs["geom"], "FusedQKNormBwd"),
         "post_fwd_fp16x3": (libs["post"], "FusedPostFwdFP16X3"),
         "post_bwd_fp16x3": (libs["post"], "FusedPostBwdFP16X3"),
-        "proj_fwd_tf32x3_f16": (libs["post"], "FusedProjectFwdTF32X3_F16"),
-        "proj_bwd_tf32x3": (libs["post"], "FusedProjectBwdTF32X3"),
+        "proj_fwd_tf32x3_f32": (libs["post"], "FusedProjectFwdTF32X3_F32"),
+        "proj_bwd_tf32x3_f32": (libs["post"], "FusedProjectBwdTF32X3_F32"),
         "fwd": (libs["fwd"], "AttPair"),
         "msg": (libs["fwd"], "AttMsg"),
         "bwd": (libs["bwd"], "BwdPair7"),
@@ -384,12 +383,12 @@ class CudaKernels:
         self._pp = None                   # the current trace's pair records (PI, PG, PIDX, off)
         self._pord = None                 # optional pre-wrapped ordered positions from BuildGridFast
         self._post_vjp, self._proj, self._heads_vjp = {}, {}, None
-        # Fused fast-mode per-atom kernels: FP16x3 (22-bit) _post (F=128) and TF32x3 _project.
-        # Strict mode uses JAX TF32x3 everywhere so no FP16 representation is introduced.
+        # Fused per-atom kernels: TF32x3 FP32-QKV _project (both strict and fast) and
+        # 22-bit FP16x3 _post (F=128, fast mode only).
         st = eng.statics
         is_f32 = (st["dtype"] == jnp.float32)
         max_optin = build.smem()[0]
-        self._use_fused_proj = is_f32 and self.is_fp16 and (eng.nh in (4, 8)) and (max_optin >= 64000)
+        self._use_fused_proj = is_f32 and (eng.nh in (4, 8)) and (max_optin >= 78000)
         can_p128 = (eng.F == 128 and eng.nh == 4 and eng.M == 24 and max_optin >= 220000)
         self._fused_post_kind = 128 if (is_f32 and self.is_fp16 and can_p128) else None
         self._post_args = []
@@ -505,7 +504,7 @@ class CudaKernels:
             F, NH, M = eng.F, eng.nh, eng.M
             f32, f16, i32, S = jnp.float32, jnp.float16, jnp.int32, jax.ShapeDtypeStruct
             dt_w = f16 if self.is_fp16 else f32
-            dt_sc = f16 if self.is_fp16 else f32
+            dt_sc = f32
             # the pair-indexed buffers hold this device's range of rows: its nl K directed
             # slots mapped via 1-bit signed PIDX (no shadow slots) onto its unordered pairs
             # (each once where the range is every row: n K / 2; else at most K a row, a pair
@@ -573,26 +572,26 @@ class CudaKernels:
 
     def _pack_proj(self, proj):
         q1, k1, v1, q2, k2 = proj
-        dt = jnp.float16 if self.is_fp16 else jnp.float32
-        return (jnp.stack([q1, k1], axis=-1).astype(dt),
-                v1.astype(dt),
-                jnp.stack([q2, k2], axis=-1).astype(dt))
+        return (jnp.stack([q1, k1], axis=-1).astype(jnp.float32),
+                v1.astype(jnp.float32),
+                jnp.stack([q2, k2], axis=-1).astype(jnp.float32))
 
     def _proj_and_pack(self, li, xt):
         eng = self.eng
         n_a, NH, F = xt.shape[0], eng.nh, eng.F
         S = jax.ShapeDtypeStruct
-        dt = jnp.float16 if self.is_fp16 else jnp.float32
         if self._use_fused_proj:
             qk1, v1, qk2, inv_rms = jax.ffi.ffi_call(
-                f"{self.prefix}_proj_fwd_tf32x3_f16",
-                (S((n_a, F, 2), dt), S((n_a, F), dt), S((n_a, F, 2), dt), S((n_a, NH, 4), jnp.float32)))(
+                f"{self.prefix}_proj_fwd_tf32x3_f32",
+                (S((n_a, F, 2), jnp.float32), S((n_a, F), jnp.float32),
+                 S((n_a, F, 2), jnp.float32), S((n_a, NH, 4), jnp.float32)))(
                 xt, self._W_qkv[li], nh=np.int64(NH), do_norm=np.int64(int(eng.statics["qk_norm"])))
             return (qk1, v1, qk2), ((qk1, qk2), inv_rms, True)
         y = jnp.einsum("hki,nhi->nhk", self._W_qkv[li], xt.reshape(n_a, NH, 32), precision=self._proj_prec)
-        fn_name = f"{self.prefix}_{'qk_pack_f16' if self.is_fp16 else 'qk_pack_f32'}"
         qk1, v1, qk2, inv_rms = jax.ffi.ffi_call(
-            fn_name, (S((n_a, F, 2), dt), S((n_a, F), dt), S((n_a, F, 2), dt), S((n_a, NH, 4), jnp.float32)))(
+            f"{self.prefix}_qk_pack_f32",
+            (S((n_a, F, 2), jnp.float32), S((n_a, F), jnp.float32),
+             S((n_a, F, 2), jnp.float32), S((n_a, NH, 4), jnp.float32)))(
             y, nh=np.int64(NH), do_norm=np.int64(int(eng.statics["qk_norm"])))
         return (qk1, v1, qk2), (y, inv_rms, False)
 
@@ -602,7 +601,7 @@ class CudaKernels:
         n_a, NH, F = g[0].shape[0], eng.nh, eng.F
         if fused:
             qk1, qk2 = first
-            return jax.ffi.ffi_call(f"{self.prefix}_proj_bwd_tf32x3", jax.ShapeDtypeStruct((n_a, F), jnp.float32))(
+            return jax.ffi.ffi_call(f"{self.prefix}_proj_bwd_tf32x3_f32", jax.ShapeDtypeStruct((n_a, F), jnp.float32))(
                 qk1, qk2, inv_rms, *g, self._W_qkv[li], nh=np.int64(NH), do_norm=np.int64(int(eng.statics["qk_norm"])))
         gy = jax.ffi.ffi_call(f"{self.prefix}_qk_bwd", jax.ShapeDtypeStruct((n_a, NH, 160), jnp.float32))(
             first, inv_rms, *g, nh=np.int64(NH), do_norm=np.int64(int(eng.statics["qk_norm"])))
@@ -794,10 +793,9 @@ class CudaKernels:
         else:
             xt = eng._x_in(li, x_l, eng.elem)
             pk, psaved = self._proj_and_pack(li, xt)
-        gdx_q = gdx.astype(jnp.float16) if self.is_fp16 else gdx
-        SC, GFV = self._pair_backward(c, li, pk, ev_l, gdx_q, gdev, self._pp, Sp)
+        SC, GFV = self._pair_backward(c, li, pk, ev_l, gdx, gdev, self._pp, Sp)
         qk1, _, qk2 = pk
-        *g, gev, f = c["gather"](qk1, qk2, gdx_q, Wst, SC, GFV, gdev, jnp.stack(f3).astype(jnp.float32),
+        *g, gev, f = c["gather"](qk1, qk2, gdx, Wst, SC, GFV, gdev, jnp.stack(f3).astype(jnp.float32),
                                  nbr, cnt, self._pp[2], _row_arg(eng._r0, eng._r0))
         f = tuple(f)                          # forces and the per-axis virial
         if li == 0:                           # no layer below takes dE/dx_in (_g_x_below)
@@ -847,15 +845,14 @@ class CudaKernels:
         proj = eng._projections(li, carry[0] if inplace else x_l, range(5))
         pk = self._pack_proj(proj)
         qk1, _, qk2 = pk
-        gdx_q = gdx.astype(jnp.float16) if self.is_fp16 else gdx
 
         def chunk(start, first_new, carry):
             g_xin, g_ev, f = carry
             row = _row_arg(start, first_new)
             rec = self._records(pos3, nbr, cnt, row, nc)
             S, Wst = self._pairs(c, li, pk, ev, rec)
-            SC, GFV = self._pair_backward(c, li, pk, ev, gdx_q, gdev, rec, S)
-            *g, g_ev, f = c["gather"](qk1, qk2, gdx_q, Wst, SC, GFV, g_ev, f, nbr, cnt, rec[2], row)
+            SC, GFV = self._pair_backward(c, li, pk, ev, gdx, gdev, rec, S)
+            *g, g_ev, f = c["gather"](qk1, qk2, gdx, Wst, SC, GFV, g_ev, f, nbr, cnt, rec[2], row)
             if li > 0:                        # layer 0's input is the constant embedding
                 rows = jax.lax.dynamic_slice_in_dim(g_xin if inplace else x_l, start, nc)
                 xt = eng._x_in(li, rows, jax.lax.dynamic_slice_in_dim(eng.elem, start, nc))
