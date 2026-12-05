@@ -179,7 +179,14 @@ __device__ __forceinline__ void edge_disp(const double* px, const double* py, co
 // the pipelines' named barriers (producer / consumer warps) and the persistent tile loop
 __device__ __forceinline__ void bar_sync(int id, int n) { asm volatile("bar.sync %0, %1;" ::"r"(id), "r"(n) : "memory"); }
 __device__ __forceinline__ void bar_arrive(int id, int n) { asm volatile("bar.arrive %0, %1;" ::"r"(id), "r"(n) : "memory"); }
-__device__ __forceinline__ int tile_of(int i) { return i * gridDim.x + blockIdx.x; }
+__device__ __forceinline__ int tile_of(int i) {
+#if defined(CHUNK_SCHED)
+  constexpr int CS = CHUNK_SCHED;
+  return (i / CS) * ((int)gridDim.x * CS) + (int)blockIdx.x * CS + (i % CS);
+#else
+  return i * (int)gridDim.x + (int)blockIdx.x;
+#endif
+}
 
 // a 16 x 8 fp32 tile (rows r0.., columns c0..) as the m16k8 A fragment: lanes 0-7 address rows
 // 0-7 at column c0, 8-15 rows 0-7 at c0 + 4, 16-23 rows 8-15 at c0, 24-31 rows 8-15 at c0 + 4
