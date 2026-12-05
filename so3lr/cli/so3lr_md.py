@@ -2986,14 +2986,27 @@ def run_on_flash(settings: Dict, atoms, task: str, start: Callable):
     structure or a list of them; ``flash.check.flash_problem``). Returns (True, start's
     result), or (False, None) after logging why the neighbour-list potential runs instead;
     ``engine: flash`` raises instead of falling back. ``start`` raising ``FlashUnavailable``
-    (the engine failed before anything was written) falls back too."""
-    from so3lr.flash.check import flash_problem, validate_options
+    (the engine failed before anything was written) falls back too. ``engine: cpu`` runs
+    ``start`` on the CPU engine (``flash.md.CpuEngine`` behind the same loops) where
+    ``flash.check.cpu_problem`` allows it, and raises where not (it never falls back)."""
+    from so3lr.flash.check import cpu_problem, device_problem, flash_problem, validate_options
     validate_options(settings)
     engine = settings.get('engine') or 'auto'
     if engine == 'standard':
         get_reporter().update_info(engine='standard', device_count=1, kernels='JAX')
         logger.info("Engine: neighbour-list potential (--engine standard)")
         return False, None
+    if engine == 'cpu':
+        problem = cpu_problem(settings, atoms, task=task)
+        if problem:
+            raise ValueError(f"--engine cpu: {problem}")
+        from so3lr.flash import md as flash_md
+        logger.info("Engine: CPU (--engine cpu)")
+        get_reporter().update_info(engine='cpu', device_count=1, kernels='C++')
+        try:
+            return True, start(flash_md)
+        except flash_md.FlashUnavailable as exc:
+            raise RuntimeError(f"--engine cpu: the CPU engine failed to start: {exc}") from exc
     problem = flash_problem(settings, atoms, task=task)
     if problem is None:
         try:
@@ -3013,6 +3026,15 @@ def run_on_flash(settings: Dict, atoms, task: str, start: Callable):
     if engine == 'flash':
         raise ValueError(f"--engine flash: {problem}")
     logger.info(f"Engine: neighbour-list potential (flash cannot: {problem})")
+    # auto stays on the neighbour-list potential without a GPU (the CPU engine is asked for):
+    # a hint where it could run, which never stops the run
+    try:
+        hint = device_problem() is not None and cpu_problem(settings, atoms, task=task) is None
+    except Exception:
+        hint = False
+    if hint:
+        logger.info("Engine: --engine cpu would run this on the CPU engine (C++ kernels: on a CPU-only "
+                    "node usually much faster than the neighbour-list potential)")
     get_reporter().update_info(engine='standard', device_count=1, kernels='JAX')
     return False, None
 

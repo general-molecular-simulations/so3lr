@@ -1470,8 +1470,9 @@ class FlashSO3LR:
                  keep_layer_inputs=True, keep_attention=False, split_channels=False,
                  split_blocks=False, pme_electrostatics=None, pme_dispersion=None, box_margin=0.0,
                  devices=1, atoms_per_program=None, size=None, kernels=None, kernel_precision=None,
-                 _default_precision="strict",
-                 sort_atoms=True, staged=False, remove_net_force=False, layer0_tables=None, elements=None):
+                 _default_precision="strict", sort_atoms=True, staged=False, remove_net_force=False,
+                 layer0_tables=None, elements=None,
+                 table_intervals=TABLE_INTERVALS, pair_intervals=PAIR_INTERVALS):
         degrees = [int(d) for d in statics["degrees"]]
         self.nh = int(statics["num_heads"])
         # one head per degree entry, each on its own block of G features (so3lr-tauri-s/m: 4 x 32,
@@ -1576,8 +1577,10 @@ class FlashSO3LR:
         self.elem = jnp.asarray(inv.astype(np.int32))
         self.x0_table = self._embed_table(jnp.asarray(zu), jnp.asarray(counts, dt), total_charge, total_spin)
         # radial tables per layer, both filters
+        ti = int(table_intervals)
+        pi = int(pair_intervals)
         r_max = 1.05 * self.rc
-        self.table_grid = grid = np.linspace(0.0, r_max, TABLE_INTERVALS + 1)
+        self.table_grid = grid = np.linspace(0.0, r_max, ti + 1)
         self.tables = []
         for li in range(statics["num_layers"]):
             p = params[f"layers_{li}"]["attention_block"]
@@ -1586,8 +1589,8 @@ class FlashSO3LR:
                 v, d = _radial_table(p, (f + "_layer_1", f + "_layer_2"), statics["num_radial_basis_fn"], grid)
                 t += [jnp.asarray(v, dt), jnp.asarray(d, dt)]
             self.tables.append(t)
-        self.scal = jnp.asarray([1.0 / statics["avg_num_neighbors"], r_max / TABLE_INTERVALS,
-                                 TABLE_INTERVALS, self.rc], dt)
+        self.scal = jnp.asarray([1.0 / statics["avg_num_neighbors"], r_max / ti,
+                                 ti, self.rc], dt)
         self.sr_scal = self.scal.at[0].set(ASE_UNITS["ke"])
         self.geo = jnp.asarray([self.rc ** 2], dt)
         self.rep_a = jnp.asarray(params["repulsion_a"], dt).reshape(-1)
@@ -1610,19 +1613,22 @@ class FlashSO3LR:
         # the pair tables' end: 8 sigma, past which phi is in closed form (_far_field); with
         # PME the cutoff (the dispersion mesh's table shares the grid)
         self.r_tab = self.rc_lr if self.pme_el or self.pme_disp or not self.elec else min(self.rc_lr, 8.0 * sig)
-        phi, dphi, phs = _phi_table(self.rc_lr, sig if self.elec else 1.0, PAIR_INTERVALS,
+        phi, dphi, phs = _phi_table(self.rc_lr, sig if self.elec else 1.0, pi,
                                     smearing=self.pme_el[0] if self.pme_el else None, end=self.r_tab)
         self.phi_v, self.phi_d = jnp.asarray(phi, dt), jnp.asarray(dphi, dt)
         if self.pme_disp:
-            lr6, dlr6 = _c6_lr_table(self.rc_lr, self.pme_disp[0] / ASE_UNITS["bohr"], PAIR_INTERVALS,
+            lr6, dlr6 = _c6_lr_table(self.rc_lr, self.pme_disp[0] / ASE_UNITS["bohr"], pi,
                                      ASE_UNITS["bohr"])
             self.c6lr_v, self.c6lr_d = jnp.asarray(lr6, dt), jnp.asarray(dlr6, dt)
         else:
             self.c6lr_v = self.c6lr_d = jnp.zeros((2,), dt)
-        self.lrs = jnp.asarray([self.rc_lr, phs, PAIR_INTERVALS, ASE_UNITS["ke"],
-                                self.rc_lr - statics["dispersion_energy_cutoff_lr_damping"],
-                                statics["dispersion_energy_scale"], float(statics["fine_structure"]) ** (-4.0 / 21.0),
-                                ASE_UNITS["hartree"], ASE_UNITS["bohr"], self.reach, self.r_tab], dt)
+        self.lr_params = dict(
+            rc_lr=self.rc_lr, phs=phs, pi=pi, ke=ASE_UNITS["ke"],
+            dstart=self.rc_lr - statics["dispersion_energy_cutoff_lr_damping"],
+            gsc=statics["dispersion_energy_scale"], fs=float(statics["fine_structure"]) ** (-4.0 / 21.0),
+            hartree=ASE_UNITS["hartree"], bohr=ASE_UNITS["bohr"], reach=self.reach, r_tab=self.r_tab)
+        self.lrs = jnp.asarray([self.lr_params[k] for k in (
+            "rc_lr", "phs", "pi", "ke", "dstart", "gsc", "fs", "hartree", "bohr", "reach", "r_tab")], dt)
         self.alphas = jnp.asarray(statics["dispersion_alphas"], dt)
         self.c6tab = jnp.asarray(statics["dispersion_c6"], dt)
         self.lr_programs = lr_programs()
