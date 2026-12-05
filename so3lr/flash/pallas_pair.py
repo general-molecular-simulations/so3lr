@@ -40,7 +40,8 @@ def pallas_precision(precision=None, default="strict"):
 def _dot(a, b, mode="tf32x3"):
     if mode == "fp16":
         return jnp.dot(a.astype(jnp.float16), b.astype(jnp.float16), preferred_element_type=jnp.float32)
-    prec = lax.DotAlgorithmPreset.TF32_TF32_F32_X3 if (mode == "tf32x3" and not E.is_rocm()) else lax.Precision.HIGHEST
+    use_x3 = mode == "tf32x3" and jax.default_backend() == "gpu" and not E.is_rocm()
+    prec = lax.DotAlgorithmPreset.TF32_TF32_F32_X3 if use_x3 else lax.Precision.HIGHEST
     return jnp.dot(a, b, precision=prec, preferred_element_type=a.dtype)
 
 

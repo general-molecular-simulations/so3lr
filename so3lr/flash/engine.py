@@ -150,8 +150,9 @@ def _mm(a, b, x3=False, fast_mm=False):
     backward), whose float32 energies and forces are as close to float64."""
     if a.dtype == jnp.float32 and fast_mm:
         return jnp.dot(a.astype(jnp.float16), b.astype(jnp.float16), preferred_element_type=jnp.float32)
-    # no TF32 on ROCm
-    precision = lax.DotAlgorithmPreset.TF32_TF32_F32_X3 if x3 and not is_rocm() else lax.Precision.HIGHEST
+    # TF32x3 only on NVIDIA GPUs (not ROCm or CPU)
+    use_x3 = x3 and jax.default_backend() == "gpu" and not is_rocm()
+    precision = lax.DotAlgorithmPreset.TF32_TF32_F32_X3 if use_x3 else lax.Precision.HIGHEST
     return jnp.dot(a, b, precision=precision, preferred_element_type=a.dtype)
 
 
@@ -1789,7 +1790,8 @@ class FlashSO3LR:
             self.params["x0_lambdas"][li] * x0
 
     def _mlp_prec_ctx(self):
-        if self.cuda_kernels is None and self.dtype == jnp.float32 and not is_rocm():
+        if (self.cuda_kernels is None and self.dtype == jnp.float32
+                and jax.default_backend() == "gpu" and not is_rocm()):
             return jax.default_matmul_precision("TF32_TF32_F32_X3" if self.P == 1 else "highest")
         return contextlib.nullcontext()
 
