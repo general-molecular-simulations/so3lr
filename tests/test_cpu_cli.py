@@ -30,7 +30,8 @@ def _engine_runs():
     return cpp.problem()
 
 
-RUNS = pytest.mark.skipif(_engine_runs() is not None, reason=str(_engine_runs()))
+_WHY = _engine_runs()
+RUNS = pytest.mark.skipif(_WHY is not None, reason=str(_WHY))
 
 
 def _cli(args, monkeypatch, cwd):
@@ -372,28 +373,22 @@ def test_npt_box_limit_error_saves_restart_checkpoint(tmp_path, monkeypatch):
     assert (tmp_path / "out.extxyz").is_file()
 
 
-def test_auto_stays_on_neighbour_lists_and_says_cpu_could_run(monkeypatch):
+def test_auto_stays_on_neighbour_lists_and_says_cpu_could_run(monkeypatch, caplog):
     """Without a GPU, auto keeps the neighbour-list potential (as before the CPU engine) and logs
     that --engine cpu could run the request; with a request the CPU engine declines, no hint."""
     from so3lr.cli import so3lr_md
     from so3lr.flash import check, cpp
     monkeypatch.setattr(check, "device_problem", lambda: "no GPU here")
     monkeypatch.setattr(cpp, "problem", lambda: None)
-    lines = []
-    handler = logging.Handler()
-    handler.emit = lambda record: lines.append(record.getMessage())
-    logger = logging.getLogger("SO3LR")
-    logger.addHandler(handler)
-    monkeypatch.setattr(logger, "level", logging.INFO)
-    try:
+    monkeypatch.setattr(logging.getLogger("SO3LR"), "propagate", True)
+    with caplog.at_level(logging.INFO, logger="SO3LR"):
         for change, hint in ((dict(engine="auto"), True), (dict(engine="auto", observables=["dipole_vec"]), False)):
-            lines.clear()
+            caplog.clear()
             ran, _ = so3lr_md.run_on_flash(_settings(**change), _water(), "md", lambda m: pytest.fail("flash ran"))
             assert not ran
+            lines = [r.getMessage() for r in caplog.records if r.name == "SO3LR"]
             assert any("Engine: neighbour-list potential (flash cannot:" in ln for ln in lines), lines
             assert any("--engine cpu would run this" in ln for ln in lines) == hint, lines
-    finally:
-        logger.removeHandler(handler)
 
 
 def test_prepare_cpu_engine(monkeypatch):
@@ -403,7 +398,7 @@ def test_prepare_cpu_engine(monkeypatch):
     from so3lr.flash import check, cpp
     calls = []
     monkeypatch.setattr(cpp, "single_arena", lambda: calls.append("arena"))
-    monkeypatch.setattr(cpp, "numa_interleave", lambda n: calls.append(("numa", n)))
+    monkeypatch.setattr(cpp, "numa_interleave", lambda n: calls.append(("numa", n() if callable(n) else n)))
     monkeypatch.setattr(cpp, "compile_cache", lambda: calls.append("cache"))
     monkeypatch.delenv("JAX_PLATFORMS", raising=False)
     check.prepare_cpu_engine(dict(engine="auto"))
@@ -477,6 +472,16 @@ def test_numa_interleave_policy(monkeypatch):
         monkeypatch.setattr(cpp, "_cpu_topology", lambda cpus: {c: nps1[c] for c in cpus})
         monkeypatch.setenv("SO3LR_CPU_INTERLEAVE", "all")
         assert run(20000) == [0, 1]
+        # Lazy callable is not invoked when cheap gates exit early (or in socket/all modes), only in auto on NPS4.
+        counted = []
+        monkeypatch.setenv("SO3LR_CPU_INTERLEAVE", "all")
+        assert run(lambda: counted.append(1) or 1536) == [0, 1] and not counted
+        monkeypatch.setenv("SO3LR_CPU_INTERLEAVE", "auto")
+        assert run(lambda: counted.append(1) or 1536) is None and not counted   # NPS1 exits before calling
+        monkeypatch.setattr(cpp, "_cpu_topology", lambda cpus: {c: topo[c] for c in cpus})
+        assert run(lambda: counted.append(1) or 1536) == socket0 and len(counted) == 1
+        monkeypatch.setattr(cpp.sys, "platform", "darwin")
+        assert run(lambda: counted.append(1) or 1536) is None and len(counted) == 1
     finally:
         cpp._INTERLEAVE.clear()
 

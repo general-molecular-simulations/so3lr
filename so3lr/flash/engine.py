@@ -1249,6 +1249,17 @@ def _lagrange4(u, n, dt):
     return idx, w, dw
 
 
+def _k2_axes(shape, Lk, dt):
+    """Squared wavevector axes (kx^2, ky^2, kz^2) on the half spectrum of a PME mesh."""
+    n0, n1, n2 = shape
+
+    def freq(nn, lk, half=False):
+        m = (np.fft.rfftfreq(nn) if half else np.fft.fftfreq(nn)) * nn
+        return jnp.asarray(2.0 * np.pi * m, dt) / jnp.asarray(lk, dt)
+    kx, ky, kz = freq(n0, Lk[0]), freq(n1, Lk[1]), freq(n2, Lk[2], half=True)
+    return kx[:, None, None] ** 2, ky[None, :, None] ** 2, kz[None, None, :] ** 2
+
+
 def _pme_mesh(pos3, w, L, shape, Lk, kernel, dt, chunk, at=None, spread_fn=None, gather_fn=None):
     """At every atom i, phi_i = sum_m W_i(m) (K * rho)(m) / V and d phi_i / d r_i (three
     arrays; W_j alone moves with r_j): rho = sum_j w_j W_j on the mesh, K = kernel(k2)
@@ -1286,11 +1297,7 @@ def _pme_mesh(pos3, w, L, shape, Lk, kernel, dt, chunk, at=None, spread_fn=None,
             return rho.at[flat.reshape(-1)].add(vals.reshape(-1))
         rho = lax.fori_loop(0, nch, spread, jnp.zeros((n0 * n1 * n2,), dt))
 
-    def freq(nn, lk, half=False):
-        m = (np.fft.rfftfreq(nn) if half else np.fft.fftfreq(nn)) * nn
-        return jnp.asarray(2.0 * np.pi * m, dt) / jnp.asarray(lk, dt)
-    kx, ky, kz = freq(n0, Lk[0]), freq(n1, Lk[1]), freq(n2, Lk[2], half=True)
-    k2a = (kx[:, None, None] ** 2, ky[None, :, None] ** 2, kz[None, None, :] ** 2)
+    k2a = _k2_axes(shape, Lk, dt)
     k2 = k2a[0] + k2a[1] + k2a[2]
     rho_hat = jnp.fft.rfftn(rho.reshape(shape))
     del rho
@@ -1473,7 +1480,9 @@ class FlashSO3LR:
     (``layer0.py``: the same energy and forces, a third to a half less attention work);
     None: on NVIDIA GPUs (not yet measured on ROCm) where the system's elements allow.
     elements: (atomic numbers, counts) the embedding is made for, sorted, a superset of z's
-    (domains.py: each domain's engine embeds the whole system's); default z's own."""
+    (domains.py: each domain's engine embeds the whole system's); default z's own.
+    layout: build the GPU cell-grid layout, GPU kernels and jitted programs (False: keep only
+    the model tables, per-atom functions and PME mesh shapes, used by CpuSO3LR)."""
 
     def __init__(self, params, statics, z, box, *, total_charge=0.0, total_spin=0.0,
                  equilibration_charge=None, tile=1 << 17, max_neighbours=None, lr_scratch=1024,
@@ -1482,7 +1491,7 @@ class FlashSO3LR:
                  devices=1, atoms_per_program=None, size=None, kernels=None, kernel_precision=None,
                  _default_precision="strict", sort_atoms=True, staged=False, remove_net_force=False,
                  layer0_tables=None, elements=None,
-                 table_intervals=TABLE_INTERVALS, pair_intervals=PAIR_INTERVALS):
+                 table_intervals=TABLE_INTERVALS, pair_intervals=PAIR_INTERVALS, layout=True):
         degrees = [int(d) for d in statics["degrees"]]
         self.nh = int(statics["num_heads"])
         # one head per degree entry, each on its own block of G features (so3lr-tauri-s/m: 4 x 32,
@@ -1497,7 +1506,7 @@ class FlashSO3LR:
         # free space: a periodic box with room for the atoms and the cutoffs, laid out again
         # if they outgrow it (_fit)
         self.vacuum = box is None
-        if self.vacuum and size is None:
+        if self.vacuum and layout and size is None:
             raise ValueError("free space (box None) needs the atoms' size")
         if not self.vacuum:
             box = np.asarray(box, np.float64).reshape(3, 3)
@@ -1646,6 +1655,12 @@ class FlashSO3LR:
         self.maxh = min(self.lr_scratch, n)        # long-range scratch per atom; the layout adjusts it
         self.builds = 0
         self.atoms_per_program = atoms_per_program
+        if not layout:
+            self.cuda_kernels = None
+            self._fused_heads = None
+            self.mesh_el, self.mesh_disp = (None, None) if self.vacuum else check_pme_meshes(
+                self._meshes([float(v) for v in np.diag(box)]))
+            return
         if self.vacuum:
             self._fit(size)
         else:

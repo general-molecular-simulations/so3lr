@@ -182,7 +182,8 @@ def prepare_cpu_engine(settings):
         os.environ["JAX_PLATFORMS"] = "cpu"
     from so3lr.flash.cpp import compile_cache, jax_started, numa_interleave, single_arena
     single_arena()
-    numa_interleave(_structure_atoms(settings.get("input_file")))     # several NUMA nodes: pages interleaved
+    path = settings.get("input_file")
+    numa_interleave(None if not path else lambda: _structure_atoms(path))   # lazy: skipped when gates exit early
     if platform:            # JAX reads $JAX_PLATFORMS when it is imported: also where it already was
         import jax
         if not jax_started():
@@ -191,8 +192,8 @@ def prepare_cpu_engine(settings):
 
 
 def _structure_atoms(path):
-    """The atoms of the first structure in path, or None, before JAX starts: an xyz file's first
-    line, else ASE's read of a file under 8 MiB (a larger one is no small system)."""
+    """The atom count of the structure in path, or None, before JAX starts: an xyz file's first
+    line, else ASE's read of the last frame for a file under 8 MiB (a larger one is no small system)."""
     try:
         if not path or not os.path.isfile(path):
             return None
@@ -201,7 +202,7 @@ def _structure_atoms(path):
                 return int(f.readline().split()[0])
         if os.path.getsize(path) < 8 << 20:
             from ase.io import read
-            return len(read(path, index=0))
+            return len(read(path, index=-1))
     except Exception:           # unreadable here: the run reports it where it reads the file
         return None
     return None
@@ -212,17 +213,22 @@ class CpuBoxLimitError(ValueError):
 
 
 def cpu_box_problem(box, cutoff, lr_cutoff):
-    """Why the CPU engine cannot take this box (lattice vectors as rows; None: free space), or
-    None: it takes orthorhombic boxes at least twice the larger cutoff across (its rows keep
-    one image of each partner, the minimum image)."""
+    """Why the CPU engine cannot take this box (3x3 lattice vectors as rows, or 3 orthorhombic
+    side lengths; None: free space), or None: it takes orthorhombic boxes at least twice the
+    larger cutoff across (its rows keep one image of each partner, the minimum image)."""
     if box is None:
         return None
-    box = np.asarray(box, np.float64).reshape(3, 3)
-    if np.abs(box - np.diag(np.diag(box))).max() > 1e-9:
-        return "it takes orthorhombic boxes only"
+    arr = np.asarray(box, np.float64)
+    if arr.shape == (3,):
+        L = arr
+    else:
+        arr = arr.reshape(3, 3)
+        L = np.diag(arr)
+        if np.abs(arr - np.diag(L)).max() > 1e-9:
+            return "it takes orthorhombic boxes only"
     reach = max(float(cutoff), float(lr_cutoff))
-    if np.diag(box).min() < 2.0 * reach:
-        return (f"the box ({', '.join(f'{v:g}' for v in np.diag(box))} A) is under twice the long-range "
+    if L.min() < 2.0 * reach:
+        return (f"the box ({', '.join(f'{v:g}' for v in L)} A) is under twice the long-range "
                 f"cutoff ({reach:g} A) across (the minimum image)")
     return None
 

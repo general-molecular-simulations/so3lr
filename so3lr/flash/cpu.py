@@ -95,6 +95,7 @@ Developer knobs (the defaults are the measured best; for experiments and the tes
 """
 from __future__ import annotations
 
+import functools
 import os
 import time
 from typing import NamedTuple
@@ -147,7 +148,8 @@ def _spatial_order(R, box, cell):
     Morton's octant jump discontinuities, shrinking cross-range halo surfaces ~25-35% and
     improving partner cache locality."""
     if box is not None:
-        L = np.diag(np.asarray(box, np.float64).reshape(3, 3))
+        arr = np.asarray(box, np.float64)
+        L = arr if arr.shape == (3,) else np.diag(arr.reshape(3, 3))
         x = np.mod(R, L) / L
         nc = np.maximum(np.floor(L / cell), 1)
     else:
@@ -220,14 +222,8 @@ def _workers(n=0):
         return ncpu
 
 
-def _sockets():
-    """The physical cores of the CPUs this process may run on, per socket (package), in the
-    kernels' order (pin.h's ordered_cpus: the socket with the most of them first); [] where the
-    topology is unknown (not Linux)."""
-    try:
-        cpus = sorted(os.sched_getaffinity(0))
-    except AttributeError:
-        return []
+@functools.cache
+def _sockets_for(cpus):
     cores = {}
     for c in cpus:
         try:
@@ -236,9 +232,20 @@ def _sockets():
             with open(f"/sys/devices/system/cpu/cpu{c}/topology/core_id") as f:
                 core = int(f.read())
         except (OSError, ValueError):
-            return []
+            return ()
         cores.setdefault(pkg, set()).add(core)
-    return sorted((len(v) for v in cores.values()), reverse=True)
+    return tuple(sorted((len(v) for v in cores.values()), reverse=True))
+
+
+def _sockets():
+    """The physical cores of the CPUs this process may run on, per socket (package), in the
+    kernels' order (pin.h's ordered_cpus: the socket with the most of them first); [] where the
+    topology is unknown (not Linux). Cached per CPU affinity set."""
+    try:
+        cpus = tuple(sorted(os.sched_getaffinity(0)))
+    except AttributeError:
+        return []
+    return list(_sockets_for(cpus))
 
 
 def team(n):
@@ -447,15 +454,18 @@ class CpuSO3LR:
         pi_default = PAIR_INTERVALS_F32 if model_dt == np.float32 else E.PAIR_INTERVALS
         ti = int(os.environ.get("SO3LR_CPU_TABLE_INTERVALS", ti_default))
         pi = int(os.environ.get("SO3LR_CPU_PAIR_INTERVALS", pi_default))
-        # the flash engine's model: its parameters, tables and per-atom functions (no kernels run)
+        # the flash engine's model: its parameters, tables and per-atom functions (no GPU layout/kernels)
+        box_L = None
+        if box is not None:
+            arr = np.asarray(box, np.float64)
+            box_L = (arr if arr.shape == (3,) else np.diag(arr.reshape(3, 3))).copy()
         self.m = m = E.FlashSO3LR(
-            params, statics, z, None if box is None else np.asarray(box, np.float64), total_charge=total_charge,
+            params, statics, z, None if box_L is None else np.diag(box_L), total_charge=total_charge,
             total_spin=total_spin, equilibration_charge=equilibration_charge,
             pme_electrostatics=pme_electrostatics, pme_dispersion=pme_dispersion,
-            size=None if self.periodic else 10.0, kernels="pallas", layer0_tables=False, sort_atoms=False,
-            table_intervals=ti, pair_intervals=pi)
+            table_intervals=ti, pair_intervals=pi, layout=False)
         self.params, self.statics = params, statics
-        self.box = None if box is None else np.diag(np.asarray(box, np.float64).reshape(3, 3)).copy()
+        self.box = box_L
         self.dtype = m.dtype
         self.rc, self.rc_lr = m.rc, m.rc_lr
         self.G, self.ND, self.M = m.G, m.nh, m.M
@@ -498,6 +508,16 @@ class CpuSO3LR:
     def remove_net_force(self):
         """Whether net force is subtracted from forces (read-only; baked into compiled calls)."""
         return self._remove_net_force
+
+    def describe(self):
+        """One-line summary of this engine's runtime configuration for logging."""
+        if self.kernels != "cpp":
+            return f"CPU engine: {self.n} atoms, jnp kernels"
+        t = (f"{self.team} threads"
+             + (f", {self._other} timed against them after a few calls" if self._other else ""))
+        path = "hybrid" if self.hybrid else "gather"
+        return (f"CPU engine: {self.n} atoms, C++ kernels on {t}, {path} attention"
+                + (", kernels on their own thread" if self.server else ""))
 
     # ---- C++ kernels ----------------------------------------------------------------------
     def _kernels(self, kernels):
@@ -1200,18 +1220,8 @@ class CpuSO3LR:
         """K(k^2) on the half spectrum of the mesh and dK/d(k^2): the box's (computed once per box)."""
         from functools import partial
         pot_fn, _ = E._pme_potential(kind)
-        k2 = sum(self._k2_axes(shape, Lk))
+        k2 = sum(E._k2_axes(shape, Lk, self.dtype))
         return jax.jvp(partial(pot_fn.lr, smearing), (k2,), (jnp.ones_like(k2),))
-
-    def _k2_axes(self, shape, Lk):
-        dt = self.dtype
-        n0, n1, n2 = shape
-
-        def freq(nn, lk, half=False):
-            m_ = (np.fft.rfftfreq(nn) if half else np.fft.fftfreq(nn)) * nn
-            return jnp.asarray(2.0 * np.pi * m_, dt) / jnp.asarray(lk, dt)
-        kx, ky, kz = freq(n0, Lk[0]), freq(n1, Lk[1]), freq(n2, Lk[2], half=True)
-        return kx[:, None, None] ** 2, ky[None, :, None] ** 2, kz[None, None, :] ** 2
 
     def _mesh_cpp(self, R, L0, eps, q, w_disp, kerns, strain, meshes, pme_cst):
         """PME mesh terms on the C++ path (pme.cc for power-of-two meshes, else XLA FFT fallback)."""
@@ -1361,18 +1371,19 @@ class CpuSO3LR:
         return float(e), np.asarray(F, np.float64)
 
     def _box(self, box):
-        """The box's lengths (the engine's when None), checked once per box."""
+        """The box's lengths (the engine's when None; accepts 3x3 or 3 side lengths), checked once per box."""
         if box is None:
             return self.box
-        key = np.asarray(box, np.float64).tobytes()
+        arr = np.asarray(box, np.float64)
+        key = (arr.shape, arr.tobytes())
         if key != self._box_key:
-            why = box_problem(box, self.rc, self.rc_lr)
+            why = box_problem(arr, self.rc, self.rc_lr)
             if why:
                 raise CpuBoxLimitError(
                     f"CPU engine: {why}. Use --engine flash or --engine standard, or a smaller --lr-cutoff.")
             if not self.periodic:
                 raise ValueError("CPU engine: a box for an engine built for free space")
-            self._box_L = np.diag(np.asarray(box, np.float64).reshape(3, 3)).copy()
+            self._box_L = (arr if arr.shape == (3,) else np.diag(arr.reshape(3, 3))).copy()
             self._box_key = key
         return self._box_L
 

@@ -267,17 +267,13 @@ class CpuEngine:
         R = np.asarray(atoms.get_positions() if positions is None else positions, np.float64)
         L = None if self.vacuum else np.diag(np.asarray(atoms.cell[:], np.float64)).copy()
         from .cpu import CpuSO3LR
-        self.cpu = CpuSO3LR(self.params, self.statics, self.numbers, None if L is None else np.diag(L),
-                            positions=R, **self._kw)
+        self.cpu = CpuSO3LR(self.params, self.statics, self.numbers, L, positions=R, **self._kw)
         self.L0 = self.box = L
         self._seen_meshes = {self.cpu.meshes}
         self._evictions = 0
         self.builds = 1
         cpu = self.cpu
-        team = (f"{cpu.team} threads" + (f", {cpu._other} timed against them after a few calls" if cpu._other else ""))
-        path = "hybrid" if cpu.hybrid else "gather"
-        logger.info(f"CPU engine: {len(atoms)} atoms, C++ kernels on {team}, {path} attention"
-                    + (", kernels on their own thread" if cpu.server else ""))
+        logger.info(cpu.describe())
         from so3lr.flash.cpp import numa_interleave_nodes
         if numa_interleave_nodes():
             logger.info(f"CPU engine: memory interleaved over NUMA nodes {numa_interleave_nodes()} "
@@ -307,17 +303,14 @@ class CpuEngine:
             self.L0 = L
         self.box = L
 
-    def _box_mat(self):
-        return None if self.box is None else np.diag(self.box)
-
     def energy_forces_staged(self, R):
         """(energy in eV, forces in eV/A) at positions R (A) in the current box."""
-        return self.cpu.energy_forces(R, self._box_mat(), as_arrays=True)
+        return self.cpu.energy_forces(R, self.box, as_arrays=True)
 
     def energy_forces_strain_staged(self, R, diag=False):
         """(energy, forces, dE/d(strain)): box and positions scaled together, per axis with diag
         (shape [3], semi-isotropic NPT), else their sum (isotropic)."""
-        e, F, w = self.cpu.energy_forces_strain(R, self._box_mat(), as_arrays=True)
+        e, F, w = self.cpu.energy_forces_strain(R, self.box, as_arrays=True)
         return e, F, w if diag else w.sum()
 
     energy_forces, energy_forces_strain = energy_forces_staged, energy_forces_strain_staged
