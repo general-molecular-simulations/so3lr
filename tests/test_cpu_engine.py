@@ -814,6 +814,7 @@ def test_cpp_parpool_stress(tmp_path):
 
     src = tmp_path / "pool_stress.cc"
     exe = tmp_path / "pool_stress"
+    pin_h = os.path.join(cpp.HERE, "pin.h").replace("\\", "/")
     src.write_text(
         '#include <atomic>\n'
         '#include <cstdio>\n'
@@ -822,7 +823,7 @@ def test_cpp_parpool_stress(tmp_path):
         '#include <pthread.h>\n'
         '#include <pthread/qos.h>\n'
         '#endif\n'
-        '#include "pin.h"\n'
+        f'#include "{pin_h}"\n'
         'extern "C" int so3lr_rows(const double*, int, const double*, double, int, int, int32_t*, int32_t*, int32_t*, int32_t*) { return 0; }\n'
         'extern "C" int64_t so3lr_sched(const double*, int, const double*, double, const int32_t*, const int32_t*, const int32_t*, int, int, int32_t*, int64_t) { return 0; }\n'
         'int main(int argc, char** argv) {\n'
@@ -868,7 +869,8 @@ def test_cpp_parpool_stress(tmp_path):
         '}\n'
     )
     cxx = cpp.compiler()
-    cmd = [cxx, "-O2", "-std=c++17", "-pthread", f"-I{cpp.HERE}", f"-I{jax.ffi.include_dir()}",
+    # Do not pass -I{cpp.HERE}: so3lr/flash/cpp/sched.h would shadow Linux's <sched.h>.
+    cmd = [cxx, "-O2", "-std=c++17", "-pthread", f"-I{jax.ffi.include_dir()}",
            str(src), os.path.join(cpp.HERE, "serial.cc"), "-o", str(exe)]
     res = subprocess.run(cmd, capture_output=True, text=True)
     assert res.returncode == 0, res.stderr
