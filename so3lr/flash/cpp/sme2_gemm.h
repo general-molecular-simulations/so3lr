@@ -393,7 +393,7 @@ static __attribute__((noinline)) void gemm_strided(const T* A, int li, const T* 
   gemm_strided_entry<T>(A, li, Wp, K, N, bias, C, lo, R, buf);
 }
 
-// Paired GEMM (two channels in one streaming entry) for attn.cc Phase 3 (ADD=true, PtrsC) and B2 (ADD=false, StridedC).
+// Paired GEMM (two channels in one streaming entry) for attn.cc Phase 2 and B2 (ADD=false, StridedC).
 template <typename T, bool ADD, typename RowC>
 __arm_locally_streaming __arm_new("za")
 static __attribute__((noinline)) void gemm_pair_entry(const T* A1, const T* A2, int li, const T* Wp1, const T* Wp2,
