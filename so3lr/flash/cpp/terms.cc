@@ -593,14 +593,6 @@ template <typename T> static inline LV<T> lrcp(LV<T> d) {
     r = _mm256_mul_ps(r, _mm256_fnmadd_ps(v, r, _mm256_set1_ps(2.0f)));
     LV<T> out; __builtin_memcpy(&out, &r, sizeof(out)); return out;
   }
-#elif defined(__ARM_NEON)
-  if constexpr (std::is_same<T, float>::value) {
-    return halves<float>(d, [](float32x4_t v) {
-      float32x4_t r = vrecpeq_f32(v);
-      r = vmulq_f32(r, vrecpsq_f32(v, r));
-      return vmulq_f32(r, vrecpsq_f32(v, r));
-    });
-  }
 #endif
   return lsplat(T(1)) / d;
 }
@@ -614,16 +606,6 @@ template <typename T> static inline void lsqrt_ir(LV<T> r2, LV<T>& r, LV<T>& ir)
     __m256 rv = _mm256_mul_ps(x, y);
     __builtin_memcpy(&ir, &y, sizeof(ir));
     __builtin_memcpy(&r, &rv, sizeof(r));
-    return;
-  }
-#elif defined(__ARM_NEON)
-  if constexpr (std::is_same<T, float>::value) {
-    ir = halves<float>(r2, [](float32x4_t x) {
-      float32x4_t y = vrsqrteq_f32(x);
-      y = vmulq_f32(y, vrsqrtsq_f32(vmulq_f32(x, y), y));
-      return vmulq_f32(y, vrsqrtsq_f32(vmulq_f32(x, y), y));
-    });
-    r = r2 * ir;
     return;
   }
 #endif
@@ -854,7 +836,8 @@ struct LrGrid {
   PT iB[3] = {0, 0, 0};                       // 1 / L (periodic)
   cpupin::tvector<int> start;                 // each cell's first slot
   LrBuf<int> order, cell, cof;                // order: the atom at each slot; cell: each slot's
-  LrBuf<PT> x[3], pos;                        // positions by slot (LW zeros past the end); by atom
+  LrBuf<PT> xbuf, pos;                        // positions by slot (staggered SoA); by atom
+  PT* x[3] = {nullptr, nullptr, nullptr};     // per-axis slot pointers into xbuf (LW zeros past end)
   cpupin::tvector<int> offs;                  // the half shell: (x, y, z) offset triples
 
   // the cells, the reach and the half shell (one thread)
@@ -903,8 +886,10 @@ struct LrGrid {
     ncell = nc[0] * nc[1] * nc[2];
     start.assign(ncell + 1, 0);
     order.alloc(n); cell.alloc(n); cof.alloc(n); pos.alloc((size_t)3 * n);
+    const size_t x_stride = (((size_t)n + LW + 63) & ~(size_t)63) + (128 / sizeof(PT));
+    xbuf.alloc(3 * x_stride);
     for (int a = 0; a < 3; ++a) {
-      x[a].alloc((size_t)n + LW);
+      x[a] = xbuf.get() + (size_t)a * x_stride;
       for (int l = 0; l < LW; ++l) x[a][n + l] = PT(0);
     }
     // the half shell, without the offsets whose cells are at least rc apart
@@ -967,15 +952,25 @@ struct LrGrid {
 constexpr int LRV = 9;
 template <typename T>
 struct LrHits {
-  cpupin::tvector<int> j;                     // (mmap's: kept by each thread, pin.h)
-  cpupin::tvector<T> v[LRV];
+  // Single mmap-backed buffer with odd-128B staggered stride between arrays so J and V[0..LRV-1]
+  // never collide on the same L1D cache set (prevents 10-way thrashing on 8-way 4 KiB / 16 KiB caches).
+  cpupin::KeptBuf buf;
+  int* jp = nullptr;
+  T* vp[LRV] = {};
   int cap = 0;
+  __attribute__((noinline)) void grow(int need) {
+    cap = (2 * need + 63) & ~63;
+    const size_t pad = 128 / sizeof(T);
+    const size_t t_stride = (size_t)cap + pad;                 // odd multiple of 128 B
+    const size_t j_bytes = ((size_t)cap * sizeof(int) + 255) & ~(size_t)255;
+    const size_t j_off = j_bytes + 128;
+    char* base = buf.get<char>(j_off + (size_t)LRV * t_stride * sizeof(T));
+    jp = reinterpret_cast<int*>(base);
+    T* tbase = reinterpret_cast<T*>(base + j_off);
+    for (int k = 0; k < LRV; ++k) vp[k] = tbase + (size_t)k * t_stride;
+  }
   void ensure(int need) {
-    if (cap < need) {
-      cap = 2 * need;
-      j.resize(cap);
-      for (auto& a : v) a.resize(cap);
-    }
+    if (__builtin_expect(cap < need, 0)) grow(need);
   }
 };
 
@@ -1017,7 +1012,7 @@ static inline unsigned lr_test(const LrGrid<double>& g, int s, double xi, double
   const double c[3] = {xi, yi, zi};
   __m256 t[3];
   for (int a = 0; a < 3; ++a) {
-    const double* P = g.x[a].data() + s;
+    const double* P = g.x[a] + s;
     const __m256d ca = _mm256_set1_pd(c[a]);
     __m256d lo = _mm256_sub_pd(_mm256_loadu_pd(P), ca), hi = _mm256_sub_pd(_mm256_loadu_pd(P + 4), ca);
     if (g.mi) { lo = lr_image(lo, g.L[a], g.iL[a]); hi = lr_image(hi, g.L[a], g.iL[a]); }
@@ -1036,7 +1031,7 @@ static inline unsigned lr_test(const LrGrid<double>& g, int s, double xi, double
   for (int h = 0; h < 2; ++h) {
     __m256d t[3];
     for (int a = 0; a < 3; ++a) {
-      t[a] = _mm256_sub_pd(_mm256_loadu_pd(g.x[a].data() + s + 4 * h), _mm256_set1_pd(c[a]));
+      t[a] = _mm256_sub_pd(_mm256_loadu_pd(g.x[a] + s + 4 * h), _mm256_set1_pd(c[a]));
       if (g.mi) t[a] = lr_image(t[a], g.L[a], g.iL[a]);
     }
     const __m256d r2 = _mm256_fmadd_pd(t[2], t[2], _mm256_fmadd_pd(t[0], t[0], _mm256_mul_pd(t[1], t[1])));
@@ -1053,7 +1048,7 @@ static inline unsigned lr_test(const LrGrid<float>& g, int s, float xi, float yi
   const float c[3] = {xi, yi, zi};
   __m256 t[3];
   for (int a = 0; a < 3; ++a) {
-    t[a] = _mm256_sub_ps(_mm256_loadu_ps(g.x[a].data() + s), _mm256_set1_ps(c[a]));
+    t[a] = _mm256_sub_ps(_mm256_loadu_ps(g.x[a] + s), _mm256_set1_ps(c[a]));
     if (g.mi) t[a] = lr_image(t[a], g.L[a], g.iL[a]);
   }
   const __m256 r2 = _mm256_fmadd_ps(t[2], t[2], _mm256_fmadd_ps(t[0], t[0], _mm256_mul_ps(t[1], t[1])));
@@ -1071,74 +1066,26 @@ static inline float32x4_t lr_image_f(float32x4_t d, float L, float iL) {
   const float32x4_t k = vrndmq_f32(vfmaq_f32(vdupq_n_f32(0.5f), d, vdupq_n_f32(iL)));
   return vfmsq_f32(d, vdupq_n_f32(L), k);
 }
-static inline unsigned lr_mask4(uint32x4_t ok) {
-  static constexpr uint32_t bm[4] = {1u, 2u, 4u, 8u};
-  return vaddvq_u32(vandq_u32(ok, vld1q_u32(bm)));
-}
-static inline float32x4_t lr_disp4(const LrGrid<double>& g, int a, int s, double c) {
-  const double* P = g.x[a].data() + s;
+template <bool MI>
+static inline float32x4_t lr_disp4_p(const double* P, double c, [[maybe_unused]] double L, [[maybe_unused]] double iL) {
   const float64x2_t ca = vdupq_n_f64(c);
   float64x2_t lo = vsubq_f64(vld1q_f64(P), ca), hi = vsubq_f64(vld1q_f64(P + 2), ca);
-  if (g.mi) { lo = lr_image_d(lo, g.L[a], g.iL[a]); hi = lr_image_d(hi, g.L[a], g.iL[a]); }
+  if constexpr (MI) { lo = lr_image_d(lo, L, iL); hi = lr_image_d(hi, L, iL); }
   return vcombine_f32(vcvt_f32_f64(lo), vcvt_f32_f64(hi));
 }
-static inline float32x4_t lr_disp4(const LrGrid<float>& g, int a, int s, float c) {
-  float32x4_t t = vsubq_f32(vld1q_f32(g.x[a].data() + s), vdupq_n_f32(c));
-  if (g.mi) t = lr_image_f(t, g.L[a], g.iL[a]);
+template <bool MI>
+static inline float32x4_t lr_disp4_p(const float* P, float c, [[maybe_unused]] float L, [[maybe_unused]] float iL) {
+  float32x4_t t = vsubq_f32(vld1q_f32(P), vdupq_n_f32(c));
+  if constexpr (MI) t = lr_image_f(t, L, iL);
   return t;
-}
-template <typename PT>
-static inline unsigned lr_test_f32(const LrGrid<PT>& g, int s, PT xi, PT yi, PT zi, float rc2, float* o) {
-  const PT c[3] = {xi, yi, zi};
-  const float32x4_t vrc2 = vdupq_n_f32(rc2), vz = vdupq_n_f32(0.0f);
-  unsigned bits = 0;
-  for (int h = 0; h < 2; ++h) {
-    float32x4_t t[3];
-    for (int a = 0; a < 3; ++a) t[a] = lr_disp4(g, a, s + 4 * h, c[a]);
-    const float32x4_t r2 = vfmaq_f32(vfmaq_f32(vmulq_f32(t[1], t[1]), t[0], t[0]), t[2], t[2]);
-    vst1q_f32(o + 4 * h, t[0]); vst1q_f32(o + 8 + 4 * h, t[1]);
-    vst1q_f32(o + 16 + 4 * h, t[2]); vst1q_f32(o + 24 + 4 * h, r2);
-    bits |= lr_mask4(vandq_u32(vcltq_f32(r2, vrc2), vcgtq_f32(r2, vz))) << (4 * h);
-  }
-  return bits;
-}
-static inline unsigned lr_test(const LrGrid<double>& g, int s, double xi, double yi, double zi, float rc2, float* o) {
-  return lr_test_f32(g, s, xi, yi, zi, rc2, o);
-}
-static inline unsigned lr_test(const LrGrid<float>& g, int s, float xi, float yi, float zi, float rc2, float* o) {
-  return lr_test_f32(g, s, xi, yi, zi, rc2, o);
-}
-// float64 throughout: four chunks of 2
-static inline unsigned lr_test(const LrGrid<double>& g, int s, double xi, double yi, double zi, double rc2, double* o) {
-  const double c[3] = {xi, yi, zi};
-  const float64x2_t vrc2 = vdupq_n_f64(rc2), vz = vdupq_n_f64(0.0);
-  unsigned bits = 0;
-  for (int h = 0; h < 4; ++h) {
-    float64x2_t t[3];
-    for (int a = 0; a < 3; ++a) {
-      t[a] = vsubq_f64(vld1q_f64(g.x[a].data() + s + 2 * h), vdupq_n_f64(c[a]));
-      if (g.mi) t[a] = lr_image_d(t[a], g.L[a], g.iL[a]);
-    }
-    const float64x2_t r2 = vfmaq_f64(vfmaq_f64(vmulq_f64(t[1], t[1]), t[0], t[0]), t[2], t[2]);
-    vst1q_f64(o + 2 * h, t[0]); vst1q_f64(o + 8 + 2 * h, t[1]);
-    vst1q_f64(o + 16 + 2 * h, t[2]); vst1q_f64(o + 24 + 2 * h, r2);
-    const uint64x2_t ok = vandq_u64(vcltq_f64(r2, vrc2), vcgtq_f64(r2, vz));
-    bits |= (unsigned)(vgetq_lane_u64(ok, 0) != 0) << (2 * h);
-    bits |= (unsigned)(vgetq_lane_u64(ok, 1) != 0) << (2 * h + 1);
-  }
-  return bits;
 }
 #endif
 
-// the slots [s0, s1) within rc of (xi, yi, zi) (the cell's shift already in it) appended to h
-// from m, with their per-slot values (by: LRV - 4 arrays by slot); the new count
-template <typename PT, typename T>
+// the slots [s0, s1) within rc of (xi, yi, zi) (the cell's shift already in it) appended to J, V
+// from m, with their per-slot values (by: NBY arrays by slot); the new count (caller pre-ensured cap)
+template <int NBY, typename PT, typename T>
 static inline int lr_filter(const LrGrid<PT>& g, const T* const* by, int s0, int s1, PT xi, PT yi, PT zi, T rc2,
-                            LrHits<T>& h, int m) {
-  h.ensure(m + (s1 - s0) + 2 * LW);
-  int* J = h.j.data();
-  T* V[LRV];
-  for (int k = 0; k < LRV; ++k) V[k] = h.v[k].data();
+                            int* __restrict__ J, T* const* __restrict__ V, int m) {
   alignas(64) T o[4 * LW];
   for (int s = s0; s < s1; s += LW) {
     unsigned bits = lr_test(g, s, xi, yi, zi, rc2, o);
@@ -1148,7 +1095,7 @@ static inline int lr_filter(const LrGrid<PT>& g, const T* const* by, int s0, int
       bits &= bits - 1;
       J[m] = s + l;
       V[0][m] = o[l]; V[1][m] = o[LW + l]; V[2][m] = o[2 * LW + l]; V[3][m] = o[3 * LW + l];
-      for (int k = 4; k < LRV; ++k) V[k][m] = by[k - 4][s + l];
+      for (int k = 0; k < NBY; ++k) V[4 + k][m] = by[k][s + l];
       ++m;
     }
   }
@@ -1172,13 +1119,9 @@ static const LrPack lr_pack;
 
 // the float32 model's filter: each test's hits packed (one permutation) and stored 8 lanes at a
 // time, the count advanced by their number; no branch per hit
-template <typename PT>
+template <int NBY, typename PT>
 static inline int lr_filter(const LrGrid<PT>& g, const float* const* by, int s0, int s1, PT xi, PT yi, PT zi,
-                            float rc2, LrHits<float>& h, int m) {
-  h.ensure(m + (s1 - s0) + 2 * LW);
-  int* J = h.j.data();
-  float* V[LRV];
-  for (int k = 0; k < LRV; ++k) V[k] = h.v[k].data();
+                            float rc2, int* __restrict__ J, float* const* __restrict__ V, int m) {
   alignas(32) float o[4 * LW];
   const __m256i lane = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
   for (int s = s0; s < s1; s += LW) {
@@ -1188,8 +1131,8 @@ static inline int lr_filter(const LrGrid<PT>& g, const float* const* by, int s0,
     const __m256i idx = _mm256_load_si256((const __m256i*)lr_pack.idx[bits]);
     _mm256_storeu_si256((__m256i*)(J + m), _mm256_permutevar8x32_epi32(_mm256_add_epi32(lane, _mm256_set1_epi32(s)), idx));
     for (int k = 0; k < 4; ++k) _mm256_storeu_ps(V[k] + m, _mm256_permutevar8x32_ps(_mm256_load_ps(o + 8 * k), idx));
-    for (int k = 4; k < LRV; ++k)
-      _mm256_storeu_ps(V[k] + m, _mm256_permutevar8x32_ps(_mm256_loadu_ps(by[k - 4] + s), idx));
+    for (int k = 0; k < NBY; ++k)
+      _mm256_storeu_ps(V[4 + k] + m, _mm256_permutevar8x32_ps(_mm256_loadu_ps(by[k] + s), idx));
     m += __builtin_popcount(bits);
   }
   return m;
@@ -1197,6 +1140,7 @@ static inline int lr_filter(const LrGrid<PT>& g, const float* const* by, int s0,
 #elif defined(__ARM_NEON)
 struct LrPack4 {
   alignas(16) uint8_t m[16][16];
+  uint8_t cnt[16];
   LrPack4() {
     for (int b = 0; b < 16; ++b) {
       int k = 0;
@@ -1205,6 +1149,7 @@ struct LrPack4 {
           for (int q = 0; q < 4; ++q) m[b][4 * k + q] = (uint8_t)(4 * l + q);
           ++k;
         }
+      cnt[b] = (uint8_t)k;
       for (; k < 4; ++k)
         for (int q = 0; q < 4; ++q) m[b][4 * k + q] = 0;
     }
@@ -1212,85 +1157,154 @@ struct LrPack4 {
 };
 static const LrPack4 lr_pack4;
 
-template <typename PT>
-static inline int lr_filter(const LrGrid<PT>& g, const float* const* by, int s0, int s1, PT xi, PT yi, PT zi,
-                            float rc2, LrHits<float>& h, int m) {
-  h.ensure(m + (s1 - s0) + 2 * LW);
-  int* J = h.j.data();
-  float* V[LRV];
-  for (int k = 0; k < LRV; ++k) V[k] = h.v[k].data();
-  alignas(32) float o[4 * LW];
+template <int NBY>
+static inline __attribute__((always_inline)) int lr_pack4_hits(
+    int s, unsigned bh, float32x4_t tx, float32x4_t ty, float32x4_t tz, float32x4_t r2, int32x4_t vl,
+    int* __restrict__ J, float* __restrict__ v0, float* __restrict__ v1, float* __restrict__ v2,
+    float* __restrict__ v3, const float* const* b, float* const* vo, int m) {
+  const int32x4_t jv = vaddq_s32(vl, vdupq_n_s32(s));
+  const uint8x16_t tbl = vld1q_u8(lr_pack4.m[bh]);
+  vst1q_s32(J + m, vreinterpretq_s32_u8(vqtbl1q_u8(vreinterpretq_u8_s32(jv), tbl)));
+  vst1q_f32(v0 + m, vreinterpretq_f32_u8(vqtbl1q_u8(vreinterpretq_u8_f32(tx), tbl)));
+  vst1q_f32(v1 + m, vreinterpretq_f32_u8(vqtbl1q_u8(vreinterpretq_u8_f32(ty), tbl)));
+  vst1q_f32(v2 + m, vreinterpretq_f32_u8(vqtbl1q_u8(vreinterpretq_u8_f32(tz), tbl)));
+  vst1q_f32(v3 + m, vreinterpretq_f32_u8(vqtbl1q_u8(vreinterpretq_u8_f32(r2), tbl)));
+  for (int k = 0; k < NBY; ++k) {
+    const uint8x16_t vv = vreinterpretq_u8_f32(vld1q_f32(b[k] + s));
+    vst1q_f32(vo[k] + m, vreinterpretq_f32_u8(vqtbl1q_u8(vv, tbl)));
+  }
+  return m + lr_pack4.cnt[bh];
+}
+
+// Register-direct NEON filter: tests 8 float32 (2x4) or 4 float64 (2x2) candidates per iteration
+// in registers without stack round-trips, hoisting grid/by pointers and g.mi out of the loop.
+template <bool MI, int NBY, typename PT>
+static inline int lr_filter_f32_mi(const LrGrid<PT>& g, const float* const* by, int s0, int s1, PT xi, PT yi, PT zi,
+                                   float rc2, int* __restrict__ J, float* const* __restrict__ V, int m) {
+  const PT* __restrict__ gx = g.x[0];
+  const PT* __restrict__ gy = g.x[1];
+  const PT* __restrict__ gz = g.x[2];
+  float* __restrict__ v0 = V[0]; float* __restrict__ v1 = V[1];
+  float* __restrict__ v2 = V[2]; float* __restrict__ v3 = V[3];
+  const float* b[NBY];
+  float* vo[NBY];
+  for (int k = 0; k < NBY; ++k) { b[k] = by[k]; vo[k] = V[4 + k]; }
   static constexpr int32_t lane4[4] = {0, 1, 2, 3};
+  static constexpr uint32_t bm0_a[4] = {1u, 2u, 4u, 8u}, bm1_a[4] = {16u, 32u, 64u, 128u};
   const int32x4_t vl = vld1q_s32(lane4);
-  for (int s = s0; s < s1; s += LW) {
-    unsigned bits = lr_test(g, s, xi, yi, zi, rc2, o);
-    if (s1 - s < LW) bits &= (1u << (s1 - s)) - 1u;
+  const uint32x4_t bm0 = vld1q_u32(bm0_a), bm1 = vld1q_u32(bm1_a);
+  const float32x4_t vrc2 = vdupq_n_f32(rc2), vz = vdupq_n_f32(0.0f);
+  const PT L0 = g.L[0], L1 = g.L[1], L2 = g.L[2], iL0 = g.iL[0], iL1 = g.iL[1], iL2 = g.iL[2];
+  int s = s0;
+  for (; s + 8 <= s1; s += 8) {
+    const float32x4_t tx0 = lr_disp4_p<MI>(gx + s, xi, L0, iL0);
+    const float32x4_t ty0 = lr_disp4_p<MI>(gy + s, yi, L1, iL1);
+    const float32x4_t tz0 = lr_disp4_p<MI>(gz + s, zi, L2, iL2);
+    const float32x4_t tx1 = lr_disp4_p<MI>(gx + s + 4, xi, L0, iL0);
+    const float32x4_t ty1 = lr_disp4_p<MI>(gy + s + 4, yi, L1, iL1);
+    const float32x4_t tz1 = lr_disp4_p<MI>(gz + s + 4, zi, L2, iL2);
+    const float32x4_t r20 = vfmaq_f32(vfmaq_f32(vmulq_f32(ty0, ty0), tx0, tx0), tz0, tz0);
+    const float32x4_t r21 = vfmaq_f32(vfmaq_f32(vmulq_f32(ty1, ty1), tx1, tx1), tz1, tz1);
+    const uint32x4_t ok0 = vandq_u32(vcltq_f32(r20, vrc2), vcgtq_f32(r20, vz));
+    const uint32x4_t ok1 = vandq_u32(vcltq_f32(r21, vrc2), vcgtq_f32(r21, vz));
+    const unsigned bits = vaddvq_u32(vorrq_u32(vandq_u32(ok0, bm0), vandq_u32(ok1, bm1)));
     if (!bits) continue;
-    for (int half = 0; half < 2; ++half) {
-      const unsigned bh = (bits >> (4 * half)) & 15u;
-      if (!bh) continue;
-      const int sh = s + 4 * half;
-      const int32x4_t jv = vaddq_s32(vl, vdupq_n_s32(sh));
-      if (bh == 15u) {
-        vst1q_s32(J + m, jv);
-        for (int k = 0; k < 4; ++k) vst1q_f32(V[k] + m, vld1q_f32(o + 8 * k + 4 * half));
-        for (int k = 4; k < LRV; ++k) vst1q_f32(V[k] + m, vld1q_f32(by[k - 4] + sh));
-        m += 4;
-      } else {
-        const uint8x16_t tbl = vld1q_u8(lr_pack4.m[bh]);
-        vst1q_s32(J + m, vreinterpretq_s32_u8(vqtbl1q_u8(vreinterpretq_u8_s32(jv), tbl)));
-        for (int k = 0; k < 4; ++k) {
-          const uint8x16_t vv = vreinterpretq_u8_f32(vld1q_f32(o + 8 * k + 4 * half));
-          vst1q_f32(V[k] + m, vreinterpretq_f32_u8(vqtbl1q_u8(vv, tbl)));
-        }
-        for (int k = 4; k < LRV; ++k) {
-          const uint8x16_t vv = vreinterpretq_u8_f32(vld1q_f32(by[k - 4] + sh));
-          vst1q_f32(V[k] + m, vreinterpretq_f32_u8(vqtbl1q_u8(vv, tbl)));
-        }
-        m += __builtin_popcount(bh);
-      }
-    }
+    if (bits & 15u) m = lr_pack4_hits<NBY>(s, bits & 15u, tx0, ty0, tz0, r20, vl, J, v0, v1, v2, v3, b, vo, m);
+    if (bits >> 4) m = lr_pack4_hits<NBY>(s + 4, bits >> 4, tx1, ty1, tz1, r21, vl, J, v0, v1, v2, v3, b, vo, m);
+  }
+  for (; s < s1; s += 4) {
+    const float32x4_t tx = lr_disp4_p<MI>(gx + s, xi, L0, iL0);
+    const float32x4_t ty = lr_disp4_p<MI>(gy + s, yi, L1, iL1);
+    const float32x4_t tz = lr_disp4_p<MI>(gz + s, zi, L2, iL2);
+    const float32x4_t r2 = vfmaq_f32(vfmaq_f32(vmulq_f32(ty, ty), tx, tx), tz, tz);
+    unsigned bh = vaddvq_u32(vandq_u32(vandq_u32(vcltq_f32(r2, vrc2), vcgtq_f32(r2, vz)), bm0));
+    if (s1 - s < 4) bh &= (1u << (s1 - s)) - 1u;
+    if (bh) m = lr_pack4_hits<NBY>(s, bh, tx, ty, tz, r2, vl, J, v0, v1, v2, v3, b, vo, m);
   }
   return m;
 }
-template <typename PT>
-static inline int lr_filter(const LrGrid<PT>& g, const double* const* by, int s0, int s1, PT xi, PT yi, PT zi,
-                            double rc2, LrHits<double>& h, int m) {
-  h.ensure(m + (s1 - s0) + 2 * LW);
-  int* J = h.j.data();
-  double* V[LRV];
-  for (int k = 0; k < LRV; ++k) V[k] = h.v[k].data();
-  alignas(64) double o[4 * LW];
-  for (int s = s0; s < s1; s += LW) {
-    unsigned bits = lr_test(g, s, xi, yi, zi, rc2, o);
-    if (s1 - s < LW) bits &= (1u << (s1 - s)) - 1u;
+template <int NBY, typename PT>
+static inline int lr_filter(const LrGrid<PT>& g, const float* const* by, int s0, int s1, PT xi, PT yi, PT zi,
+                            float rc2, int* __restrict__ J, float* const* __restrict__ V, int m) {
+  return g.mi ? lr_filter_f32_mi<true, NBY>(g, by, s0, s1, xi, yi, zi, rc2, J, V, m)
+              : lr_filter_f32_mi<false, NBY>(g, by, s0, s1, xi, yi, zi, rc2, J, V, m);
+}
+template <int NBY>
+static inline __attribute__((always_inline)) int lr_pack2_hits(
+    int s, unsigned b2, float64x2_t tx, float64x2_t ty, float64x2_t tz, float64x2_t r2,
+    int* __restrict__ J, double* __restrict__ v0, double* __restrict__ v1, double* __restrict__ v2,
+    double* __restrict__ v3, const double* const* b, double* const* vo, int m) {
+  if (b2 & 1u) {
+    J[m] = s; J[m + 1] = s + 1;
+    vst1q_f64(v0 + m, tx); vst1q_f64(v1 + m, ty); vst1q_f64(v2 + m, tz); vst1q_f64(v3 + m, r2);
+    for (int k = 0; k < NBY; ++k) vst1q_f64(vo[k] + m, vld1q_f64(b[k] + s));
+    return m + ((b2 == 3u) ? 2 : 1);
+  }
+  J[m] = s + 1;
+  v0[m] = vgetq_lane_f64(tx, 1); v1[m] = vgetq_lane_f64(ty, 1);
+  v2[m] = vgetq_lane_f64(tz, 1); v3[m] = vgetq_lane_f64(r2, 1);
+  for (int k = 0; k < NBY; ++k) vo[k][m] = b[k][s + 1];
+  return m + 1;
+}
+template <bool MI, int NBY>
+static inline int lr_filter_f64_mi(const LrGrid<double>& g, const double* const* by, int s0, int s1, double xi,
+                                   double yi, double zi, double rc2, int* __restrict__ J,
+                                   double* const* __restrict__ V, int m) {
+  const double* __restrict__ gx = g.x[0];
+  const double* __restrict__ gy = g.x[1];
+  const double* __restrict__ gz = g.x[2];
+  double* __restrict__ v0 = V[0]; double* __restrict__ v1 = V[1];
+  double* __restrict__ v2 = V[2]; double* __restrict__ v3 = V[3];
+  const double* b[NBY];
+  double* vo[NBY];
+  for (int k = 0; k < NBY; ++k) { b[k] = by[k]; vo[k] = V[4 + k]; }
+  static constexpr uint32_t bm0_a[4] = {1u, 2u, 4u, 8u};
+  const uint32x4_t bm0 = vld1q_u32(bm0_a);
+  const float64x2_t vxi = vdupq_n_f64(xi), vyi = vdupq_n_f64(yi), vzi = vdupq_n_f64(zi);
+  const float64x2_t vrc2 = vdupq_n_f64(rc2), vz = vdupq_n_f64(0.0);
+  [[maybe_unused]] const double L0 = g.L[0], L1 = g.L[1], L2 = g.L[2], iL0 = g.iL[0], iL1 = g.iL[1], iL2 = g.iL[2];
+  int s = s0;
+  for (; s + 4 <= s1; s += 4) {
+    float64x2_t tx0 = vsubq_f64(vld1q_f64(gx + s), vxi);
+    float64x2_t ty0 = vsubq_f64(vld1q_f64(gy + s), vyi);
+    float64x2_t tz0 = vsubq_f64(vld1q_f64(gz + s), vzi);
+    float64x2_t tx1 = vsubq_f64(vld1q_f64(gx + s + 2), vxi);
+    float64x2_t ty1 = vsubq_f64(vld1q_f64(gy + s + 2), vyi);
+    float64x2_t tz1 = vsubq_f64(vld1q_f64(gz + s + 2), vzi);
+    if constexpr (MI) {
+      tx0 = lr_image_d(tx0, L0, iL0); ty0 = lr_image_d(ty0, L1, iL1); tz0 = lr_image_d(tz0, L2, iL2);
+      tx1 = lr_image_d(tx1, L0, iL0); ty1 = lr_image_d(ty1, L1, iL1); tz1 = lr_image_d(tz1, L2, iL2);
+    }
+    const float64x2_t r20 = vfmaq_f64(vfmaq_f64(vmulq_f64(ty0, ty0), tx0, tx0), tz0, tz0);
+    const float64x2_t r21 = vfmaq_f64(vfmaq_f64(vmulq_f64(ty1, ty1), tx1, tx1), tz1, tz1);
+    const uint64x2_t ok0 = vandq_u64(vcltq_f64(r20, vrc2), vcgtq_f64(r20, vz));
+    const uint64x2_t ok1 = vandq_u64(vcltq_f64(r21, vrc2), vcgtq_f64(r21, vz));
+    const uint32x4_t ok4 = vuzp1q_u32(vreinterpretq_u32_u64(ok0), vreinterpretq_u32_u64(ok1));
+    const unsigned bits = vaddvq_u32(vandq_u32(ok4, bm0));
     if (!bits) continue;
-    if (bits == 0xffu) {
-      for (int l = 0; l < 8; ++l) J[m + l] = s + l;
-      for (int k = 0; k < 4; ++k) std::memcpy(V[k] + m, o + 8 * k, sizeof(double) * 8);
-      for (int k = 4; k < LRV; ++k) std::memcpy(V[k] + m, by[k - 4] + s, sizeof(double) * 8);
-      m += 8;
-      continue;
+    if (bits & 3u) m = lr_pack2_hits<NBY>(s, bits & 3u, tx0, ty0, tz0, r20, J, v0, v1, v2, v3, b, vo, m);
+    if (bits >> 2) m = lr_pack2_hits<NBY>(s + 2, bits >> 2, tx1, ty1, tz1, r21, J, v0, v1, v2, v3, b, vo, m);
+  }
+  for (; s < s1; s += 2) {
+    float64x2_t tx = vsubq_f64(vld1q_f64(gx + s), vxi);
+    float64x2_t ty = vsubq_f64(vld1q_f64(gy + s), vyi);
+    float64x2_t tz = vsubq_f64(vld1q_f64(gz + s), vzi);
+    if constexpr (MI) {
+      tx = lr_image_d(tx, L0, iL0); ty = lr_image_d(ty, L1, iL1); tz = lr_image_d(tz, L2, iL2);
     }
-    for (int q = 0; q < 4; ++q) {
-      const unsigned b2 = (bits >> (2 * q)) & 3u;
-      if (!b2) continue;
-      const int sq = s + 2 * q;
-      if (b2 == 3u) {
-        J[m] = sq; J[m + 1] = sq + 1;
-        for (int k = 0; k < 4; ++k) vst1q_f64(V[k] + m, vld1q_f64(o + 8 * k + 2 * q));
-        for (int k = 4; k < LRV; ++k) vst1q_f64(V[k] + m, vld1q_f64(by[k - 4] + sq));
-        m += 2;
-      } else {
-        const int l = 2 * q + (b2 == 2u ? 1 : 0);
-        J[m] = s + l;
-        for (int k = 0; k < 4; ++k) V[k][m] = o[8 * k + l];
-        for (int k = 4; k < LRV; ++k) V[k][m] = by[k - 4][s + l];
-        ++m;
-      }
-    }
+    const float64x2_t r2 = vfmaq_f64(vfmaq_f64(vmulq_f64(ty, ty), tx, tx), tz, tz);
+    const uint64x2_t ok = vandq_u64(vcltq_f64(r2, vrc2), vcgtq_f64(r2, vz));
+    unsigned b2 = (unsigned)(vgetq_lane_u64(ok, 0) & 1u) | ((unsigned)(vgetq_lane_u64(ok, 1) & 1u) << 1);
+    if (s1 - s < 2) b2 &= 1u;
+    if (b2) m = lr_pack2_hits<NBY>(s, b2, tx, ty, tz, r2, J, v0, v1, v2, v3, b, vo, m);
   }
   return m;
+}
+template <int NBY>
+static inline int lr_filter(const LrGrid<double>& g, const double* const* by, int s0, int s1, double xi, double yi,
+                            double zi, double rc2, int* __restrict__ J, double* const* __restrict__ V, int m) {
+  return g.mi ? lr_filter_f64_mi<true, NBY>(g, by, s0, s1, xi, yi, zi, rc2, J, V, m)
+              : lr_filter_f64_mi<false, NBY>(g, by, s0, s1, xi, yi, zi, rc2, J, V, m);
 }
 #endif
 
@@ -1409,6 +1423,97 @@ inline void lr_rows<double>(const double* tab, const int* ti, LV<double>* out) {
 }
 #endif
 
+// Compact 2-value-per-node table gather for ELEC && !DPME (reads {v0, d0, v1, d1} into out[0..3]).
+template <typename T>
+static inline void lr_rows2(const T* tab, const int* ti, LV<T>* out) {
+  constexpr int W = LVT<T>::W;
+  for (int l = 0; l < W; ++l) {
+    const T* rec = tab + 2 * (size_t)ti[l];
+    for (int k = 0; k < 4; ++k) out[k][l] = rec[k];
+  }
+}
+#ifdef LR_AVX2
+template <>
+inline void lr_rows2<float>(const float* tab, const int* ti, LV<float>* out) {
+  auto tr4 = [](const float* p0, const float* p1, const float* p2, const float* p3, __m128& c0, __m128& c1,
+                __m128& c2, __m128& c3) {
+    __m128 r0 = _mm_loadu_ps(p0), r1 = _mm_loadu_ps(p1), r2 = _mm_loadu_ps(p2), r3 = _mm_loadu_ps(p3);
+    _MM_TRANSPOSE4_PS(r0, r1, r2, r3);
+    c0 = r0; c1 = r1; c2 = r2; c3 = r3;
+  };
+  __m128 lo[4], hi[4];
+  tr4(tab + 2 * (size_t)ti[0], tab + 2 * (size_t)ti[1], tab + 2 * (size_t)ti[2], tab + 2 * (size_t)ti[3],
+      lo[0], lo[1], lo[2], lo[3]);
+  tr4(tab + 2 * (size_t)ti[4], tab + 2 * (size_t)ti[5], tab + 2 * (size_t)ti[6], tab + 2 * (size_t)ti[7],
+      hi[0], hi[1], hi[2], hi[3]);
+  for (int k = 0; k < 4; ++k) {
+    const __m256 v = _mm256_set_m128(hi[k], lo[k]);
+    __builtin_memcpy(&out[k], &v, sizeof(v));
+  }
+}
+#elif defined(__ARM_NEON)
+template <>
+inline void lr_rows2<float>(const float* tab, const int* ti, LV<float>* out) {
+  auto tr4 = [](const float* p0, const float* p1, const float* p2, const float* p3,
+                float32x4_t& c0, float32x4_t& c1, float32x4_t& c2, float32x4_t& c3) {
+    float32x4_t r0 = vld1q_f32(p0), r1 = vld1q_f32(p1), r2 = vld1q_f32(p2), r3 = vld1q_f32(p3);
+    float32x4_t t0 = vtrn1q_f32(r0, r1), t1 = vtrn2q_f32(r0, r1);
+    float32x4_t t2 = vtrn1q_f32(r2, r3), t3 = vtrn2q_f32(r2, r3);
+    c0 = vcombine_f32(vget_low_f32(t0), vget_low_f32(t2));
+    c1 = vcombine_f32(vget_low_f32(t1), vget_low_f32(t3));
+    c2 = vcombine_f32(vget_high_f32(t0), vget_high_f32(t2));
+    c3 = vcombine_f32(vget_high_f32(t1), vget_high_f32(t3));
+  };
+  float32x4_t lo[4], hi[4];
+  tr4(tab + 2 * (size_t)ti[0], tab + 2 * (size_t)ti[1], tab + 2 * (size_t)ti[2], tab + 2 * (size_t)ti[3],
+      lo[0], lo[1], lo[2], lo[3]);
+  tr4(tab + 2 * (size_t)ti[4], tab + 2 * (size_t)ti[5], tab + 2 * (size_t)ti[6], tab + 2 * (size_t)ti[7],
+      hi[0], hi[1], hi[2], hi[3]);
+  for (int k = 0; k < 4; ++k) { __builtin_memcpy(&out[k], &lo[k], 16); __builtin_memcpy((char*)&out[k] + 16, &hi[k], 16); }
+}
+template <>
+inline void lr_rows2<double>(const double* tab, const int* ti, LV<double>* out) {
+  const double *p0 = tab + 2 * (size_t)ti[0], *p1 = tab + 2 * (size_t)ti[1],
+               *p2 = tab + 2 * (size_t)ti[2], *p3 = tab + 2 * (size_t)ti[3];
+  for (int blk = 0; blk < 4; blk += 2) {
+    const float64x2_t a0 = vld1q_f64(p0 + blk), a1 = vld1q_f64(p1 + blk);
+    const float64x2_t a2 = vld1q_f64(p2 + blk), a3 = vld1q_f64(p3 + blk);
+    const float64x2_t lo0 = vtrn1q_f64(a0, a1), hi0 = vtrn1q_f64(a2, a3);
+    const float64x2_t lo1 = vtrn2q_f64(a0, a1), hi1 = vtrn2q_f64(a2, a3);
+    __builtin_memcpy(&out[blk], &lo0, 16);
+    __builtin_memcpy((char*)&out[blk] + 16, &hi0, 16);
+    __builtin_memcpy(&out[blk + 1], &lo1, 16);
+    __builtin_memcpy((char*)&out[blk + 1] + 16, &hi1, 16);
+  }
+}
+#endif
+
+// Interleaved pair-store helper for partner gradient accumulation (2 values per partner).
+template <typename T>
+static inline void lr_store_pair(T* dst, LV<T> a, LV<T> b) {
+#if defined(__ARM_NEON)
+  if constexpr (std::is_same<T, float>::value) {
+    float32x4_t a0, a1, b0, b1;
+    __builtin_memcpy(&a0, &a, 16); __builtin_memcpy(&a1, (const char*)&a + 16, 16);
+    __builtin_memcpy(&b0, &b, 16); __builtin_memcpy(&b1, (const char*)&b + 16, 16);
+    const float32x4x2_t p0 = {{a0, b0}}, p1 = {{a1, b1}};
+    vst2q_f32(dst, p0);
+    vst2q_f32(dst + 8, p1);
+    return;
+  } else {
+    float64x2_t a0, a1, b0, b1;
+    __builtin_memcpy(&a0, &a, 16); __builtin_memcpy(&a1, (const char*)&a + 16, 16);
+    __builtin_memcpy(&b0, &b, 16); __builtin_memcpy(&b1, (const char*)&b + 16, 16);
+    const float64x2x2_t p0 = {{a0, b0}}, p1 = {{a1, b1}};
+    vst2q_f64(dst, p0);
+    vst2q_f64(dst + 4, p1);
+    return;
+  }
+#endif
+  constexpr int W = LVT<T>::W;
+  for (int l = 0; l < W; ++l) { dst[2 * l] = a[l]; dst[2 * l + 1] = b[l]; }
+}
+
 // The pairs' schedule: each thread its run of the slots (pin.h's split), LR_SB slots at a time,
 // then what is left of the other runs (pin.h's Steal: its socket's first). The slots are in cell
 // order (z, y, x) and a slot's partners (the half shell) are in its own cell and the next k cell
@@ -1457,8 +1562,9 @@ static T long_range_t(const LR<PT, T>& p, T* gR, T* gW, T* gq, T* gal, T* gc6) {
   static thread_local cpupin::KeptBuf k_by, k_own, k_eu, k_acc, k_tch;
   LrGrid<PT>& g = g_keep;
   g.shape(p.R, n, p.box, (double)rc);
-  // the atoms' q, alpha, C6, sqrt(C6), 1 / (2 sqrt(C6)) by slot
-  T *Q = k_by.get<T>((size_t)5 * n + LW), *AL = Q + n, *C6 = AL + n, *SQ = C6 + n, *HQ = SQ + n;
+  // the atoms' q, alpha, C6, sqrt(C6), 1 / (2 sqrt(C6)) by slot (odd-128B staggered stride to avoid L1D aliasing)
+  const size_t by_s = (((size_t)n + LW + 63) & ~(size_t)63) + (128 / sizeof(T));
+  T *Q = k_by.get<T>(5 * by_s), *AL = Q + by_s, *C6 = AL + by_s, *SQ = C6 + by_s, *HQ = SQ + by_s;
   const T* const by[LRV - 4] = {Q, AL, C6, SQ, HQ};
   const int nodes = p.nodes;
   // the tables' nodes (lr_rows), kept by the calling thread between calls and rewritten only where
@@ -1468,7 +1574,9 @@ static T long_range_t(const LR<PT, T>& p, T* gR, T* gW, T* gq, T* gal, T* gc6) {
   // kept the team waiting, most on two sockets, and each reader then fetched them all again from
   // the writer's cache: out of the single, the prep went 0.33-0.40 -> 0.26-0.28 ms on 32 + 32 cores
   // and 0.18-0.21 -> 0.17-0.18 on 16-32 (medians)
-  struct Node { T v[4]; };
+  constexpr int NBY = DPME ? 5 : (DISP ? 3 : 1);
+  constexpr int NODE_W = DPME ? 4 : 2;
+  struct Node { T v[NODE_W]; };
   static thread_local cpupin::KeptBuf nodes_keep;
   const int nrow = std::max(nodes, 0);
   Node* const rows = nodes_keep.get<Node>((size_t)nrow + 1);
@@ -1505,14 +1613,26 @@ static T long_range_t(const LR<PT, T>& p, T* gR, T* gW, T* gq, T* gal, T* gc6) {
   auto place = [&](int s) {                   // slot s's position, cell and per-slot values
     g.place(s);
     const int i = g.order[s];
-    Q[s] = p.q[i]; AL[s] = p.al[i]; C6[s] = p.c6[i];
-    const T sq = std::sqrt(C6[s] > T(0) ? C6[s] : T(0));
-    SQ[s] = sq; HQ[s] = C6[s] > T(0) ? T(0.5) / sq : T(0);
+    Q[s] = p.q[i];
+    if constexpr (DISP) {
+      AL[s] = p.al[i]; C6[s] = p.c6[i];
+      if constexpr (DPME) {
+        const T sq = std::sqrt(C6[s] > T(0) ? C6[s] : T(0));
+        SQ[s] = sq; HQ[s] = C6[s] > T(0) ? T(0.5) / sq : T(0);
+      }
+    }
   };
   auto table = [&](int i0, int i1) {          // nodes [i0, i1): rewritten where they differ (bits)
-    for (int i = i0; i < i1; ++i) {
-      const T r[4] = {p.phi_v[i], p.phi_d[i], p.c6lr_v[i], p.c6lr_d[i]};
-      if (std::memcmp(r, rows[i].v, sizeof(r)) != 0) std::memcpy(rows[i].v, r, sizeof(r));
+    if constexpr (DPME) {
+      for (int i = i0; i < i1; ++i) {
+        const T r[4] = {p.phi_v[i], p.phi_d[i], p.c6lr_v[i], p.c6lr_d[i]};
+        if (std::memcmp(r, rows[i].v, sizeof(r)) != 0) std::memcpy(rows[i].v, r, sizeof(r));
+      }
+    } else if constexpr (ELEC) {
+      for (int i = i0; i < i1; ++i) {
+        const T r[2] = {p.phi_v[i], p.phi_d[i]};
+        if (std::memcmp(r, rows[i].v, sizeof(r)) != 0) std::memcpy(rows[i].v, r, sizeof(r));
+      }
     }
   };
   // the grid, the per-slot values and the tables' nodes: on the team from LR_PREP_PAR atoms, below
@@ -1536,7 +1656,7 @@ static T long_range_t(const LR<PT, T>& p, T* gR, T* gW, T* gq, T* gal, T* gc6) {
     bufs[tid] = A;
     touched[tid] = tch;
     static thread_local LrHits<T> h;
-    static thread_local cpupin::tvector<T> tq, tal, tc6;
+    static thread_local cpupin::tvector<T> tgrad;
     static thread_local cpupin::tvector<LrRun<PT>> runs;
     if ((int)runs.size() < no + 1) runs.resize(no + 1);
     if (par_prep) {
@@ -1587,7 +1707,7 @@ static T long_range_t(const LR<PT, T>& p, T* gR, T* gW, T* gq, T* gal, T* gc6) {
       }
       par::barrier(lr_bar, nth);
     }
-    int run_cell = -1, nrun = 0;
+    int run_cell = -1, nrun = 0, run_cand = 0;
     constexpr int W = LVT<T>::W;
     LI<T> iota;
     for (int l = 0; l < W; ++l) iota[l] = l;
@@ -1596,47 +1716,54 @@ static T long_range_t(const LR<PT, T>& p, T* gR, T* gW, T* gq, T* gal, T* gc6) {
       const int c = g.cell[si];
       if (c != run_cell) {
         nrun = lr_runs(g, c, runs.data());
+        run_cand = 0;
+        for (int r = 0; r < nrun; ++r) run_cand += runs[r].s1 - runs[r].s0;
         run_cell = c;
       }
       // half of its own cell, cyclically from it
       const int c0 = g.start[c], c1 = g.start[c + 1], cnt = c1 - c0, ps = si - c0;
       const int half = (cnt - 1) / 2 + ((cnt % 2 == 0 && ps < cnt / 2) ? 1 : 0);
-      int m = lr_filter(g, by, si + 1, std::min(si + 1 + half, c1), xi, yi, zi, rc2, h, 0);
-      if (si + 1 + half > c1) m = lr_filter(g, by, c0, c0 + (si + 1 + half - c1), xi, yi, zi, rc2, h, m);
+      h.ensure(half + run_cand + 2 * LW);
+      int* __restrict__ J = h.jp;
+      T* const* V = h.vp;
+      int m = lr_filter<NBY>(g, by, si + 1, std::min(si + 1 + half, c1), xi, yi, zi, rc2, J, V, 0);
+      if (si + 1 + half > c1) m = lr_filter<NBY>(g, by, c0, c0 + (si + 1 + half - c1), xi, yi, zi, rc2, J, V, m);
       for (int r = 0; r < nrun; ++r) {
         const LrRun<PT>& u = runs[r];
-        m = lr_filter(g, by, u.s0, u.s1, xi - u.sh[0], yi - u.sh[1], zi - u.sh[2], rc2, h, m);
+        m = lr_filter<NBY>(g, by, u.s0, u.s1, xi - u.sh[0], yi - u.sh[1], zi - u.sh[2], rc2, J, V, m);
       }
       if (m == 0) {
         double* ai = own + (size_t)si * OWN;
         for (int k = 0; k < OWN; ++k) ai[k] = 0.0;
         return;
       }
-      h.ensure(m + W);
-      int* J = h.j.data();
       for (int t = m; t < m + W; ++t) {       // the block past the row: copies of its last
         J[t] = J[m - 1];
-        for (int k = 0; k < LRV; ++k) h.v[k][t] = h.v[k][m - 1];
+        for (int k = 0; k < 4 + NBY; ++k) V[k][t] = V[k][m - 1];
       }
-      if (tq.size() < (size_t)(m + W)) {     // (grown only: a resize up zeroes what it adds)
-        tq.resize(2 * (m + W)); tal.resize(2 * (m + W)); tc6.resize(2 * (m + W));
-      }
-      T *X = h.v[0].data(), *Yv = h.v[1].data(), *Z = h.v[2].data();
-      const T *R2 = h.v[3].data(), *HQb = h.v[4].data(),
-              *HAL = h.v[5].data(), *HC6 = h.v[6].data(), *HSQ = h.v[7].data(), *HHQ = h.v[8].data();
-      T *GQ = tq.data(), *GAL = tal.data(), *GC6 = tc6.data();
-      const T qa = Q[si], al_a = AL[si], c6_a = C6[si], sq_a = SQ[si], hq_a = HQ[si];
+      const size_t stride = (((size_t)m + W + 31) & ~(size_t)31) + (64 / sizeof(T));
+      if (tgrad.size() < 6 * stride) tgrad.resize(12 * stride);
+      const T *X = V[0], *Yv = V[1], *Z = V[2], *R2 = V[3], *HQb = V[4];
+      const T *HAL = DISP ? V[5] : nullptr, *HC6 = DISP ? V[6] : nullptr;
+      const T *HSQ = DPME ? V[7] : nullptr, *HHQ = DPME ? V[8] : nullptr;
+      T *G01 = tgrad.data(), *G23 = G01 + (size_t)2 * stride, *G45 = G23 + (size_t)2 * stride;
+      const T qa = Q[si], al_a = DISP ? AL[si] : T(0), c6_a = DISP ? C6[si] : T(0),
+              sq_a = DPME ? SQ[si] : T(0), hq_a = DPME ? HQ[si] : T(0);
       T ei = 0, aq = 0, aal = 0, ac6 = 0, fx = 0, fy = 0, fz = 0, wx = 0, wy = 0, wz = 0;
       LV<T> vei{}, vaq{}, vaal{}, vac6{}, vfx{}, vfy{}, vfz{}, vwx{}, vwy{}, vwz{};
       const LV<T> zero{}, one = lsplat(T(1));
       for (int t0 = 0; t0 < m; t0 += W) {
         // a block of W pairs (past m: copies of the last pair, their contributions masked out)
-        LV<T> x, y, z, r2, qb, alb, c6b, sqb, hqb;
+        LV<T> x, y, z, r2, qb{}, alb{}, c6b{}, sqb{}, hqb{};
         __builtin_memcpy(&x, X + t0, sizeof(x)); __builtin_memcpy(&y, Yv + t0, sizeof(y));
         __builtin_memcpy(&z, Z + t0, sizeof(z)); __builtin_memcpy(&r2, R2 + t0, sizeof(r2));
-        __builtin_memcpy(&qb, HQb + t0, sizeof(qb)); __builtin_memcpy(&alb, HAL + t0, sizeof(alb));
-        __builtin_memcpy(&c6b, HC6 + t0, sizeof(c6b)); __builtin_memcpy(&sqb, HSQ + t0, sizeof(sqb));
-        __builtin_memcpy(&hqb, HHQ + t0, sizeof(hqb));
+        if constexpr (ELEC) __builtin_memcpy(&qb, HQb + t0, sizeof(qb));
+        if constexpr (DISP) {
+          __builtin_memcpy(&alb, HAL + t0, sizeof(alb)); __builtin_memcpy(&c6b, HC6 + t0, sizeof(c6b));
+          if constexpr (DPME) {
+            __builtin_memcpy(&sqb, HSQ + t0, sizeof(sqb)); __builtin_memcpy(&hqb, HHQ + t0, sizeof(hqb));
+          }
+        }
         const LV<T> valid = lsel<T>(iota < (typename LrInt<T>::t)(m - t0), one, zero);
         LV<T> r, ir; lsqrt_ir<T>(r2, r, ir);
         const LV<T> rt = FAR ? lsel<T>(r > rtab, lsplat(rtab), r) : r;
@@ -1644,25 +1771,31 @@ static T long_range_t(const LR<PT, T>& p, T* gR, T* gW, T* gq, T* gal, T* gc6) {
         fi = lsel<T>(fi < T(0), zero, fi);
         fi = lsel<T>(fi > hmax, lsplat(hmax), fi);
         const LV<T> uu = rt * inv_phs - fi, u2 = uu * uu, u3 = u2 * uu;
-        const LV<T> h00 = T(2) * u3 - T(3) * u2 + T(1), h01 = T(3) * u2 - T(2) * u3;
+        const LV<T> h01 = T(3) * u2 - T(2) * u3;
         const LV<T> h10 = phs * (u3 - T(2) * u2 + uu), h11 = phs * (u3 - u2);
         const LV<T> g00 = (T(6) * u2 - T(6) * uu) * inv_phs, g10 = T(3) * u2 - T(4) * uu + T(1),
                     g11 = T(3) * u2 - T(2) * uu;
-        int ti[W];
-        for (int l = 0; l < W; ++l) ti[l] = (int)fi[l];
-        LV<T> tr[8];
-        if constexpr (ELEC || DPME) lr_rows<T>(tab, ti, tr);
+        alignas(32) int ti[W];
+        if constexpr (std::is_same<T, float>::value) {
+          const LI<float> tii = __builtin_convertvector(fi, LI<float>);
+          __builtin_memcpy(ti, &tii, sizeof(ti));
+        } else {
+          for (int l = 0; l < W; ++l) ti[l] = (int)fi[l];
+        }
+        LV<T> tr[DPME ? 8 : 4];
+        if constexpr (DPME) lr_rows<T>(tab, ti, tr);
+        else if constexpr (ELEC) lr_rows2<T>(tab, ti, tr);
         LV<T> de{}, e2{}, gqb{}, galb{}, gc6b{};
         if constexpr (ELEC) {
-          const LV<T> f0 = tr[0], f1 = tr[4], d0 = tr[1], d1 = tr[5];
-          LV<T> phi = h00 * f0 + h01 * f1 + h10 * d0 + h11 * d1;
-          LV<T> dphi = g00 * (f0 - f1) + g10 * d0 + g11 * d1;
+          const LV<T> f0 = tr[0], df = f0 - tr[DPME ? 4 : 2], d0 = tr[1], d1 = tr[DPME ? 5 : 3];
+          LV<T> phi = f0 - h01 * df + h10 * d0 + h11 * d1;
+          LV<T> dphi = g00 * df + g10 * d0 + g11 * d1;
           if constexpr (FAR) {
             const T fc = -T(1) / (rc * rc);
-            LV<T> f, df;
-            lswitch<T>(r, T(0.45) * rc, rc, f, df);
+            LV<T> f, df_s;
+            lswitch<T>(r, T(0.45) * rc, rc, f, df_s);
             const LV<T> phf = ir - T(1) / rc - (T(1) - f) * fc * (r - rc);
-            const LV<T> dpf = -ir * ir - (T(1) - f) * fc + df * fc * (r - rc);
+            const LV<T> dpf = -ir * ir - (T(1) - f) * fc + df_s * fc * (r - rc);
             const LI<T> far = r > rtab;
             phi = lsel<T>(far, phf, phi);
             dphi = lsel<T>(far, dpf, dphi);
@@ -1673,12 +1806,15 @@ static T long_range_t(const LR<PT, T>& p, T* gR, T* gW, T* gq, T* gal, T* gc6) {
           de += ke * qa * qb * dphi;
         }
         if constexpr (DISP) {
-          const LV<T> den = al_a * al_a * c6b + alb * alb * c6_a, iden = lrcp<T>(den);
-          const LV<T> c6p = T(2) * c6_a * c6b * al_a * alb * iden;
-          const LV<T> dc6_dala = (T(2) * c6_a * c6b * alb - c6p * T(2) * al_a * c6b) * iden;
-          const LV<T> dc6_dalb = (T(2) * c6_a * c6b * al_a - c6p * T(2) * alb * c6_a) * iden;
-          const LV<T> dc6_dc6a = (T(2) * c6b * al_a * alb - c6p * alb * alb) * iden;
-          const LV<T> dc6_dc6b = (T(2) * c6_a * al_a * alb - c6p * al_a * al_a) * iden;
+          const LV<T> ua = al_a * al_a * c6b, ub = alb * alb * c6_a;
+          const LV<T> iden = lrcp<T>(ua + ub);
+          const LV<T> pa = (al_a * c6b) * iden, pb = (alb * c6_a) * iden;
+          const LV<T> a2b2 = T(2) * al_a * alb, ba = (ub - ua) * iden;
+          const LV<T> c6p = (T(2) * c6_a * alb) * pa;
+          const LV<T> dc6_dala = (T(2) * c6b * pb) * ba;
+          const LV<T> dc6_dalb = -(T(2) * c6_a * pa) * ba;
+          const LV<T> dc6_dc6a = a2b2 * (pa * pa);
+          const LV<T> dc6_dc6b = a2b2 * (pb * pb);
           const LV<T> alp = T(0.5) * (al_a + alb), i7alp = lrcp<T>(T(7) * alp);
           const LV<T> a17 = lroot7<T>(alp);
           const LV<T> rv = fs * a17;
@@ -1710,10 +1846,10 @@ static T long_range_t(const LR<PT, T>& p, T* gR, T* gW, T* gq, T* gal, T* gc6) {
           const LV<T> shared = T(0.5) * (dv_ig * dig + dv_p * dp);
           LV<T> g6a = hw * dv_c6 * dc6_dc6a, g6b = hw * dv_c6 * dc6_dc6b;
           if constexpr (DPME) {
-            const LV<T> f0 = tr[2], f1 = tr[6], d0 = tr[3], d1 = tr[7];
+            const LV<T> f0 = tr[2], df = f0 - tr[6], d0 = tr[3], d1 = tr[7];
             const LV<T> c6g = sq_a * sqb;                  // sqrt(C6_a C6_b)
-            const LV<T> lr6 = h00 * f0 + h01 * f1 + h10 * d0 + h11 * d1;
-            const LV<T> dlr6 = g00 * (f0 - f1) + g10 * d0 + g11 * d1;
+            const LV<T> lr6 = f0 - h01 * df + h10 * d0 + h11 * d1;
+            const LV<T> dlr6 = g00 * df + g10 * d0 + g11 * d1;
             v += c6g * lr6;
             dvr += c6g * dlr6;
             g6a += hw * lr6 * sqb * hq_a;                   // its d/dC6: sqrt(C6_b) / (2 sqrt(C6_a))
@@ -1731,23 +1867,35 @@ static T long_range_t(const LR<PT, T>& p, T* gR, T* gW, T* gq, T* gal, T* gc6) {
         const LV<T> gx = g * x, gy = g * y, gz = g * z;
         vfx -= gx; vfy -= gy; vfz -= gz;
         vwx += gx * x; vwy += gy * y; vwz += gz * z;
-        __builtin_memcpy(X + t0, &gx, sizeof(gx)); __builtin_memcpy(Yv + t0, &gy, sizeof(gy));
-        __builtin_memcpy(Z + t0, &gz, sizeof(gz)); __builtin_memcpy(GQ + t0, &gqb, sizeof(g));
-        __builtin_memcpy(GAL + t0, &galb, sizeof(g)); __builtin_memcpy(GC6 + t0, &gc6b, sizeof(g));
+        lr_store_pair(G01 + 2 * t0, gx, gy);
+        lr_store_pair(G23 + 2 * t0, gz, gqb);
+        lr_store_pair(G45 + 2 * t0, galb, gc6b);
       }
       for (int l = 0; l < W; ++l) {
         ei += vei[l]; aq += vaq[l]; aal += vaal[l]; ac6 += vac6[l];
         fx += vfx[l]; fy += vfy[l]; fz += vfz[l]; wx += vwx[l]; wy += vwy[l]; wz += vwz[l];
       }
-      for (int t = 0; t < m; ++t) {         // the partners' shares (each once per row)
-        const int j = J[t], bj = j / LRB;
-        if (!tch[bj]) {
-          tch[bj] = 1;
-          std::memset(A + (size_t)bj * LRB * 6, 0, sizeof(double) * LRB * 6);
+      unsigned prev_bj = ~0u;
+      for (int t = 0; t < m; ++t) {
+        const unsigned bj = (unsigned)J[t] / LRB;
+        if (__builtin_expect(bj != prev_bj, 0)) {
+          prev_bj = bj;
+          if (__builtin_expect(!tch[bj], 0)) {
+            tch[bj] = 1;
+            std::memset(A + (size_t)bj * LRB * 6, 0, sizeof(double) * LRB * 6);
+          }
         }
-        double* aj = A + (size_t)j * 6;
-        aj[0] += (double)X[t]; aj[1] += (double)Yv[t]; aj[2] += (double)Z[t];
-        aj[3] += (double)GQ[t]; aj[4] += (double)GAL[t]; aj[5] += (double)GC6[t];
+      }
+      double* __restrict__ Al = A;
+      const int* __restrict__ Jl = J;
+      const T* __restrict__ g01 = G01;
+      const T* __restrict__ g23 = G23;
+      const T* __restrict__ g45 = G45;
+      for (int t = 0; t < m; ++t) {         // the partners' shares (each once per row)
+        double* aj = Al + (size_t)Jl[t] * 6;
+        aj[0] += (double)g01[2 * t]; aj[1] += (double)g01[2 * t + 1];
+        aj[2] += (double)g23[2 * t]; aj[3] += (double)g23[2 * t + 1];
+        aj[4] += (double)g45[2 * t]; aj[5] += (double)g45[2 * t + 1];
       }
       double* ai = own + (size_t)si * OWN;
       ai[0] = fx; ai[1] = fy; ai[2] = fz; ai[3] = aq; ai[4] = aal; ai[5] = ac6;
