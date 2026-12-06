@@ -48,6 +48,16 @@ __host__ __device__ constexpr int ev_start(int e) {
 }
 __host__ __device__ constexpr int y_off(int e) { return deg_of(e) * deg_of(e) - 1; }
 
+// Quintic polynomial cutoff (1 - x)^3 (1 + 3x + 6x^2) and its derivative -30 x^2 (1 - x)^2 / rc
+// in factored form (no float32 cancellation as x = r / rc -> 1). layer0 masks live edges by
+// r < rc while PG-backed kernels check ce != 0; with the factored form both agree for all float32 r < rc.
+__device__ __forceinline__ void cutoff_poly(float r, float rc, float& cut, float& dcut) {
+  const bool inside = r < rc;
+  const float x = r / rc, y = 1.f - x, y2 = y * y;
+  cut = inside ? (y2 * y) * (1.f + x * (3.f + 6.f * x)) : 0.f;
+  dcut = inside ? (-30.f * x * x * y2) / rc : 0.f;
+}
+
 // TF32 operand bits: the float rounded to its top 19 bits (IADD + LOP3; cvt.rna.tf32
 // lowers to a rounding sequence). Split as hi = tf32(x), lo = tf32(x - hi): x - hi is exact, so
 // x is represented to ~2^-20, as the 3xTF32 products need.
