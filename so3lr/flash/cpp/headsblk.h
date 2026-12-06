@@ -10,7 +10,7 @@
 #include "pin.h"
 
 #ifndef VF
-#define VF 128
+#error "VF must be defined"
 #endif
 constexpr int HF = VF;
 constexpr int HMR = 6, HNB = 2, HB = 24;            // post.cc's register tile and block

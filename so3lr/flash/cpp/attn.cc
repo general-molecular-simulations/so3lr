@@ -37,17 +37,8 @@
 
 namespace ffi = xla::ffi;
 
-#ifndef VF
-#define VF 128
-#endif
-#ifndef VNH
-#define VNH 4
-#endif
-#ifndef VM
-#define VM 24
-#endif
-#ifndef VSH
-#define VSH 32
+#if !defined(VF) || !defined(VNH) || !defined(VM) || !defined(VSH)
+#error "VF, VNH, VM and VSH must be defined"
 #endif
 constexpr int F = VF, NH = VNH, M = VM, SH = VSH, G = F / NH;
 constexpr int NY = 24;                     // real spherical harmonics, degrees 1-4
