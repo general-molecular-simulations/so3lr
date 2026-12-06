@@ -1218,6 +1218,15 @@ def pme_mesh_shape(L, spacing):
     return kspace_grid_shape("pme", spacing, np.diag(np.asarray(L, np.float64)))
 
 
+def check_pme_meshes(meshes):
+    """Validate PME mesh shapes (each < 2^31 points) and return them as a 2-tuple."""
+    el, disp = meshes
+    for m in (el, disp):
+        if m and math.prod(m) >= 2 ** 31:
+            raise ValueError(f"PME mesh {m} has 2^31 points or more: a larger spacing")
+    return (None if el is None else tuple(el), None if disp is None else tuple(disp))
+
+
 def _pme_potential(kind):
     """jaxpme's potential (lr, with k = 0 masked) and raw potential (the self and
     background corrections) for Coulomb or so3lr's C6 dispersion."""
@@ -1722,10 +1731,7 @@ class FlashSO3LR:
         # images as many as the density gives within the reach (more than n - 1 in a box
         # smaller than the reach)
         self.maxh = max(self.maxh, self.lr_scratch) if self.images else min(self.maxh, self.n)
-        self.mesh_el, self.mesh_disp = self._meshes(L)
-        for m in (self.mesh_el, self.mesh_disp):
-            if m and math.prod(m) >= 2 ** 31:
-                raise ValueError(f"PME mesh {m} has 2^31 points or more: a larger spacing")
+        self.mesh_el, self.mesh_disp = check_pme_meshes(self._meshes(L))
 
     def _meshes(self, L):
         """The PME meshes (electrostatics, dispersion) for a box of sides L, None where off."""
