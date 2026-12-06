@@ -172,7 +172,7 @@ def test_opt_owns_display_and_journal_before_initialization(tmp_path, monkeypatc
         calls.append(name)
     def reserve(settings, task):
         assert task == 'opt'
-        record('reserve')
+        calls.append('reserve')     # before the display, whose logger starts JAX and fixes its GPU pool
     def perform(settings):
         record('perform')
         captured.update(settings)
@@ -185,7 +185,7 @@ def test_opt_owns_display_and_journal_before_initialization(tmp_path, monkeypatc
     result = CliRunner().invoke(cli, ['--display', 'plain', 'opt', '--input', str(source),
                                     '--output', str(output), '--min-cycles', '2', '--min-steps', '3'])
     assert result.exit_code == (1 if fails else 0), result.output
-    assert calls == ['log', 'reserve', 'hardware', 'perform']
+    assert calls == ['reserve', 'log', 'hardware', 'perform']
     assert captured['min_cycles'] == 2 and captured['min_steps'] == 3
     assert captured['log_file'] == str(output.with_suffix('.log'))
     journal, = tmp_path.glob('optimized.*.events.jsonl')

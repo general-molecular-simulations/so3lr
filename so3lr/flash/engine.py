@@ -1691,22 +1691,6 @@ class FlashSO3LR:
             if self.dtype == jnp.float32:
                 self._pme_spread = pallas_pair.pme_spread_pallas
                 self._pme_gather = pallas_pair.pme_gather_pallas
-        # Pre-fuse the 4 first-layer head GEMMs (energy, charge, a0, c6) for non-legacy models
-        self._fused_heads = None
-        if not self.statics["legacy"]:
-            ep = self.params["observables_0"]
-            pc = ep["electrostatic_energy"]["partial_charges"]
-            h_layers = [
-                ep["energy_dense_regression"],
-                pc["charge_dense_regression_vec"],
-                self.params["observables_2"]["hirshfeld_ratios_dense_regression"],
-                self.params["observables_3"]["c6_ratios_dense_regression"],
-            ]
-            if all("kernel" in l and "bias" in l and l["bias"] is not None for l in h_layers):
-                ws = [l["kernel"] for l in h_layers]
-                bs = [l["bias"] for l in h_layers]
-                splits = np.cumsum([w.shape[1] for w in ws[:-1]]).tolist()
-                self._fused_heads = (jnp.concatenate(ws, axis=1), jnp.concatenate(bs, axis=0), tuple(splits))
         self._build_jit()
 
     def _layout(self, L):
@@ -1796,7 +1780,11 @@ class FlashSO3LR:
             self.params["x0_lambdas"][li] * x0
 
     def _mlp_prec_ctx(self):
-        if (self.cuda_kernels is None and self.dtype == jnp.float32
+        """TF32 x3 for the projections, post and heads in float32 on one GPU ("highest" on
+        several): Pallas's, and the CUDA kernels' in chunks, where these are the engine's own
+        (with the per-pair data kept, the CUDA kernels' own run in the same precision)."""
+        ck = self.cuda_kernels
+        if ((ck is None or ck.chunk is not None) and self.dtype == jnp.float32
                 and jax.default_backend() == "gpu" and not is_rocm()):
             return jax.default_matmul_precision("TF32_TF32_F32_X3" if self.P == 1 else "highest")
         return contextlib.nullcontext()
@@ -1855,18 +1843,6 @@ class FlashSO3LR:
         p = self.params
         ep = p["observables_0"]
         pc = ep["electrostatic_energy"]["partial_charges"]
-        if self._fused_heads is not None:
-            W1, b1, splits = self._fused_heads
-            h_all = jax.nn.silu(x @ W1 + b1)
-            he, hq, ha, hc = jnp.split(h_all, splits, axis=-1)
-            ae = blocks.linear(ep["energy_dense_final"], he)
-            e_loc = (ae * ep["atomic_scales"][z] + ep["energy_offset"][z])[:, self.statics["head_index"]]
-            raw_q = blocks.linear(pc["charge_dense_final_vec"], hq).squeeze(-1) + pc["Embed_0"]["embedding"][z].squeeze(-1)
-            a0 = jnp.abs(blocks.linear(p["observables_2"]["hirshfeld_ratios_dense_final"], ha).squeeze(-1)
-                         + p["observables_2"]["Embed_0"]["embedding"][z].squeeze(-1))
-            c6 = jnp.abs(blocks.linear(p["observables_3"]["c6_ratios_dense_final"], hc).squeeze(-1)
-                         + p["observables_3"]["Embed_0"]["embedding"][z].squeeze(-1))
-            return e_loc, raw_q, a0, c6
         e_loc = blocks.local_node_energy(ep, x, z, head_index=self.statics["head_index"])
         raw_q = (blocks.mlp(pc, ("charge_dense_regression_vec", "charge_dense_final_vec"), x).squeeze(-1)
                  + pc["Embed_0"]["embedding"][z].squeeze(-1))
