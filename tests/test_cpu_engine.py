@@ -1019,3 +1019,17 @@ def test_cpu_engine_set_meshes_guard_jnp_and_eviction():
     ce.cpu._widen("sr", ce.cpu.K["sr"] + 4)          # evicts L0's compiled program
     ce.set_box(L0, exact_mesh=True)
     assert ce.builds == 3
+
+
+@NEED_CPP
+@pytest.mark.parametrize("n_atoms", [19, 35])
+def test_cpu_engine_partial_tail_blocks_exact(n_atoms, monkeypatch):
+    """Non-multiple-of-block atom counts (19 exercises 17..24-row SME2 FP64 8-tile tail with
+    mr3 == 0; 35 exercises a 3-atom partial second block) match the neighbour-list reference in
+    float64 across both gather and hybrid attention paths."""
+    atoms = _water()[:n_atoms].copy()
+    ref = _standard(atoms, pme=True)
+    for mode in ("gather", "hybrid"):
+        monkeypatch.setenv("SO3LR_CPU_ATTN", mode)
+        eng = _cpu(atoms, pme=True, kernels="cpp")
+        _close(atoms, eng.energy_forces(atoms.get_positions()), ref)

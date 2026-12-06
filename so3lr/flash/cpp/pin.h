@@ -178,6 +178,33 @@ inline int sysfs_int(int cpu, const char* what) {
   return v;
 }
 
+// Process-wide sysfs topology table built once via std::call_once so per-thread plan()/team_pkgs()
+// caches never re-open sysfs files across XLA threads or affinity changes.
+struct CpuTopo { int pkg, core; };
+inline const std::vector<CpuTopo>& sysfs_topo() {
+  static std::once_flag once;
+  static std::vector<CpuTopo> tab;
+  std::call_once(once, [] {
+    long nconf = sysconf(_SC_NPROCESSORS_CONF);
+    int n = (nconf > 0 && nconf < CPU_SETSIZE) ? (int)nconf : CPU_SETSIZE;
+    tab.resize((size_t)n);
+    for (int c = 0; c < n; ++c) {
+      int pkg = sysfs_int(c, "physical_package_id"), core = sysfs_int(c, "core_id");
+      if (core < 0) { pkg = 0; core = c; }
+      tab[(size_t)c] = {pkg, core};
+    }
+  });
+  return tab;
+}
+
+inline CpuTopo cpu_topo(int c) {
+  const auto& tab = sysfs_topo();
+  if (c >= 0 && (size_t)c < tab.size()) return tab[(size_t)c];
+  int pkg = sysfs_int(c, "physical_package_id"), core = sysfs_int(c, "core_id");
+  if (core < 0) { pkg = 0; core = c; }
+  return {pkg, core};
+}
+
 // the CPUs of a mask ordered: one per physical core first (by package, the package with the
 // most of the mask's cores first, then by core: a core's chiplet's cores in a row), then the
 // cores' second hardware threads; and the number of cores. The packages by size: a team of one
@@ -186,11 +213,11 @@ inline int sysfs_int(int cpu, const char* what) {
 inline void ordered_cpus(const cpu_set_t& set, std::vector<int>& out, int& cores) {
   struct C { int cpu, pkg, core, rank, size; };
   std::vector<C> v;
+  const auto& topo = sysfs_topo();
   for (int c = 0; c < CPU_SETSIZE; ++c)
     if (CPU_ISSET(c, &set)) {
-      int pkg = sysfs_int(c, "physical_package_id"), core = sysfs_int(c, "core_id");
-      if (core < 0) { pkg = 0; core = c; }
-      v.push_back({c, pkg, core, 0, 0});
+      const CpuTopo tp = (size_t)c < topo.size() ? topo[(size_t)c] : cpu_topo(c);
+      v.push_back({c, tp.pkg, tp.core, 0, 0});
     }
   std::sort(v.begin(), v.end(), [](const C& a, const C& b) {
     return a.pkg != b.pkg ? a.pkg < b.pkg : (a.core != b.core ? a.core < b.core : a.cpu < b.cpu); });
@@ -419,7 +446,7 @@ inline std::vector<int> team_pkgs(int threads) {
     pk.assign((size_t)threads, 0);
     multi = false;
     for (int t = 0; t < threads && !ordered.empty(); ++t) {
-      pk[(size_t)t] = sysfs_int(ordered[std::min<size_t>((size_t)t, ordered.size() - 1)], "physical_package_id");
+      pk[(size_t)t] = cpu_topo(ordered[std::min<size_t>((size_t)t, ordered.size() - 1)]).pkg;
       multi = multi || pk[(size_t)t] != pk[0];
     }
     last = set;

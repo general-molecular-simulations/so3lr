@@ -75,17 +75,18 @@ static inline void tile(const T (*in)[LI], const T* P, const T* bias, T (*out)[L
     for (int k = 0; k < V; ++k) pstore(&out[b][c + k * W], acc[b][k]);
 }
 
-// out[a][0:N] = (bias or 0) + in[a][0:K] W for the AB rows of a block (W packed, N whole vectors):
-// each NB-vector panel goes through all the block's tiles before the next
+// out[a][0:N] = (bias or 0) + in[a][0:K] W for rows a < nb (SME2: exact nb rows; SIMD: rounded up
+// to whole MR tiles, caller pads rows [nb, R) with zeros).
 template <typename T, int K, int N, int LI, int LO>
-static inline void dense(const T (*in)[LI], const T* Wp, const T* bias, T (*out)[LO]) {
-  if (NB == 2 && sme2::dense_rows(&in[0][0], LI, Wp, K, N, bias, &out[0][0], LO, AB)) return;
+static inline void dense(const T (*in)[LI], const T* Wp, const T* bias, T (*out)[LO], int nb) {
+  if (NB == 2 && sme2::dense_rows(&in[0][0], LI, Wp, K, N, bias, &out[0][0], LO, nb)) return;
   constexpr int W = W8<T>, BLK = NB * W, NFULL = N / BLK * BLK;
   static_assert(N % W == 0, "the columns are padded to whole vectors");
+  const int R = ((nb + MR - 1) / MR) * MR;
   for (int c = 0; c < NFULL; c += BLK)
-    for (int a = 0; a < AB; a += MR) tile<T, K, NB, LI, LO>(in + a, Wp + (size_t)K * c, bias, out + a, c);
+    for (int a = 0; a < R; a += MR) tile<T, K, NB, LI, LO>(in + a, Wp + (size_t)K * c, bias, out + a, c);
   for (int c = NFULL; c < N; c += W)
-    for (int a = 0; a < AB; a += MR) tile<T, K, 1, LI, LO>(in + a, Wp + (size_t)K * c, bias, out + a, c);
+    for (int a = 0; a < R; a += MR) tile<T, K, 1, LI, LO>(in + a, Wp + (size_t)K * c, bias, out + a, c);
 }
 
 template <typename T>
@@ -172,45 +173,41 @@ static void post_forward(const PostP<T>& p, const PostEdges<T>& g, T* x, T* ev, 
     alignas(64) T x1r[F];
     T ev1[AB][M];
     const int i0 = blk * AB, nb = p.n - i0 < AB ? p.n - i0 : AB;
+    const int R = (NB == 2 && sme2::available<T>()) ? nb : ((nb + MR - 1) / MR) * MR;
     cpupin::prefetchw_span(x + (size_t)i0 * F, sizeof(T) * nb * F);          // the outputs' lines (pin.h)
     if (ev) cpupin::prefetchw_span(ev + (size_t)i0 * M, sizeof(T) * nb * M);
-    for (int a = 0; a < AB; ++a) {
-      if (a < nb) {
-        edge_in(g, (size_t)(i0 + a), x1r, ev1[a]);
-        const T ri = T(1) / std::sqrt(dotf(x1r, x1r) / T(F) + T(1e-6));
+    for (int a = 0; a < nb; ++a) {
+      edge_in(g, (size_t)(i0 + a), x1r, ev1[a]);
+      const T ri = T(1) / std::sqrt(dotf(x1r, x1r) / T(F) + T(1e-6));
 #ifdef DENSE_VEC_SIG
-        if constexpr (std::is_same<T, float>::value && F % 8 == 0) {
-          for (int f = 0; f < F; f += 8) {
-            const PV<float> v = pload(x1r + f) * ri;
-            pstore(&xn[a][f], v);
-            pstore(&s[a][f], v * psig(v));
-          }
-        } else
-#endif
-        {
-#pragma omp simd
-          for (int f = 0; f < F; ++f) {
-            const T v = x1r[f] * ri;
-            xn[a][f] = v;
-            s[a][f] = v * sigm(v);
-          }
+      if constexpr (F % W8<T> == 0) {
+        for (int f = 0; f < F; f += W8<T>) {
+          const PV<T> v = pload(x1r + f) * ri;
+          pstore(&xn[a][f], v);
+          pstore(&s[a][f], v * psig(v));
         }
-      } else {
-        std::memset(xn[a], 0, sizeof(xn[a]));
-        std::memset(s[a], 0, sizeof(s[a]));
-        std::memset(ev1[a], 0, sizeof(ev1[a]));
+      } else
+#endif
+      {
+#pragma omp simd
+        for (int f = 0; f < F; ++f) {
+          const T v = x1r[f] * ri;
+          xn[a][f] = v;
+          s[a][f] = v * sigm(v);
+        }
       }
     }
-    dense<T, F, F, F, F>(s, p.W1, p.b1, hp);
-    for (int a = 0; a < AB; ++a) {
-      if (sp && a < nb) {
+    if (nb < R) std::memset(s[nb], 0, sizeof(T) * (R - nb) * F);
+    dense<T, F, F, F, F>(s, p.W1, p.b1, hp, nb);
+    for (int a = 0; a < nb; ++a) {
+      if (sp) {
         T* o = sp + (size_t)(i0 + a) * F;
 #ifdef DENSE_VEC_SIG
-        if constexpr (std::is_same<T, float>::value && F % 8 == 0) {
-          for (int f = 0; f < F; f += 8) {
-            const PV<float> z = pload(&hp[a][f]), gg = psig(z);
+        if constexpr (F % W8<T> == 0) {
+          for (int f = 0; f < F; f += W8<T>) {
+            const PV<T> z = pload(&hp[a][f]), gg = psig(z);
             pstore(&s[a][f], z * gg);
-            pstore(o + f, gg * (1.0f + z * (1.0f - gg)));
+            pstore(o + f, gg * (T(1) + z * (T(1) - gg)));
           }
         } else
 #endif
@@ -224,9 +221,9 @@ static void post_forward(const PostP<T>& p, const PostEdges<T>& g, T* x, T* ev, 
         }
       } else {
 #ifdef DENSE_VEC_SIG
-        if constexpr (std::is_same<T, float>::value && F % 8 == 0) {
-          for (int f = 0; f < F; f += 8) {
-            const PV<float> z = pload(&hp[a][f]);
+        if constexpr (F % W8<T> == 0) {
+          for (int f = 0; f < F; f += W8<T>) {
+            const PV<T> z = pload(&hp[a][f]);
             pstore(&s[a][f], z * psig(z));
           }
         } else
@@ -237,15 +234,16 @@ static void post_forward(const PostP<T>& p, const PostEdges<T>& g, T* x, T* ev, 
         }
       }
     }
-    dense<T, F, F, F, FP>(s, p.W2, p.b2, feat);
-    for (int a = 0; a < AB; ++a) {
+    dense<T, F, F, F, FP>(s, p.W2, p.b2, feat, nb);
+    for (int a = 0; a < nb; ++a) {
 #pragma omp simd
       for (int f = 0; f < F; ++f) feat[a][f] += xn[a][f];
       for (int e = F; e < FP; ++e) feat[a][e] = 0;
       for (int m = 0; m < M; ++m) feat[a][F + p.md[m]] += ev1[a][m] * ev1[a][m];
       for (int e = 0; e < NE; ++e) feat[a][F + e] *= p.isn[e];
     }
-    dense<T, FE, FP, FP, FP>(feat, p.We, p.be, up);
+    if (nb < R) std::memset(feat[nb], 0, sizeof(T) * (R - nb) * FP);
+    dense<T, FE, FP, FP, FP>(feat, p.We, p.be, up, nb);
     for (int a = 0; a < nb; ++a) {
       const size_t i = (size_t)(i0 + a);
       if (g.tabx) {
@@ -262,7 +260,8 @@ static void post_forward(const PostP<T>& p, const PostEdges<T>& g, T* x, T* ev, 
       if (upe) std::memcpy(upe + i * NE, &up[a][F], sizeof(T) * NE);
     }
     if (g.pWf) {                              // the block's rows of x projected (PostProj)
-      alignas(64) T pxb[PB][PF], pob[PB][P5];
+      auto* pxb = reinterpret_cast<T (*)[PF]>(cpupin::scratch<T, struct PostProjXb>((size_t)PB * PF));
+      auto* pob = reinterpret_cast<T (*)[P5]>(cpupin::scratch<T, struct PostProjOb>((size_t)PB * P5));
       proj_fwd_block(x + (size_t)i0 * F, i0, nb, g.pWf, g.pnorm, g.pout, g.pinv, pxb, pob);
     }
     if (g.hd) {                               // the block's rows of x through the heads (PostHeads)
@@ -307,11 +306,12 @@ static void post_backward(const PostBP<T>& p, const PostBEdges<T>& g, T* gx1, T*
     alignas(64) T gup[AB][FP], gfeat[AB][FP], gx2[AB][F], gh[AB][F], gs[AB][F];
     T ev1[AB][M], gev1b[AB][M];
     const int i0 = blk * AB, nb = p.n - i0 < AB ? p.n - i0 : AB;
+    const int R = (NB == 2 && sme2::available<T>()) ? nb : ((nb + MR - 1) / MR) * MR;
     if (g.mode != 2) cpupin::prefetchw_span(gx1 + (size_t)i0 * F, sizeof(T) * nb * F);   // the outputs' lines (pin.h)
     cpupin::prefetchw_span(gev1 + (size_t)i0 * M, sizeof(T) * nb * M);
-    alignas(64) T gxp[AB][F];
+    auto* gxp = reinterpret_cast<T (*)[F]>(cpupin::scratch<T, struct PostBwdGxp>((size_t)AB * F));
     if (g.proj) {                             // the block's dE/dx_a from the projections (ProjPost)
-      alignas(64) T pgo[PB][P5];
+      auto* pgo = reinterpret_cast<T (*)[P5]>(cpupin::scratch<T, struct PostProjGo>((size_t)PB * P5));
       proj_bwd_block(g.py, g.pinv, g.pWb, i0, nb, g.pnorm, g.pg, gxp[0], pgo);
     }
     if (g.hd) {                               // the block's dE/dx_a from the heads (HeadsPost)
@@ -319,36 +319,31 @@ static void post_backward(const PostBP<T>& p, const PostBEdges<T>& g, T* gx1, T*
       T* hpre = cpupin::scratch<T, struct PostHeadsPre>((size_t)HB * g.hd->HP);
       heads_bwd_block(*g.hd, i0, nb, g.hge, g.hgq1, g.hgq2, g.hgal, g.hgc6, g.hgw, g.hgmean, hxb, hpre, gxp[0]);
     }
-    for (int a = 0; a < AB; ++a) {
+    for (int a = 0; a < nb; ++a) {
       const size_t i = (size_t)(i0 + a);
-      if (a < nb) {
-        const T* xa = gxp[a];
-        if (g.gxb) {
+      const T* xa = gxp[a];
+      if (g.gxb) {
 #pragma omp simd
-          for (int f = 0; f < F; ++f) gup[a][f] = xa[f] + g.gxb[i * F + f];
-        } else {
-          std::memcpy(gup[a], xa, sizeof(T) * F);
-        }
-        if (g.affine) {
-#pragma omp simd
-          for (int f = 0; f < F; ++f) gup[a][f] *= g.lr;
-        }
-        for (int e = F; e < FP; ++e) gup[a][e] = 0;
-        for (int m = 0; m < M; ++m) {
-          const T gm = (g.geva ? g.geva[i * M + m] : T(0)) + (g.gevb ? g.gevb[i * M + m] : T(0));
-          const T v = p.ev1[i * M + m];
-          ev1[a][m] = v;
-          gup[a][F + p.md[m]] += gm * v;
-          gev1b[a][m] = gm * (T(1) + p.upe[i * NE + p.md[m]]);
-        }
+        for (int f = 0; f < F; ++f) gup[a][f] = xa[f] + g.gxb[i * F + f];
       } else {
-        std::memset(gup[a], 0, sizeof(gup[a]));
-        std::memset(ev1[a], 0, sizeof(ev1[a]));
-        std::memset(gev1b[a], 0, sizeof(gev1b[a]));
+        std::memcpy(gup[a], xa, sizeof(T) * F);
+      }
+      if (g.affine) {
+#pragma omp simd
+        for (int f = 0; f < F; ++f) gup[a][f] *= g.lr;
+      }
+      for (int e = F; e < FP; ++e) gup[a][e] = 0;
+      for (int m = 0; m < M; ++m) {
+        const T gm = (g.geva ? g.geva[i * M + m] : T(0)) + (g.gevb ? g.gevb[i * M + m] : T(0));
+        const T v = p.ev1[i * M + m];
+        ev1[a][m] = v;
+        gup[a][F + p.md[m]] += gm * v;
+        gev1b[a][m] = gm * (T(1) + p.upe[i * NE + p.md[m]]);
       }
     }
-    dense<T, FE, FP, FP, FP>(gup, p.Wet, nullptr, gfeat);              // g_feat = g_up We^T
-    for (int a = 0; a < AB; ++a) {
+    if (nb < R) std::memset(gup[nb], 0, sizeof(T) * (R - nb) * FP);
+    dense<T, FE, FP, FP, FP>(gup, p.Wet, nullptr, gfeat, nb);           // g_feat = g_up We^T
+    for (int a = 0; a < nb; ++a) {
 #pragma omp simd
       for (int f = 0; f < F; ++f) gx2[a][f] = gup[a][f] + gfeat[a][f];
       for (int m = 0; m < M; ++m) {
@@ -356,27 +351,25 @@ static void post_backward(const PostBP<T>& p, const PostBEdges<T>& g, T* gx1, T*
         gev1b[a][m] += T(2) * ev1[a][m] * p.isn[e] * gfeat[a][F + e];
       }
     }
-    dense<T, F, F, F, F>(gx2, p.W2t, nullptr, gh);                      // g_h = g_x2 W2^T
-    for (int a = 0; a < AB; ++a) {
-      if (a < nb) {
-        const T* gg = p.sp + (size_t)(i0 + a) * F;
+    if (nb < R) std::memset(gx2[nb], 0, sizeof(T) * (R - nb) * F);
+    dense<T, F, F, F, F>(gx2, p.W2t, nullptr, gh, nb);                  // g_h = g_x2 W2^T
+    for (int a = 0; a < nb; ++a) {
+      const T* gg = p.sp + (size_t)(i0 + a) * F;
 #pragma omp simd
-        for (int f = 0; f < F; ++f) gh[a][f] *= gg[f];                   // g_hp
-      } else {
-        std::memset(gh[a], 0, sizeof(gh[a]));
-      }
+      for (int f = 0; f < F; ++f) gh[a][f] *= gg[f];                    // g_hp
     }
-    dense<T, F, F, F, F>(gh, p.W1t, nullptr, gs);                       // g_s = g_hp W1^T
+    if (nb < R) std::memset(gh[nb], 0, sizeof(T) * (R - nb) * F);
+    dense<T, F, F, F, F>(gh, p.W1t, nullptr, gs, nb);                   // g_s = g_hp W1^T
     for (int a = 0; a < nb; ++a) {
       const size_t i = (size_t)(i0 + a);
       const T* xr = p.x1 + i * F;
       const T ri = T(1) / std::sqrt(dotf(xr, xr) / T(F) + T(1e-6));
       alignas(64) T gxn[F], gxr[F];
 #ifdef DENSE_VEC_SIG
-      if constexpr (std::is_same<T, float>::value && F % 8 == 0) {
-        for (int f = 0; f < F; f += 8) {
-          const PV<float> v = pload(xr + f) * ri, sg = psig(v);
-          pstore(gxn + f, pload(&gx2[a][f]) + pload(&gs[a][f]) * (sg * (1.0f + v * (1.0f - sg))));
+      if constexpr (F % W8<T> == 0) {
+        for (int f = 0; f < F; f += W8<T>) {
+          const PV<T> v = pload(xr + f) * ri, sg = psig(v);
+          pstore(gxn + f, pload(&gx2[a][f]) + pload(&gs[a][f]) * (sg * (T(1) + v * (T(1) - sg))));
         }
       } else
 #endif
