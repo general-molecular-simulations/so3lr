@@ -11,18 +11,24 @@ import functools
 import hashlib
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 
 import jax
 
 logger = logging.getLogger("SO3LR")
 HERE = os.path.dirname(os.path.abspath(__file__))
-FLAGS = ["-O3", "-std=c++17", "-fPIC", "-shared", "-fno-math-errno", "-fno-trapping-math", "-Wno-unknown-pragmas"]
+FLAGS = ["-O3", "-std=c++17", "-fPIC", "-fno-math-errno", "-fno-trapping-math", "-Wno-unknown-pragmas"]
 SOURCES = ("attn.cc", "terms.cc", "rows.cc", "pme.cc", "post.cc", "serial.cc")
-HEADERS = ("cells.h", "omp_shim.h", "dense.h", "sme2_gemm.h", "fft.h", "sched.h", "pin.h", "projblk.h", "headsblk.h",
-           "ylm.h")
+WIDTH_MACROS = ("VF", "VNH", "VM", "VSH")
+_WIDTH_MACRO_RE = re.compile(rb"\b(?:VF|VNH|VM|VSH)\b")
 SYMBOLS = {"attn_fwd": "AttnFwd", "attn_bwd": "AttnBwd", "l0_bwd": "L0Bwd", "rep": "Rep",
            "postproj_fwd": "PostProjFwd", "projpost_bwd": "ProjPostBwd",
            "postheads_fwd": "PostHeadsFwd", "headspost_bwd": "HeadsPostBwd"}
@@ -156,6 +162,26 @@ def compile_cache():
     return path
 
 
+def _disk_cache(filename, compute):
+    """Read a small probe text file from cache_root(), computing and atomically writing on miss."""
+    path = os.path.join(cache_root(), filename)
+    try:
+        with open(path) as f:
+            return f.read()
+    except OSError:
+        pass
+    val = compute()
+    try:
+        os.makedirs(cache_root(), exist_ok=True)
+        tmp = f"{path}.{os.getpid()}.tmp"
+        with open(tmp, "w") as f:
+            f.write(val)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+    return val
+
+
 def _sme_enabled():
     return os.environ.get("SO3LR_CPU_SME", "1").strip().lower() not in ("0", "false", "off", "no")
 
@@ -172,22 +198,7 @@ def platform_flags(cxx):
 @functools.cache
 def _platform_flags(cxx, sme_env):
     key = hashlib.sha256((cxx + compiler_version(cxx) + cpu_model() + f"sme={sme_env}").encode()).hexdigest()[:16]
-    path = os.path.join(cache_root(), f"flags_{key}.txt")
-    try:
-        with open(path) as f:
-            return tuple(f.read().split())
-    except OSError:
-        pass
-    flags = _probe_flags(cxx, sme_env)
-    try:
-        os.makedirs(cache_root(), exist_ok=True)
-        tmp = f"{path}.{os.getpid()}.tmp"
-        with open(tmp, "w") as f:
-            f.write(" ".join(flags) + "\n")
-        os.replace(tmp, path)
-    except OSError:
-        pass
-    return flags
+    return tuple(_disk_cache(f"flags_{key}.txt", lambda: " ".join(_probe_flags(cxx, sme_env)) + "\n").split())
 
 
 def _probe_flags(cxx, sme_env="1"):
@@ -252,36 +263,125 @@ def load(variant):
     return _load(tuple(int(v) for v in variant))
 
 
-_LOADED = {}  # key -> (prefix, lib): XLA FFI targets are process-global and cannot be re-registered at a new dlopen address
+@functools.cache
+def _local_deps(src):
+    """Local headers in HERE transitively included by src (src first, headers sorted)."""
+    seen, stack = {src}, [src]
+    while stack:
+        path = stack.pop()
+        with open(path) as f:
+            for ln in f:
+                s = ln.lstrip()
+                if s.startswith('#include "'):
+                    inc = s.split('"', 2)[1]
+                    cand = os.path.join(HERE, inc)
+                    if cand not in seen and os.path.isfile(cand):
+                        seen.add(cand)
+                        stack.append(cand)
+    return (src,) + tuple(sorted(seen - {src}))
+
+
+@functools.cache
+def _ffi_header_hash():
+    """Hash of JAX's XLA FFI C++ headers (stable across JAX patch releases that do not change FFI)."""
+    try:
+        inc_dir = jax.ffi.include_dir()
+        files = []
+        for base, _, names in os.walk(inc_dir):
+            for n in names:
+                if n.endswith((".h", ".hpp")):
+                    p = os.path.join(base, n)
+                    files.append((os.path.relpath(p, inc_dir), p))
+        if files:
+            h = hashlib.sha256()
+            for rel, p in sorted(files):
+                h.update(rel.encode())
+                with open(p, "rb") as f:
+                    h.update(f.read())
+            return h.hexdigest()
+    except Exception:
+        pass
+    return jax.__version__
+
+
+@functools.cache
+def _target_key(cxx, pflags):
+    """Resolved CPU codegen target for the cache key (avoids kernel-only /proc/cpuinfo flags),
+    cached on disk alongside platform_flags so warm processes skip spawning the compiler."""
+    if "-march=native" not in pflags:
+        return cpu_model()
+    key = hashlib.sha256((cxx + compiler_version(cxx) + cpu_model()).encode()).hexdigest()[:16]
+
+    def probe():
+        try:
+            r = subprocess.run([cxx, "-march=native", "-Q", "--help=target"], capture_output=True, text=True)
+            if r.returncode == 0 and r.stdout.strip():
+                return r.stdout
+        except OSError:
+            pass
+        return cpu_model()
+    return _disk_cache(f"target_{key}.txt", probe)
+
+
+@functools.cache
+def _source_defines(src):
+    """Derive width macros (VF, VNH, VM, VSH) used by src and its transitive local headers."""
+    found = set()
+    for path in _local_deps(src):
+        with open(path, "rb") as f:
+            found.update(m.decode() for m in _WIDTH_MACRO_RE.findall(f.read()))
+    return tuple(k for k in WIDTH_MACROS if k in found)
+
+
+def _object_plan(variant, cxx, pflags, extra_flags, root):
+    """Per-source (src, compile_flags, obj_path) and shared-library key for variant."""
+    F, NH, M, SH = variant
+    vmap = {"VF": F, "VNH": NH, "VM": M, "VSH": SH}
+    base_flags = FLAGS + list(pflags)
+    ver = compiler_version(cxx)
+    target = _target_key(cxx, pflags)
+    ffi_h = _ffi_header_hash()
+    obj_dir = os.path.join(root, "obj")
+    plan = []
+    lh = hashlib.sha256()
+    for name in SOURCES:
+        src = os.path.join(HERE, name)
+        defs = [f"-D{k}={vmap[k]}" for k in _source_defines(src)]
+        cflags = base_flags + defs + extra_flags
+        h = hashlib.sha256()
+        for path in _local_deps(src):
+            h.update(os.path.basename(path).encode())
+            with open(path, "rb") as f:
+                h.update(f.read())
+        h.update((" ".join(cflags) + ver + target + ffi_h).encode())
+        okey = h.hexdigest()[:16]
+        obj = os.path.join(obj_dir, f"{os.path.splitext(name)[0]}_{okey}.o")
+        plan.append((src, cflags, obj))
+        lh.update(f"{name}:{okey}:".encode())
+    link_flags = [f for f in base_flags + extra_flags if not f.startswith("-D")] + ["-shared"]
+    lh.update((" ".join(link_flags) + ver + target).encode())
+    return plan, link_flags, lh.hexdigest()[:16]
+
+
+_REGISTERED = {}       # process-level guard against duplicate dlopen / FFI registration after _load.cache_clear()
 
 
 @functools.cache
 def _load(variant):
-    F, NH, M, SH = variant
     cxx = compiler()
-    flags = FLAGS + list(platform_flags(cxx)) + [f"-DVF={F}", f"-DVNH={NH}", f"-DVM={M}", f"-DVSH={SH}"] + \
-        os.environ.get("SO3LR_CPU_FLAGS", "").split()
-    srcs = [os.path.join(HERE, name) for name in SOURCES]
-    h = hashlib.sha256()
-    for path in srcs + [os.path.join(HERE, h) for h in HEADERS]:
-        with open(path, "rb") as f:
-            h.update(f.read())
-    h.update((" ".join(flags) + compiler_version(cxx) + cpu_model() + jax.__version__).encode())
-    key = h.hexdigest()[:16]
+    pflags = platform_flags(cxx)
+    extra_flags = os.environ.get("SO3LR_CPU_FLAGS", "").split()
     root = cache_root()
+    plan, link_flags, key = _object_plan(variant, cxx, pflags, extra_flags, root)
     out = os.path.join(root, f"lib_cpu_{key}.so")
     if not os.path.isfile(out):
-        import fcntl
         try:
-            os.makedirs(root, exist_ok=True)
-            with open(os.path.join(root, f"{key}.lock"), "w") as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX)
-                if not os.path.isfile(out):
-                    _build(cxx, srcs, flags, out)
+            os.makedirs(os.path.join(root, "obj"), exist_ok=True)
+            _build(cxx, plan, link_flags, out, os.path.join(root, f"{key}.lock"))
         except OSError as exc:
             raise BuildError(f"CPU kernels: cannot write cache {root} ({exc})") from exc
-    if key in _LOADED:
-        return _LOADED[key]
+    if key in _REGISTERED:
+        return _REGISTERED[key]
     # OpenMP's threads sleep between calls instead of spinning (XLA's own pool runs the rest),
     # after a short spin (libgomp's GOMP_SPINCOUNT, which PASSIVE's zero gives way to; ~0.1 ms): a
     # call runs ~45 parallel regions back to back, and waking a sleeping team costs ~70 us at 32
@@ -342,7 +442,7 @@ def _load(variant):
     for name in ("so3lr_rows", "so3lr_sched"):     # the same on the server (serial.cc)
         srv = getattr(lib, name + "_srv")
         srv.restype, srv.argtypes = getattr(lib, name).restype, getattr(lib, name).argtypes
-    _LOADED[key] = (prefix, lib)
+    _REGISTERED[key] = (prefix, lib)
     return prefix, lib
 
 
@@ -574,41 +674,76 @@ def numa_interleave_wide():
     return _INTERLEAVE.get("sockets", 0) > 1
 
 
-def _build(cxx, srcs, flags, out):
-    """The library at out: each source compiled to an object by a compiler process of its own, as
-    many at once as this process has CPUs, then linked (the same flags throughout: the same library
-    as one compiler call on all the sources, in about the time of the slowest source)."""
-    import tempfile
-    tmp = f"{out}.{os.getpid()}.tmp"
-    inc = f"-I{jax.ffi.include_dir()}"
-    logger.info("CPU engine: building the C++ kernels (once), each source as `%s -c SOURCE`, then "
-                "linked to %s: %s", " ".join([cxx, *flags, inc]), out, " ".join(srcs))
-    with tempfile.TemporaryDirectory(dir=os.path.dirname(out)) as d:
-        procs = []                              # (process, source, object, its stderr: a file, never a full pipe)
+def _produce(target, lock_path, cmd, label, live=None, live_lock=None, cancel=None):
+    """Run cmd to produce target once, guarded by flock and atomic rename."""
+    if os.path.isfile(target) or (cancel is not None and cancel.is_set()):
+        return
+    with open(lock_path, "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if os.path.isfile(target) or (cancel is not None and cancel.is_set()):
+            return
+        tmp = f"{target}.{os.getpid()}.tmp"
+        proc = None
         try:
-            cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
-            for i in range(0, len(srcs), cpus):
-                batch = []
-                for src in srcs[i:i + cpus]:
-                    obj, log = (os.path.join(d, os.path.basename(src) + ext) for ext in (".o", ".err"))
-                    with open(log, "w") as err:
-                        batch.append((subprocess.Popen([cxx, *flags, inc, "-c", src, "-o", obj],
-                                                       stdout=subprocess.DEVNULL, stderr=err), src, obj, log))
-                    procs.append(batch[-1])           # killed in the finally block if a later start fails
-                for proc, src, _, log in batch:
-                    if proc.wait() != 0:
-                        with open(log) as err:
-                            raise BuildError(f"CPU kernels: the compiler failed on {os.path.basename(src)}:\n"
-                                             f"{err.read()[-4000:]}")
-            link = subprocess.run([cxx, *flags, *(obj for _, _, obj, _ in procs), "-o", tmp], capture_output=True,
-                                  text=True)
-            if link.returncode != 0:
-                raise BuildError(f"CPU kernels: the link failed:\n{link.stderr[-4000:]}")
-            os.replace(tmp, out)
+            proc = subprocess.Popen([*cmd, "-o", tmp], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            if live is not None:
+                with live_lock:
+                    live.add(proc)
+                    if cancel is not None and cancel.is_set():
+                        proc.kill()
+            _, err = proc.communicate()
+            if cancel is not None and cancel.is_set():
+                return
+            if proc.returncode != 0:
+                raise BuildError(f"CPU kernels: {label} failed:\n{err[-4000:]}")
+            os.replace(tmp, target)
         finally:
-            for proc, _, _, _ in procs:
+            if proc is not None:
+                if live is not None:
+                    with live_lock:
+                        live.discard(proc)
                 if proc.poll() is None:
                     proc.kill()
                     proc.wait()
             if os.path.exists(tmp):
                 os.remove(tmp)
+
+
+def _build(cxx, plan, link_flags, out, lock_path):
+    """Compile any missing per-source objects in a rolling pool (shared across variants), then
+    link into out atomically under its per-library lock. Cancels/kills in-flight compilers on
+    failure or interrupt."""
+    import threading
+    from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
+    inc = f"-I{jax.ffi.include_dir()}"
+    missing = [(src, cflags, obj) for src, cflags, obj in plan if not os.path.isfile(obj)]
+    if missing:
+        logger.info("CPU engine: building %d/%d C++ kernel objects for %s: %s",
+                    len(missing), len(plan), out, " ".join(os.path.basename(s) for s, _, _ in missing))
+        cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
+        live, live_lock, cancel = set(), threading.Lock(), threading.Event()
+        pool = ThreadPoolExecutor(max_workers=min(cpus, len(missing)))
+        try:
+            futs = [pool.submit(_produce, obj, f"{obj}.lock", [cxx, *cflags, inc, "-c", src],
+                                f"the compiler on {os.path.basename(src)}", live, live_lock, cancel)
+                    for src, cflags, obj in missing]
+            done, pending = wait(futs, return_when=FIRST_EXCEPTION)
+            for fut in done:
+                fut.result()
+            for fut in pending:
+                fut.result()
+        except BaseException:
+            cancel.set()
+            pool.shutdown(wait=False, cancel_futures=True)
+            with live_lock:
+                procs = list(live)
+            for proc in procs:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            raise
+        else:
+            pool.shutdown(wait=True)
+    objs = [obj for _, _, obj in plan]
+    _produce(out, lock_path, [cxx, *link_flags, *objs], "the link")

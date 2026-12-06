@@ -239,6 +239,7 @@ class Layer0Tables:
         p = eng.params["layers_0"]["attention_block"]
         T, NH, G, nodes = self.T, self.NH, eng.G, self.nodes
         xt = eng._x_in(0, None, jnp.arange(T))
+        self.x0 = jnp.asarray(xt, dt)                                   # [T, F]
         q1, k1, v1, q2, k2 = [np.asarray(o, np.float64).reshape(T, NH, G) for o in eng._project(0, xt)]
         self.v1 = jnp.asarray(v1, dt)                                   # [T, NH, G]
 
@@ -300,6 +301,13 @@ class Layer0Tables:
         eng = self.eng
         n, dt, NH, T = eng.n, eng.dtype, self.NH, self.T
         out_shape = (jax.ShapeDtypeStruct((n, T * NH), dt), jax.ShapeDtypeStruct((n, eng.M), dt))
+        ck = eng.cuda_kernels
+        if ck is not None and ck.l0_prefix is not None and ck._pp is not None:
+            PI, PG, PIDX, _ = ck._pp
+            out_fused = (jax.ShapeDtypeStruct((n, eng.F), dt), jax.ShapeDtypeStruct((n, eng.M), dt))
+            return jax.ffi.ffi_call(f"{ck.l0_prefix}_fwd_pg", out_fused)(
+                PI, PG, PIDX, cnt, eng.elem, ck.l0_tab, self.C, ck.scal, eng._row_arg(), self.x0, self.v1,
+                nodes=np.int64(ck.l0_nodes), K=np.int64(eng.K), NL=np.int64(eng.nl))
         if self._prefix() is not None:
             S, dev = self._cuda("fwd", out_shape, pos3, nbr, cnt)
         else:
@@ -319,6 +327,16 @@ class Layer0Tables:
         n, dt, NH, T = eng.n, eng.dtype, self.NH, self.T
         P = jnp.einsum("nhg,fhg->nfh", gdx.reshape(n, NH, -1).astype(dt), self.v1, precision=HI).reshape(n, T * NH)
         gdev = gdev.astype(dt)
+        ck = eng.cuda_kernels
+        if ck is not None and ck.l0_prefix is not None and ck._pp is not None:
+            PI, PG, _, off = ck._pp
+            pmax = min(n * eng.K // 2, eng.nl * eng.K)
+            out = jax.ffi.ffi_call(
+                f"{ck.l0_prefix}_bwd_pair", jax.ShapeDtypeStruct((E.NFW, n), dt), input_output_aliases={10: 0})(
+                PI, PG, off, eng.elem, ck.l0_tab, self.C, ck.scal, eng._row_arg(), P, gdev,
+                jnp.stack([f.astype(dt) for f in fw]),
+                nodes=np.int64(ck.l0_nodes), P=np.int64(pmax), NL=np.int64(eng.nl))
+            return tuple(out[k].astype(f.dtype) for k, f in enumerate(fw))
         if self._prefix() is not None:
             out = self._cuda("bwd", jax.ShapeDtypeStruct((E.NFW, n), dt), pos3, nbr, cnt, P, gdev,
                              jnp.stack([f.astype(dt) for f in fw]), input_output_aliases={15: 0})

@@ -10,7 +10,7 @@
 #include "pin.h"
 
 #ifndef VF
-#define VF 128
+#error "VF must be defined"
 #endif
 constexpr int HF = VF;
 constexpr int HMR = DENSE_MR, HNB = DENSE_NB, HB = DENSE_AB;

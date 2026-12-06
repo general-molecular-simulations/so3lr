@@ -25,14 +25,17 @@ gives the positions, the engine evaluates there, and the step runs again with th
 result. The staged memory modes (``engine.MODES``), whose force cannot be traced into a
 jax-md step, run every step this way; the jitted ones run ``md_steps - 1`` steps in one
 jitted loop and only the last in two calls, which also gives the energy for the log.
-NPT runs every step in two calls: the engine evaluates in the box the step reaches
-(``set_box``), and the step takes the force and dE/d(strain) through an energy whose
-gradients they are (``_surrogate``). Semi-isotropic NPT (``npt_coupling: semi-isotropic``,
-jax-md's flexible cell with x and y coupled, z on its own) takes the engine's per-axis
-dE/d(strain_aa) the same way.
+NPT evaluates in the box the step reaches (``set_box``) and passes force and dE/d(strain)
+through an energy whose gradients they are (``_surrogate``). In jitted modes NPT likewise
+runs ``md_steps - 1`` steps in one jitted loop (``_run_jitted``), falling back to two-call
+steps if a table overflows or the box moves outside the cell grid's margin, and runs only
+the last step (or every step when staged) in two calls. Semi-isotropic NPT
+(``npt_coupling: semi-isotropic``, jax-md's flexible cell with x and y coupled, z on its
+own) takes the engine's per-axis dE/d(strain_aa) the same way.
 """
 import gc
 import logging
+import os
 import time
 from functools import partial
 from pathlib import Path
@@ -85,7 +88,8 @@ from so3lr.pbc import box_to_diag
 
 from .check import (CpuBoxLimitError, NPT_BOX_MARGIN, cpu_problem, cpu_structure_problem, flash_problem, in_vacuum,
                     model_cutoff, structure_problem, vacuum_box, vacuum_size)
-from .engine import MODES, FlashSO3LR, lr_scratch_bytes, mode_kib, pick_mode, pme_bytes
+from .engine import (
+    MODES, FlashSO3LR, lr_scratch_bytes, mode_kib, pick_mode, pme_bytes, resolve_kernel_precision)
 from .loader import load_params
 from so3lr.cli.presentation import get_reporter
 
@@ -168,6 +172,10 @@ def build_engine(atoms, settings, dtype, box_margin=None, positions=None):
     # several GPUs run the jitted fast mode (validate_options refuses another)
     mode = "fast" if devices > 1 else (settings.get("flash_mode") or "auto")
     kernels = settings.get("flash_kernels") or "auto"
+    # Thermostatted MD (NVT, Langevin, NPT) defaults to fast kernels; NVE, opt, eval,
+    # FlashCalculator, verify and tune-ewald default to strict.
+    default_prec = "fast" if settings.get("ensemble") in ("nvt", "nvt-langevin", "npt") else "strict"
+    cuda_prec, _ = resolve_kernel_precision(None, dtype, default=default_prec)
     picked = None
     if mode == "auto":
         from .cuda import pick_mode as cuda_mode, serves as cuda_serves
@@ -175,7 +183,7 @@ def build_engine(atoms, settings, dtype, box_margin=None, positions=None):
         # further); the CUDA kernels need no long-range scratch, and PME's meshes are not
         # alive at their peak (2 GiB left for what the engine allocates before it plans)
         free = max(_free_bytes() - (2 << 30), 0)
-        picked, why = cuda_mode(n, free, params, statics) if kernels != "pallas" else (None, None)
+        picked, why = cuda_mode(n, free, params, statics, precision=cuda_prec) if kernels != "pallas" else (None, None)
         mode = picked or pick_mode(n, _free_bytes() - reserve, statics)
         if not picked and kernels == "auto":
             kernels = "pallas"           # not the CUDA kernels in a mode of theirs auto does not pick
@@ -194,7 +202,8 @@ def build_engine(atoms, settings, dtype, box_margin=None, positions=None):
         return FlashSO3LR(params, statics, atoms.get_atomic_numbers(), None if vacuum else np.diag(L), **inputs,
                           box_margin=box_margin, devices=devices,
                           size=size, **kw,
-                          kernels=kernels, staged=staged, remove_net_force=remove_kspace_net_force(settings))
+                          kernels=kernels, _default_precision=default_prec, staged=staged,
+                          remove_net_force=remove_kspace_net_force(settings))
     kw, staged = MODES[mode][:2]
     reporter.phase('Compiling', 'Preparing the Flash engine')
     eng = make(kw, staged, kernels)
@@ -209,7 +218,7 @@ def build_engine(atoms, settings, dtype, box_margin=None, positions=None):
     kib = eng.cuda_kernels.kib if eng.cuda_kernels is not None else mode_kib(mode, statics)
     reporter.update_info(device_count=eng.P, kernels='CUDA' if eng.cuda_kernels is not None else 'Pallas')
     logger.info(f"Flash: {n} atoms, memory mode {mode} ({'staged' if staged else 'jitted'}), "
-                f"~{kib:.1f} KiB/atom at peak")
+                f"kernel precision {eng.kernel_precision}, ~{kib:.1f} KiB/atom at peak")
     if vacuum:
         logger.info(f"Flash: {_free_space(eng)}")
     if eng.P > 1:
@@ -233,7 +242,7 @@ class CpuEngine:
     model's minus their mean with PME where ``remove_kspace_net_force`` says so, as on the other
     engines. The box is an argument of every call; under NPT the engine keeps its PME meshes
     while each side stays within NPT_BOX_MARGIN of the box they were made for, and outside that
-    is built again where the box's meshes differ (a compile), as flash lays out a box again."""
+    switches PME meshes in place (reusing CpuSO3LR, compiling once per distinct mesh)."""
     device_mesh = None              # (one host: replicated() leaves the MD state as it is)
 
     def __init__(self, atoms, settings, dtype, position_dtype, positions=None):
@@ -250,15 +259,20 @@ class CpuEngine:
         self.numbers = atoms.get_atomic_numbers()
         self.vacuum = in_vacuum(atoms)
         self.rc = float(self.statics["cutoff"])
-        self.builds = 0
         if self.vacuum:
             self._kw.update(pme_electrostatics=None, pme_dispersion=None)
-        self._kw.update(position_dtype=np.dtype(position_dtype), kernels="cpp")
         self.pme = (self._kw["pme_electrostatics"], self._kw["pme_dispersion"])
         self.net_free = remove_kspace_net_force(settings) and any(self.pme)
-        self._dtype = position_dtype
-        self._last_R = R = np.asarray(atoms.get_positions() if positions is None else positions, np.float64)
-        self._build(None if self.vacuum else np.diag(np.asarray(atoms.cell[:], np.float64)).copy(), R)
+        self._kw.update(position_dtype=np.dtype(position_dtype), kernels="cpp", remove_net_force=self.net_free)
+        R = np.asarray(atoms.get_positions() if positions is None else positions, np.float64)
+        L = None if self.vacuum else np.diag(np.asarray(atoms.cell[:], np.float64)).copy()
+        from .cpu import CpuSO3LR
+        self.cpu = CpuSO3LR(self.params, self.statics, self.numbers, None if L is None else np.diag(L),
+                            positions=R, **self._kw)
+        self.L0 = self.box = L
+        self._seen_meshes = {self.cpu.meshes}
+        self._evictions = 0
+        self.builds = 1
         cpu = self.cpu
         team = (f"{cpu.team} threads" + (f", {cpu._other} timed against them after a few calls" if cpu._other else ""))
         path = "hybrid" if cpu.hybrid else "gather"
@@ -270,51 +284,41 @@ class CpuEngine:
                         "(SO3LR_CPU_INTERLEAVE=0: first touch)")
         if self.vacuum:
             logger.info(f"CPU engine: no box, long-range partners within {cpu.rc_lr:g} A")
-        _log_pme("CPU engine", self.pme, (cpu.m.mesh_el, cpu.m.mesh_disp), self.statics)
-
-    def _build(self, L, R):
-        """The engine for the box of sides L (None: free space), its atoms in a spatial order of R."""
-        from .cpu import CpuSO3LR
-        self.cpu = None
-        gc.collect()                                # the last engine's arrays, before the next one's
-        self.cpu = CpuSO3LR(self.params, self.statics, self.numbers, None if L is None else np.diag(L),
-                            positions=R, **self._kw)
-        self.L0 = self.box = L
-        self.builds += 1
+        _log_pme("CPU engine", self.pme, cpu.meshes, self.statics)
 
     def _meshes(self, L):
-        from .engine import pme_mesh_shape
-        return tuple(None if p is None else tuple(pme_mesh_shape(list(L), p[1])) for p in self.pme)
+        return self.cpu.meshes_for(L)
 
     def set_box(self, L, exact_mesh=False):
         """The box of sides L for the next calls (an NPT step; exact_mesh: its own PME meshes, as
-        SinglePoints asks for); see the class."""
+        SinglePoints asks for): switches PME mesh shapes in place without rebuilding CpuSO3LR."""
         L = np.asarray(L, np.float64).reshape(-1)[:3].copy()
         if exact_mesh or np.abs(L / self.L0 - 1.0).max() > NPT_BOX_MARGIN:
-            if self._meshes(L) != self._meshes(self.L0):
-                logger.info(f"CPU engine: box {np.round(L, 3).tolist()} A, PME meshes {self._meshes(L)}: built again")
-                self._build(L, self._last_R)
+            meshes = self.cpu.meshes_for(L)
+            if self.cpu._evictions != self._evictions:
+                self._seen_meshes = {self.cpu.meshes}
+                self._evictions = self.cpu._evictions
+            if meshes != self.cpu.meshes:
+                logger.info(f"CPU engine: box {np.round(L, 3).tolist()} A, PME meshes {meshes}")
+                self.cpu.set_meshes(meshes)
+                if meshes not in self._seen_meshes:
+                    self._seen_meshes.add(meshes)
+                    self.builds += 1
             self.L0 = L
         self.box = L
 
-    def _call(self, R, strain):
-        R = np.asarray(R, np.float64)
-        self._last_R = R
-        box = None if self.box is None else np.diag(self.box)
-        e, F, w = self.cpu.energy_forces_strain(R, box) if strain else (*self.cpu.energy_forces(R, box), None)
-        if self.net_free:
-            F = F - F.mean(0, keepdims=True)
-        return e, jnp.asarray(F, self._dtype), w
+    def _box_mat(self):
+        return None if self.box is None else np.diag(self.box)
 
     def energy_forces_staged(self, R):
         """(energy in eV, forces in eV/A) at positions R (A) in the current box."""
-        return self._call(R, False)[:2]
+        return self.cpu.energy_forces(R, self._box_mat(), as_arrays=True)
 
     def energy_forces_strain_staged(self, R, diag=False):
         """(energy, forces, dE/d(strain)): box and positions scaled together, per axis with diag
         (shape [3], semi-isotropic NPT), else their sum (isotropic)."""
-        e, F, w = self._call(R, True)
-        return e, F, jnp.asarray(w if diag else w.sum(), self._dtype)
+        e, F, w = self.cpu.energy_forces_strain(R, self._box_mat(), as_arrays=True)
+        return e, F, w if diag else w.sum()
 
     energy_forces, energy_forces_strain = energy_forces_staged, energy_forces_strain_staged
 
@@ -416,27 +420,35 @@ def _finite(state):
     return bool(jnp.isfinite(state.force).all() & jnp.isfinite(state.position).all())
 
 
-def _run_jitted(eng, make, state, k, predict, finish):
-    """k steps of make()'s integrator (jax-md's (init, apply) on the engine as it is) in one
-    jitted loop. jax-md jits its steps (FIRE through its NVE step), and a jitted step keeps
-    the engine's programs of its first trace, so the integrator is made again after the
-    engine is rebuilt (which empties eng.loops). If a step overflowed (its force is NaN,
-    and so are the positions of any step after it), the cycle runs again a step at a time
-    in two calls (predict, finish: _two_call_step), where the engine widens its tables or
-    lays out its box again (free space) at the step that needs it."""
+def _run_jitted(eng, make, state, k, predict, finish=None):
+    """k steps of make()'s integrator (jax-md's (init, apply) on the engine as it is, or a
+    single-step callable ``s -> s'`` when ``finish`` is None) in one jitted loop. jax-md jits
+    its steps (FIRE through its NVE step), and a jitted step keeps the engine's programs of
+    its first trace, so the integrator is made again after the engine is rebuilt (which
+    empties eng.loops). If a step overflowed (its force is NaN, and so are the positions of
+    any step after it), the cycle runs again a step at a time: in two calls (predict, finish:
+    _two_call_step), or via ``predict(state) -> (state', ok)`` when ``finish`` is None, where
+    the engine widens its tables or lays out its box again (NPT / free space) at the step
+    that needs it."""
     if (make, k) not in eng.loops:
-        step = make()[1]
+        made = make()
+        step = made[1] if isinstance(made, tuple) else made
         eng.loops[make, k] = jax.jit(lambda s: jax.lax.fori_loop(0, k, lambda i, x: step(x), s))
     new = eng.loops[make, k](state)
     if _finite(new):
         return new
     for _ in range(k):
-        R = predict(state)
-        F = eng.energy_forces(R)[1]
-        if not (bool(jnp.isfinite(R).all()) and bool(jnp.isfinite(F).all())):
+        if finish is None:
+            state, ok = predict(state)
+        else:
+            R = predict(state)
+            F = eng.energy_forces(R)[1]
+            ok = bool(jnp.isfinite(R).all()) and bool(jnp.isfinite(F).all())
+            if ok:
+                state = finish(state, F)
+        if not ok:
             raise RuntimeError("Flash: non-finite positions or forces: the dynamics diverged. Check the "
                                "timestep, temperature and structure.")
-        state = finish(state, F)
     logger.info(f"Flash: a step overflowed; cycle repeated a step at a time (neighbour rows {eng.K}, "
                 f"scratch {eng.maxh}{'; ' + _free_space(eng) if eng.vacuum else ''})")
     return state
@@ -522,10 +534,11 @@ def perform_min_flash(all_settings, atoms):
                                                  s.get("kspace_smearing")) is None
     atoms = atoms.copy()
     dtype, sdt = run_dtypes(s)
+    resolve_kernel_precision(None, dtype)
     box = _start_box(atoms, vacuum, sdt)
     position = jnp.asarray(atoms.get_positions(), sdt)
     try:
-        eng, staged = build_engine(atoms, s, dtype)
+        eng, staged = build_engine(atoms, dict(s, ensemble=None), dtype)
         position, box = replicated(eng, (position, box))
         start = (eng.energy_forces_staged if staged else eng.energy_forces)(position)
     except Exception as exc:
@@ -555,6 +568,7 @@ class SinglePoints:
             raise ValueError(problem)
         self.settings, self.matmul_precision, self.box_margin = settings, matmul_precision, box_margin
         self.dtype, self.position_dtype = run_dtypes(settings)
+        resolve_kernel_precision(None, self.dtype)
         self.supported = supported_atomic_numbers_for_model(settings.get("model_path"))
         self.rc = model_cutoff(settings.get("model_path"))
         self.engine = self._ef = self._key = self._box = None
@@ -577,7 +591,7 @@ class SinglePoints:
                 self.engine = self._ef = self._key = None    # until the new engine exists
                 gc.collect()                 # the last engine's arrays, before the next one's
                 self.engine, staged = build_engine(
-                    atoms, dict(self.settings, total_charge=key[1], num_unpaired_electrons=key[2],
+                    atoms, dict(self.settings, ensemble=None, total_charge=key[1], num_unpaired_electrons=key[2],
                                 kspace_remove_net_force=False), self.dtype,     # the model's forces, as So3lrCalculator's
                     box_margin=self.box_margin)
                 self._ef = self.engine.energy_forces_staged if staged else self.engine.energy_forces
@@ -631,6 +645,7 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
     vacuum = cell_from_atoms_boundary_conditions(atoms, s.get("lr_cutoff", 12.0), s.get("kspace_electrostatics"),
                                                  s.get("kspace_smearing")) is None
     dtype, sdt = run_dtypes(s)
+    resolve_kernel_precision(None, dtype)
     box = _start_box(atoms, vacuum, sdt)              # [0] in the trajectory and restart files
     geo = atoms_to_jnp(atoms, precision=sdt)
     position = geo["positions"]
@@ -695,7 +710,17 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
     except Exception as exc:
         raise FlashUnavailable(f"{type(exc).__name__}: {exc}") from exc
     del start
-    logger.info(f"{_label(s)} precision: {s['precision']} (model {jnp.dtype(dtype).name}, MD state {jnp.dtype(sdt).name})")
+    kprec = getattr(eng, "kernel_precision", None)
+    kprec_str = f", kernels {kprec}" if kprec is not None else ""
+    logger.info(
+        f"{_label(s)} precision: {s['precision']} (model {jnp.dtype(dtype).name}, "
+        f"MD state {jnp.dtype(sdt).name}{kprec_str})"
+    )
+    active_env = "SO3LR_CUDA_PRECISION" if getattr(eng, "cuda_kernels", None) is not None else "SO3LR_PALLAS_PRECISION"
+    if (not _cpu(s) and ensemble == "nve" and dtype == jnp.float32 and kprec == "strict"
+            and not (os.environ.get(active_env) or os.environ.get("SO3LR_FLASH_PRECISION"))):
+        logger.info("Flash NVE: using strict kernel precision for energy conservation "
+                    "(set SO3LR_FLASH_PRECISION=fast for faster kernels)")
     _, shift = jax_md.space.free() if vacuum else jax_md.space.periodic(box)
     if not restart and s.get("relax_before_run", True):
         out = Path(s["output_file"])
@@ -799,8 +824,36 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
         predict = jax.jit(lambda st: cartesian(apply_fn(st, F=jnp.zeros_like(st.position), W=zero_w, E=zero)))
         finish = jax.jit(lambda st, F, W, E: apply_fn(st, F=F, W=W, E=E))
 
+        def make_npt_step():
+            L_lo = jnp.asarray(eng.L_lo, sdt)
+            L_hi = jnp.asarray([(1.0 + eng.box_margin) * b for b in eng.L], sdt)
+
+            def npt_step(st_cur):
+                R1, L1 = cartesian(apply_fn(st_cur, F=jnp.zeros_like(st_cur.position), W=zero_w, E=zero))
+                e1, F1, over, w3 = eng._energy_forces(R1, L1)
+                ok = (over == 0) & jnp.all((L1 >= L_lo) & (L1 <= L_hi))
+                W1 = w3 if semi else w3.sum()
+                return apply_fn(
+                    st_cur,
+                    F=jnp.where(ok, F1, jnp.nan).astype(sdt),
+                    W=jnp.where(ok, W1, jnp.nan).astype(sdt),
+                    E=jnp.where(ok, e1, jnp.nan).astype(sdt),
+                )
+            return npt_step
+
+        def npt_two_call(st_cur):
+            R1, L1 = predict(st_cur)
+            if not (bool(jnp.isfinite(R1).all()) and bool(jnp.isfinite(L1).all())):
+                return st_cur, False
+            eng.set_box(L1)
+            e, F, W = strain(R1)
+            ok = bool(jnp.isfinite(F).all()) and bool(jnp.isfinite(W).all()) and bool(jnp.isfinite(e).all())
+            return (finish(st_cur, F, jnp.asarray(W, sdt), jnp.asarray(e, sdt)) if ok else st_cur), ok
+
         def advance(st, k):
             """k steps; the energy at the last positions too."""
+            if not staged and k > 1:
+                st, k = _run_jitted(eng, make_npt_step, st, k - 1, npt_two_call), 1
             for _ in range(k):
                 R1, L1 = predict(st)
                 eng.set_box(L1)

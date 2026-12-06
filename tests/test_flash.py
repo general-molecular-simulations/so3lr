@@ -1628,8 +1628,12 @@ GPUS = pytest.mark.skipif(check.device_problem() is not None or len(jax.local_de
 
 
 @GPUS
-@pytest.mark.parametrize("precision,tol", [("float64", 1e-10), ("float32", 1e-5)])
-def test_several_gpus_give_one_gpus_forces(precision, tol):
+@pytest.mark.parametrize("precision,kprec,tol", [
+    ("float64", "strict", 1e-10),
+    ("float32", "strict", 1e-5),
+    ("float32", "fast", 2e-4),
+])
+def test_several_gpus_give_one_gpus_forces(precision, kprec, tol):
     """Energy, forces and dE/d(strain) per axis on two and on all visible GPUs as on one: PME
     for both, an atom count the GPUs do not divide (the last one shares rows); and with
     neighbour rows too short, widened as on one GPU."""
@@ -1637,7 +1641,7 @@ def test_several_gpus_give_one_gpus_forces(precision, tol):
     atoms = _water((3, 3, 3))[:-3]
     params, statics = load_params(None, precision=precision, lr_cutoff=10.0)
     args = (params, statics, atoms.get_atomic_numbers(), np.asarray(atoms.cell[:]))
-    kw = dict(pme_electrostatics=(2.0, 1.55), pme_dispersion=(2.0, 1.55), **E.MODES["fast"][0])
+    kw = dict(pme_electrostatics=(2.0, 1.55), pme_dispersion=(2.0, 1.55), kernel_precision=kprec, **E.MODES["fast"][0])
     R = jnp.asarray(atoms.get_positions(), statics["dtype"])
     e_ref, f_ref, w_ref = E.FlashSO3LR(*args, **kw).energy_forces_strain(R, diag=True)
     for P in sorted({2, len(jax.local_devices())}):
@@ -1824,7 +1828,8 @@ def test_cuda_kernels_follow_float64(model):
     e_ref, f_ref, w_ref = _engine(model, atoms, "float64").energy_forces_strain(jnp.asarray(R, jnp.float64), diag=True)
     eng = _engine(model, atoms, "float32", keep_attention=True, kernels="cuda")
     e, f, w = eng.energy_forces_strain(jnp.asarray(R, jnp.float32), diag=True)
-    assert eng.cuda_kernels is not None
+    assert eng.cuda_kernels is not None and eng.kernel_precision == "strict"
+    assert eng.cuda_kernels._fused_post_kind is None
     _check("energy", e, e_ref, 1e-6)
     _check("forces", f, f_ref, 1e-4)
     _check("dE/d(strain) per axis", w, w_ref, 1e-4)
@@ -1971,7 +1976,7 @@ def test_auto_memory_mode_says_why_the_cuda_kernels_are_not_used(monkeypatch, ca
     def stop(*args, kernels, **kwargs):
         raise Built(kernels)
 
-    monkeypatch.setattr(cuda, "pick_mode", lambda *args: (None, "nvcc not found (a stand-in)"))
+    monkeypatch.setattr(cuda, "pick_mode", lambda *args, **kwargs: (None, "nvcc not found (a stand-in)"))
     monkeypatch.setattr(flash_md, "FlashSO3LR", stop)
     with caplog.at_level(logging.INFO, logger="SO3LR"), pytest.raises(Built, match="pallas"):
         flash_md.build_engine(_water((1, 1, 1)), dict(SETTINGS, model_path="so3lr-tauri-m-2606"), jnp.float32)
@@ -2165,3 +2170,291 @@ def test_cuda_layer0_tables():
         _check("forces", f, f_ref, 1e-4)
         _check("dE/d(strain) per axis", w, w_ref, 1e-4)
         assert rms(f) <= 1.5 * rms(f_base) + 1e-6, (rms(f), rms(f_base))
+
+
+def test_flash_precision_routing(monkeypatch):
+    """Single canonical precision resolver and build_engine routing: thermostatted MD
+    (nvt/nvt-langevin/npt) defaults to fast; nve, opt, eval, verify, tune-ewald, float64,
+    and direct library calls default to strict; per-backend env vars never alter the other
+    backend's default; invalid values raise ValueError."""
+    from so3lr.flash import cuda
+    from so3lr.flash import md as flash_md
+    env_vars = ("SO3LR_CUDA_PRECISION", "SO3LR_PALLAS_PRECISION", "SO3LR_FLASH_PRECISION")
+    for var in env_vars:
+        monkeypatch.delenv(var, raising=False)
+
+    # Direct resolver unit tests
+    assert E.resolve_kernel_precision(None, jnp.float32) == ("strict", "strict")
+    assert E.resolve_kernel_precision(None, jnp.float32, default="fast") == ("fast", "fast")
+    assert E.resolve_kernel_precision("fast", jnp.float32, default="strict") == ("fast", "fast")
+    assert E.resolve_kernel_precision("strict", jnp.float32, default="fast") == ("strict", "strict")
+    assert E.resolve_kernel_precision("fast", jnp.float64, default="fast") == ("strict", "strict")
+
+    # Per-backend env var does not alter the other backend's default
+    monkeypatch.setenv("SO3LR_PALLAS_PRECISION", "fast")
+    assert E.resolve_kernel_precision(None, jnp.float32, default="strict") == ("strict", "fast")
+    monkeypatch.setenv("SO3LR_PALLAS_PRECISION", "strict")
+    assert E.resolve_kernel_precision(None, jnp.float32, default="fast") == ("fast", "strict")
+    monkeypatch.delenv("SO3LR_PALLAS_PRECISION")
+    monkeypatch.setenv("SO3LR_CUDA_PRECISION", "fast")
+    assert E.resolve_kernel_precision(None, jnp.float32, default="strict") == ("fast", "strict")
+    monkeypatch.setenv("SO3LR_FLASH_PRECISION", "strict")
+    assert E.resolve_kernel_precision(None, jnp.float32, default="fast") == ("fast", "strict")
+    monkeypatch.delenv("SO3LR_CUDA_PRECISION")
+    assert E.resolve_kernel_precision(None, jnp.float32, default="fast") == ("strict", "strict")
+    monkeypatch.delenv("SO3LR_FLASH_PRECISION")
+
+    # Invalid aliases / typos raise ValueError naming the source
+    for bad in ("fp16", "1", "fastt"):
+        with pytest.raises(ValueError, match="kernel_precision"):
+            E.resolve_kernel_precision(bad, jnp.float32)
+        for var in env_vars:
+            monkeypatch.setenv(var, bad)
+            with pytest.raises(ValueError, match=var):
+                E.resolve_kernel_precision(None, jnp.float32)
+            monkeypatch.delenv(var)
+
+    # build_engine end-to-end routing (checks resolved CUDA + Pallas precisions)
+    seen = []
+
+    class Stop(Exception):
+        pass
+
+    def fake_pick(*args, precision=None, **kwargs):
+        seen.append(("pick", precision))
+        return None, "stand-in"
+
+    def capture(*args, kernel_precision=None, _default_precision="strict", **kwargs):
+        dtype = args[1]["dtype"]
+        seen.append(("eng", E.resolve_kernel_precision(kernel_precision, dtype, default=_default_precision)))
+        raise Stop()
+
+    monkeypatch.setattr(cuda, "pick_mode", fake_pick)
+    monkeypatch.setattr(flash_md, "FlashSO3LR", capture)
+    atoms = _water((1, 1, 1))
+    base = dict(SETTINGS, model_path="so3lr-tauri-m-2606")
+    cases = [
+        ({}, "nvt", jnp.float32, ("fast", "fast")),
+        ({}, "nvt-langevin", jnp.float32, ("fast", "fast")),
+        ({}, "npt", jnp.float32, ("fast", "fast")),
+        ({}, "nve", jnp.float32, ("strict", "strict")),
+        ({}, None, jnp.float32, ("strict", "strict")),   # opt / eval / verify / tune-ewald
+        ({}, "nvt", jnp.float64, ("strict", "strict")),
+        ({"SO3LR_FLASH_PRECISION": "fast"}, "nve", jnp.float32, ("fast", "fast")),
+        ({"SO3LR_FLASH_PRECISION": "strict"}, "nvt", jnp.float32, ("strict", "strict")),
+        ({"SO3LR_PALLAS_PRECISION": "fast"}, "nve", jnp.float32, ("strict", "fast")),
+        ({"SO3LR_PALLAS_PRECISION": "strict"}, "nvt", jnp.float32, ("fast", "strict")),
+        ({"SO3LR_CUDA_PRECISION": "strict"}, "nvt", jnp.float32, ("strict", "fast")),
+    ]
+    for env, ens, dtype, want in cases:
+        for var in env_vars:
+            monkeypatch.delenv(var, raising=False)
+        for k, v in env.items():
+            monkeypatch.setenv(k, v)
+        seen.clear()
+        s = {k: v for k, v in base.items() if k != "ensemble"} if ens is None else dict(base, ensemble=ens)
+        with pytest.raises(Stop):
+            flash_md.build_engine(atoms, s, dtype)
+        assert seen == [("pick", want[0]), ("eng", want)], (env, ens, dtype, seen)
+
+
+def test_jitted_npt_overflow_fallback_cpu(monkeypatch, tmp_path):
+    """Jitted NPT loop (_run_jitted) matches two-call NPT steps and falls back cleanly to
+    step-at-a-time execution when a step overflows (table or box-margin) on CPU."""
+    from ase.io import read, write
+    from so3lr.cli.so3lr_cli import YAML_DEFAULTS
+    from so3lr.flash import md as flash_md
+
+    class _HarmonicNptEngine:
+        P, device_mesh, K, maxh, vacuum = 1, None, 32, 32, False
+        kernel_precision = "strict"
+
+        def __init__(self, atoms, L0, overflows=0, box_margin=0.05):
+            self.n = len(atoms)
+            self.L = np.asarray(L0, np.float64)
+            self.v0 = float(np.prod(self.L))
+            self.box_margin = box_margin
+            self.L_lo = (1.0 - box_margin) * self.L
+            self.R0 = jnp.asarray(atoms.get_positions(), jnp.float64)
+            self.loops = {}
+            self.overflows = overflows
+            self._overflowed = False
+            self.set_box_calls = 0
+
+        def set_box(self, L):
+            self.set_box_calls += 1
+            self.L = np.asarray(L, np.float64)
+            if self._overflowed and self.overflows > 0:
+                self.overflows -= 1
+                self._overflowed = False
+                self.loops = {}
+
+        def _ef(self, R, L):
+            d = R - self.R0
+            e_pos = 0.05 * jnp.sum(d * d)
+            vr = (L[0] * L[1] * L[2]) / self.v0
+            e_box = 10.0 * (vr - 1.0) ** 2
+            e = e_pos + e_box
+            f = -0.1 * d
+            w3 = jnp.full((3,), 20.0 * (vr - 1.0) * vr, jnp.float64)
+            return e, f, w3
+
+        def _energy_forces(self, R, L=None):
+            L = jnp.asarray(self.L, jnp.float64) if L is None else L
+            e, f, w3 = self._ef(R, L)
+            self._overflowed |= self.overflows > 0
+            return e, f, jnp.asarray(self.overflows > 0, jnp.int32), w3
+
+        def energy_forces_strain(self, R, diag=False):
+            e, f, w3 = self._ef(R, jnp.asarray(self.L, jnp.float64))
+            return e, f, (w3 if diag else w3.sum())
+
+        def energy_forces(self, R):
+            return self.energy_forces_strain(R)[:2]
+
+        energy_forces_staged = energy_forces
+        energy_forces_strain_staged = energy_forces_strain
+
+    atoms = _water((1, 1, 1))
+    atoms.arrays.pop("momenta", None)
+    atoms.arrays.pop("velocities", None)
+    L0 = np.diag(np.asarray(atoms.cell[:]))
+    write(tmp_path / "w.xyz", atoms)
+    monkeypatch.setattr(flash_md, "flash_problem", lambda *a, **kw: None)
+    results = {}
+    for label, staged, overflows in (("two_call", True, 0), ("jitted", False, 0), ("jitted_overflow", False, 1)):
+        d = tmp_path / label
+        d.mkdir()
+        eng = _HarmonicNptEngine(atoms, L0, overflows=overflows)
+        monkeypatch.setattr(flash_md, "build_engine", lambda *a, e=eng, st=staged, **kw: (e, st))
+        s = dict(YAML_DEFAULTS, input_file=str(tmp_path / "w.xyz"), output_file=str(d / "out.extxyz"),
+                 output_format="extxyz", log_file=str(d / "out.log"), ensemble="npt", precision="float64",
+                 md_P=1.0, md_T=300.0, md_dt=0.0005, md_cycles=2, md_steps=5, save_buffer=1,
+                 relax_before_run=False, seed=0, output_cartesian_positions=True)
+        flash_md.perform_md_flash(s, atoms=atoms.copy())
+        traj = read(str(d / "out.extxyz"), index=":")
+        results[label] = (np.asarray([fr.get_positions() for fr in traj]),
+                          np.asarray([np.diag(fr.cell[:]) for fr in traj]),
+                          (d / "out.log").read_text(), eng)
+    pos_ref, box_ref, _, _ = results["two_call"]
+    for label in ("jitted", "jitted_overflow"):
+        pos, box, log, eng = results[label]
+        _check(f"{label} positions", pos, pos_ref, 1e-12)
+        _check(f"{label} box", box, box_ref, 1e-12)
+    assert "cycle repeated a step at a time" in results["jitted_overflow"][2]
+    assert results["jitted_overflow"][3].overflows == 0
+    assert results["jitted"][3].set_box_calls < results["two_call"][3].set_box_calls
+
+
+@GPU
+@pytest.mark.parametrize("coupling", ["isotropic", "semi-isotropic"])
+def test_jitted_npt_matches_two_call_gpu(tmp_path, coupling):
+    """Real FlashSO3LR jitted NPT loop matches two-call (staged) NPT over k=5 steps for both
+    isotropic and semi-isotropic coupling (float64)."""
+    from ase.io import read, write
+    from so3lr.cli.so3lr_cli import YAML_DEFAULTS
+    from so3lr.flash import md as flash_md
+    atoms = _water((3, 3, 3))
+    write(tmp_path / "w.xyz", atoms)
+    out = {}
+    for label, mode in (("staged", "default"), ("jitted", "fast")):
+        d = tmp_path / f"{coupling}_{label}"
+        d.mkdir()
+        s = dict(YAML_DEFAULTS, input_file=str(tmp_path / "w.xyz"), output_file=str(d / "out.extxyz"),
+                 output_format="extxyz", log_file=str(d / "out.log"), ensemble="npt", npt_coupling=coupling,
+                 precision="float64", model_path="so3lr-tauri-s-2606", flash_mode=mode,
+                 md_P=1.0, md_T=300.0, md_dt=0.0005, md_cycles=1, md_steps=5, save_buffer=1,
+                 relax_before_run=False, seed=0, output_cartesian_positions=True)
+        flash_md.perform_md_flash(s, atoms=atoms.copy())
+        fr = read(str(d / "out.extxyz"), index="-1")
+        out[label] = (fr.get_positions(), np.diag(fr.cell[:]))
+    _check("positions", out["jitted"][0], out["staged"][0], 1e-11)
+    _check("box", out["jitted"][1], out["staged"][1], 1e-11)
+
+
+@CUDA
+@pytest.mark.parametrize("model", ["so3lr-tauri-s-2606", "so3lr-tauri-m-2606", "so3lr-tauri-l-2606", "so3lr"])
+def test_cuda_fast_precision(model, monkeypatch):
+    """CUDA fast precision (FP16 attention + 22-bit per-atom MLPs) matches float64 energy,
+    forces (relative max and RMS), and per-axis strain across all bundled models (including
+    non-multiple-of-4 atom counts), jitted and staged."""
+    for var in ("SO3LR_CUDA_PRECISION", "SO3LR_PALLAS_PRECISION", "SO3LR_FLASH_PRECISION"):
+        monkeypatch.delenv(var, raising=False)
+    atoms = _water((3, 3, 3))[:-3]  # N=5181 (odd atom count tests 16-byte vector alignment)
+    R = atoms.get_positions()
+    e_ref, f_ref, w_ref = _engine(model, atoms, "float64").energy_forces_strain(
+        jnp.asarray(R, jnp.float64), diag=True)
+    eng = _engine(model, atoms, "float32", keep_attention=True, kernels="cuda", kernel_precision="fast")
+    assert eng.cuda_kernels is not None and eng.kernel_precision == "fast"
+    e, f, w = eng.energy_forces_strain(jnp.asarray(R, jnp.float32), diag=True)
+    _check("energy", e, e_ref, 5e-4)
+    _check("forces", f, f_ref, 2e-2)
+    _check("dE/d(strain) per axis", w, w_ref, 2e-2)
+    f_rms = float(np.sqrt(np.mean((np.asarray(f, np.float64) - np.asarray(f_ref, np.float64)) ** 2)))
+    assert f_rms <= 5e-3, f"CUDA fast RMS force error {f_rms:.4e} eV/A > 5e-3"
+    e2, f2, w2 = eng.energy_forces_strain_staged(jnp.asarray(R, jnp.float32), diag=True)
+    _check("staged energy", e2, e, 1e-5)
+    _check("staged forces", f2, f, 1e-4)
+    _check("staged dE/d(strain) per axis", w2, w, 1e-4)
+
+
+SMEM_80K = (81920, 82944, 1024)
+
+
+@CUDA
+@pytest.mark.parametrize("limits,fits,declines", [
+    (SMEM_163K, ["so3lr-tauri-m-2606", "so3lr-tauri-l-2606"], []),
+    (SMEM_80K, ["so3lr-tauri-m-2606"], ["so3lr-tauri-l-2606"]),
+])
+def test_cuda_fast_kernels_for_less_shared_memory(monkeypatch, limits, fits, declines):
+    """Fast-mode CUDA kernels under reduced shared memory (split-channel / non-v4 tiles for
+    smaller-smem GPUs) match float64 both kept and chunked, and decline models whose fast
+    tiles do not fit."""
+    from so3lr.flash import cuda
+    from so3lr.flash.cuda import build
+    atoms = _water((3, 3, 3))
+    R = atoms.get_positions()
+    refs = {m: _engine(m, atoms, "float64").energy_forces_strain(jnp.asarray(R, jnp.float64), diag=True)
+            for m in fits}
+    monkeypatch.setattr(build, "arch", lambda: "sm_80")
+    monkeypatch.setattr(build, "smem", lambda: limits)
+    R32 = jnp.asarray(R, jnp.float32)
+    for m in fits:
+        e_ref, f_ref, w_ref = refs[m]
+        for chunk in (None, 1100):
+            eng = _engine(m, atoms, "float32", keep_attention=True, kernels="pallas", kernel_precision="fast")
+            ck = cuda.attach(eng, strict=True, chunk=chunk, precision="fast")
+            assert "_sm_80_fast_" in ck.prefix
+            e, f, w = eng.energy_forces_strain(R32, diag=True)
+            _check("energy", e, e_ref, 5e-4)
+            _check("forces", f, f_ref, 2e-2)
+            _check("dE/d(strain) per axis", w, w_ref, 2e-2)
+            f_rms = float(np.sqrt(np.mean((np.asarray(f, np.float64) - np.asarray(f_ref, np.float64)) ** 2)))
+            assert f_rms <= 5e-3, f"CUDA fast ({limits[0] // 1024}K, chunk={chunk}) RMS {f_rms:.4e} > 5e-3"
+    for m in declines:
+        eng = _engine(m, atoms, "float32", keep_attention=True, kernels="pallas", kernel_precision="fast")
+        assert cuda.attach(eng, precision="fast") is None
+        with pytest.raises(RuntimeError, match="shared memory"):
+            cuda.attach(eng, strict=True, precision="fast")
+
+
+@GPU
+@pytest.mark.parametrize("model", ["so3lr-tauri-s-2606", "so3lr-tauri-m-2606", "so3lr-tauri-l-2606"])
+def test_pallas_fast_precision(model, monkeypatch):
+    """Portable Pallas fast precision (FP16 pair-tiled attention + TF32x3 per-atom MLPs)
+    matches float64 energy, forces (relative max and RMS), and per-axis strain across S/M/L
+    (including 8-head gather)."""
+    for var in ("SO3LR_CUDA_PRECISION", "SO3LR_PALLAS_PRECISION", "SO3LR_FLASH_PRECISION"):
+        monkeypatch.delenv(var, raising=False)
+    atoms = _water((3, 3, 3))
+    R = atoms.get_positions()
+    e_ref, f_ref, w_ref = _engine(model, atoms, "float64").energy_forces_strain(
+        jnp.asarray(R, jnp.float64), diag=True)
+    eng = _engine(model, atoms, "float32", keep_attention=True, kernels="pallas", kernel_precision="fast")
+    assert eng.cuda_kernels is None and eng.kernel_precision == "fast"
+    e, f, w = eng.energy_forces_strain(jnp.asarray(R, jnp.float32), diag=True)
+    _check("energy", e, e_ref, 5e-4)
+    _check("forces", f, f_ref, 1e-2)
+    _check("dE/d(strain) per axis", w, w_ref, 1e-2)
+    f_rms = float(np.sqrt(np.mean((np.asarray(f, np.float64) - np.asarray(f_ref, np.float64)) ** 2)))
+    assert f_rms <= 5e-3, f"Pallas fast RMS force error {f_rms:.4e} eV/A > 5e-3"

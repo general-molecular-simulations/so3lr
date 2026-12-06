@@ -11,6 +11,11 @@ using S32 = ffi::Buffer<ffi::S32>;
 using RF32 = ffi::ResultBuffer<ffi::F32>;
 using RS32 = ffi::ResultBuffer<ffi::S32>;
 
+// a handler XLA may record into its command buffers (CUDA graphs): each launches on the
+// stream it is given and reads nothing from the host at run time
+#define SO3LR_FFI_HANDLER(fn, impl, binding) \
+  XLA_FFI_DEFINE_HANDLER_SYMBOL(fn, impl, binding, {xla::ffi::Traits::kCmdBufferCompatible})
+
 static int num_sms() {
   static int n = [] {
     int dev = 0, v = 0;

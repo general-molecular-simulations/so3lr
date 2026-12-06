@@ -8,11 +8,8 @@
 #include "dense.h"
 #include "pin.h"
 
-#ifndef VF
-#define VF 128
-#endif
-#ifndef VNH
-#define VNH 4
+#if !defined(VF) || !defined(VNH)
+#error "VF and VNH must be defined"
 #endif
 constexpr int PF = VF, PNH = VNH, PG = VF / VNH, P5 = 5 * PG;
 constexpr int PMR = DENSE_MR, PNB = DENSE_NB, PB = DENSE_AB;

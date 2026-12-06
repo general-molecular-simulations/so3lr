@@ -25,11 +25,8 @@
 
 namespace ffi = xla::ffi;
 
-#ifndef VNH
-#define VNH 4
-#endif
-#ifndef VM
-#define VM 24
+#if !defined(VNH) || !defined(VM)
+#error "VNH and VM must be defined"
 #endif
 constexpr int NH = VNH, M = VM, NY = 24;
 
@@ -57,6 +54,15 @@ static inline void switching(T x, T on, T off, T& f, T& df) {
   const T ds = ok ? den : T(1);
   f = ok ? sa / ds : T(0);
   df = ok ? (da * sb - sa * db) / (ds * ds) : T(0);
+}
+
+// Quintic polynomial cutoff (1 - x)^3 (1 + 3x + 6x^2) and its scaled derivative
+// -30 x^2 (1 - x)^2 * dscale in factored form (no float32 cancellation as x = r / rc -> 1).
+template <typename T, bool NEED_CUT = true>
+static inline void cutoff_poly(T x, T dscale, T& cut, T& dcut) {
+  const T x2 = x * x, y = T(1) - x, y2 = y * y;
+  if constexpr (NEED_CUT) cut = (y2 * y) * (T(1) + x * (T(3) + T(6) * x));
+  dcut = (-T(30) * x2 * y2) * dscale;
 }
 
 // ===================================================================================== //
@@ -254,19 +260,15 @@ static inline Slot<PT, T> slot_geometry(const Geo<PT, T>& p, int i, int j, bool 
   const T inv = T(1) / s.r;
   s.inv_r = inv;
   s.u[0] = dx * inv; s.u[1] = dy * inv; s.u[2] = dz * inv;
-  const T x = s.r * inv_rc;
-  const T x2 = x * x, x3 = x2 * x;
   const bool in = s.ok && s.r < rc;
-  if constexpr (NEED_CE) {
-    s.ce = in ? (T(1) - T(6) * x3 * x2 + T(15) * x2 * x2 - T(10) * x3) * inv_nc : T(0);
-    if (in && !(s.ce > T(0))) {
-      const T y = T(1) - x;
-      s.ce = y * y * y * (T(1) + T(3) * x + T(6) * x2) * inv_nc;
-    }
+  if (in) {
+    cutoff_poly<T, NEED_CE>(s.r * inv_rc, inv_rc_nc, s.ce, s.dce);
+    if constexpr (NEED_CE) s.ce *= inv_nc;
+    else s.ce = T(0);
   } else {
     s.ce = T(0);
+    s.dce = T(0);
   }
-  s.dce = in ? (-T(30) * x2 * x2 + T(60) * x3 - T(30) * x2) * inv_rc_nc : T(0);
   const int za = p.z[i], zb = p.z[j];
   const int lo = (za < zb ? za : zb) - 1, hi = (za < zb ? zb : za) - 1;
   const T d_off = p.rmin[lo * p.zmax + hi] + W;
@@ -437,9 +439,8 @@ static T repulsion(const int32_t* nbr, const T* r, const int32_t* z, const T* ra
       }
       T sw, dsw;
       switching(rr, T(0), T(1.5), sw, dsw);
-      const T x = rr / rc;
-      const T cut = T(1) - T(6) * x * x * x * x * x + T(15) * x * x * x * x - T(10) * x * x * x;
-      const T dcut = (-T(30) * x * x * x * x + T(60) * x * x * x - T(30) * x * x) / rc;
+      T cut, dcut;
+      cutoff_poly(rr / rc, T(1) / rc, cut, dcut);
       const T pref = ke * (T)(za * zb);
       const T e = sw * cut * pref / rr * scr;
       ei += 0.5 * (double)e;

@@ -20,14 +20,8 @@
 
 namespace ffi = xla::ffi;
 
-#ifndef VF
-#define VF 128
-#endif
-#ifndef VNH
-#define VNH 4
-#endif
-#ifndef VM
-#define VM 24
+#if !defined(VF) || !defined(VNH) || !defined(VM)
+#error "VF, VNH and VM must be defined"
 #endif
 constexpr int F = VF, NE = VNH, M = VM, FE = VF + VNH;
 // A dense layer's register tile: MR atoms by NB vectors of columns, AB atoms per block. With AVX2
