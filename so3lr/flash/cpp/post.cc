@@ -168,6 +168,10 @@ static void post_forward(const PostP<T>& p, const PostEdges<T>& g, T* x, T* ev, 
   cpupin::Steal st(p.n, AB, p.threads);    // (pin.h: the split, then stealing)
   par::run(p.threads, [&](int t, int) {
   cpupin::pin(pins, t);
+  auto* pxb = g.pWf ? reinterpret_cast<T (*)[PF]>(cpupin::scratch<T, struct PostProjXb>((size_t)PB * PF)) : nullptr;
+  auto* pob = g.pWf ? reinterpret_cast<T (*)[P5]>(cpupin::scratch<T, struct PostProjOb>((size_t)PB * P5)) : nullptr;
+  T* hxb = g.hd ? cpupin::scratch<T, struct PostHeadsXb>((size_t)HB * HF) : nullptr;
+  T* hpre = g.hd ? cpupin::scratch<T, struct PostHeadsPre>((size_t)HB * g.hd->HP) : nullptr;
   st.claim(t, [&](int blk) {
     alignas(64) T xn[AB][F], s[AB][F], hp[AB][F], feat[AB][FP], up[AB][FP];
     alignas(64) T x1r[F];
@@ -259,16 +263,8 @@ static void post_forward(const PostP<T>& p, const PostEdges<T>& g, T* x, T* ev, 
         for (int m = 0; m < M; ++m) ev[i * M + m] = ev1[a][m] * (T(1) + up[a][F + p.md[m]]);
       if (upe) std::memcpy(upe + i * NE, &up[a][F], sizeof(T) * NE);
     }
-    if (g.pWf) {                              // the block's rows of x projected (PostProj)
-      auto* pxb = reinterpret_cast<T (*)[PF]>(cpupin::scratch<T, struct PostProjXb>((size_t)PB * PF));
-      auto* pob = reinterpret_cast<T (*)[P5]>(cpupin::scratch<T, struct PostProjOb>((size_t)PB * P5));
-      proj_fwd_block(x + (size_t)i0 * F, i0, nb, g.pWf, g.pnorm, g.pout, g.pinv, pxb, pob);
-    }
-    if (g.hd) {                               // the block's rows of x through the heads (PostHeads)
-      T* hxb = cpupin::scratch<T, struct PostHeadsXb>((size_t)HB * HF);
-      T* hpre = cpupin::scratch<T, struct PostHeadsPre>((size_t)HB * g.hd->HP);
-      heads_fwd_block(*g.hd, i0, nb, hxb, hpre, g.hq, g.hal, g.hc6, g.hw, g.hes[blk], g.hqs[blk]);
-    }
+    if (g.pWf) proj_fwd_block(x + (size_t)i0 * F, i0, nb, g.pWf, g.pnorm, g.pout, g.pinv, pxb, pob);
+    if (g.hd) heads_fwd_block(*g.hd, i0, nb, hxb, hpre, g.hq, g.hal, g.hc6, g.hw, g.hes[blk], g.hqs[blk]);
   });
   });
 }
@@ -302,6 +298,10 @@ static void post_backward(const PostBP<T>& p, const PostBEdges<T>& g, T* gx1, T*
   cpupin::Steal st(p.n, AB, p.threads);    // (pin.h: the split, then stealing)
   par::run(p.threads, [&](int t, int) {
   cpupin::pin(pins, t);
+  auto* gxp = reinterpret_cast<T (*)[F]>(cpupin::scratch<T, struct PostBwdGxp>((size_t)AB * F));
+  auto* pgo = g.proj ? reinterpret_cast<T (*)[P5]>(cpupin::scratch<T, struct PostProjGo>((size_t)PB * P5)) : nullptr;
+  T* hxb = g.hd ? cpupin::scratch<T, struct PostHeadsXb>((size_t)HB * HF) : nullptr;
+  T* hpre = g.hd ? cpupin::scratch<T, struct PostHeadsPre>((size_t)HB * g.hd->HP) : nullptr;
   st.claim(t, [&](int blk) {
     alignas(64) T gup[AB][FP], gfeat[AB][FP], gx2[AB][F], gh[AB][F], gs[AB][F];
     T ev1[AB][M], gev1b[AB][M];
@@ -309,16 +309,8 @@ static void post_backward(const PostBP<T>& p, const PostBEdges<T>& g, T* gx1, T*
     const int R = (NB == 2 && sme2::available<T>()) ? nb : ((nb + MR - 1) / MR) * MR;
     if (g.mode != 2) cpupin::prefetchw_span(gx1 + (size_t)i0 * F, sizeof(T) * nb * F);   // the outputs' lines (pin.h)
     cpupin::prefetchw_span(gev1 + (size_t)i0 * M, sizeof(T) * nb * M);
-    auto* gxp = reinterpret_cast<T (*)[F]>(cpupin::scratch<T, struct PostBwdGxp>((size_t)AB * F));
-    if (g.proj) {                             // the block's dE/dx_a from the projections (ProjPost)
-      auto* pgo = reinterpret_cast<T (*)[P5]>(cpupin::scratch<T, struct PostProjGo>((size_t)PB * P5));
-      proj_bwd_block(g.py, g.pinv, g.pWb, i0, nb, g.pnorm, g.pg, gxp[0], pgo);
-    }
-    if (g.hd) {                               // the block's dE/dx_a from the heads (HeadsPost)
-      T* hxb = cpupin::scratch<T, struct PostHeadsXb>((size_t)HB * HF);
-      T* hpre = cpupin::scratch<T, struct PostHeadsPre>((size_t)HB * g.hd->HP);
-      heads_bwd_block(*g.hd, i0, nb, g.hge, g.hgq1, g.hgq2, g.hgal, g.hgc6, g.hgw, g.hgmean, hxb, hpre, gxp[0]);
-    }
+    if (g.proj) proj_bwd_block(g.py, g.pinv, g.pWb, i0, nb, g.pnorm, g.pg, gxp[0], pgo);
+    if (g.hd) heads_bwd_block(*g.hd, i0, nb, g.hge, g.hgq1, g.hgq2, g.hgal, g.hgc6, g.hgw, g.hgmean, hxb, hpre, gxp[0]);
     for (int a = 0; a < nb; ++a) {
       const size_t i = (size_t)(i0 + a);
       const T* xa = gxp[a];
@@ -365,12 +357,20 @@ static void post_backward(const PostBP<T>& p, const PostBEdges<T>& g, T* gx1, T*
       const T* xr = p.x1 + i * F;
       const T ri = T(1) / std::sqrt(dotf(xr, xr) / T(F) + T(1e-6));
       alignas(64) T gxn[F], gxr[F];
+      T dgx = 0;
 #ifdef DENSE_VEC_SIG
       if constexpr (F % W8<T> == 0) {
-        for (int f = 0; f < F; f += W8<T>) {
-          const PV<T> v = pload(xr + f) * ri, sg = psig(v);
-          pstore(gxn + f, pload(&gx2[a][f]) + pload(&gs[a][f]) * (sg * (T(1) + v * (T(1) - sg))));
+        constexpr int W = W8<T>;
+        PV<T> d0{}, d1{};
+        for (int f = 0; f < F; f += W) {
+          const PV<T> xv = pload(xr + f), v = xv * ri, sg = psig(v);
+          const PV<T> gxnv = pload(&gx2[a][f]) + pload(&gs[a][f]) * (sg * (T(1) + v * (T(1) - sg)));
+          pstore(gxn + f, gxnv);
+          if (((f / W) & 1) == 0) d0 += gxnv * xv;
+          else d1 += gxnv * xv;
         }
+        const PV<T> ds = d0 + d1;
+        for (int k = 0; k < W; ++k) dgx += ds[k];
       } else
 #endif
       {
@@ -379,8 +379,9 @@ static void post_backward(const PostBP<T>& p, const PostBEdges<T>& g, T* gx1, T*
           const T v = xr[f] * ri, sg = sigm(v);
           gxn[f] = gx2[a][f] + gs[a][f] * (sg * (T(1) + v * (T(1) - sg)));
         }
+        dgx = dotf(gxn, xr);
       }
-      const T c = ri * ri * ri * dotf(gxn, xr) / T(F);
+      const T c = ri * ri * ri * dgx / T(F);
       T* out = g.mode == 2 ? gxr : gx1 + i * F;
 #pragma omp simd
       for (int f = 0; f < F; ++f) out[f] = ri * gxn[f] - c * xr[f];

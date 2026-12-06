@@ -32,7 +32,7 @@
 #include "xla/ffi/api/ffi.h"
 #if defined(__x86_64__) && defined(__AVX__)
 #include <immintrin.h>
-#define ATTN_NT 1                          // non-temporal stores (stream_row)
+#define ATTN_NT 1                          // non-temporal stores (stream_vstore)
 #elif defined(__aarch64__)
 #include <arm_neon.h>
 #endif
@@ -241,16 +241,17 @@ static __attribute__((noinline)) void gemm_packed(RowA row_a, const T* wp_all, R
 }
 
 template <typename T>
-static inline void gemm_h_wb_blk(const T (*h)[SH], const T* wb, T* const* w, int np) {
-  gemm_packed<T, SH, F, true>([&](int q) { return h[q]; }, wb, [&](int q) { return w[q]; }, np);
+static inline void gemm_h_wb_blk(const T (*h)[SH], const T* wb, T (*loc)[2 * F], int off, int np) {
+  gemm_packed<T, SH, F, false>([&](int q) { return h[q]; }, wb, [&](int q) { return loc[q] + off; }, np);
 }
 template <typename T>
 static inline void gemm_h_wb_pair(const T (*h1)[SH], const T (*h2)[SH], const T* wb1, const T* wb2,
-                                  T* const* w1, T* const* w2, int np) {
-  if (sme2::pair_gemm<T, true>(&h1[0][0], &h2[0][0], SH, wb1, wb2, SH, F, sme2::PtrsC<T>{w1}, sme2::PtrsC<T>{w2}, np))
+                                  T (*loc)[2 * F], int np) {
+  if (sme2::pair_gemm<T, false>(&h1[0][0], &h2[0][0], SH, wb1, wb2, SH, F,
+                                sme2::StridedC<T>{&loc[0][0], 2 * F}, sme2::StridedC<T>{&loc[0][F], 2 * F}, np))
     return;
-  gemm_h_wb_blk<T>(h1, wb1, w1, np);
-  gemm_h_wb_blk<T>(h2, wb2, w2, np);
+  gemm_h_wb_blk<T>(h1, wb1, loc, 0, np);
+  gemm_h_wb_blk<T>(h2, wb2, loc, F, np);
 }
 template <typename T>
 static inline void gemm_gt_wbt_blk(const T (*gt)[F], const T* wbt, T (*gh)[SH], int np) {
@@ -312,7 +313,7 @@ static inline __attribute__((always_inline)) void compute_ev_cin(const Params<T>
 
 // Filter evaluation for up to BP pairs {i, j} (i < j): per-degree |ev_j - ev_i|^2,
 // spherical MLP hidden layers ((W) h = silu(pre), (DERIV) sp = silu'(pre)),
-// (W) w = h Wb + b + Hermite(rt), and (DERIV) radial Hermite d/d(rt).
+// and (W) spherical GEMM h Wb into loc. Callers fuse radial Hermite / d/d(rt) with their pass.
 template <typename T, bool W, bool DERIV, int BP>
 struct Batch {
   static constexpr int CAP = BP;
@@ -320,19 +321,15 @@ struct Batch {
   int np;
   int ii[BP], a[BP], b[BP], j[BP], pid[BP];   // the lower atom, its slot, j's slot of i, the partner, the pair
   T c[BP];
+  int i0_a[BP];
+  T uu_a[BP];
   alignas(64) T diff[SAVE_DIFF ? BP : 1][M];
   alignas(64) T h1[W ? BP : 1][SH], h2[W ? BP : 1][SH];
   alignas(64) T sp1[DERIV ? BP : 1][SH], sp2[DERIV ? BP : 1][SH];
-  T* wst = nullptr;                      // (W) the kept filters: pair p's w1 at wst + 2 F p, w2 after (null: in loc)
-  bool stream = false;                   // (W) the filters in loc all the same, the caller streams them to wst
-  T *w1[BP], *w2[BP];                    // (W) the batch's rows there
-  alignas(64) T loc[W ? BP : 1][2 * F];  // (W) the filters in cache (no wst, or stream)
-  alignas(64) T dr1[DERIV ? BP : 1][F], dr2[DERIV ? BP : 1][F];
+  alignas(64) T loc[W ? BP : 1][2 * F];       // (W) spherical GEMM output h Wb in L1 cache
 
   inline void run(const Params<T>& p) {
-    const T h = p.spacing, inv_h = T(1) / h;
-    int i0_a[BP];
-    T uu_a[BP];
+    const T inv_h = T(1) / p.spacing;
     auto prep_pair = [&](int q, T* cin) {
       if constexpr (W || DERIV) {
         const T t = p.rt[a[q]] * inv_h;
@@ -342,10 +339,6 @@ struct Batch {
         i0_a[q] = i0;
         uu_a[q] = t - i0f;
         if (q < 3) prefetch_span(p.tab + (size_t)i0 * 4 * F, sizeof(T) * 8 * F);
-      }
-      if constexpr (W) {
-        if (wst && !stream) { w1[q] = wst + (size_t)pid[q] * 2 * F; w2[q] = w1[q] + F; }
-        else { w1[q] = loc[q]; w2[q] = loc[q] + F; }
       }
       compute_ev_cin<T, SAVE_DIFF>(p, p.ev + (size_t)ii[q] * M, p.ev + (size_t)j[q] * M,
                                    diff[SAVE_DIFF ? q : 0], cin);
@@ -505,67 +498,12 @@ struct Batch {
         }
       }
     }
-    // Phase 2: radial Hermite interpolation (split Ch1 / Ch2 -> zero register spills, lookahead prefetch)
-    if constexpr (W || DERIV) {
-      for (int q = 0; q < np; ++q) {
-        if (q + 3 < np) prefetch_span(p.tab + (size_t)i0_a[q + 3] * 4 * F, sizeof(T) * 8 * F);
-        const int i0 = i0_a[q];
-        const T uu = uu_a[q], u2 = uu * uu, u3 = u2 * uu;
-        const T *a0 = p.tab + (size_t)i0 * 4 * F, *b0 = a0 + F, *e0 = a0 + 2 * F, *f0 = a0 + 3 * F;
-        const T *a1 = a0 + 4 * F, *b1 = b0 + 4 * F, *e1 = e0 + 4 * F, *f1 = f0 + 4 * F;
-        if constexpr (W && DERIV) {
-          const T c1 = T(3) * u2 - T(2) * u3;
-          const T c2 = h * (u3 - T(2) * u2 + uu), c3 = h * (u3 - u2);
-          const T g0 = (T(6) * u2 - T(6) * uu) * inv_h;
-          const T g2 = T(3) * u2 - T(4) * uu + T(1), g3 = T(3) * u2 - T(2) * uu;
-          T *ow1 = w1[q], *od1 = dr1[q], *ow2 = w2[q], *od2 = dr2[q];
-          const T *bb1 = p.bb1, *bb2 = p.bb2;
-#pragma omp simd
-          for (int f = 0; f < F; ++f) {
-            const T x0 = a0[f], dx = x0 - a1[f], y0 = b0[f], y1 = b1[f];
-            ow1[f] = bb1[f] + (x0 - c1 * dx + c2 * y0 + c3 * y1);
-            od1[f] = g0 * dx + g2 * y0 + g3 * y1;
-          }
-#pragma omp simd
-          for (int f = 0; f < F; ++f) {
-            const T x0 = e0[f], dx = x0 - e1[f], y0 = f0[f], y1 = f1[f];
-            ow2[f] = bb2[f] + (x0 - c1 * dx + c2 * y0 + c3 * y1);
-            od2[f] = g0 * dx + g2 * y0 + g3 * y1;
-          }
-        } else if constexpr (W) {
-          const T c0 = T(2) * u3 - T(3) * u2 + T(1), c1 = T(3) * u2 - T(2) * u3;
-          const T c2 = h * (u3 - T(2) * u2 + uu), c3 = h * (u3 - u2);
-          T *ow1 = w1[q], *ow2 = w2[q];
-          const T *bb1 = p.bb1, *bb2 = p.bb2;
-#pragma omp simd
-          for (int f = 0; f < F; ++f) ow1[f] = bb1[f] + (c0 * a0[f] + c1 * a1[f] + c2 * b0[f] + c3 * b1[f]);
-#pragma omp simd
-          for (int f = 0; f < F; ++f) ow2[f] = bb2[f] + (c0 * e0[f] + c1 * e1[f] + c2 * f0[f] + c3 * f1[f]);
-        } else if constexpr (DERIV) {
-          const T g0 = (T(6) * u2 - T(6) * uu) * inv_h, g1 = -g0;
-          const T g2 = T(3) * u2 - T(4) * uu + T(1), g3 = T(3) * u2 - T(2) * uu;
-          T *od1 = dr1[q], *od2 = dr2[q];
-#pragma omp simd
-          for (int f = 0; f < F; ++f) od1[f] = g0 * a0[f] + g1 * a1[f] + g2 * b0[f] + g3 * b1[f];
-#pragma omp simd
-          for (int f = 0; f < F; ++f) od2[f] = g0 * e0[f] + g1 * e1[f] + g2 * f0[f] + g3 * f1[f];
-        }
-      }
-    }
-    // Phase 3: panel-packed GEMM over all np pairs
+    // Phase 2: panel-packed spherical GEMM (ADD=false, StridedC into L1-resident loc: zero ld_hor / PtrsC)
     if constexpr (W) {
-      gemm_h_wb_pair<T>(h1, h2, p.wb1, p.wb2, w1, w2, np);
+      gemm_h_wb_pair<T>(h1, h2, p.wb1, p.wb2, loc, np);
     }
   }
 };
-
-template <typename T>
-static inline T dot3(const T* a, const T* b, const T* c) {
-  T s = 0;
-#pragma omp simd reduction(+ : s)
-  for (int g = 0; g < G; ++g) s += a[g] * b[g] * c[g];
-  return s;
-}
 
 template <typename T>
 static inline T dot2(const T* a, const T* b) {
@@ -587,8 +525,8 @@ struct NoPre { inline void operator()(size_t, int) const {} };
 
 // Each unordered pair is evaluated once by its lower atom; pids maps slots to pair or halo-row IDs.
 template <typename T, bool W, bool DERIV, int BP, typename Zero, typename Body, typename Pre = NoPre>
-static inline void each_pair_batch(const Params<T>& p, int i0, int i1, Batch<T, W, DERIV, BP>& b, Zero zero, Body body,
-                                   Pre pre = Pre(), const int32_t* pids = nullptr) {
+static inline void each_pair_batch(const Params<T>& p, int i0, int i1, Batch<T, W, DERIV, BP>& b, Zero zero,
+                                   Body body, Pre pre = Pre(), const int32_t* pids = nullptr) {
   if (!pids) pids = p.pidx;                       // each pair's pid (the gather path: its index)
   b.np = 0;
   for (int i = i0; i < i1; ++i)
@@ -674,21 +612,25 @@ static inline bool stream_ok(const void* w, size_t row_bytes, size_t rows) {
 #endif
 }
 template <typename T>
-static inline void stream_row(T* dst, const T* src) {      // 2 F values (stream_ok)
+static inline void stream_vstore(T* dst, V<T> v) {      // 32-byte aligned non-temporal store (stream_ok)
 #if defined(ATTN_NT)
-  float* d = reinterpret_cast<float*>(dst);
-  const float* s = reinterpret_cast<const float*>(src);
-  for (size_t o = 0; o < sizeof(T) * 2 * F / sizeof(float); o += 8) _mm256_stream_ps(d + o, _mm256_load_ps(s + o));
-#elif defined(__aarch64__)
-  float* d = reinterpret_cast<float*>(dst);
-  const float* s = reinterpret_cast<const float*>(src);
-  for (size_t o = 0; o < sizeof(T) * 2 * F / sizeof(float); o += 8) {
-    const float32x4_t a = vld1q_f32(s + o), b = vld1q_f32(s + o + 4);
-    asm volatile("stnp %q0, %q1, [%2]" :: "w"(a), "w"(b), "r"(d + o) : "memory");
+  if constexpr (std::is_same<T, float>::value) {
+    __m256 mv; __builtin_memcpy(&mv, &v, sizeof(mv));
+    _mm256_stream_ps(reinterpret_cast<float*>(dst), mv);
+    return;
+  } else if constexpr (std::is_same<T, double>::value) {
+    __m256d mv; __builtin_memcpy(&mv, &v, sizeof(mv));
+    _mm256_stream_pd(reinterpret_cast<double*>(dst), mv);
+    return;
   }
-#else
-  std::memcpy(dst, src, sizeof(T) * 2 * F);
+#elif defined(__aarch64__)
+  float32x4_t a, b;
+  __builtin_memcpy(&a, &v, 16);
+  __builtin_memcpy(&b, reinterpret_cast<const char*>(&v) + 16, 16);
+  asm volatile("stnp %q1, %q2, [%3]" : "=m"(*reinterpret_cast<char (*)[32]>(dst)) : "w"(a), "w"(b), "r"(dst));
+  return;
 #endif
+  vstore(dst, v);
 }
 
 static inline void stream_fence() {
@@ -707,59 +649,120 @@ static void forward(const Params<T>& p, T* mx, T* mev, T* Wst, T* S) {
   const cpupin::Plan& pins = cpupin::plan(p.threads);
   Runs rp(p.n, p.threads), ra(p.n, p.threads);
   const bool stream = KEEP_W && stream_ok(Wst, sizeof(T) * 2 * F, (size_t)p.n * p.K / 2 + 1);
+  const T h_sp = p.spacing;
   cpupin::Barrier bar;
   par::run(p.threads, [&](int t, int nth) {
   cpupin::pin(pins, t);
   constexpr int BPG = DENSE_BP<T>;
-  Batch<T, true, false, BPG> b;
-  b.wst = KEEP_W ? Wst : nullptr;
-  b.stream = stream;
+  using FwdBatch = Batch<T, true, false, BPG>;
+  FwdBatch b;
   rp.claim(t, [&](int ch) {
     auto zero = [&](size_t a, int r) {
       for (int t = 0; t < S2; ++t) S[a * S2 + t] = 0;
       if (r >= 0) for (int t = 0; t < S2; ++t) S[(size_t)r * S2 + t] = 0;
     };
-    each_pair_batch(p, ch * CH, std::min(p.n, ch * CH + CH), b, zero, [&](Batch<T, true, false, BPG>& bb) {
+    auto run_fwd_batch = [&](auto stream_tag, FwdBatch& bb) {
+      constexpr bool DO_STREAM = decltype(stream_tag)::value;
+      // Fused radial Hermite + filter bias + attention score dots (+ direct Wst write / NT stream):
+      // eliminates loc write-back, reload for scores, and separate stream_row pass.
       for (int q = 0; q < bb.np; ++q) {
-        const size_t fi = (size_t)bb.ii[q] * F;
-        const T *q1i = p.q1 + fi, *k1i = p.k1 + fi, *q2i = p.q2 + fi, *k2i = p.k2 + fi;
-        const size_t fj = (size_t)bb.j[q] * F;
-        const T *q1j = p.q1 + fj, *k1j = p.k1 + fj, *q2j = p.q2 + fj, *k2j = p.k2 + fj;
+        if (q + 3 < bb.np) prefetch_span(p.tab + (size_t)bb.i0_a[q + 3] * 4 * F, sizeof(T) * 8 * F);
+        const int i0 = bb.i0_a[q];
+        const T uu = bb.uu_a[q], u2 = uu * uu, u3 = u2 * uu;
+        const T c1 = T(3) * u2 - T(2) * u3;
+        const T c2 = h_sp * (u3 - T(2) * u2 + uu), c3 = h_sp * (u3 - u2);
+        const T* __restrict__ a0 = p.tab + (size_t)i0 * 4 * F;
+        const T* __restrict__ b0 = a0 + F;
+        const T* __restrict__ e0 = a0 + 2 * F;
+        const T* __restrict__ f0 = a0 + 3 * F;
+        const T* __restrict__ a1 = a0 + 4 * F;
+        const T* __restrict__ b1 = b0 + 4 * F;
+        const T* __restrict__ e1 = e0 + 4 * F;
+        const T* __restrict__ f1 = f0 + 4 * F;
+        const T* __restrict__ l1 = bb.loc[q];
+        const T* __restrict__ l2 = bb.loc[q] + F;
+        const T* __restrict__ bb1 = p.bb1;
+        const T* __restrict__ bb2 = p.bb2;
+        T* __restrict__ dw1 = KEEP_W ? Wst + (size_t)bb.pid[q] * 2 * F : nullptr;
+        T* __restrict__ dw2 = KEEP_W ? dw1 + F : nullptr;
+        const size_t fi = (size_t)bb.ii[q] * F, fj = (size_t)bb.j[q] * F;
+        const T* __restrict__ q1i = p.q1 + fi;
+        const T* __restrict__ k1i = p.k1 + fi;
+        const T* __restrict__ q2i = p.q2 + fi;
+        const T* __restrict__ k2i = p.k2 + fi;
+        const T* __restrict__ q1j = p.q1 + fj;
+        const T* __restrict__ k1j = p.k1 + fj;
+        const T* __restrict__ q2j = p.q2 + fj;
+        const T* __restrict__ k2j = p.k2 + fj;
         T* sa = S + (size_t)bb.a[q] * S2;
         T* sb = S + (size_t)bb.b[q] * S2;
         if constexpr (G % VW<T> == 0) {
-          // a head's four dot products in one pass over its features (each w row loaded once),
-          // in lanes, their four reductions together (sum4)
-          const T *w1 = bb.w1[q], *w2 = bb.w2[q];
+          const V<T> vc1 = vsplat(c1), vc2 = vsplat(c2), vc3 = vsplat(c3);
+          V<T> a1s[NH], b1s[NH];
           for (int h = 0; h < NH; ++h) {
-            V<T> a1{}, a2{}, b1{}, b2{};
+            V<T> a1v{}, b1v{};
+            const int o = h * G;
             for (int g = 0; g < G; g += VW<T>) {
-              const int f = h * G + g;
-              const V<T> x1 = vload(w1 + f), x2 = vload(w2 + f);
-              a1 += vload(q1i + f) * x1 * vload(k1j + f);
-              a2 += vload(q2i + f) * x2 * vload(k2j + f);
-              b1 += vload(q1j + f) * x1 * vload(k1i + f);
-              b2 += vload(q2j + f) * x2 * vload(k2i + f);
+              const int f = o + g;
+              const V<T> x0 = vload(a0 + f);
+              const V<T> x1 = (vload(bb1 + f) + vload(l1 + f))
+                              + (x0 - vc1 * (x0 - vload(a1 + f)) + vc2 * vload(b0 + f) + vc3 * vload(b1 + f));
+              a1v += (vload(q1i + f) * vload(k1j + f)) * x1;
+              b1v += (vload(q1j + f) * vload(k1i + f)) * x1;
+              if constexpr (KEEP_W) {
+                if constexpr (DO_STREAM) stream_vstore(dw1 + f, x1);
+                else vstore(dw1 + f, x1);
+              }
+            }
+            a1s[h] = a1v; b1s[h] = b1v;
+          }
+          for (int h = 0; h < NH; ++h) {
+            V<T> a2v{}, b2v{};
+            const int o = h * G;
+            for (int g = 0; g < G; g += VW<T>) {
+              const int f = o + g;
+              const V<T> x0 = vload(e0 + f);
+              const V<T> x2 = (vload(bb2 + f) + vload(l2 + f))
+                              + (x0 - vc1 * (x0 - vload(e1 + f)) + vc2 * vload(f0 + f) + vc3 * vload(f1 + f));
+              a2v += (vload(q2i + f) * vload(k2j + f)) * x2;
+              b2v += (vload(q2j + f) * vload(k2i + f)) * x2;
+              if constexpr (KEEP_W) {
+                if constexpr (DO_STREAM) stream_vstore(dw2 + f, x2);
+                else vstore(dw2 + f, x2);
+              }
             }
             T r[4];
-            sum4<T>(a1, a2, b1, b2, r);
+            sum4<T>(a1s[h], a2v, b1s[h], b2v, r);
             sa[h] = r[0]; sa[NH + h] = r[1]; sb[h] = r[2]; sb[NH + h] = r[3];
           }
         } else {
           for (int h = 0; h < NH; ++h) {
             const int o = h * G;
-            sa[h] = dot3(q1i + o, bb.w1[q] + o, k1j + o);
-            sa[NH + h] = dot3(q2i + o, bb.w2[q] + o, k2j + o);
-            sb[h] = dot3(q1j + o, bb.w1[q] + o, k1i + o);
-            sb[NH + h] = dot3(q2j + o, bb.w2[q] + o, k2i + o);
+            T s1a = 0, s2a = 0, s1b = 0, s2b = 0;
+            for (int g = 0; g < G; ++g) {
+              const int f = o + g;
+              const T x1 = (bb1[f] + l1[f]) + (a0[f] - c1 * (a0[f] - a1[f]) + c2 * b0[f] + c3 * b1[f]);
+              const T x2 = (bb2[f] + l2[f]) + (e0[f] - c1 * (e0[f] - e1[f]) + c2 * f0[f] + c3 * f1[f]);
+              s1a += q1i[f] * x1 * k1j[f];
+              s2a += q2i[f] * x2 * k2j[f];
+              s1b += q1j[f] * x1 * k1i[f];
+              s2b += q2j[f] * x2 * k2i[f];
+              if constexpr (KEEP_W) { dw1[f] = x1; dw2[f] = x2; }
+            }
+            sa[h] = s1a; sa[NH + h] = s2a; sb[h] = s1b; sb[NH + h] = s2b;
           }
         }
-        if (bb.stream) stream_row(Wst + (size_t)bb.pid[q] * 2 * F, bb.loc[q]);
       }
-    }, [&](size_t, int r) {
-      __builtin_prefetch(S + (size_t)r * S2, 1);
-    }, KEEP_W ? p.pidx : p.rev);
-    if (b.stream) stream_fence();         // the streamed filters visible before the backward
+    };
+    auto pre_s = [&](size_t, int r) { __builtin_prefetch(S + (size_t)r * S2, 1); };
+    if (stream) {
+      each_pair_batch(p, ch * CH, std::min(p.n, ch * CH + CH), b, zero,
+                      [&](FwdBatch& bb) { run_fwd_batch(std::true_type{}, bb); }, pre_s, KEEP_W ? p.pidx : p.rev);
+      stream_fence();                     // the streamed filters visible before the backward
+    } else {
+      each_pair_batch(p, ch * CH, std::min(p.n, ch * CH + CH), b, zero,
+                      [&](FwdBatch& bb) { run_fwd_batch(std::false_type{}, bb); }, pre_s, KEEP_W ? p.pidx : p.rev);
+    }
   });
   par::barrier(bar, nth);
   ra.claim(t, [&](int ch) {
@@ -1108,6 +1111,7 @@ static void backward_gather(const Params<T>& p, const T* Wst, const T* S, const 
     {
       using B2Batch = Batch<T, false, true, BPG>;
       B2Batch b;
+      const T inv_h = T(1) / p.spacing;
       alignas(64) T gt1[BPG][F], gt2[BPG][F], gh1[BPG][SH], gh2[BPG][SH];
       r2.claim(tid, [&](int ch) {
         auto zero = [&](size_t a, int r) {
@@ -1118,27 +1122,60 @@ static void backward_gather(const Params<T>& p, const T* Wst, const T* S, const 
           }
         };
         each_pair_batch(p, ch * CH, std::min(p.n, ch * CH + CH), b, zero, [&](B2Batch& bb) {
+          // Fused radial Hermite derivative + B2 pair cotangents: eliminates dr1/dr2 stack buffers and traffic.
           for (int q = 0; q < bb.np; ++q) {
+            if (q + 3 < bb.np) prefetch_span(p.tab + (size_t)bb.i0_a[q + 3] * 4 * F, sizeof(T) * 8 * F);
+            const int i0 = bb.i0_a[q];
+            const T uu = bb.uu_a[q], u2 = uu * uu;
+            const T g0 = (T(6) * u2 - T(6) * uu) * inv_h;
+            const T g2 = T(3) * u2 - T(4) * uu + T(1), g3 = T(3) * u2 - T(2) * uu;
+            const T* __restrict__ a0 = p.tab + (size_t)i0 * 4 * F;
+            const T* __restrict__ b0 = a0 + F;
+            const T* __restrict__ e0 = a0 + 2 * F;
+            const T* __restrict__ f0 = a0 + 3 * F;
+            const T* __restrict__ a1 = a0 + 4 * F;
+            const T* __restrict__ b1 = b0 + 4 * F;
+            const T* __restrict__ e1 = e0 + 4 * F;
+            const T* __restrict__ f1 = f0 + 4 * F;
             const size_t fi = (size_t)bb.ii[q] * F, fj = (size_t)bb.j[q] * F;
-            const T *q1i = p.q1 + fi, *k1i = p.k1 + fi, *q2i = p.q2 + fi, *k2i = p.k2 + fi;
-            const T *q1j = p.q1 + fj, *k1j = p.k1 + fj, *q2j = p.q2 + fj, *k2j = p.k2 + fj;
+            const T* __restrict__ q1i = p.q1 + fi;
+            const T* __restrict__ k1i = p.k1 + fi;
+            const T* __restrict__ q2i = p.q2 + fi;
+            const T* __restrict__ k2i = p.k2 + fi;
+            const T* __restrict__ q1j = p.q1 + fj;
+            const T* __restrict__ k1j = p.k1 + fj;
+            const T* __restrict__ q2j = p.q2 + fj;
+            const T* __restrict__ k2j = p.k2 + fj;
+            T* __restrict__ gt1q = gt1[q];
+            T* __restrict__ gt2q = gt2[q];
             const T *ga = GA + (size_t)bb.a[q] * S2, *gb = GA + (size_t)bb.b[q] * S2;
             const T c = bb.c[q], cb = p.ce[bb.b[q]];
             T ra = 0, rb = 0;
             if constexpr (G % VW<T> == 0) {
+              const V<T> vg0 = vsplat(g0), vg2 = vsplat(g2), vg3 = vsplat(g3);
               V<T> va1{}, va2{}, vb1{}, vb2{};
               for (int h = 0; h < NH; ++h) {
-                const V<T> x1 = vsplat(c * ga[h]), x2 = vsplat(c * ga[NH + h]);
-                const V<T> y1 = vsplat(cb * gb[h]), y2 = vsplat(cb * gb[NH + h]);
+                const V<T> x1 = vsplat(c * ga[h]), y1 = vsplat(cb * gb[h]);
+                const int o = h * G;
                 for (int g = 0; g < G; g += VW<T>) {
-                  const int f = h * G + g;
-                  const V<T> o1 = x1 * vload(q1i + f) * vload(k1j + f), o2 = x2 * vload(q2i + f) * vload(k2j + f);
-                  const V<T> p1 = y1 * vload(q1j + f) * vload(k1i + f), p2 = y2 * vload(q2j + f) * vload(k2i + f);
-                  vstore(gt1[q] + f, o1 + p1);
-                  vstore(gt2[q] + f, o2 + p2);
-                  const V<T> d1 = vload(bb.dr1[q] + f), d2 = vload(bb.dr2[q] + f);
-                  va1 += o1 * d1; va2 += o2 * d2;
-                  vb1 += p1 * d1; vb2 += p2 * d2;
+                  const int f = o + g;
+                  const V<T> d1 = vg0 * (vload(a0 + f) - vload(a1 + f)) + vg2 * vload(b0 + f) + vg3 * vload(b1 + f);
+                  const V<T> o1 = x1 * (vload(q1i + f) * vload(k1j + f));
+                  const V<T> p1 = y1 * (vload(q1j + f) * vload(k1i + f));
+                  vstore(gt1q + f, o1 + p1);
+                  va1 += o1 * d1; vb1 += p1 * d1;
+                }
+              }
+              for (int h = 0; h < NH; ++h) {
+                const V<T> x2 = vsplat(c * ga[NH + h]), y2 = vsplat(cb * gb[NH + h]);
+                const int o = h * G;
+                for (int g = 0; g < G; g += VW<T>) {
+                  const int f = o + g;
+                  const V<T> d2 = vg0 * (vload(e0 + f) - vload(e1 + f)) + vg2 * vload(f0 + f) + vg3 * vload(f1 + f);
+                  const V<T> o2 = x2 * (vload(q2i + f) * vload(k2j + f));
+                  const V<T> p2 = y2 * (vload(q2j + f) * vload(k2i + f));
+                  vstore(gt2q + f, o2 + p2);
+                  va2 += o2 * d2; vb2 += p2 * d2;
                 }
               }
               T r[4];
@@ -1152,11 +1189,13 @@ static void backward_gather(const Params<T>& p, const T* Wst, const T* S, const 
 #pragma omp simd reduction(+ : sa, sb)
                 for (int g = 0; g < G; ++g) {
                   const int f = o + g;
+                  const T d1 = g0 * (a0[f] - a1[f]) + g2 * b0[f] + g3 * b1[f];
+                  const T d2 = g0 * (e0[f] - e1[f]) + g2 * f0[f] + g3 * f1[f];
                   const T o1 = x1 * q1i[f] * k1j[f], o2 = x2 * q2i[f] * k2j[f];
                   const T p1 = y1 * q1j[f] * k1i[f], p2 = y2 * q2j[f] * k2i[f];
                   gt1[q][f] = o1 + p1; gt2[q][f] = o2 + p2;
-                  sa += o1 * bb.dr1[q][f] + o2 * bb.dr2[q][f];
-                  sb += p1 * bb.dr1[q][f] + p2 * bb.dr2[q][f];
+                  sa += o1 * d1 + o2 * d2;
+                  sb += p1 * d1 + p2 * d2;
                 }
                 ra += sa; rb += sb;
               }
@@ -1454,16 +1493,24 @@ constexpr int WB2 = 4 * F + M;
 template <typename T>
 static inline __attribute__((always_inline)) void b2_channel(
     const T* __restrict__ qi, const T* __restrict__ ki, const T* __restrict__ qj, const T* __restrict__ kj,
-    const T* __restrict__ w, const T* __restrict__ dr, const T* __restrict__ ga, const T* __restrict__ gb,
+    const T* __restrict__ a0, const T* __restrict__ a1, const T* __restrict__ b0, const T* __restrict__ b1,
+    const T* __restrict__ bb, const T* __restrict__ loc,
+    T c1, T c2, T c3, T g0, T g2, T g3,
+    const T* __restrict__ ga, const T* __restrict__ gb,
     T ca, T cb, T* __restrict__ gt, T* __restrict__ iq, T* __restrict__ ik, T* __restrict__ bq, T* __restrict__ bk,
     V<T>& va, V<T>& vb) {
+  const V<T> vc1 = vsplat(c1), vc2 = vsplat(c2), vc3 = vsplat(c3);
+  const V<T> vg0 = vsplat(g0), vg2 = vsplat(g2), vg3 = vsplat(g3);
   for (int hh = 0; hh < NH; ++hh) {
     const V<T> X = vsplat(ca * ga[hh]), Y = vsplat(cb * gb[hh]);
     for (int g = 0; g < G; g += VW<T>) {
       const int f = hh * G + g;
+      const V<T> x0 = vload(a0 + f), dx = x0 - vload(a1 + f);
+      const V<T> y0 = vload(b0 + f), y1 = vload(b1 + f);
+      const V<T> u = (vload(bb + f) + vload(loc + f)) + (x0 - vc1 * dx + vc2 * y0 + vc3 * y1);
+      const V<T> e = vg0 * dx + vg2 * y0 + vg3 * y1;
       const V<T> qa = vload(qi + f), kb = vload(kj + f), qb = vload(qj + f), ka = vload(ki + f);
-      const V<T> u = vload(w + f), e = vload(dr + f);
-      const V<T> o = X * qa * kb, pp = Y * qb * ka;
+      const V<T> o = X * (qa * kb), pp = Y * (qb * ka);
       vstore(gt + f, o + pp);
       va += o * e; vb += pp * e;
       const V<T> xu = X * u, yu = Y * u;
@@ -1525,9 +1572,11 @@ static bool backward_hybrid(const Params<T>& p, const HSched& h, const T* S, con
       auto zero = [&](size_t a, int rev) {
         if (rev >= 0) { grt[a] = 0; grt[rev] = 0; }
       };
+      const T h_sp = p.spacing, inv_h = T(1) / h_sp;
       auto body = [&](Batch<T, true, true, BPH>& bb) {
         T* jev[BPH];
         for (int q = 0; q < bb.np; ++q) {
+          if (q + 3 < bb.np) prefetch_span(p.tab + (size_t)bb.i0_a[q + 3] * 4 * F, sizeof(T) * 8 * F);
           const int i = bb.ii[q], j = bb.j[q], a = bb.a[q], rev = bb.b[q];
           if (i != cur_i) {
             flush_i();
@@ -1546,6 +1595,14 @@ static bool backward_hybrid(const Params<T>& p, const HSched& h, const T* S, con
               cpupin::prefetchw_span(gq2 + fn, sizeof(T) * F); cpupin::prefetchw_span(gk2 + fn, sizeof(T) * F);
             }
           }
+          const int i0_t = bb.i0_a[q];
+          const T uu = bb.uu_a[q], u2 = uu * uu, u3 = u2 * uu;
+          const T c1 = T(3) * u2 - T(2) * u3;
+          const T c2 = h_sp * (u3 - T(2) * u2 + uu), c3 = h_sp * (u3 - u2);
+          const T g0 = (T(6) * u2 - T(6) * uu) * inv_h;
+          const T g2 = T(3) * u2 - T(4) * uu + T(1), g3 = T(3) * u2 - T(2) * uu;
+          const T *a0 = p.tab + (size_t)i0_t * 4 * F, *b0 = a0 + F, *e0 = a0 + 2 * F, *f0 = a0 + 3 * F;
+          const T *a1 = a0 + 4 * F, *b1 = b0 + 4 * F, *e1 = e0 + 4 * F, *f1 = f0 + 4 * F;
           const size_t fi = (size_t)i * F, fj = (size_t)j * F;
           const T *ga = GA + (size_t)a * S2, *gb = GA + (size_t)rev * S2;
           const T ca = bb.c[q], cb = p.ce[rev];
@@ -1559,29 +1616,34 @@ static bool backward_hybrid(const Params<T>& p, const HSched& h, const T* S, con
           T ra = 0, rb = 0;
           if constexpr (G % VW<T> == 0) {
             V<T> va{}, vb{};
-            b2_channel<T>(p.q1 + fi, p.k1 + fi, p.q1 + fj, p.k1 + fj, bb.w1[q], bb.dr1[q],
-                          ga, gb, ca, cb, gt1[q], iq1, ik1, bq1, bk1, va, vb);
-            b2_channel<T>(p.q2 + fi, p.k2 + fi, p.q2 + fj, p.k2 + fj, bb.w2[q], bb.dr2[q],
-                          ga + NH, gb + NH, ca, cb, gt2[q], iq2, ik2, bq2, bk2, va, vb);
+            b2_channel<T>(p.q1 + fi, p.k1 + fi, p.q1 + fj, p.k1 + fj, a0, a1, b0, b1, p.bb1, bb.loc[q],
+                          c1, c2, c3, g0, g2, g3, ga, gb, ca, cb, gt1[q], iq1, ik1, bq1, bk1, va, vb);
+            b2_channel<T>(p.q2 + fi, p.k2 + fi, p.q2 + fj, p.k2 + fj, e0, e1, f0, f1, p.bb2, bb.loc[q] + F,
+                          c1, c2, c3, g0, g2, g3, ga + NH, gb + NH, ca, cb, gt2[q], iq2, ik2, bq2, bk2, va, vb);
             ra = hsum<T>(va); rb = hsum<T>(vb);
           } else {
             const T *q1i = p.q1 + fi, *k1i = p.k1 + fi, *q2i = p.q2 + fi, *k2i = p.k2 + fi;
             const T *q1j = p.q1 + fj, *k1j = p.k1 + fj, *q2j = p.q2 + fj, *k2j = p.k2 + fj;
-            const T *w1 = bb.w1[q], *w2 = bb.w2[q], *d1 = bb.dr1[q], *d2 = bb.dr2[q];
+            const T *l1 = bb.loc[q], *l2 = bb.loc[q] + F, *bb1 = p.bb1, *bb2 = p.bb2;
             for (int hh = 0; hh < NH; ++hh) {
               const int o0 = hh * G;
               const T x1 = ca * ga[hh], x2 = ca * ga[NH + hh], y1 = cb * gb[hh], y2 = cb * gb[NH + hh];
               T s1 = 0, s2 = 0;
               for (int g = 0; g < G; ++g) {
                 const int f = o0 + g;
+                const T dx1 = a0[f] - a1[f], dx2 = e0[f] - e1[f];
+                const T w1 = (bb1[f] + l1[f]) + (a0[f] - c1 * dx1 + c2 * b0[f] + c3 * b1[f]);
+                const T w2 = (bb2[f] + l2[f]) + (e0[f] - c1 * dx2 + c2 * f0[f] + c3 * f1[f]);
+                const T d1 = g0 * dx1 + g2 * b0[f] + g3 * b1[f];
+                const T d2 = g0 * dx2 + g2 * f0[f] + g3 * f1[f];
                 const T o1 = x1 * q1i[f] * k1j[f], o2 = x2 * q2i[f] * k2j[f];
                 const T p1 = y1 * q1j[f] * k1i[f], p2 = y2 * q2j[f] * k2i[f];
                 gt1[q][f] = o1 + p1; gt2[q][f] = o2 + p2;
-                s1 += o1 * d1[f] + o2 * d2[f]; s2 += p1 * d1[f] + p2 * d2[f];
-                iq1[f] += x1 * w1[f] * k1j[f]; iq2[f] += x2 * w2[f] * k2j[f];
-                ik1[f] += y1 * q1j[f] * w1[f]; ik2[f] += y2 * q2j[f] * w2[f];
-                bq1[f] += y1 * w1[f] * k1i[f]; bq2[f] += y2 * w2[f] * k2i[f];
-                bk1[f] += x1 * q1i[f] * w1[f]; bk2[f] += x2 * q2i[f] * w2[f];
+                s1 += o1 * d1 + o2 * d2; s2 += p1 * d1 + p2 * d2;
+                iq1[f] += x1 * w1 * k1j[f]; iq2[f] += x2 * w2 * k2j[f];
+                ik1[f] += y1 * q1j[f] * w1; ik2[f] += y2 * q2j[f] * w2;
+                bq1[f] += y1 * w1 * k1i[f]; bq2[f] += y2 * w2 * k2i[f];
+                bk1[f] += x1 * q1i[f] * w1; bk2[f] += x2 * q2i[f] * w2;
               }
               ra += s1; rb += s2;
             }
