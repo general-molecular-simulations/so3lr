@@ -148,6 +148,17 @@ static inline void l0_atom_fwd(const L0<T>& p, const YC<T>& yk, int i, T* pe, T*
 template <typename T>
 static void l0_backward(const L0<T>& p, const T* gpe, const T* gmev, T* gce, T* grt, T* gu) {
   const YC<T> yk;
+  bool yperm = false;
+  if constexpr (M == NY) {
+    uint32_t seen = 0;
+    bool ok = true;
+    for (int m = 0; m < M; ++m) {
+      const int y = p.yc[m];
+      if (y < 0 || y >= NY || (seen & (1u << y))) { ok = false; break; }
+      seen |= (1u << y);
+    }
+    yperm = ok && seen == ((1u << NY) - 1u);
+  }
   const cpupin::Plan& pins = cpupin::plan(p.threads);
   cpupin::Steal st(p.n, L0B, p.threads);      // (as l0_forward's)
   par::run(p.threads, [&](int t, int) {
@@ -156,7 +167,7 @@ static void l0_backward(const L0<T>& p, const T* gpe, const T* gmev, T* gce, T* 
   const int iend = std::min(p.n, (blk + 1) * L0B);
   for (int i = blk * L0B; i < iend; ++i) {
     constexpr int KB = 64;
-    alignas(64) T ux[KB], uy[KB], uz[KB], cc[KB], t2c[NH][KB], g2[NH][KB], Yc[NY][KB], gYc[NY][KB];
+    alignas(64) T ux[KB], uy[KB], uz[KB], cc[KB], t2c[NH][KB], cs2[NH][KB], g2[NH][KB], Yc[NY][KB], gYc[NY][KB];
     alignas(64) T gx[KB], gy[KB], gz[KB], aa[KB], bb[KB];
     T t1[NH], t2[NH], d1[NH], d2[NH];
     T d2c[NH][KB];
@@ -167,17 +178,34 @@ static void l0_backward(const L0<T>& p, const T* gpe, const T* gmev, T* gce, T* 
     // a block of slots' harmonics part, vectorized over the slots
     auto flush = [&]() {
       ylm_s_batch<T, KB>(yk, ux, uy, uz, Yc, nb);
-      for (int hh = 0; hh < NH; ++hh)
-        for (int t = 0; t < nb; ++t) g2[hh][t] = 0;
-      for (int y = 0; y < NY; ++y)
-        for (int t = 0; t < nb; ++t) gYc[y][t] = 0;
-      for (int m = 0; m < M; ++m) {
-        const int e = p.md[m], yc = p.yc[m];
-        const T g = gEi[m];
+      for (int hh = 0; hh < NH; ++hh) {
 #pragma omp simd
         for (int t = 0; t < nb; ++t) {
-          g2[e][t] += g * Yc[yc][t];
-          gYc[yc][t] += cc[t] * t2c[e][t] * g;
+          g2[hh][t] = 0;
+          cs2[hh][t] = cc[t] * t2c[hh][t];
+        }
+      }
+      if (yperm) {
+        for (int m = 0; m < M; ++m) {
+          const int e = p.md[m], yc = p.yc[m];
+          const T g = gEi[m];
+#pragma omp simd
+          for (int t = 0; t < nb; ++t) {
+            g2[e][t] += g * Yc[yc][t];
+            gYc[yc][t] = cs2[e][t] * g;
+          }
+        }
+      } else {
+        for (int y = 0; y < NY; ++y)
+          for (int t = 0; t < nb; ++t) gYc[y][t] = 0;
+        for (int m = 0; m < M; ++m) {
+          const int e = p.md[m], yc = p.yc[m];
+          const T g = gEi[m];
+#pragma omp simd
+          for (int t = 0; t < nb; ++t) {
+            g2[e][t] += g * Yc[yc][t];
+            gYc[yc][t] += cs2[e][t] * g;
+          }
         }
       }
       ylm_vjp_s_batch<T, KB>(yk, ux, uy, uz, gYc, gx, gy, gz, nb);
@@ -619,27 +647,41 @@ template <typename T> static inline bool lany(LI<T> m) {
   for (int l = 0; l < LVT<T>::W; ++l) if (m[l]) return true;
   return false;
 }
-static inline LV<float> lexp(LV<float> x) {                 // Cephes expf, as vexp
+static inline LV<float> lexp(LV<float> x) {                 // Cephes expf (Estrin eval, as vexp)
   x = lsel<float>(x < -87.0f, lsplat(-87.0f), x);
   x = lsel<float>(x > 88.0f, lsplat(88.0f), x);
   const LV<float> n = lfloor<float>(x * 1.44269504088896341f + 0.5f);
   LV<float> r = x - n * 0.693359375f;
   r = r - n * -2.12194440e-4f;
-  LV<float> pz = lsplat(1.9875691500E-4f);
-  pz = pz * r + 1.3981999507E-3f;
-  pz = pz * r + 8.3334519073E-3f;
-  pz = pz * r + 4.1665795894E-2f;
-  pz = pz * r + 1.6666665459E-1f;
-  pz = pz * r + 5.0000001201E-1f;
+  const LV<float> r2 = r * r, r4 = r2 * r2;
+  const LV<float> p03 = (1.0f + r) + (5.0000001201E-1f + 1.6666665459E-1f * r) * r2;
+  const LV<float> p47 = (4.1665795894E-2f + 8.3334519073E-3f * r) + (1.3981999507E-3f + 1.9875691500E-4f * r) * r2;
   const LI<float> bits = (__builtin_convertvector(n, LI<float>) + 127) << 23;
   LV<float> sc;
   __builtin_memcpy(&sc, &bits, sizeof(sc));
-  return (pz * r * r + r + 1.0f) * sc;
+  return (p03 + p47 * r4) * sc;
 }
+// Vectorized IEEE-754 double exp (Estrin deg-13 Cody-Waite + magic exponent shift, max rel err < 5e-16).
 static inline LV<double> lexp(LV<double> x) {
-  LV<double> r;
-  for (int l = 0; l < 4; ++l) r[l] = std::exp(x[l]);
-  return r;
+  const LV<double> lo = lsplat(-708.0), hi = lsplat(709.0);
+  const LV<double> t = lsel<double>(x > hi, hi, lsel<double>(x < lo, lo, x));
+  const LV<double> n = lfloor<double>(t * 1.44269504088896340736 + 0.5);
+  LV<double> r = t - n * 0.693147180369123816490;
+  r = r - n * 1.90821492927058770002e-10;
+  const LV<double> r2 = r * r, r4 = r2 * r2, r8 = r4 * r4;
+  const LV<double> p03 = (1.0 + r) + (0.5 + (1.0 / 6.0) * r) * r2;
+  const LV<double> p47 = ((1.0 / 24.0) + (1.0 / 120.0) * r) + ((1.0 / 720.0) + (1.0 / 5040.0) * r) * r2;
+  const LV<double> p8b = ((1.0 / 40320.0) + (1.0 / 362880.0) * r) + ((1.0 / 3628800.0) + (1.0 / 39916800.0) * r) * r2;
+  const LV<double> pcd = (1.0 / 479001600.0) + (1.0 / 6227020800.0) * r;
+  const LV<double> y = (p03 + p47 * r4) + (p8b + pcd * r4) * r8;
+  const LV<double> nm = n + 6755399441056767.0;
+  typedef uint64_t LU64 __attribute__((vector_size(32)));
+  LU64 bits;
+  __builtin_memcpy(&bits, &nm, sizeof(bits));
+  bits <<= 52;
+  LV<double> sc;
+  __builtin_memcpy(&sc, &bits, sizeof(sc));
+  return lsel<double>(x < lo, LV<double>{}, y * sc);
 }
 static inline LV<float> llog(LV<float> x) {                 // Cephes logf, as vlog (x > 0, normal)
   LI<float> bits;
@@ -720,16 +762,23 @@ static inline LV<T> lroot7(LV<T> x) {
     __builtin_memcpy(&scale, &sc_bits, sizeof(scale));
     __builtin_memcpy(&mf, &mf_bits, sizeof(mf));
     const LV<float> p2r = lroot7_tbl(rem);
-    const LV<float> u = mf - 1.5f;
-    LV<float> p = lsplat(1.066509517841041e-3f);
-    p = p * u + -1.857404364272952e-3f;
-    p = p * u + 2.877038437873125e-3f;
-    p = p * u + -5.620107986032963e-3f;
-    p = p * u + 1.1902211233973503e-2f;
-    p = p * u + -2.8835944831371307e-2f;
-    p = p * u + 1.0091747343540192e-1f;
-    p = p * u + 1.0596340894699097f;
-    return (p * p2r) * scale;
+    const LV<float> u = mf - 1.5f, u2 = u * u, u4 = u2 * u2;
+    const LV<float> p03 = (1.0596340894699097f + 1.0091747343540192e-1f * u)
+                          + (-2.8835944831371307e-2f + 1.1902211233973503e-2f * u) * u2;
+    const LV<float> p47 = (-5.620107986032963e-3f + 2.877038437873125e-3f * u)
+                          + (-1.857404364272952e-3f + 1.066509517841041e-3f * u) * u2;
+    return ((p03 + p47 * u4) * p2r) * scale;
+  } else {
+    // Full float64 precision via float32 lroot7 initial guess (~2e-7) + 1 cubic Halley step (< 2e-15).
+    if (!lany<double>((x < 1e-25) | (x > 1e25))) {
+      LV<float> xf = lsplat(1.0f);
+      for (int l = 0; l < 4; ++l) xf[l] = (float)x[l];
+      const LV<float> yf = lroot7<float>(xf);
+      LV<double> y;
+      for (int l = 0; l < 4; ++l) y[l] = (double)yf[l];
+      const LV<double> y2 = y * y, y7 = y * y2 * (y2 * y2);
+      return y * (3.0 * y7 + 4.0 * x) / (4.0 * y7 + 3.0 * x);
+    }
   }
 #endif
   return lexp(llog(x) * (T(1) / T(7)));
@@ -1180,19 +1229,65 @@ static inline int lr_filter(const LrGrid<PT>& g, const float* const* by, int s0,
     for (int half = 0; half < 2; ++half) {
       const unsigned bh = (bits >> (4 * half)) & 15u;
       if (!bh) continue;
-      const uint8x16_t tbl = vld1q_u8(lr_pack4.m[bh]);
       const int sh = s + 4 * half;
-      const uint8x16_t jv = vreinterpretq_u8_s32(vaddq_s32(vl, vdupq_n_s32(sh)));
-      vst1q_s32(J + m, vreinterpretq_s32_u8(vqtbl1q_u8(jv, tbl)));
-      for (int k = 0; k < 4; ++k) {
-        const uint8x16_t vv = vreinterpretq_u8_f32(vld1q_f32(o + 8 * k + 4 * half));
-        vst1q_f32(V[k] + m, vreinterpretq_f32_u8(vqtbl1q_u8(vv, tbl)));
+      const int32x4_t jv = vaddq_s32(vl, vdupq_n_s32(sh));
+      if (bh == 15u) {
+        vst1q_s32(J + m, jv);
+        for (int k = 0; k < 4; ++k) vst1q_f32(V[k] + m, vld1q_f32(o + 8 * k + 4 * half));
+        for (int k = 4; k < LRV; ++k) vst1q_f32(V[k] + m, vld1q_f32(by[k - 4] + sh));
+        m += 4;
+      } else {
+        const uint8x16_t tbl = vld1q_u8(lr_pack4.m[bh]);
+        vst1q_s32(J + m, vreinterpretq_s32_u8(vqtbl1q_u8(vreinterpretq_u8_s32(jv), tbl)));
+        for (int k = 0; k < 4; ++k) {
+          const uint8x16_t vv = vreinterpretq_u8_f32(vld1q_f32(o + 8 * k + 4 * half));
+          vst1q_f32(V[k] + m, vreinterpretq_f32_u8(vqtbl1q_u8(vv, tbl)));
+        }
+        for (int k = 4; k < LRV; ++k) {
+          const uint8x16_t vv = vreinterpretq_u8_f32(vld1q_f32(by[k - 4] + sh));
+          vst1q_f32(V[k] + m, vreinterpretq_f32_u8(vqtbl1q_u8(vv, tbl)));
+        }
+        m += __builtin_popcount(bh);
       }
-      for (int k = 4; k < LRV; ++k) {
-        const uint8x16_t vv = vreinterpretq_u8_f32(vld1q_f32(by[k - 4] + sh));
-        vst1q_f32(V[k] + m, vreinterpretq_f32_u8(vqtbl1q_u8(vv, tbl)));
+    }
+  }
+  return m;
+}
+template <typename PT>
+static inline int lr_filter(const LrGrid<PT>& g, const double* const* by, int s0, int s1, PT xi, PT yi, PT zi,
+                            double rc2, LrHits<double>& h, int m) {
+  h.ensure(m + (s1 - s0) + 2 * LW);
+  int* J = h.j.data();
+  double* V[LRV];
+  for (int k = 0; k < LRV; ++k) V[k] = h.v[k].data();
+  alignas(64) double o[4 * LW];
+  for (int s = s0; s < s1; s += LW) {
+    unsigned bits = lr_test(g, s, xi, yi, zi, rc2, o);
+    if (s1 - s < LW) bits &= (1u << (s1 - s)) - 1u;
+    if (!bits) continue;
+    if (bits == 0xffu) {
+      for (int l = 0; l < 8; ++l) J[m + l] = s + l;
+      for (int k = 0; k < 4; ++k) std::memcpy(V[k] + m, o + 8 * k, sizeof(double) * 8);
+      for (int k = 4; k < LRV; ++k) std::memcpy(V[k] + m, by[k - 4] + s, sizeof(double) * 8);
+      m += 8;
+      continue;
+    }
+    for (int q = 0; q < 4; ++q) {
+      const unsigned b2 = (bits >> (2 * q)) & 3u;
+      if (!b2) continue;
+      const int sq = s + 2 * q;
+      if (b2 == 3u) {
+        J[m] = sq; J[m + 1] = sq + 1;
+        for (int k = 0; k < 4; ++k) vst1q_f64(V[k] + m, vld1q_f64(o + 8 * k + 2 * q));
+        for (int k = 4; k < LRV; ++k) vst1q_f64(V[k] + m, vld1q_f64(by[k - 4] + sq));
+        m += 2;
+      } else {
+        const int l = 2 * q + (b2 == 2u ? 1 : 0);
+        J[m] = s + l;
+        for (int k = 0; k < 4; ++k) V[k][m] = o[8 * k + l];
+        for (int k = 4; k < LRV; ++k) V[k][m] = by[k - 4][s + l];
+        ++m;
       }
-      m += __builtin_popcount(bh);
     }
   }
   return m;
@@ -1296,6 +1391,21 @@ inline void lr_rows<float>(const float* tab, const int* ti, LV<float>* out) {
   tr4(a0 + 4, a1 + 4, a2 + 4, a3 + 4, lo[0], lo[1], lo[2], lo[3]);
   tr4(b0 + 4, b1 + 4, b2 + 4, b3 + 4, hi[0], hi[1], hi[2], hi[3]);
   for (int k = 0; k < 4; ++k) { __builtin_memcpy(&out[k + 4], &lo[k], 16); __builtin_memcpy((char*)&out[k + 4] + 16, &hi[k], 16); }
+}
+template <>
+inline void lr_rows<double>(const double* tab, const int* ti, LV<double>* out) {
+  const double *p0 = tab + 4 * (size_t)ti[0], *p1 = tab + 4 * (size_t)ti[1],
+               *p2 = tab + 4 * (size_t)ti[2], *p3 = tab + 4 * (size_t)ti[3];
+  for (int blk = 0; blk < 8; blk += 2) {
+    const float64x2_t a0 = vld1q_f64(p0 + blk), a1 = vld1q_f64(p1 + blk);
+    const float64x2_t a2 = vld1q_f64(p2 + blk), a3 = vld1q_f64(p3 + blk);
+    const float64x2_t lo0 = vtrn1q_f64(a0, a1), hi0 = vtrn1q_f64(a2, a3);
+    const float64x2_t lo1 = vtrn2q_f64(a0, a1), hi1 = vtrn2q_f64(a2, a3);
+    __builtin_memcpy(&out[blk], &lo0, 16);
+    __builtin_memcpy((char*)&out[blk] + 16, &hi0, 16);
+    __builtin_memcpy(&out[blk + 1], &lo1, 16);
+    __builtin_memcpy((char*)&out[blk + 1] + 16, &hi1, 16);
+  }
 }
 #endif
 
@@ -1426,7 +1536,7 @@ static T long_range_t(const LR<PT, T>& p, T* gR, T* gW, T* gq, T* gal, T* gc6) {
     bufs[tid] = A;
     touched[tid] = tch;
     static thread_local LrHits<T> h;
-    static thread_local cpupin::tvector<T> tg, tq, tal, tc6;
+    static thread_local cpupin::tvector<T> tq, tal, tc6;
     static thread_local cpupin::tvector<LrRun<PT>> runs;
     if ((int)runs.size() < no + 1) runs.resize(no + 1);
     if (par_prep) {
@@ -1508,12 +1618,13 @@ static T long_range_t(const LR<PT, T>& p, T* gR, T* gW, T* gq, T* gal, T* gc6) {
         J[t] = J[m - 1];
         for (int k = 0; k < LRV; ++k) h.v[k][t] = h.v[k][m - 1];
       }
-      if (tg.size() < (size_t)(m + W)) {     // (grown only: a resize up zeroes what it adds)
-        tg.resize(2 * (m + W)); tq.resize(2 * (m + W)); tal.resize(2 * (m + W)); tc6.resize(2 * (m + W));
+      if (tq.size() < (size_t)(m + W)) {     // (grown only: a resize up zeroes what it adds)
+        tq.resize(2 * (m + W)); tal.resize(2 * (m + W)); tc6.resize(2 * (m + W));
       }
-      const T *X = h.v[0].data(), *Yv = h.v[1].data(), *Z = h.v[2].data(), *R2 = h.v[3].data(), *HQb = h.v[4].data(),
+      T *X = h.v[0].data(), *Yv = h.v[1].data(), *Z = h.v[2].data();
+      const T *R2 = h.v[3].data(), *HQb = h.v[4].data(),
               *HAL = h.v[5].data(), *HC6 = h.v[6].data(), *HSQ = h.v[7].data(), *HHQ = h.v[8].data();
-      T *G = tg.data(), *GQ = tq.data(), *GAL = tal.data(), *GC6 = tc6.data();
+      T *GQ = tq.data(), *GAL = tal.data(), *GC6 = tc6.data();
       const T qa = Q[si], al_a = AL[si], c6_a = C6[si], sq_a = SQ[si], hq_a = HQ[si];
       T ei = 0, aq = 0, aal = 0, ac6 = 0, fx = 0, fy = 0, fz = 0, wx = 0, wy = 0, wz = 0;
       LV<T> vei{}, vaq{}, vaal{}, vac6{}, vfx{}, vfy{}, vfz{}, vwx{}, vwy{}, vwz{};
@@ -1585,14 +1696,14 @@ static T long_range_t(const LR<PT, T>& p, T* gR, T* gW, T* gq, T* gal, T* gc6) {
             const LV<T> d68 = d6 * d8, inv6810 = one / (d68 * d10), inv68 = d10 * inv6810;
             i10 = d68 * inv6810; i6 = d8 * inv68; i8 = d6 * inv68;
           }
-          const LV<T> c8 = T(5) * ig * c6p, c10 = T(245) / T(8) * ig * ig * c6p;
-          LV<T> v = -c6p * i6 - c8 * i8 - c10 * i10;
-          LV<T> dvr = (T(6) * Rq * Rq * Rb * c6p * i6 * i6 + T(8) * R6 * Rb * c8 * i8 * i8 +
-                       T(10) * R6 * Rq * Rb * c10 * i10 * i10) * inv_bohr;
-          const LV<T> dv_c6 = -i6 - T(5) * ig * i8 - T(245) / T(8) * ig * ig * i10;
-          const LV<T> dv_ig = -T(5) * c6p * i8 - T(2) * T(245) / T(8) * ig * c6p * i10;
-          const LV<T> dv_p = T(6) * p2 * p2 * pp * c6p * i6 * i6 + T(8) * p6 * pp * c8 * i8 * i8 +
-                             T(10) * p6 * p2 * pp * c10 * i10 * i10;
+          const LV<T> ig5 = T(5) * ig, ig2 = (T(245) / T(8)) * ig * ig;
+          const LV<T> c8 = ig5 * c6p, c10 = ig2 * c6p;
+          const LV<T> dv_c6 = -i6 - ig5 * i8 - ig2 * i10;
+          LV<T> v = c6p * dv_c6;
+          const LV<T> s6 = c6p * (i6 * i6), s8 = c8 * (i8 * i8), s10 = c10 * (i10 * i10);
+          LV<T> dvr = Rb * (T(6) * (Rq * Rq) * s6 + R6 * (T(8) * s8 + T(10) * Rq * s10)) * inv_bohr;
+          const LV<T> dv_ig = -T(5) * c6p * i8 - T(2) * (T(245) / T(8)) * ig * c6p * i10;
+          const LV<T> dv_p = pp * (T(6) * (p2 * p2) * s6 + p6 * (T(8) * s8 + T(10) * p2 * s10));
           LV<T> w, dw;
           lswitch<T>(r, dstart, rc, w, dw);
           const LV<T> hw = hartree * w;
@@ -1617,9 +1728,11 @@ static T long_range_t(const LR<PT, T>& p, T* gR, T* gW, T* gq, T* gal, T* gc6) {
         }
         vei += valid * e2;                       // the pair's energy (once)
         const LV<T> g = valid * de * ir;
-        vfx -= g * x; vfy -= g * y; vfz -= g * z;
-        vwx += g * x * x; vwy += g * y * y; vwz += g * z * z;
-        __builtin_memcpy(G + t0, &g, sizeof(g)); __builtin_memcpy(GQ + t0, &gqb, sizeof(g));
+        const LV<T> gx = g * x, gy = g * y, gz = g * z;
+        vfx -= gx; vfy -= gy; vfz -= gz;
+        vwx += gx * x; vwy += gy * y; vwz += gz * z;
+        __builtin_memcpy(X + t0, &gx, sizeof(gx)); __builtin_memcpy(Yv + t0, &gy, sizeof(gy));
+        __builtin_memcpy(Z + t0, &gz, sizeof(gz)); __builtin_memcpy(GQ + t0, &gqb, sizeof(g));
         __builtin_memcpy(GAL + t0, &galb, sizeof(g)); __builtin_memcpy(GC6 + t0, &gc6b, sizeof(g));
       }
       for (int l = 0; l < W; ++l) {
@@ -1633,7 +1746,7 @@ static T long_range_t(const LR<PT, T>& p, T* gR, T* gW, T* gq, T* gal, T* gc6) {
           std::memset(A + (size_t)bj * LRB * 6, 0, sizeof(double) * LRB * 6);
         }
         double* aj = A + (size_t)j * 6;
-        aj[0] += (double)(G[t] * X[t]); aj[1] += (double)(G[t] * Yv[t]); aj[2] += (double)(G[t] * Z[t]);
+        aj[0] += (double)X[t]; aj[1] += (double)Yv[t]; aj[2] += (double)Z[t];
         aj[3] += (double)GQ[t]; aj[4] += (double)GAL[t]; aj[5] += (double)GC6[t];
       }
       double* ai = own + (size_t)si * OWN;
