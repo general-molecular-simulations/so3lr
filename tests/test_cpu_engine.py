@@ -171,22 +171,43 @@ def test_cpu_engine_at_the_descriptor_floor(kernels):
     _close(atoms, _cpu(atoms, kernels=kernels).energy_forces(R), _standard(atoms))
 
 
-@pytest.mark.parametrize("kernels", KERNELS)
-def test_cpu_engine_rows_widen(kernels):
-    """Rows sized at one density, then the box and atoms 10% closer together: the rows widen
-    (one more build) and the result is still so3lr's."""
+@pytest.mark.parametrize("kernels,scale,attn_mode", [
+    ("jax", 0.9, None),
+    pytest.param("cpp", 0.9, "gather", marks=NEED_CPP),
+    pytest.param("cpp", 3.0, "gather", marks=NEED_CPP),
+    pytest.param("cpp", 3.0, "hybrid", marks=NEED_CPP),
+])
+def test_cpu_engine_rows_widen(kernels, scale, attn_mode, monkeypatch):
+    """Rows sized at one density, then evaluated at higher density (10% compression or a
+    sparse-to-dense jump where most >> K under gather and hybrid attention): rows widen cleanly
+    and match so3lr's standard reference."""
+    if attn_mode is not None:
+        monkeypatch.setenv("SO3LR_CPU_ATTN", attn_mode)
+        if attn_mode == "hybrid":
+            monkeypatch.setenv("SO3LR_ATTN_RANGES", "4")
     atoms = _water()
-    eng = _cpu(atoms, lr=5.5, kernels=kernels)
-    eng.energy_forces(atoms.get_positions())
-    builds, K = eng.builds, dict(eng.K)
-    box, R = np.asarray(atoms.cell[:]) * 0.9, atoms.get_positions() * 0.9
+    R0, box0 = atoms.get_positions(), np.asarray(atoms.cell[:])
+    if scale > 1.0:
+        init = atoms.copy()
+        init.set_cell(box0 * scale)
+        init.set_positions(R0 * scale)
+        eng = _cpu(init, lr=5.5, kernels=kernels)
+        eng.energy_forces(init.get_positions())
+        builds, K = eng.builds, dict(eng.K)
+        assert (K["sr"] or 0) <= 8
+        R, box, dense = R0, box0, atoms
+    else:
+        eng = _cpu(atoms, lr=5.5, kernels=kernels)
+        eng.energy_forces(R0)
+        builds, K = eng.builds, dict(eng.K)
+        R, box = R0 * scale, box0 * scale
+        dense = atoms.copy()
+        dense.set_cell(box)
+        dense.set_positions(R)
     e, f = eng.energy_forces(R, box)
     assert eng.builds > builds and any((eng.K[w] or 0) > (K[w] or 0) for w in ("sr", "lr"))
     if kernels == "cpp":
         assert all(k[0] == eng.K["sr"] for k in eng._calls)     # old-K compiled programs dropped on widen
-    dense = atoms.copy()
-    dense.set_cell(box)
-    dense.set_positions(R)
     _close(dense, (e, f), _standard(dense, lr=5.5))
 
 
@@ -309,6 +330,22 @@ def test_cpu_engine_cpp_attention_halo_schedule(case, monkeypatch):
                                      rev.ctypes.data) == 0, (threads, rpt)
         rows.add(int(s[2]))
     assert min(rows) == 0 and max(rows) > 0               # one range: no halo rows; more: some
+    if case == "small":
+        # Extreme threads (> TMAX) and large SO3LR_ATTN_RPT on tiny n clamp cleanly to 1 <= T <= n.
+        ntiny, Kt = 5, 4
+        Rt = np.ascontiguousarray(np.arange(ntiny * 3, dtype=np.float64).reshape(ntiny, 3) * 0.5)
+        nb, cn, rv = np.empty((ntiny, Kt), np.int32), np.empty(ntiny, np.int32), np.empty((ntiny, Kt), np.int32)
+        lib.so3lr_rows(Rt.ctypes.data, ntiny, None, 4.5, Kt, 1, nb.ctypes.data, cn.ctypes.data, rv.ctypes.data, None)
+        St = int(lib.so3lr_sched_size(ntiny, Kt))
+        monkeypatch.setenv("SO3LR_ATTN_RPT", "16")
+        monkeypatch.delenv("SO3LR_ATTN_RANGES", raising=False)
+        for t_hi in (1, 8, 2000):
+            st = np.full(St, -7, np.int32)
+            assert lib.so3lr_sched(Rt.ctypes.data, ntiny, None, 4.5, nb.ctypes.data, cn.ctypes.data, rv.ctypes.data,
+                                   Kt, t_hi, st.ctypes.data, St) >= 0
+            assert 1 <= int(st[1]) <= ntiny
+            assert lib.so3lr_sched_check(st.ctypes.data, St, ntiny, Kt, nb.ctypes.data, cn.ctypes.data,
+                                         rv.ctypes.data) == 0
 
 
 @NEED_CPP
@@ -684,17 +721,19 @@ def test_cpu_engine_float32_matches_float64(model, mode, attn, monkeypatch):
 
 
 @NEED_CPP
-def test_cpu_engine_free_space_sparse_cell_cap():
+@pytest.mark.parametrize("sep", [1000.0, 1.0e12])
+def test_cpu_engine_free_space_sparse_cell_cap(sep):
     """Widely separated free-space fragments cap the short-range cell grid cleanly (no 512^3
-    allocation blowup) while keeping exact float64 energy and forces."""
+    allocation blowup or int overflow when ext / cut > INT_MAX) while keeping exact float64
+    energy and forces."""
     from ase import Atoms
-    # Two water molecules 1000 A apart in all three axes -> 222^3 uncapped, capped to <= 4096 cells
     w = _water()[:6].copy()
     R = w.get_positions().copy()
-    R[3:] += np.array([1000.0, 1000.0, 1000.0])
+    R[3:] += np.array([sep, sep if sep < 1e6 else 0.0, sep if sep < 1e6 else 0.0])
     sparse = Atoms(numbers=w.get_atomic_numbers(), positions=R, pbc=False)
     eng = _cpu(sparse, lr=12.0, kernels="cpp")
-    _close(sparse, eng.energy_forces(R), _standard(sparse, lr=12.0))
+    expected = _cpu(sparse, lr=12.0, kernels="jax").energy_forces(R) if sep >= 1e6 else _standard(sparse, lr=12.0)
+    _close(sparse, eng.energy_forces(R), expected)
 
 
 def test_cpp_compiler_resolves_so3lr_cxx_on_path(tmp_path, monkeypatch):
@@ -1099,3 +1138,378 @@ def test_cpu_engine_sockets_cached_by_affinity(tmp_path, monkeypatch):
     # Changing affinity queries the new mask directly (cpu 1 only -> [1]).
     mask = {1}
     assert cpu._sockets() == [1] and len(cpu._SOCKETS_CACHE) == 2
+
+
+@NEED_CPP
+@pytest.mark.parametrize("hybrid", [False, True])
+def test_cpu_engine_rows_ffi_overflow_returns_empty_valid_outputs(hybrid):
+    """RowsF64 clears cnt/rev/pidx (and emits a valid empty schedule in hybrid mode) on most > K."""
+    import jax
+    import jax.numpy as jnp
+    from so3lr.flash import cpp
+
+    prefix, lib = cpp.load((128, 4, 24, 32))
+    n, K = 32, 4
+    R = jnp.asarray(np.random.default_rng(7).uniform(0.0, 2.0, (n, 3)), jnp.float64)
+    box = jnp.zeros(3, jnp.float64)
+    S = int(lib.so3lr_sched_size(n, K)) if hybrid else None
+    sds = jax.ShapeDtypeStruct
+    call = jax.ffi.ffi_call(
+        f"{prefix}_rows_F64",
+        (sds((n, K), jnp.int32), sds((n,), jnp.int32), sds((n, K), jnp.int32),
+         sds((n, K) if S is None else (S,), jnp.int32), sds((1,), jnp.int32)),
+    )
+    nbr, cnt, rev, pidx, most = jax.jit(lambda r, b: call(r, b, cut=np.float64(4.5), threads=np.int64(2)))(R, box)
+    assert int(most[0]) > K
+    assert np.all(np.asarray(cnt) == 0)
+    assert np.all(np.asarray(rev) == -1)
+    p = np.ascontiguousarray(pidx, np.int32)
+    if not hybrid:
+        assert np.all(p == -1)
+    else:
+        nbr_c = np.ascontiguousarray(nbr, np.int32)
+        cnt_c = np.ascontiguousarray(cnt, np.int32)
+        rev_c = np.ascontiguousarray(rev, np.int32)
+        assert lib.so3lr_sched_check(
+            p.ctypes.data, S, n, K, nbr_c.ctypes.data, cnt_c.ctypes.data, rev_c.ctypes.data
+        ) == 0
+
+
+@NEED_CPP
+@pytest.mark.parametrize("prec", ["float64", "float32"])
+def test_cpu_engine_lr_disabled_matches_jax(prec):
+    """With electrostatics and dispersion both off, CpuSO3LR matches kernels='jax' and LrImpl
+    zeroes all outputs for any flags with (flags & 3) == 0."""
+    import jax
+    import jax.numpy as jnp
+    from so3lr.flash.cpu import CpuSO3LR
+    from so3lr.flash.loader import load_params
+
+    atoms = _water()[:6].copy()
+    R = atoms.get_positions()
+    box = np.asarray(atoms.cell[:])
+    params, statics = load_params(None, precision=prec, lr_cutoff=LR)
+    statics = dict(statics, electrostatic_energy_scale=0.0, dispersion_energy_scale=0.0)
+    ec = CpuSO3LR(params, statics, atoms.get_atomic_numbers(), box, kernels="cpp")
+    ej = CpuSO3LR(params, statics, atoms.get_atomic_numbers(), box, kernels="jax")
+    assert not ec.m.elec and not ec.m.disp
+
+    e_c, f_c, s_c = ec.energy_forces_strain(R)
+    e_j, f_j, s_j = ej.energy_forces_strain(R)
+    tol = 1e-10 if prec == "float64" else 1e-4
+    assert abs(e_c - e_j) < tol, (prec, e_c, e_j)
+    assert np.abs(f_c - f_j).max() < tol, (prec, np.abs(f_c - f_j).max())
+    assert np.abs(s_c - s_j).max() < tol, (prec, np.abs(s_c - s_j).max())
+
+    # Direct FFI call with flags=0 and flags=8 (far bit only): all output buffers must be exact zero.
+    n = len(atoms)
+    dt, pdt, sds = ec.dtype, ec.position_dtype, jax.ShapeDtypeStruct
+    outs = (sds((), dt), sds((n, 3), dt), sds((3,), dt)) + (sds((n,), dt),) * 3
+    Rj = jnp.asarray(R, pdt)
+    Lj = jnp.asarray(np.diag(box), pdt)
+    ones = jnp.ones(n, dt)
+    for fl in (0, 8):
+        res = jax.jit(lambda r_, b_, o_, st_: ec._call(
+            "lr", outs, r_, b_, o_, o_, o_, *st_, pdt=pdt, flags=np.int64(fl)
+        ))(Rj, Lj, ones, ec._state["lr"])
+        for arr in res:
+            assert np.all(np.asarray(arr) == 0.0), (prec, fl, arr)
+
+
+@NEED_CPP
+@pytest.mark.parametrize("prec", ["float64", "float32"])
+def test_cpu_engine_pme_mesh_side_two_matches_jax(prec):
+    """PME meshes with side == 2 wrap all 4 Lagrange stencil indices cleanly and match kernels='jax'."""
+    import jax
+    import jax.numpy as jnp
+    from so3lr.flash.cpu import CpuSO3LR
+    from so3lr.flash.loader import load_params
+
+    atoms = _water()[:6].copy()
+    R = atoms.get_positions()
+    box = np.asarray(atoms.cell[:])
+    params, statics = load_params(None, precision=prec, lr_cutoff=LR)
+    kw = dict(pme_electrostatics=(1.0, 1.0), pme_dispersion=(1.0, 1.0))
+    ec = CpuSO3LR(params, statics, atoms.get_atomic_numbers(), box, kernels="cpp", **kw)
+    ej = CpuSO3LR(params, statics, atoms.get_atomic_numbers(), box, kernels="jax", **kw)
+
+    pdt, dt = ec.position_dtype, ec.dtype
+    L = np.diag(box).copy()
+    Lj, Rj, epsj = jnp.asarray(L, pdt), jnp.asarray(R, pdt), jnp.zeros(3, pdt)
+    q = jnp.asarray([-0.8, 0.4, 0.4, -0.8, 0.4, 0.4], dt)
+    w_disp = jnp.asarray([1.5, 0.7, 0.7, 1.5, 0.7, 0.7], dt)
+    mtol = 1e-12 if prec == "float64" else 1e-6
+    for mesh in ((2, 2, 2), (2, 4, 2)):
+        ec.set_meshes((mesh, mesh))
+        ej.set_meshes((mesh, mesh))
+        kerns = ec.pme_kernels(L)
+        e_mc, g_mc = jax.jit(jax.value_and_grad(
+            lambda r_, e_, q_, wd_: ec._mesh_cpp(r_, Lj, e_, q_, wd_, kerns, True, ec.meshes, ec._state["pme"]),
+            argnums=(0, 1, 2, 3),
+        ))(Rj, epsj, q, w_disp)
+        e_mj, g_mj = jax.jit(jax.value_and_grad(
+            lambda r_, e_, q_, wd_: ej._mesh(r_, Lj, e_, q_, None, w_disp=wd_, meshes=ej.meshes),
+            argnums=(0, 1, 2, 3),
+        ))(Rj, epsj, q, w_disp)
+        assert abs(float(e_mc) - float(e_mj)) < mtol, (prec, mesh, float(e_mc), float(e_mj))
+        for name, a, b in zip(("R", "strain", "q", "w_disp"), g_mc, g_mj):
+            diff = float(np.abs(np.asarray(a) - np.asarray(b)).max())
+            assert diff < mtol, (prec, mesh, name, diff)
+
+
+@NEED_CPP
+@pytest.mark.parametrize("periodic,pme", [(True, True), (False, False)])
+def test_cpu_engine_nonfinite_positions_return_nan(periodic, pme):
+    """Non-finite positions (NaN, +/-Inf) return NaN energy, forces and strain cleanly, and
+    subsequent finite evaluations on the same engine still succeed."""
+    atoms = _water()[:6].copy() if periodic else _molecule()[:6].copy()
+    eng = _cpu(atoms, lr=LR, pme=pme, kernels="cpp")
+    R0 = atoms.get_positions()
+    for bad_val in (np.nan, np.inf, -np.inf):
+        R_bad = R0.copy()
+        R_bad[3, 0] = bad_val
+        e, F = eng.energy_forces(R_bad)
+        assert np.isnan(e) and np.isnan(F).all(), (bad_val, periodic, pme)
+        e2, F2, s2 = eng.energy_forces_strain(R_bad)
+        assert np.isnan(e2) and np.isnan(F2).all() and np.isnan(s2).all()
+    e_ok, F_ok = eng.energy_forces(R0)
+    assert np.isfinite(e_ok) and np.isfinite(F_ok).all()
+
+
+@NEED_CPP
+def test_cpu_engine_lr_subnormal_pair_distance_is_finite(monkeypatch):
+    """Subnormal float32 pair separation (dx=4e-23 A -> r2=1.4e-45f) hits lsqrt_ir without
+    crashing or producing NaNs across 4 threads."""
+    import jax
+    import jax.numpy as jnp
+    from so3lr.flash.cpu import CpuSO3LR
+    from so3lr.flash.loader import load_params
+
+    monkeypatch.setenv("SO3LR_CPU_THREADS", "4")
+    monkeypatch.setenv("SO3LR_CPU_ATOMS_PER_THREAD", "1")
+    atoms = _water()[:64].copy()
+    z = atoms.get_atomic_numbers()
+    box = np.asarray(atoms.cell[:], dtype=np.float64)
+    R = atoms.get_positions().copy()
+    # Place atom 0 at origin and atom 1 at dx=4e-23 A so float32 r^2 = 1.401e-45f (smallest positive subnormal).
+    R[0] = np.array([0.0, 0.0, 0.0])
+    R[1] = np.array([4.0e-23, 0.0, 0.0])
+    d32 = np.float32(R[1, 0]) - np.float32(R[0, 0])
+    r2_32 = np.float32(d32 * d32)
+    assert r2_32 > 0.0 and r2_32 < np.finfo(np.float32).tiny
+
+    params, statics = load_params(None, precision="float32", lr_cutoff=LR)
+    ec = CpuSO3LR(params, statics, z, box, position_dtype=np.float32, kernels="cpp")
+
+    n = len(z)
+    rng = np.random.default_rng(11)
+    L = jnp.asarray(np.diag(box), jnp.float32)
+    args = (
+        jnp.asarray(R, jnp.float32),
+        jnp.zeros(3, jnp.float32),
+        jnp.asarray(rng.normal(0.0, 0.3, n), jnp.float32),
+        jnp.asarray(rng.uniform(0.8, 1.2, n), jnp.float32),
+        jnp.asarray(rng.uniform(0.8, 1.2, n), jnp.float32),
+    )
+    e_lr, grads = jax.jit(jax.value_and_grad(
+        lambda R_, eps_, q_, al_, c6_: ec._cpp_lr(R_, eps_, L, q_, al_, c6_, ec._state["lr"]),
+        argnums=range(5),
+    ))(*args)
+    assert np.isfinite(float(e_lr)), e_lr
+    for name, g in zip(("R", "strain", "q", "al", "c6"), grads):
+        arr = np.asarray(g)
+        assert np.isfinite(arr).all(), (name, arr)
+
+
+@NEED_CPP
+@pytest.mark.parametrize("prec", ["float32", "float64"])
+def test_cpu_engine_lr_grid_unwrapped_boundary_matches_wrapped(prec):
+    """Unwrapped coordinates at 20 * L - eps in a box where 1/L rounds up in float32 (L=30 A)
+    wrap into cell nc - 1 cleanly and match wrapped coordinates and kernels='jax'."""
+    import jax
+    import jax.numpy as jnp
+    from so3lr.flash.cpu import CpuSO3LR
+    from so3lr.flash.loader import load_params
+
+    L_val = 30.0
+    box = np.eye(3) * L_val
+    eps = 1e-4 if prec == "float32" else 1e-12
+    R_wrap = np.array([
+        [L_val - eps, 15.0, 15.0],
+        [19.9995, 15.0, 15.0],
+        [20.5, 18.0, 15.0],
+        [1.0, 15.0, 15.0],
+        [L_val - eps, 18.0, 15.0],
+        [19.9995, 18.0, 15.0],
+    ], dtype=np.float64)
+    R_unwrap = R_wrap.copy()
+    R_unwrap[[0, 4], 0] += 20.0 * L_val
+    R_unwrap[[0, 4], 1] -= 17.0 * L_val
+
+    z = np.array([8, 8, 8, 1, 1, 1], dtype=np.int32)
+    params, statics = load_params(None, precision=prec, lr_cutoff=10.0)
+    pos_dt = np.float32 if prec == "float32" else np.float64
+    ec = CpuSO3LR(params, statics, z, box, position_dtype=pos_dt, kernels="cpp")
+    ej = CpuSO3LR(params, statics, z, box, position_dtype=pos_dt, kernels="jax")
+
+    q = jnp.asarray([0.5, -0.5, 0.4, -0.4, 0.3, -0.3], ec.dtype)
+    al = jnp.asarray([1.1, 1.0, 1.2, 0.9, 1.0, 1.1], ec.dtype)
+    c6 = jnp.asarray([1.0, 1.1, 0.9, 1.2, 1.0, 0.8], ec.dtype)
+    Lj = jnp.asarray(np.diag(box), pos_dt)
+    fn = jax.jit(jax.value_and_grad(
+        lambda R_: ec._cpp_lr(R_, jnp.zeros(3, pos_dt), Lj, q, al, c6, ec._state["lr"])
+    ))
+    e_w, g_w = fn(jnp.asarray(R_wrap, pos_dt))
+    e_u, g_u = fn(jnp.asarray(R_unwrap, pos_dt))
+    tol = 1e-4 if prec == "float32" else 1e-12
+    assert abs(float(e_u) - float(e_w)) < tol, (prec, float(e_u), float(e_w))
+    assert np.abs(np.asarray(g_u) - np.asarray(g_w)).max() < tol
+
+    e_c, f_c = ec.energy_forces(R_unwrap)
+    e_j, f_j = ej.energy_forces(R_wrap)
+    ftol = 2e-3 if prec == "float32" else 1e-10
+    assert abs(e_c - e_j) < ftol, (prec, e_c, e_j)
+    assert np.abs(f_c - f_j).max() < ftol, (prec, float(np.abs(f_c - f_j).max()))
+
+
+def test_cpp_gcc_major_and_compiler_version(monkeypatch):
+    """gcc_major parses conda-forge lowercase gcc, SUSE, Ubuntu/Debian, clang, and missing binaries."""
+    from so3lr.flash import cpp
+
+    assert cpp.compiler_version("/nonexistent/compiler/path/definitely_missing") == ""
+    assert cpp.gcc_major("/nonexistent/compiler/path/definitely_missing") is None
+    for banner, expected in (
+        ("g++ (GCC) 11.5.0", 11),
+        ("g++ (Ubuntu 11.4.0-1ubuntu1~22.04) 11.4.0", 11),
+        ("g++ (Debian 12.2.0-14) 12.2.0", 12),
+        ("x86_64-conda-linux-gnu-c++ (conda-forge gcc 12.3.0-0) 12.3.0", 12),
+        ("c++ (SUSE Linux) 7.5.0", 7),
+        ("g++ (SUSE Linux) 13.2.1 20240206", 13),
+        ("Apple clang version 16.0.0 (clang-1600.0.26.6)", None),
+        ("Ubuntu clang version 18.1.3 (1ubuntu1)", None),
+        ("fake-cxx 13.0.0", None),
+        ("", None),
+    ):
+        monkeypatch.setattr(cpp, "compiler_version", lambda _cxx, b=banner: b)
+        assert cpp.gcc_major("/usr/bin/c++") == expected, (banner, expected)
+
+
+def test_cpp_produce_respects_umask_permissions(tmp_path):
+    """_produce stages via mkstemp and chmods outputs to standard umask permissions before replace."""
+    import os
+    import stat
+    import sys
+    from so3lr.flash import cpp
+
+    if not sys.platform.startswith(("linux", "darwin")):
+        pytest.skip("POSIX file modes only")
+    cmd = [sys.executable, "-c", "import sys; open(sys.argv[2], 'w').write('ok')"]
+    for name, base_mode in (("out.o", 0o666), ("lib.so", 0o777)):
+        target = str(tmp_path / name)
+        cpp._produce(target, f"{target}.lock", cmd, "test")
+        assert stat.S_IMODE(os.stat(target).st_mode) == (base_mode & ~cpp._UMASK)
+
+
+def test_cpu_box_problem_and_empty_structure_guards():
+    """cpu_box_problem rejects NaN, Inf, negative and zero boxes; CpuSO3LR rejects empty atoms."""
+    from so3lr.flash.check import cpu_box_problem
+    from so3lr.flash.cpu import CpuSO3LR
+    from so3lr.flash.loader import load_params
+
+    assert cpu_box_problem(None, 4.5, 12.0) is None
+    assert cpu_box_problem(np.diag([25.0, 25.0, 25.0]), 4.5, 12.0) is None
+    for bad in (
+        np.diag([np.nan, 25.0, 25.0]),
+        np.diag([np.inf, 25.0, 25.0]),
+        np.array([[25.0, np.nan, 0.0], [0.0, 25.0, 0.0], [0.0, 0.0, 25.0]]),
+        np.diag([-25.0, 25.0, 25.0]),
+        np.diag([0.0, 25.0, 25.0]),
+    ):
+        assert cpu_box_problem(bad, 4.5, 12.0) is not None, bad
+    assert cpu_box_problem(np.diag([0.0, 25.0, 25.0]), 0.0, 0.0) is not None
+
+    params, statics = load_params(None, precision="float64", lr_cutoff=LR)
+    with pytest.raises(ValueError, match="no atoms"):
+        CpuSO3LR(params, statics, [], None, kernels="jax")
+
+
+@NEED_CPP
+def test_cpp_pin_restores_master_affinity_on_unpinned(tmp_path):
+    """On Linux with OpenMP, workers transitioning from a pinned plan to an unpinned plan restore
+    the master thread's affinity mask instead of staying pinned to a single CPU."""
+    import os
+    import subprocess
+    import sys
+    from so3lr.flash import cpp
+
+    if not sys.platform.startswith("linux"):
+        pytest.skip("Linux OpenMP affinity pinning only")
+    cxx = cpp.compiler()
+    pflags = cpp.platform_flags(cxx)
+    if "-fopenmp" not in pflags:
+        pytest.skip("OpenMP required")
+    cpus = len(os.sched_getaffinity(0))
+    if cpus < 2:
+        pytest.skip("need at least 2 CPUs")
+
+    src = tmp_path / "pin_restore.cc"
+    exe = tmp_path / "pin_restore"
+    pin_h = os.path.join(cpp.HERE, "pin.h").replace("\\", "/")
+    src.write_text(f"""\
+#include <atomic>
+#include <cstdio>
+#include <pthread.h>
+#include <sched.h>
+#include "{pin_h}"
+int main() {{
+  cpu_set_t master;
+  CPU_ZERO(&master);
+  if (sched_getaffinity(0, sizeof(master), &master) != 0) return 1;
+  const int ncpu = CPU_COUNT(&master);
+  if (ncpu < 2) return 0;
+  std::vector<int> ordered;
+  int cores = 0;
+  cpupin::ordered_cpus(master, ordered, cores);
+  const int nt = std::max(2, cores);
+  const cpupin::Plan& pl_on = cpupin::plan(nt);
+  if (!pl_on.on) return 2;
+  std::atomic<int> bad_on{{0}};
+#pragma omp parallel num_threads(nt)
+  {{
+    const int t = omp_get_thread_num();
+    cpupin::pin(pl_on, t);
+    if (t > 0) {{
+      cpu_set_t cur;
+      CPU_ZERO(&cur);
+      if (pthread_getaffinity_np(pthread_self(), sizeof(cur), &cur) != 0 || CPU_COUNT(&cur) != 1)
+        bad_on.fetch_add(1);
+    }}
+  }}
+  if (bad_on.load() != 0) return 3;
+  cpupin::compact().store(0);
+  cpupin::Plan fallback;
+  fallback.on = false;
+  fallback.master_mask = master;
+  const cpupin::Plan& pl_off = (cores > 2) ? cpupin::plan(2) : fallback;
+  if (pl_off.on) return 4;
+  std::atomic<int> bad_off{{0}};
+#pragma omp parallel num_threads(nt)
+  {{
+    const int t = omp_get_thread_num();
+    cpupin::pin(pl_off, t);
+    if (t > 0) {{
+      cpu_set_t cur;
+      CPU_ZERO(&cur);
+      if (pthread_getaffinity_np(pthread_self(), sizeof(cur), &cur) != 0 || !CPU_EQUAL(&cur, &master))
+        bad_off.fetch_add(1);
+    }}
+  }}
+  return bad_off.load() == 0 ? 0 : 5;
+}}
+""")
+    res = subprocess.run([cxx, "-O2", "-std=c++17", "-fopenmp", "-pthread", str(src), "-o", str(exe)],
+                         capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr
+    env = dict(os.environ, SO3LR_CPU_PIN="1")
+    run = subprocess.run([str(exe)], env=env, capture_output=True, text=True, timeout=30)
+    assert run.returncode == 0, (run.returncode, run.stderr)

@@ -15,6 +15,8 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
+import threading
 
 try:
     import fcntl
@@ -22,6 +24,10 @@ except ImportError:
     fcntl = None
 
 import jax
+
+_UMASK = os.umask(0o022)
+os.umask(_UMASK)
+_LOAD_LOCK = threading.Lock()
 
 logger = logging.getLogger("SO3LR")
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -52,7 +58,11 @@ def compiler():
 
 @functools.cache
 def compiler_version(cxx):
-    return subprocess.run([cxx, "--version"], capture_output=True, text=True).stdout
+    try:
+        r = subprocess.run([cxx, "--version"], capture_output=True, text=True)
+    except OSError:
+        return ""
+    return r.stdout if r.returncode == 0 else ""
 
 
 @functools.cache
@@ -129,13 +139,15 @@ MIN_GCC = 11          # the kernels use __builtin_bit_cast, which GCC has from 1
 
 def gcc_major(cxx):
     """GCC's major version of the compiler cxx, None where it is not GCC (clang) or does not say."""
-    import re
     try:
         first = compiler_version(cxx).splitlines()[0]
     except (IndexError, OSError):
         return None
-    m = re.search(r"\((?:GCC|Ubuntu|Debian)[^)]*\)\s+(\d+)\.", first) or re.match(r"g\+\+\S*\s.*?\s(\d+)\.\d+", first)
-    return int(m.group(1)) if m and "clang" not in first.lower() else None
+    if "clang" in first.lower():
+        return None
+    m = (re.search(r"\([^)]*(?:gcc|ubuntu|debian|suse)[^)]*\)\s+(\d+)\.", first, re.IGNORECASE)
+         or re.match(r"(?:\S*-)?g\+\+\S*\s.*?\s(\d+)\.\d+", first))
+    return int(m.group(1)) if m else None
 
 
 def cache_root():
@@ -164,21 +176,31 @@ def compile_cache():
 
 def _disk_cache(filename, compute):
     """Read a small probe text file from cache_root(), computing and atomically writing on miss."""
-    path = os.path.join(cache_root(), filename)
+    root = cache_root()
+    path = os.path.join(root, filename)
     try:
         with open(path) as f:
             return f.read()
     except OSError:
         pass
     val = compute()
+    tmp = None
     try:
-        os.makedirs(cache_root(), exist_ok=True)
-        tmp = f"{path}.{os.getpid()}.tmp"
-        with open(tmp, "w") as f:
+        os.makedirs(root, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=f".{filename}.", suffix=".tmp", dir=root)
+        with os.fdopen(fd, "w") as f:
             f.write(val)
+        os.chmod(tmp, 0o666 & ~_UMASK)
         os.replace(tmp, path)
+        tmp = None
     except OSError:
         pass
+    finally:
+        if tmp is not None:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
     return val
 
 
@@ -203,7 +225,6 @@ def _platform_flags(cxx, sme_env):
 
 def _probe_flags(cxx, sme_env="1"):
     import platform
-    import tempfile
     flags = []
     with tempfile.TemporaryDirectory() as d:
         plain, omp = os.path.join(d, "a.cc"), os.path.join(d, "b.cc")
@@ -260,7 +281,8 @@ def load(variant):
     why = problem()
     if why:
         raise BuildError(f"CPU kernels: {why}")
-    return _load(tuple(int(v) for v in variant))
+    with _LOAD_LOCK:
+        return _load(tuple(int(v) for v in variant))
 
 
 @functools.cache
@@ -584,7 +606,11 @@ def _set_interleave(nodes):
     for nd in nodes:
         mask[nd // 64] |= 1 << (nd % 64)
     try:
-        return ctypes.CDLL(None, use_errno=True).syscall(nr, 3, mask, 1025) == 0     # 3: MPOL_INTERLEAVE
+        libc = ctypes.CDLL(None, use_errno=True)
+        fn = libc.syscall
+        fn.restype = ctypes.c_long
+        fn.argtypes = [ctypes.c_long, ctypes.c_long, ctypes.c_void_p, ctypes.c_ulong]
+        return fn(nr, 3, ctypes.byref(mask), 1025) == 0     # 3: MPOL_INTERLEAVE
     except (OSError, AttributeError):
         return False
 
@@ -686,11 +712,13 @@ def _produce(target, lock_path, cmd, label, live=None, live_lock=None, cancel=No
     """Run cmd to produce target once, guarded by flock and atomic rename."""
     if os.path.isfile(target) or (cancel is not None and cancel.is_set()):
         return
-    with open(lock_path, "w") as lock:
+    with open(lock_path, "a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if os.path.isfile(target) or (cancel is not None and cancel.is_set()):
             return
-        tmp = f"{target}.{os.getpid()}.tmp"
+        target_dir = os.path.dirname(target) or "."
+        fd, tmp = tempfile.mkstemp(prefix=f".{os.path.basename(target)}.", suffix=".tmp", dir=target_dir)
+        os.close(fd)
         proc = None
         try:
             proc = subprocess.Popen([*cmd, "-o", tmp], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -704,7 +732,9 @@ def _produce(target, lock_path, cmd, label, live=None, live_lock=None, cancel=No
                 return
             if proc.returncode != 0:
                 raise BuildError(f"CPU kernels: {label} failed:\n{err[-4000:]}")
+            os.chmod(tmp, (0o777 if target.endswith(".so") else 0o666) & ~_UMASK)
             os.replace(tmp, target)
+            tmp = None
         finally:
             if proc is not None:
                 if live is not None:
@@ -713,15 +743,17 @@ def _produce(target, lock_path, cmd, label, live=None, live_lock=None, cancel=No
                 if proc.poll() is None:
                     proc.kill()
                     proc.wait()
-            if os.path.exists(tmp):
-                os.remove(tmp)
+            if tmp is not None:
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
 
 
 def _build(cxx, plan, link_flags, out, lock_path):
     """Compile any missing per-source objects in a rolling pool (shared across variants), then
     link into out atomically under its per-library lock. Cancels/kills in-flight compilers on
     failure or interrupt."""
-    import threading
     from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
     inc = f"-I{jax.ffi.include_dir()}"
     missing = [(src, cflags, obj) for src, cflags, obj in plan if not os.path.isfile(obj)]
@@ -748,6 +780,7 @@ def _build(cxx, plan, link_flags, out, lock_path):
             for proc in procs:
                 try:
                     proc.kill()
+                    proc.wait()
                 except OSError:
                     pass
             raise

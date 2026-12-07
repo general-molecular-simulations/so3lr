@@ -411,15 +411,16 @@ extern "C" int so3lr_rows(const double* R, int n, const double* box, double cut,
 static int64_t hsched_impl(int n, const int32_t* nbr, const int32_t* cnt, const int32_t* rev, int K, int threads,
                            int32_t* out, int64_t len) {
   if (len < sched::size(n, K)) return -1;
-  threads = std::max(1, std::min(threads, (n + sched::RUN_CHUNK - 1) / sched::RUN_CHUNK));
+  const int max_t = std::max(1, std::min(std::max(n, 1), sched::TMAX));
+  threads = std::max(1, std::min({threads, (n + sched::RUN_CHUNK - 1) / sched::RUN_CHUNK, max_t}));
   int T = (int)cpupin::env_int("SO3LR_ATTN_RANGES", 0), rpt = 1;
   if (T < 1) {
     rpt = (int)cpupin::env_int("SO3LR_ATTN_RPT", 0);
     if (rpt < 1) rpt = std::max(1, std::min(8, n / (64 * threads)));
-    rpt = std::max(1, std::min(rpt, sched::TMAX / threads));
+    rpt = std::max(1, std::min(rpt, max_t / threads));
     T = threads * rpt;
   } else {
-    T = std::max(1, std::min({T, (n + sched::RUN_CHUNK - 1) / sched::RUN_CHUNK, sched::TMAX}));
+    T = std::max(1, std::min({T, (n + sched::RUN_CHUNK - 1) / sched::RUN_CHUNK, max_t}));
   }
   int32_t *hoff = out + sched::hoff_at(), *inoff = out + sched::inoff_at(), *hdest = out + sched::hdest_at();
   int32_t *rlo = out + sched::rlo_at();
@@ -584,6 +585,15 @@ static ffi::Error RowsImpl(ffi::Buffer<PD> R, ffi::Buffer<PD> box, ffi::ResultBu
     return ffi::Error(ffi::ErrorCode::kInvalidArgument, "rows: the third output is neither [n, K] nor a schedule's size");
   const int m = rows_fused(R.typed_data(), n, b[0] > 0 ? b : nullptr, cut, K, nt, nbr->typed_data(), cnt->typed_data(),
                            rev->typed_data(), full ? pidx->typed_data() : nullptr);
+  if (m > K) {
+    // Row overflow: clear rows so downstream XLA ops do zero pair work before cpu.py widens K;
+    // hybrid mode falls through to hsched_impl to emit a valid empty SCH2 schedule.
+    const size_t slots = (size_t)n * K;
+    std::fill_n(nbr->typed_data(), slots, 0);
+    std::fill_n(cnt->typed_data(), n, 0);
+    std::fill_n(rev->typed_data(), slots, -1);
+    if (full) std::fill_n(pidx->typed_data(), slots, -1);
+  }
   if (!full && hsched_impl(n, nbr->typed_data(), cnt->typed_data(), rev->typed_data(), K, nt,
                            pidx->typed_data(), (int64_t)pidx->element_count()) < 0)
     return ffi::Error(ffi::ErrorCode::kInvalidArgument, "rows: the schedule's buffer is too small");

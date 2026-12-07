@@ -6,6 +6,13 @@
 #include <algorithm>
 #include <cmath>
 
+// NaN- and overflow-safe floor(x) clamped to [lo, hi] before converting to int.
+template <typename T>
+inline int floor_clamp(T x, int lo, int hi) {
+  const T f = std::floor(x);
+  return !(f >= (T)lo) ? lo : (f >= (T)hi ? hi : (int)f);
+}
+
 struct CellList {
   bool pbc = false;
   double lo[3] = {0, 0, 0}, ext[3] = {1, 1, 1};
@@ -23,9 +30,8 @@ struct CellList {
         for (int i = 1; i < n; ++i) { mn = std::min(mn, (double)R[3 * i + a]); mx = std::max(mx, (double)R[3 * i + a]); }
         lo[a] = mn; ext[a] = std::max(mx - mn, 1e-9);
       }
-      nc[a] = std::max(1, (int)std::floor(ext[a] / cut));
+      nc[a] = floor_clamp(ext[a] / cut, 1, 512);
       if (pbc && nc[a] < 3) nc[a] = 1;
-      nc[a] = std::min(nc[a], 512);
     }
     // Cap total cells at max(4096, 8n) (as LrGrid::shape) so sparse free-space systems or
     // huge boxes never allocate millions of empty cells; wider cells remain exact.
@@ -55,8 +61,12 @@ struct CellList {
     int c[3];
     for (int a = 0; a < 3; ++a) {
       double x = (double)R[3 * i + a] - lo[a];
-      if (pbc) x -= ext[a] * std::floor(x / ext[a]);
-      c[a] = std::min(std::max((int)std::floor(x / ext[a] * nc[a]), 0), nc[a] - 1);
+      if (pbc) {
+        x -= ext[a] * std::floor(x / ext[a]);
+        if (x < 0.0) x += ext[a];
+        if (x >= ext[a]) x -= ext[a];
+      }
+      c[a] = floor_clamp(x / ext[a] * nc[a], 0, nc[a] - 1);
     }
     return (c[2] * nc[1] + c[1]) * nc[0] + c[0];
   }
