@@ -1,7 +1,7 @@
 // What the CPU engine's dense kernels (post.cc, headsblk.h, projblk.h, attn.cc) share: 256-bit
-// vectors of T, a fast exp for float (Cephes' polynomial; double: std::exp), the logistic
-// function, register pinning, shared block sizes, and dense layers over weights packed in
-// 2-vector column panels.
+// vectors of T, a fast exp for float (Cephes' polynomial; double: Estrin exp in vector paths,
+// std::exp scalar), the logistic function, register pinning, shared block sizes, and dense
+// layers over weights packed in 2-vector column panels.
 #pragma once
 #include <cmath>
 #include <cstddef>
@@ -61,8 +61,8 @@ static inline T sigm(T z) { return T(1) / (T(1) + pexp(-z)); }
 #include <immintrin.h>
 #define DENSE_FAST_SIG 1
 static inline __m256 psig8(__m256 x) {
-  __m256 t = _mm256_min_ps(_mm256_max_ps(_mm256_sub_ps(_mm256_setzero_ps(), x), _mm256_set1_ps(-87.0f)),
-                           _mm256_set1_ps(88.0f));
+  __m256 t = _mm256_min_ps(_mm256_set1_ps(88.0f),
+                           _mm256_max_ps(_mm256_set1_ps(-87.0f), _mm256_sub_ps(_mm256_setzero_ps(), x)));
   const __m256 n = _mm256_floor_ps(_mm256_fmadd_ps(t, _mm256_set1_ps(1.44269504088896341f), _mm256_set1_ps(0.5f)));
   __m256 r = _mm256_fnmadd_ps(n, _mm256_set1_ps(0.693359375f), t);
   r = _mm256_fnmadd_ps(n, _mm256_set1_ps(-2.12194440e-4f), r);
@@ -79,7 +79,7 @@ static inline __m256 psig8(__m256 x) {
 }
 static inline __m256d pexp4d(__m256d x) {
   const __m256d lo = _mm256_set1_pd(-708.0), hi = _mm256_set1_pd(709.0);
-  const __m256d t = _mm256_min_pd(_mm256_max_pd(x, lo), hi);
+  const __m256d t = _mm256_min_pd(hi, _mm256_max_pd(lo, x));
   const __m256d n = _mm256_floor_pd(_mm256_fmadd_pd(t, _mm256_set1_pd(1.44269504088896340736), _mm256_set1_pd(0.5)));
   __m256d r = _mm256_fnmadd_pd(n, _mm256_set1_pd(0.693147180369123816490), t);
   r = _mm256_fnmadd_pd(n, _mm256_set1_pd(1.90821492927058770002e-10), r);
@@ -216,7 +216,8 @@ static inline void tile_rt(const T* in, int li, const T* P, int K, const T* bias
     for (int k = 0; k < V; ++k) pstore(out + (size_t)b * lo + c + k * W, acc[b][k]);
 }
 
-// out[a][0:N] = (bias or 0) + in[a][0:K] W for rows a < R (R a multiple of MR; N whole vectors)
+// out[a][0:N] = (bias or 0) + in[a][0:K] W for rows a < R (R a multiple of MR on SIMD paths,
+// any R <= AB on SME2; N whole vectors)
 template <typename T, int MR, int NB>
 static inline void dense_rt(const T* in, int li, const T* Wp, int K, int N, const T* bias, T* out, int lo, int R) {
   if (NB == 2 && sme2::dense_rows(in, li, Wp, K, N, bias, out, lo, R)) return;

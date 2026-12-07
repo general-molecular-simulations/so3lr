@@ -375,15 +375,14 @@ static void post_backward(const PostBP<T>& p, const PostBEdges<T>& g, T* gx1, T*
 #ifdef DENSE_VEC_SIG
       if constexpr (F % W8<T> == 0) {
         constexpr int W = W8<T>;
-        PV<T> d0{}, d1{};
+        PV<T> acc[4] = {};
         for (int f = 0; f < F; f += W) {
           const PV<T> xv = pload(xr + f), v = xv * ri, sg = psig(v);
           const PV<T> gxnv = pload(&gx2[a][f]) + pload(&gs[a][f]) * (sg * (T(1) + v * (T(1) - sg)));
           pstore(gxn + f, gxnv);
-          if (((f / W) & 1) == 0) d0 += gxnv * xv;
-          else d1 += gxnv * xv;
+          acc[(f / W) & 3] += gxnv * xv;
         }
-        const PV<T> ds = d0 + d1;
+        const PV<T> ds = (acc[0] + acc[1]) + (acc[2] + acc[3]);
         for (int k = 0; k < W; ++k) dgx += ds[k];
       } else
 #endif

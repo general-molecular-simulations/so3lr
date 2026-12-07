@@ -1024,10 +1024,10 @@ def test_cpu_engine_set_meshes_guard_jnp_and_eviction():
 @NEED_CPP
 @pytest.mark.parametrize("n_atoms", [19, 35])
 def test_cpu_engine_partial_tail_blocks_exact(n_atoms, monkeypatch):
-    """Non-multiple-of-block atom counts (19 exercises 17..24-row SME2 FP64 8-tile tail with
-    mr3 == 0; 35 exercises a 3-atom partial second block) match both CpuSO3LR JAX kernels
-    (<= 1e-12 E/atom, <= 1e-11 forces) and the neighbour-list reference in float64 across
-    gather and hybrid attention."""
+    """Non-multiple-of-block atom counts (19 exercises the 17..24-row SME2 FP64 8-tile tail with
+    mr3 == 0 on SME2-F64 hosts; 35 exercises a 3-atom partial second block) match both CpuSO3LR
+    JAX kernels (<= 1e-12 E/atom, <= 1e-12 forces) and the neighbour-list reference in float64
+    across gather and hybrid attention."""
     atoms = _water()[:n_atoms].copy()
     R = atoms.get_positions()
     ref_std = _standard(atoms, pme=True)

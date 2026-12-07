@@ -181,6 +181,11 @@ inline int sysfs_int(int cpu, const char* what) {
 // Process-wide sysfs topology table built once via std::call_once so per-thread plan()/team_pkgs()
 // caches never re-open sysfs files across XLA threads or affinity changes.
 struct CpuTopo { int pkg, core; };
+inline CpuTopo read_cpu_topo(int c) {
+  int pkg = sysfs_int(c, "physical_package_id"), core = sysfs_int(c, "core_id");
+  return {pkg < 0 ? 0 : pkg, core < 0 ? c : core};
+}
+
 inline const std::vector<CpuTopo>& sysfs_topo() {
   static std::once_flag once;
   static std::vector<CpuTopo> tab;
@@ -188,23 +193,14 @@ inline const std::vector<CpuTopo>& sysfs_topo() {
     long nconf = sysconf(_SC_NPROCESSORS_CONF);
     int n = (nconf > 0 && nconf < CPU_SETSIZE) ? (int)nconf : CPU_SETSIZE;
     tab.resize((size_t)n);
-    for (int c = 0; c < n; ++c) {
-      int pkg = sysfs_int(c, "physical_package_id"), core = sysfs_int(c, "core_id");
-      if (pkg < 0) pkg = 0;
-      if (core < 0) core = c;
-      tab[(size_t)c] = {pkg, core};
-    }
+    for (int c = 0; c < n; ++c) tab[(size_t)c] = read_cpu_topo(c);
   });
   return tab;
 }
 
 inline CpuTopo cpu_topo(int c) {
   const auto& tab = sysfs_topo();
-  if (c >= 0 && (size_t)c < tab.size()) return tab[(size_t)c];
-  int pkg = sysfs_int(c, "physical_package_id"), core = sysfs_int(c, "core_id");
-  if (pkg < 0) pkg = 0;
-  if (core < 0) core = c;
-  return {pkg, core};
+  return (c >= 0 && (size_t)c < tab.size()) ? tab[(size_t)c] : read_cpu_topo(c);
 }
 
 // the CPUs of a mask ordered: one per physical core first (by package, the package with the

@@ -495,7 +495,7 @@ struct Batch {
         }
       }
     }
-    // Phase 2: panel-packed spherical GEMM (ADD=false, StridedC into L1-resident loc: zero ld_hor / PtrsC)
+    // Phase 2: panel-packed spherical GEMM directly into L1-resident loc (StridedC)
     if constexpr (W) {
       gemm_h_wb_pair<T>(h1, h2, p.wb1, p.wb2, loc, np);
     }
@@ -660,8 +660,7 @@ static void forward(const Params<T>& p, T* mx, T* mev, T* Wst, T* S) {
     };
     auto run_fwd_batch = [&](auto stream_tag, FwdBatch& bb) {
       constexpr bool DO_STREAM = decltype(stream_tag)::value;
-      // Fused radial Hermite + filter bias + attention score dots (+ direct Wst write / NT stream):
-      // eliminates loc write-back, reload for scores, and separate stream_row pass.
+      // Fused radial Hermite + filter bias + attention score dots (+ direct / NT Wst write).
       for (int q = 0; q < bb.np; ++q) {
         if (q + 3 < bb.np) prefetch_span(p.tab + (size_t)bb.i0_a[q + 3] * 4 * F, sizeof(T) * 8 * F);
         const int i0 = bb.i0_a[q];
@@ -1009,33 +1008,18 @@ static inline __attribute__((always_inline)) void silu_gcin(const Params<T>& p, 
                                                             T* __restrict__ gh2, T* __restrict__ gcin) {
   if constexpr (SH % VW<T> == 0) {
     constexpr int NV = SH / VW<T>;
-    if constexpr (NH == 4) {
-      // Single fused pass over gh1/gh2 and sp1/sp2: zero writes or re-reads of gh1/gh2.
-      V<T> x0{}, x1{}, x2{}, x3{};
-      for (int k = 0; k < NV; ++k) {
-        const int sc = k * VW<T>;
-        const V<T> a = vload(gh1 + sc) * vload(sp1 + sc);
-        const V<T> b = vload(gh2 + sc) * vload(sp2 + sc);
-        x0 += a * vload(p.wa1 + 0 * SH + sc) + b * vload(p.wa2 + 0 * SH + sc);
-        x1 += a * vload(p.wa1 + 1 * SH + sc) + b * vload(p.wa2 + 1 * SH + sc);
-        x2 += a * vload(p.wa1 + 2 * SH + sc) + b * vload(p.wa2 + 2 * SH + sc);
-        x3 += a * vload(p.wa1 + 3 * SH + sc) + b * vload(p.wa2 + 3 * SH + sc);
-      }
-      T r[4];
-      sum4<T>(x0, x1, x2, x3, r);
-      for (int q = 0; q < 4; ++q) gcin[q] = T(2) * r[q] * p.cdeg[q];
-      return;
-    }
     if constexpr (NH % 4 == 0) {
-      // First 4 heads fuse gh*sp and write back gh; remaining 4-head groups read gh.
+      // First 4 heads fuse gh*sp (writing back gh only when additional 4-head groups follow).
       {
         V<T> x0{}, x1{}, x2{}, x3{};
         for (int k = 0; k < NV; ++k) {
           const int sc = k * VW<T>;
           const V<T> a = vload(gh1 + sc) * vload(sp1 + sc);
           const V<T> b = vload(gh2 + sc) * vload(sp2 + sc);
-          vstore(gh1 + sc, a);
-          vstore(gh2 + sc, b);
+          if constexpr (NH > 4) {
+            vstore(gh1 + sc, a);
+            vstore(gh2 + sc, b);
+          }
           x0 += a * vload(p.wa1 + 0 * SH + sc) + b * vload(p.wa2 + 0 * SH + sc);
           x1 += a * vload(p.wa1 + 1 * SH + sc) + b * vload(p.wa2 + 1 * SH + sc);
           x2 += a * vload(p.wa1 + 2 * SH + sc) + b * vload(p.wa2 + 2 * SH + sc);
@@ -1119,7 +1103,7 @@ static void backward_gather(const Params<T>& p, const T* Wst, const T* S, const 
           }
         };
         each_pair_batch(p, ch * CH, std::min(p.n, ch * CH + CH), b, zero, [&](B2Batch& bb) {
-          // Fused radial Hermite derivative + B2 pair cotangents: eliminates dr1/dr2 stack buffers and traffic.
+          // Fused radial Hermite derivative + B2 pair cotangents.
           for (int q = 0; q < bb.np; ++q) {
             if (q + 3 < bb.np) prefetch_span(p.tab + (size_t)bb.i0_a[q + 3] * 4 * F, sizeof(T) * 8 * F);
             const int i0 = bb.i0_a[q];
