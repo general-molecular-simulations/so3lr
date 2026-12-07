@@ -648,3 +648,145 @@ def test_restraint_force_in_md(tmp_path, ensemble, cartesian, tilted):
     assert np.abs(by_hand).max() > 0.05
     # ... and the stored force is the model's plus exactly the restraint's
     npt.assert_allclose(stored, _model_force(atoms, R, L) + by_hand, rtol=0, atol=1e-8)
+
+
+def test_npt_restart_keeps_default_origin_anchored_and_uses_checkpoint_masses(tmp_path, monkeypatch):
+    """On an NPT restart with cylinder_restraint_axis_origin=None, perform_md keeps the
+    default axis origin anchored to the input geometry's initial box (no jump to the
+    fluctuated checkpoint box) while picking up atomic masses from the checkpoint."""
+    from types import SimpleNamespace
+    from ase import Atoms
+    from ase.io import write
+    import jax_md
+    from jax_md import space, units
+    import so3lr.cli.so3lr_md as so3lr_md
+    from so3lr.cli.so3lr_cli import YAML_DEFAULTS
+
+    L0 = np.array([25.0, 25.0, 25.0])
+    L_ckpt = np.array([28.0, 26.0, 22.0])  # fluctuated checkpoint box (0.5*L_ckpt != 0.5*L0)
+    ckpt_masses = np.array([1.0, 10.0, 10.0])  # mass ratio differs sharply from O, H, H
+
+    # Positions in Cartesian A: mass-weighted COM differs between input masses and ckpt_masses,
+    # and lies well outside R_cyl = 0.5 A from 0.5*L0 = [12.5, 12.5, 12.5].
+    cart_pos = np.array([
+        [12.5, 12.5, 12.5],
+        [16.0, 12.5, 12.5],
+        [16.0, 13.0, 12.5],
+    ])
+    atoms = Atoms(symbols=['O', 'H', 'H'], positions=cart_pos, cell=np.diag(L0), pbc=True)
+    xyz = tmp_path / 'input.xyz'
+    write(xyz, atoms)
+
+    # Build a valid NPT restart checkpoint with fluctuated box L_ckpt and custom masses.
+    _, shift_fn = space.periodic_general(jnp.asarray(L_ckpt), fractional_coordinates=True)
+    unit_sys = units.metal_unit_system()
+    dt = float(0.0005 * unit_sys['time'])
+    kT = float(300.0 * unit_sys['temperature'])
+    P = float(1.0 * unit_sys['pressure'])
+    nhc = dict(chain_length=3, chain_steps=2, sy_steps=3, tau=100.0 * dt)
+    baro = dict(nhc, tau=1000.0 * dt)
+    init_npt, _ = jax_md.simulate.npt_nose_hoover(
+        lambda R, box=None, perturbation=1.0, **kw: jnp.asarray(0.0, dtype=jnp.float64),
+        shift_fn, dt=dt, pressure=P, kT=kT, thermostat_kwargs=nhc, barostat_kwargs=baro,
+    )
+    frac_pos = jnp.asarray(cart_pos / L_ckpt, dtype=jnp.float64)
+    st_ckpt = init_npt(
+        jax.random.PRNGKey(0), frac_pos, jnp.asarray(L_ckpt, dtype=jnp.float64),
+        mass=jnp.asarray(ckpt_masses, dtype=jnp.float64), kT=kT,
+        momenta=jnp.zeros((3, 3), dtype=jnp.float64),
+    )
+    ckpt_in = tmp_path / 'in_restart.npz'
+    so3lr_md.save_state(
+        st_ckpt, jnp.asarray(L_ckpt, dtype=jnp.float64), 5, str(ckpt_in),
+        ensemble='npt', fractional_coordinates=True,
+    )
+
+    # Zero-energy fake potential so the only force comes from the cylindrical restraint.
+    def _fake_process_model(*, displacement, box, fractional_coordinates=True, **kw):
+        nfn = jax_md.partition.neighbor_list(
+            displacement, box, r_cutoff=4.5, dr_threshold=0.0,
+            fractional_coordinates=fractional_coordinates, disable_cell_list=True,
+            format=jax_md.partition.NeighborListFormat.Sparse,
+        )
+        return nfn, nfn, (
+            lambda R, has_aux=False, **kwargs: (jnp.asarray(0.0, dtype=R.dtype), {})
+            if has_aux else jnp.asarray(0.0, dtype=R.dtype)
+        )
+
+    monkeypatch.setattr(
+        so3lr_md, 'load_model',
+        lambda *a, **kw: SimpleNamespace(cutoff=4.5, long_range_cutoff=10.0, supported_atomic_numbers=None),
+    )
+    monkeypatch.setattr(so3lr_md, 'process_model', _fake_process_model)
+
+    built_restraints = []
+    orig_build = so3lr_md.build_cylinder_restraint
+
+    def spy_build(*a, **kw):
+        res = orig_build(*a, **kw)
+        built_restraints.append(res)
+        return res
+
+    monkeypatch.setattr(so3lr_md, 'build_cylinder_restraint', spy_build)
+
+    ckpt_out = tmp_path / 'out_restart.npz'
+    settings = dict(
+        YAML_DEFAULTS,
+        input_file=str(xyz),
+        output_file=str(tmp_path / 'traj.xyz'),
+        output_format='extxyz',
+        log_file=str(tmp_path / 'run.log'),
+        ensemble='npt',
+        precision='float64',
+        lr_cutoff=10.0,
+        md_cycles=1,
+        md_steps=1,
+        md_dt=0.0005,
+        md_T=300.0,
+        md_P=1.0,
+        relax_before_run=False,
+        save_buffer=1,
+        seed=1,
+        restart_load_path=str(ckpt_in),
+        restart_save_path=str(ckpt_out),
+        cylinder_restraint_enabled=True,
+        cylinder_restraint_atom_indices=[0, 1, 2],
+        cylinder_restraint_radius=0.5,
+        cylinder_restraint_force_constant=5.0,
+        cylinder_restraint_axis=[0.0, 0.0, 1.0],
+        cylinder_restraint_axis_origin=None,
+    )
+    so3lr_md.perform_md(settings, restart=True)
+
+    assert len(built_restraints) == 1
+    restraint = built_restraints[0]
+    # Origin stayed anchored to 0.5 * L0 (input box), NOT 0.5 * L_ckpt.
+    npt.assert_allclose(np.asarray(restraint['origin']), 0.5 * L0, atol=1e-12)
+    # Weights came from checkpoint masses [1, 10, 10], NOT input O/H/H masses.
+    npt.assert_allclose(
+        np.asarray(restraint['weights']).reshape(-1),
+        ckpt_masses / ckpt_masses.sum(),
+        atol=1e-12,
+    )
+
+    # Verify the force stored after the NPT step matches exact restraint force with
+    # anchored origin 0.5*L0 and checkpoint masses (and disagrees with jumped origin or input masses).
+    with np.load(ckpt_out) as saved:
+        L_out = np.asarray(saved['box'], float).reshape(-1)
+        R_out = np.asarray(saved['position'], float) * L_out
+        stored_force = np.asarray(saved['force'], float)
+
+    atoms_ckpt_masses = atoms.copy()
+    atoms_ckpt_masses.set_masses(ckpt_masses)
+    expected_force = _restraint_force_by_hand(
+        atoms_ckpt_masses, R_out, L_out, [0.0, 0.0, 1.0], 0.5 * L0, radius=0.5, k_r=5.0,
+    )
+    jumped_force = _restraint_force_by_hand(
+        atoms_ckpt_masses, R_out, L_out, [0.0, 0.0, 1.0], 0.5 * L_ckpt, radius=0.5, k_r=5.0,
+    )
+    input_mass_force = _restraint_force_by_hand(
+        atoms, R_out, L_out, [0.0, 0.0, 1.0], 0.5 * L0, radius=0.5, k_r=5.0,
+    )
+    npt.assert_allclose(stored_force, expected_force, atol=1e-10)
+    assert np.abs(expected_force - jumped_force).max() > 1.0
+    assert np.abs(expected_force - input_mass_force).max() > 1.0

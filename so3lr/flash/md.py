@@ -53,6 +53,7 @@ from so3lr.md_settings_validation import _validate_md_output_write_policy, refus
 from so3lr.cli.so3lr_md import (
     MAX_OVERFLOW_RETRIES,
     RestartInNewEnsembleError,
+    active_temperature_dof,
     atoms_to_jnp,
     cell_from_atoms_boundary_conditions,
     report_md_row,
@@ -61,6 +62,7 @@ from so3lr.cli.so3lr_md import (
     init_hdf5_store,
     load_atom_masks,
     load_state,
+    nose_hoover_invariant,
     npt_nose_hoover_for,
     npt_start_motion,
     remove_kspace_net_force,
@@ -71,6 +73,7 @@ from so3lr.cli.so3lr_md import (
     save_restart_checkpoints,
     setup_run,
     setup_logger,
+    sync_thermostat_to_mobile,
     validate_and_log_input,
     validate_npt_restart_coupling,
     validate_orthorhombic_restart_box,
@@ -688,9 +691,14 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
         reporter.phase('Loading', 'Restoring the checkpoint')
         logger.info(f"Loading state from {restart_load_path}.")
         try:
-            state, rbox, current_cycle = load_state(path_to_load=restart_load_path, ensemble=ensemble,
-                                                    restart_reset=s.get("restart_reset", False),
-                                                    fractional_coordinates=npt, precision=sdt)
+            state, rbox, current_cycle = load_state(
+                path_to_load=restart_load_path, ensemble=ensemble,
+                restart_reset=s.get("restart_reset", False),
+                fractional_coordinates=npt, precision=sdt,
+                fix_center_of_mass=(
+                    bool(s.get("langevin_removecmmotion")) if ensemble == "nvt-langevin" else None
+                ),
+            )
             if npt:
                 validate_npt_restart_coupling(state, rbox, coupling)
             if com_free_restart:
@@ -781,20 +789,20 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
         raise ValueError(f"--langevin-thermo must be > 0 (received {thermo})")
 
     R_held = (position if state is None else state.position)[held]
+    n_mobile = len(atoms) - int(held.size)
+    mobile_dof = 3 * n_mobile if (held.size and n_mobile > 0) else None
 
     def in_place(st):
         """fixed_atom_indices: at their start positions with zero momentum and force (as
         perform_md's apply_atom_constraints_to_state), so a step does not kick them (e.g. a
-        solute whose mean solvation force is sampled); Nose-Hoover's kinetic energy without
-        them. check.py declines NPT and the relaxation before MD, which would move them."""
+        solute whose mean solvation force is sampled); Nose-Hoover's kinetic energy, DOF,
+        and chain mass without them. check.py declines NPT and the relaxation before MD,
+        which would move them."""
         if not held.size:
             return st
         st = st.set(position=st.position.at[held].set(R_held.astype(st.position.dtype)),
                     momentum=st.momentum.at[held].set(0.0), force=st.force.at[held].set(0.0))
-        if hasattr(st, "chain"):
-            st = st.set(chain=st.chain.set(kinetic_energy=jax_md.quantity.kinetic_energy(
-                momentum=st.momentum, mass=st.mass)))
-        return st
+        return sync_thermostat_to_mobile(st, mobile_dof, chain_names=("chain",))
 
     def hold(free_apply):
         """free_apply with the fixed atoms in place before (PySAGES adds its bias to the force
@@ -812,6 +820,12 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
         """jax-md's (init_fn, apply_fn) on the engine as it is (made again after a rebuild:
         _run_jitted), holding the fixed atoms."""
         force_fn = _force_fn(eng)
+        if held.size:
+            _base_force_fn = force_fn
+
+            def force_fn(R, F=None, **kwargs):
+                R_eff = R.at[held].set(R_held.astype(R.dtype))
+                return _base_force_fn(R_eff, F=F, **kwargs).at[held].set(0.0)
         if ensemble == "nve":
             init, apply = jax_md.simulate.nve(force_fn, shift, md_dt)
         elif ensemble == "nvt":
@@ -822,7 +836,7 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
         else:
             init, apply = jax_md.simulate.nvt_langevin(
                 force_fn, shift, md_dt, kT, gamma=1.0 / (md_dt * thermo),
-                center_velocity=s.get("langevin_removecmmotion"))
+                fix_center_of_mass=bool(s.get("langevin_removecmmotion")))
         return init, hold(apply)
     # NPT: jax-md's isotropic barostat, or its flexible cell with x and y coupled (semi-isotropic),
     # as perform_md runs them
@@ -998,20 +1012,25 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
     @jax.jit
     def _quantities_jit(st):
         ke = jax_md.quantity.kinetic_energy(momentum=st.momentum, mass=st.mass)
-        temp_kT = jax_md.quantity.temperature(momentum=st.momentum, mass=st.mass)
         if ensemble == "nvt":
-            h_no_pe = jax_md.simulate.nvt_nose_hoover_invariant(lambda R, **k: jnp.zeros((), sdt), st, kT)
-            return jnp.stack([ke, temp_kT, h_no_pe])
+            h_no_pe = nose_hoover_invariant(
+                jax_md.simulate.nvt_nose_hoover_invariant, lambda R, **k: jnp.zeros((), sdt), st, kT
+            )
+            return jnp.stack([ke, h_no_pe])
         if npt:
-            h_no_pe = npt_invariant(_surrogate, st, P, kT, E=jnp.zeros((), sdt))
-            return jnp.stack([ke, temp_kT, h_no_pe])
-        return jnp.stack([ke, temp_kT])
+            h_no_pe = nose_hoover_invariant(
+                npt_invariant, _surrogate, st, kT, pressure=P, E=jnp.zeros((), sdt)
+            )
+            return jnp.stack([ke, h_no_pe])
+        return jnp.stack([ke])
 
     def quantities(st, pe):
         pe_f = float(pe)
         vals = np.asarray(_quantities_jit(st), np.float64)
-        ke_f, temp_f = float(vals[0]), float(vals[1]) / unit_sys["temperature"]
-        h_f = float(vals[2]) + pe_f if len(vals) == 3 else ke_f + pe_f
+        ke_f = float(vals[0])
+        dof = active_temperature_dof(st, ensemble, mobile_dof=mobile_dof)
+        temp_f = (2.0 * ke_f / dof) / unit_sys["temperature"]
+        h_f = float(vals[1]) + pe_f if len(vals) == 2 else ke_f + pe_f
         return ke_f, pe_f, h_f, temp_f
 
     def report(step, ke, pe, h, temp, per_step, *, timing_valid, sides=None):
