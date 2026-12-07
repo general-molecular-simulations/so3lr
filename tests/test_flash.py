@@ -225,7 +225,10 @@ SETTINGS = dict(ensemble="nvt", model_path=None, lr_cutoff=12.0)
     (dict(ensemble="npt", npt_coupling="anisotropic"), "not anisotropic"),
     (dict(ensemble="npt", dispersion_tail_correction=True), "tail correction"),
     (dict(kspace_electrostatics="pme"), None),
-    (dict(kspace_electrostatics="ewald"), "PME but not ewald"),
+    (dict(kspace_electrostatics="p3m"), None),
+    (dict(kspace_electrostatics="p3m", kspace_interp_nodes=6), "4 nodes"),
+    (dict(kspace_electrostatics="ewald"), "PME and P3M, not ewald"),
+    (dict(kspace_dispersion="p3m"), "not p3m"),
     (dict(kspace_dispersion="pme", kspace_dispersion_interp_nodes=6), "4 nodes"),
     (dict(observables=["dipole"]), "observables"),
     (dict(observables=[]), None),
@@ -270,6 +273,31 @@ def test_fixed_atoms_after_a_restart():
     assert check.settings_problem(dict(SETTINGS, fixed_atom_indices=[0, 1], restart_load_path="r.npz")) is None
 
 
+def test_p3m_electrostatics_check_and_md_plumbing(monkeypatch):
+    """flash_problem and cpu_problem accept 4-node kspace_electrostatics='p3m' and decline
+    kspace_dispersion='p3m'; flash.md plumbs pme_bspline for electrostatics only."""
+    from so3lr.flash import cpp, md as flash_md
+
+    monkeypatch.setattr(check, "device_problem", lambda: None)
+    monkeypatch.setattr(cpp, "problem", lambda: None)
+    atoms = _water((3, 3, 3))
+    base = dict(SETTINGS, kspace_electrostatics="p3m", kspace_interp_nodes=4)
+    for problem_fn in (check.flash_problem, check.cpu_problem):
+        assert problem_fn(base, atoms) is None
+        assert problem_fn(dict(base, kspace_dispersion="pme"), atoms) is None
+        bad_disp = problem_fn(dict(base, kspace_dispersion="p3m"), atoms)
+        assert bad_disp is not None and "p3m" in bad_disp and "kspace_dispersion" in bad_disp
+        bad_nodes = problem_fn(dict(base, kspace_interp_nodes=6), atoms)
+        assert bad_nodes is not None and "4 nodes" in bad_nodes
+
+    el, disp = flash_md._pme(base)
+    assert el is not None and disp is None
+    assert flash_md._pme_bspline(base) is True
+    assert flash_md._pme_bspline(dict(SETTINGS, kspace_electrostatics="pme")) is False
+    el_d, disp_d = flash_md._pme(dict(SETTINGS, kspace_dispersion="p3m"))
+    assert el_d is None and disp_d is None and flash_md._pme_bspline(dict(SETTINGS, kspace_dispersion="p3m")) is False
+
+
 @pytest.mark.parametrize("kspace,reason", [("pme", None), ("ewald", "it tunes PME, not ewald"),
                                            ("cutoff", "it tunes PME, not cutoff"),
                                            (None, "it tunes PME, not cutoff dispersion")])
@@ -294,10 +322,11 @@ def test_engine_choice_small_box(monkeypatch):
 @pytest.mark.parametrize("task,change,reason", [
     ("opt", dict(), None),
     ("ase", dict(kspace_electrostatics="pme", kspace_dispersion="pme"), None),
+    ("ase", dict(kspace_electrostatics="p3m"), None),
     ("eval", dict(targets="energy,forces"), None),
     ("eval", dict(targets=["forces"]), None),
     ("eval", dict(targets="forces,dipole_vec,hirshfeld_ratios"), "not dipole_vec, hirshfeld_ratios"),
-    ("eval", dict(targets="energy", kspace_electrostatics="ewald"), "PME but not ewald"),
+    ("eval", dict(targets="energy", kspace_electrostatics="ewald"), "PME and P3M, not ewald"),
     ("opt", dict(lr_cutoff=None), "long-range cutoff"),
     ("opt", dict(model_path="so3lr"), None),
     ("opt", dict(fixed_atom_indices=[0]), "only in MD"),
@@ -2708,6 +2737,49 @@ def test_pme_lag4_triton_boundary_wrap(n, dtype):
         np.testing.assert_allclose(val_t, val_r, atol=1e-5)
 
 
+@pytest.mark.parametrize("n", [1, 2, 3, 4, 32, 64])
+@pytest.mark.parametrize("dtype", [jnp.float64, jnp.float32])
+def test_pme_bspline4_triton_boundary_wrap(n, dtype):
+    """_pme_bspline4_triton keeps indices in [0, n), sums weights to 1 and d/du to 0, wraps
+    seamlessly across 0 and n, and matches engine._bspline4."""
+    from so3lr.flash.pallas_pair import _pme_bspline4_triton
+
+    np_dt = np.float64 if dtype == jnp.float64 else np.float32
+    tiny = np_dt(-1e-16) if dtype == jnp.float64 else np_dt(-1e-7)
+    sub = np_dt(-5e-324) if dtype == jnp.float64 else np_dt(-1.4e-45)
+    u = jnp.asarray([sub, tiny, -0.0, 0.0, -tiny, 0.5, n - 0.5, n - 0.25, float(n) + tiny, float(n), 2.5 * n + 0.13],
+                    dtype=dtype)
+
+    idx_t, w_t, dw_t = _pme_bspline4_triton(u, n)
+    idx_arr = np.stack([np.asarray(v) for v in idx_t], axis=0)
+    w_arr = np.stack([np.asarray(v) for v in w_t], axis=0)
+    dw_arr = np.stack([np.asarray(v) for v in dw_t], axis=0)
+
+    assert np.all((idx_arr >= 0) & (idx_arr < n))
+    np.testing.assert_allclose(w_arr.sum(axis=0), 1.0, atol=1e-6)
+    np.testing.assert_allclose(dw_arr.sum(axis=0), 0.0, atol=1e-5)
+
+    # Periodic continuity around u = 0 / u = n (all columns 0, 1, 2, 3, 4, 8, 9 map to u ~ 0 mod n)
+    ref_w = np.zeros(n, dtype=np.float64)
+    for k in range(4):
+        ref_w[idx_arr[k, 3]] += w_arr[k, 3]
+    for col in (0, 1, 2, 4, 8, 9):
+        cur_w = np.zeros(n, dtype=np.float64)
+        for k in range(4):
+            cur_w[idx_arr[k, col]] += w_arr[k, col]
+        np.testing.assert_allclose(cur_w, ref_w, atol=1e-6)
+
+    if n >= 4:
+        grid = np.sin(2.0 * np.pi * np.arange(n) / n)
+        idx_r, w_r, dw_r = E._bspline4(u, n, jnp.float32)
+        val_t = sum(w_arr[k] * grid[idx_arr[k]] for k in range(4))
+        val_r = sum(np.asarray(w_r[k]) * grid[np.asarray(idx_r[k])] for k in range(4))
+        dval_t = sum(dw_arr[k] * grid[idx_arr[k]] for k in range(4))
+        dval_r = sum(np.asarray(dw_r[k]) * grid[np.asarray(idx_r[k])] for k in range(4))
+        np.testing.assert_allclose(val_t, val_r, atol=1e-5)
+        np.testing.assert_allclose(dval_t, dval_r, atol=1e-5)
+
+
 def test_switch_finite_at_boundaries():
     """engine._switch produces finite values and analytic derivatives near on/off."""
     for dt in (jnp.float32, jnp.float64):
@@ -3515,3 +3587,68 @@ def test_flash_md_langevin_fix_center_of_mass_and_temperature(tmp_path, monkeypa
         assert len(recorded) == 2
         for _, ke, temp in recorded:
             assert temp == pytest.approx((2.0 * ke / 6.0) / kB, rel=1e-6)
+
+
+@GPU
+def test_pallas_p3m_matches_jax_p3m():
+    """Pallas-Triton B-spline4 P3M electrostatics (mesh spread/gather and full FlashSO3LR)
+    matches float64 JAX P3M on energy, forces, and per-axis virial/strain."""
+    from so3lr.flash import pallas_pair
+
+    rng, L, R = _cloud(seed=3)
+    q = rng.normal(size=len(R))
+    q -= q.mean()
+    mesh = E.pme_mesh_shape(list(L), 1.55)
+    pos3_64 = tuple(jnp.asarray(R[:, a], jnp.float64) for a in range(3))
+    e_ref, g_ref, f_ref, w_ref = E.pme_electrostatics(
+        pos3_64, jnp.asarray(q, jnp.float64), list(L), mesh, 2.0, KE, jnp.float64, bspline=True)
+    e_pl, g_pl, f_pl, w_pl = E.pme_electrostatics(
+        pos3_64, jnp.asarray(q, jnp.float32), list(L), mesh, 2.0, KE, jnp.float32, bspline=True,
+        spread_fn=pallas_pair.pme_spread_pallas, gather_fn=pallas_pair.pme_gather_pallas)
+    _check("pallas p3m energy", e_pl.sum(), e_ref.sum(), 5e-5)
+    _check("pallas p3m dE/dq", g_pl, g_ref, 5e-4)
+    _check("pallas p3m forces", jnp.stack(f_pl, -1), jnp.stack(f_ref, -1), 5e-4)
+    _check("pallas p3m virial", w_pl, w_ref, 5e-4)
+
+    atoms = _water((3, 3, 3))
+    Rw = atoms.get_positions()
+    kw = dict(pme_electrostatics=(2.0, 1.55), pme_bspline=True, kernels="pallas")
+    e64, f64, w64 = _engine("so3lr-tauri-s-2606", atoms, "float64", **kw).energy_forces_strain(
+        jnp.asarray(Rw, jnp.float64), diag=True)
+    e32, f32, w32 = _engine("so3lr-tauri-s-2606", atoms, "float32", keep_attention=True, **kw).energy_forces_strain(
+        jnp.asarray(Rw, jnp.float64), diag=True)
+    _check("full pallas p3m energy", e32, e64, 1e-5)
+    _check("full pallas p3m forces", f32, f64, 5e-4)
+    _check("full pallas p3m virial", w32, w64, 5e-4)
+
+
+@CUDA
+def test_cuda_p3m_matches_jax_p3m():
+    """CUDA B-spline4 P3M electrostatics (mesh spread/gather and full FlashSO3LR)
+    matches float64 JAX P3M on energy, forces, and per-axis virial/strain."""
+    atoms = _water((3, 3, 3))
+    Rw = atoms.get_positions()
+    kw = dict(pme_electrostatics=(2.0, 1.55), pme_bspline=True)
+    eng64 = _engine("so3lr-tauri-s-2606", atoms, "float64", kernels="pallas", **kw)
+    e64, f64, w64 = eng64.energy_forces_strain(jnp.asarray(Rw, jnp.float64), diag=True)
+    eng_cu = _engine("so3lr-tauri-s-2606", atoms, "float32", keep_attention=True, kernels="cuda", **kw)
+    assert eng_cu.cuda_kernels is not None
+    e_cu, f_cu, w_cu = eng_cu.energy_forces_strain(jnp.asarray(Rw, jnp.float64), diag=True)
+    _check("cuda p3m energy", e_cu, e64, 1e-5)
+    _check("cuda p3m forces", f_cu, f64, 5e-4)
+    _check("cuda p3m virial", w_cu, w64, 5e-4)
+
+    rng, L, R = _cloud(seed=5)
+    q = rng.normal(size=len(R))
+    q -= q.mean()
+    mesh = E.pme_mesh_shape(list(L), 1.55)
+    pos3_64 = tuple(jnp.asarray(R[:, a], jnp.float64) for a in range(3))
+    e_ref, g_ref, f_ref, w_ref = E.pme_electrostatics(
+        pos3_64, jnp.asarray(q, jnp.float64), list(L), mesh, 2.0, KE, jnp.float64, bspline=True)
+    e_ck, g_ck, f_ck, w_ck = E.pme_electrostatics(
+        pos3_64, jnp.asarray(q, jnp.float32), list(L), mesh, 2.0, KE, jnp.float32, bspline=True,
+        spread_fn=eng_cu.cuda_kernels.pme_spread, gather_fn=eng_cu.cuda_kernels.pme_gather)
+    _check("cuda p3m mesh energy", e_ck.sum(), e_ref.sum(), 5e-5)
+    _check("cuda p3m mesh dE/dq", g_ck, g_ref, 5e-4)
+    _check("cuda p3m mesh forces", jnp.stack(f_ck, -1), jnp.stack(f_ref, -1), 5e-4)
+    _check("cuda p3m mesh virial", w_ck, w_ref, 5e-4)

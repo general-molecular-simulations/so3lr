@@ -1175,7 +1175,7 @@ def lr_newton(eng, pos3, grid, q, a0, c6, e_atom, f3):
 
 
 # =========================================================================== #
-# Portable Pallas-Triton Fused 4-Point Lagrange PME Spread & Gather (NVIDIA + AMD ROCm)
+# Portable Pallas-Triton Fused PME (Lagrange-4) & P3M (B-spline4) Spread & Gather
 # =========================================================================== #
 def _wrap_stencil4(b, n):
     """4 consecutive periodic indices (b, b+1, b+2, b+3) mod n without integer division when n >= 4."""
@@ -1209,7 +1209,16 @@ def _pme_lag4_triton(u, n):
     return _wrap_stencil4(i0i - 1, n), w, dw
 
 
-def _pme_spread_kernel(px, py, pz, w_in, box, rho_in, rho_out, *, N, N0, N1, N2, BA=128):
+def _pme_bspline4_triton(u, n):
+    dn = jnp.asarray(n, u.dtype)
+    uw = E._wrap(u, dn)
+    m = jnp.floor(uw + 0.5)
+    w, dw = E._bspline4_weights((uw - m).astype(jnp.float32))
+    mi = E._rem(m.astype(jnp.int32), n)
+    return _wrap_stencil4(mi - 2, n), w, dw
+
+
+def _pme_spread_kernel(px, py, pz, w_in, box, rho_in, rho_out, *, N, N0, N1, N2, BA=128, BSPLINE=False):
     pid = E._i32(pl.program_id(0))
     ii = pid * BA + jnp.arange(BA, dtype=jnp.int32)
     m = ii < N
@@ -1217,9 +1226,10 @@ def _pme_spread_kernel(px, py, pz, w_in, box, rho_in, rho_out, *, N, N0, N1, N2,
     sx = jnp.asarray(N0, px.dtype) / box[0]
     sy = jnp.asarray(N1, py.dtype) / box[1]
     sz = jnp.asarray(N2, pz.dtype) / box[2]
-    ix, wx, _ = _pme_lag4_triton(plgpu.load(px.at[ii], mask=m, other=0.0) * sx, N0)
-    iy, wy, _ = _pme_lag4_triton(plgpu.load(py.at[ii], mask=m, other=0.0) * sy, N1)
-    iz, wz, _ = _pme_lag4_triton(plgpu.load(pz.at[ii], mask=m, other=0.0) * sz, N2)
+    interp = _pme_bspline4_triton if BSPLINE else _pme_lag4_triton
+    ix, wx, _ = interp(plgpu.load(px.at[ii], mask=m, other=0.0) * sx, N0)
+    iy, wy, _ = interp(plgpu.load(py.at[ii], mask=m, other=0.0) * sy, N1)
+    iz, wz, _ = interp(plgpu.load(pz.at[ii], mask=m, other=0.0) * sz, N2)
     for a in range(4):
         wa = wi * wx[a]
         ra = ix[a] * N1
@@ -1230,16 +1240,17 @@ def _pme_spread_kernel(px, py, pz, w_in, box, rho_in, rho_out, *, N, N0, N1, N2,
                 plgpu.atomic_add(rho_out, (rab + iz[c],), wab * wz[c], mask=m)
 
 
-def _pme_gather_kernel(px, py, pz, pot, box, inv_v_p, phi_o, gx_o, gy_o, gz_o, *, M, N0, N1, N2, BA=128):
+def _pme_gather_kernel(px, py, pz, pot, box, inv_v_p, phi_o, gx_o, gy_o, gz_o, *, M, N0, N1, N2, BA=128, BSPLINE=False):
     pid = E._i32(pl.program_id(0))
     ii = pid * BA + jnp.arange(BA, dtype=jnp.int32)
     m = ii < M
     sx = jnp.asarray(N0, px.dtype) / box[0]
     sy = jnp.asarray(N1, py.dtype) / box[1]
     sz = jnp.asarray(N2, pz.dtype) / box[2]
-    ix, wx, dx = _pme_lag4_triton(plgpu.load(px.at[ii], mask=m, other=0.0) * sx, N0)
-    iy, wy, dy = _pme_lag4_triton(plgpu.load(py.at[ii], mask=m, other=0.0) * sy, N1)
-    iz, wz, dz = _pme_lag4_triton(plgpu.load(pz.at[ii], mask=m, other=0.0) * sz, N2)
+    interp = _pme_bspline4_triton if BSPLINE else _pme_lag4_triton
+    ix, wx, dx = interp(plgpu.load(px.at[ii], mask=m, other=0.0) * sx, N0)
+    iy, wy, dy = interp(plgpu.load(py.at[ii], mask=m, other=0.0) * sy, N1)
+    iz, wz, dz = interp(plgpu.load(pz.at[ii], mask=m, other=0.0) * sz, N2)
     s_phi = jnp.zeros((BA,), jnp.float32)
     s_gx = jnp.zeros((BA,), jnp.float32)
     s_gy = jnp.zeros((BA,), jnp.float32)
@@ -1271,28 +1282,28 @@ def _pme_gather_kernel(px, py, pz, pot, box, inv_v_p, phi_o, gx_o, gy_o, gz_o, *
     plgpu.store(gz_o.at[ii], s_gz * (sz.astype(jnp.float32) * inv_v), mask=m)
 
 
-def pme_spread_pallas(pos3, w, L, shape):
+def pme_spread_pallas(pos3, w, L, shape, bspline=False):
     n = pos3[0].shape[0]
     n0, n1, n2 = (int(v) for v in shape)
     ba = 128
     box = jnp.stack([jnp.asarray(L[k], pos3[0].dtype) for k in range(3)])
     rho0 = jnp.zeros((n0 * n1 * n2,), jnp.float32)
     return pl.pallas_call(
-        partial(_pme_spread_kernel, N=n, N0=n0, N1=n1, N2=n2, BA=ba),
+        partial(_pme_spread_kernel, N=n, N0=n0, N1=n1, N2=n2, BA=ba, BSPLINE=bool(bspline)),
         grid=((n + ba - 1) // ba,), compiler_params=E._cp(E._warps(4)),
         out_shape=jax.ShapeDtypeStruct((n0 * n1 * n2,), jnp.float32),
         input_output_aliases={5: 0},
     )(pos3[0], pos3[1], pos3[2], w.astype(jnp.float32), box, rho0)
 
 
-def pme_gather_pallas(at, pot, L, shape, inv_v):
+def pme_gather_pallas(at, pot, L, shape, inv_v, bspline=False):
     m = at[0].shape[0]
     n0, n1, n2 = (int(v) for v in shape)
     ba = 128
     box = jnp.stack([jnp.asarray(L[k], at[0].dtype) for k in range(3)])
     S = jax.ShapeDtypeStruct
     return pl.pallas_call(
-        partial(_pme_gather_kernel, M=m, N0=n0, N1=n1, N2=n2, BA=ba),
+        partial(_pme_gather_kernel, M=m, N0=n0, N1=n1, N2=n2, BA=ba, BSPLINE=bool(bspline)),
         grid=((m + ba - 1) // ba,), compiler_params=E._cp(E._warps(4)),
         out_shape=(S((m,), jnp.float32),) * 4,
     )(at[0], at[1], at[2], pot.astype(jnp.float32), box, jnp.asarray(inv_v, jnp.float32).reshape(1))

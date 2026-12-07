@@ -1,8 +1,8 @@
-// PME's particle-mesh steps for the CPU engine (engine._pme_mesh's spread and gather, jaxpme's
-// 4-point Lagrange interpolation): the weights w spread onto the mesh (OpenMP over slabs of x
-// planes, each thread writing its own), and at each atom the mesh potential and its gradient
-// gathered (OpenMP over atoms). Positions (PT) in the box's unit; the mesh periodic, positions
-// need not be wrapped.
+// PME/P3M particle-mesh steps for the CPU engine (engine._pme_mesh's spread and gather, jaxpme's
+// 4-point Lagrange PME or 4-node cardinal cubic B-spline P3M interpolation): the weights w spread
+// onto the mesh (OpenMP over slabs of x planes, each thread writing its own), and at each atom
+// the mesh potential and its gradient gathered (OpenMP over atoms). Positions (PT) in the box's
+// unit; the mesh periodic, positions need not be wrapped.
 #include "omp_shim.h"
 
 #include <algorithm>
@@ -28,23 +28,36 @@ static inline int wrap_mod(long v, int n) {
   return (int)(r < 0 ? r + n : r);
 }
 
-// mesh indices and weights (and d/du) along one axis at mesh coordinate u (engine._lagrange4)
-template <typename PT, typename T>
-static inline void lagrange4(PT u, int n, int* idx, T* w, T* dw) {
-  const PT i0 = std::floor(u);
-  const T x = (T)(u - (i0 + PT(0.5)));
+// mesh indices and weights (and d/du) along one axis at mesh coordinate u (engine._lagrange4 / _bspline4)
+template <bool BSPLINE, typename PT, typename T>
+static inline void interp4(PT u, int n, int* idx, T* w, T* dw) {
+  const PT i0 = BSPLINE ? std::floor(u + PT(0.5)) : std::floor(u);
+  const T x = (T)(BSPLINE ? (u - i0) : (u - (i0 + PT(0.5))));
   const T x2 = x * x, x3 = x2 * x;
-  w[0] = (T(-3) + T(2) * x + T(12) * x2 - T(8) * x3) / T(48);
-  w[1] = (T(27) - T(54) * x - T(12) * x2 + T(24) * x3) / T(48);
-  w[2] = (T(27) + T(54) * x - T(12) * x2 - T(24) * x3) / T(48);
-  w[3] = (T(-3) - T(2) * x + T(12) * x2 + T(8) * x3) / T(48);
-  if (dw) {
-    dw[0] = (T(2) + T(24) * x - T(24) * x2) / T(48);
-    dw[1] = (T(-54) - T(24) * x + T(72) * x2) / T(48);
-    dw[2] = (T(54) - T(24) * x - T(72) * x2) / T(48);
-    dw[3] = (T(-2) + T(24) * x + T(24) * x2) / T(48);
+  if constexpr (BSPLINE) {
+    w[0] = (T(1) - T(6) * x + T(12) * x2 - T(8) * x3) / T(48);
+    w[1] = (T(23) - T(30) * x - T(12) * x2 + T(24) * x3) / T(48);
+    w[2] = (T(23) + T(30) * x - T(12) * x2 - T(24) * x3) / T(48);
+    w[3] = (T(1) + T(6) * x + T(12) * x2 + T(8) * x3) / T(48);
+    if (dw) {
+      dw[0] = (T(-6) + T(24) * x - T(24) * x2) / T(48);
+      dw[1] = (T(-30) - T(24) * x + T(72) * x2) / T(48);
+      dw[2] = (T(30) - T(24) * x - T(72) * x2) / T(48);
+      dw[3] = (T(6) + T(24) * x + T(24) * x2) / T(48);
+    }
+  } else {
+    w[0] = (T(-3) + T(2) * x + T(12) * x2 - T(8) * x3) / T(48);
+    w[1] = (T(27) - T(54) * x - T(12) * x2 + T(24) * x3) / T(48);
+    w[2] = (T(27) + T(54) * x - T(12) * x2 - T(24) * x3) / T(48);
+    w[3] = (T(-3) - T(2) * x + T(12) * x2 + T(8) * x3) / T(48);
+    if (dw) {
+      dw[0] = (T(2) + T(24) * x - T(24) * x2) / T(48);
+      dw[1] = (T(-54) - T(24) * x + T(72) * x2) / T(48);
+      dw[2] = (T(54) - T(24) * x - T(72) * x2) / T(48);
+      dw[3] = (T(-2) + T(24) * x + T(24) * x2) / T(48);
+    }
   }
-  const int b = wrap_mod((long)i0 - 1, n);
+  const int b = wrap_mod((long)i0 - (BSPLINE ? 2 : 1), n);
   for (int t = 0; t < 4; ++t) idx[t] = wrap_mod((long)b + t, n);
 }
 
@@ -69,8 +82,8 @@ using RB = ffi::ResultBuffer<DT>;
 // so no two threads write a point (each atom's first x plane found once, before). Every point's
 // sum runs over the atoms in their order, whatever the number of threads.
 template <typename PT>
-static inline int first_plane(const PT* r, int i, PT sc0, int n0) {
-  return wrap_mod((long)std::floor(r[3 * i] * sc0) - 1, n0);
+static inline int first_plane(const PT* r, int i, PT sc0, int n0, PT shift, long off) {
+  return wrap_mod((long)std::floor(r[3 * i] * sc0 + shift) - off, n0);
 }
 
 template <typename T> struct V4T;
@@ -78,14 +91,58 @@ template <> struct V4T<float> { typedef float v __attribute__((vector_size(16)))
 template <> struct V4T<double> { typedef double v __attribute__((vector_size(32))); };
 template <typename T> using V4 = typename V4T<T>::v;
 
-template <typename PT, typename T>
+template <bool BSPLINE, typename PT, typename T>
+static void spread_slab(const PT* pos, const T* wt, const PT* sc, const int* N,
+                        const int* poff, const int* pord, T* rho, int t, int nth) {
+  const int ns = std::max(1, std::min(nth, N[0]));
+  if (t >= ns) return;
+  const size_t plane = (size_t)N[1] * N[2];
+  const int p0 = (int)((long)t * N[0] / ns), p1 = (int)((long)(t + 1) * N[0] / ns), th = p1 - p0;
+  std::memset(rho + (size_t)p0 * plane, 0, sizeof(T) * plane * th);
+  const int lo_p = ((p0 - 3) % N[0] + N[0]) % N[0], npl = std::min(th + 3, N[0]);
+  for (int d = 0; d < npl; ++d) {
+    const int fp = (lo_p + d) % N[0];
+    for (int q_ = poff[fp]; q_ < poff[fp + 1]; ++q_) {
+      const int i = pord[q_];
+      int ix[4], iy[4], iz[4];
+      T wx[4], wy[4], wz[4];
+      interp4<BSPLINE, PT, T>(pos[3 * i] * sc[0], N[0], ix, wx, nullptr);
+      interp4<BSPLINE, PT, T>(pos[3 * i + 1] * sc[1], N[1], iy, wy, nullptr);
+      interp4<BSPLINE, PT, T>(pos[3 * i + 2] * sc[2], N[2], iz, wz, nullptr);
+      const T qv = wt[i];
+      const bool zrun = iz[0] + 3 < N[2];
+      V4<T> vwz;
+      __builtin_memcpy(&vwz, wz, sizeof(vwz));
+      for (int a = 0; a < 4; ++a) {
+        if ((unsigned)(ix[a] - p0) >= (unsigned)th) continue;
+        T* pl = rho + (size_t)ix[a] * plane;
+        const T qa = qv * wx[a];
+        for (int b = 0; b < 4; ++b) {
+          const T qab = qa * wy[b];
+          T* row = pl + (size_t)iy[b] * N[2];
+          if (zrun) {
+            T* rz = row + iz[0];
+            V4<T> cur;
+            __builtin_memcpy(&cur, rz, sizeof(cur));
+            cur += qab * vwz;
+            __builtin_memcpy(rz, &cur, sizeof(cur));
+          } else {
+            for (int c_ = 0; c_ < 4; ++c_) row[iz[c_]] += qab * wz[c_];
+          }
+        }
+      }
+    }
+  }
+}
+
+template <bool BSPLINE, typename PT, typename T>
 static inline void gather_one(const PT* r, const T* m, const PT* sc, const int* N, T inv_v, int i,
                               T& o, T& ox, T& oy, T& oz) {
   int ix[4], iy[4], iz[4];
   T wx[4], wy[4], wz[4], dx[4], dy[4], dz[4];
-  lagrange4<PT, T>(r[3 * i] * sc[0], N[0], ix, wx, dx);
-  lagrange4<PT, T>(r[3 * i + 1] * sc[1], N[1], iy, wy, dy);
-  lagrange4<PT, T>(r[3 * i + 2] * sc[2], N[2], iz, wz, dz);
+  interp4<BSPLINE, PT, T>(r[3 * i] * sc[0], N[0], ix, wx, dx);
+  interp4<BSPLINE, PT, T>(r[3 * i + 1] * sc[1], N[1], iy, wy, dy);
+  interp4<BSPLINE, PT, T>(r[3 * i + 2] * sc[2], N[2], iz, wz, dz);
   const bool zrun = iz[0] + 3 < N[2];
   V4<T> S{}, Sx{}, Sy{};
   for (int a = 0; a < 4; ++a)
@@ -113,6 +170,25 @@ static inline void gather_one(const PT* r, const T* m, const PT* sc, const int* 
   oy = sy * (T)sc[1] * inv_v;
   oz = sz * (T)sc[2] * inv_v;
 }
+
+template <bool BSPLINE, typename PT, typename T>
+static void gather_blocks(const PT* pos, const T* pot, const PT* sc, const int* N, T inv_v,
+                          const T* wt, T self, T bgw, T half_sign, T sign, T neg_sign,
+                          T* og, T* of, double* esum, int n, int blk, int lo, int hi) {
+  for (int b = lo; b < hi; ++b) {
+    double se = 0;
+    for (int i = b * blk; i < std::min(n, (b + 1) * blk); ++i) {
+      T ph, gxi, gyi, gzi;
+      gather_one<BSPLINE, PT, T>(pos, pot, sc, N, inv_v, i, ph, gxi, gyi, gzi);
+      const T p2 = ph - self * wt[i] - bgw;
+      se += (double)(half_sign * wt[i] * p2);
+      og[i] = sign * p2;
+      const T sw = neg_sign * wt[i];
+      of[3 * i] = sw * gxi; of[3 * i + 1] = sw * gyi; of[3 * i + 2] = sw * gzi;
+    }
+    esum[b] = se;
+  }
+}
 #ifndef PME_FFT_SERIAL
 #define PME_FFT_SERIAL 32768
 #endif
@@ -139,10 +215,13 @@ static inline const Tw<T>& tw_kept(int n) {
 template <ffi::DataType PD, ffi::DataType DT>
 static ffi::Error PmeMeshImpl(B<PD> R, B<PD> eps, B<PD> L0, B<DT> w, B<DT> K, B<DT> dK, B<PD> cst, RB<DT> e2,
                               RB<DT> gw, RB<DT> frc, RB<DT> ds, int64_t n0, int64_t n1, int64_t n2, int64_t threads,
-                              int64_t strain) {
+                              int64_t strain, int64_t bspline) {
+  const bool use_bspline = bspline != 0;
   using PT = ffi::NativeType<PD>;
   using T = ffi::NativeType<DT>;
   using V = typename FV<T>::v;
+  const PT fp_shift = use_bspline ? PT(0.5) : PT(0);
+  const long fp_off = use_bspline ? 2 : 1;
   constexpr int FW = FV<T>::W;
   const int n = (int)w.dimensions()[0], m2 = (int)n2 / 2 + 1;
   // the half spectrum's rows padded to whole vectors of lanes (m2p values, zeros past m2), on cache
@@ -224,7 +303,7 @@ static ffi::Error PmeMeshImpl(B<PD> R, B<PD> eps, B<PD> L0, B<DT> w, B<DT> K, B<
     std::memset(myh, 0, sizeof(int) * N[0]);
     for (int i = lo; i < hi; ++i) {
       for (int a = 0; a < 3; ++a) pos[3 * i + a] = r[3 * i + a] * (PT(1) + e[a]);
-      const int fp = first_plane(pos, i, sc[0], N[0]);
+      const int fp = first_plane(pos, i, sc[0], N[0], fp_shift, fp_off);
       first[i] = fp;
       ++myh[fp];
     }
@@ -253,46 +332,8 @@ static ffi::Error PmeMeshImpl(B<PD> R, B<PD> eps, B<PD> L0, B<DT> w, B<DT> K, B<
     for (int i = lo; i < hi; ++i) pord[myh[first[i]]++] = i;
     all.wait(nth, PME_SPIN);
     {                                         // bucketed spread: only atoms reaching slab t (in order per plane)
-      const int ns = std::max(1, std::min(nth, N[0]));
-      if (t < ns) {
-        const size_t plane = (size_t)N[1] * N[2];
-        const int p0 = (int)((long)t * N[0] / ns), p1 = (int)((long)(t + 1) * N[0] / ns), th = p1 - p0;
-        std::memset(rho + (size_t)p0 * plane, 0, sizeof(T) * plane * th);
-        const int lo_p = ((p0 - 3) % N[0] + N[0]) % N[0], npl = std::min(th + 3, N[0]);
-        for (int d = 0; d < npl; ++d) {
-          const int fp = (lo_p + d) % N[0];
-          for (int q_ = poff[fp]; q_ < poff[fp + 1]; ++q_) {
-            const int i = pord[q_];
-            int ix[4], iy[4], iz[4];
-            T wx[4], wy[4], wz[4];
-            lagrange4<PT, T>(pos[3 * i] * sc[0], N[0], ix, wx, nullptr);
-            lagrange4<PT, T>(pos[3 * i + 1] * sc[1], N[1], iy, wy, nullptr);
-            lagrange4<PT, T>(pos[3 * i + 2] * sc[2], N[2], iz, wz, nullptr);
-            const T qv = wt[i];
-            const bool zrun = iz[0] + 3 < N[2];
-            V4<T> vwz;
-            __builtin_memcpy(&vwz, wz, sizeof(vwz));
-            for (int a = 0; a < 4; ++a) {
-              if ((unsigned)(ix[a] - p0) >= (unsigned)th) continue;
-              T* pl = rho + (size_t)ix[a] * plane;
-              const T qa = qv * wx[a];
-              for (int b = 0; b < 4; ++b) {
-                const T qab = qa * wy[b];
-                T* row = pl + (size_t)iy[b] * N[2];
-                if (zrun) {
-                  T* rz = row + iz[0];
-                  V4<T> cur;
-                  __builtin_memcpy(&cur, rz, sizeof(cur));
-                  cur += qab * vwz;
-                  __builtin_memcpy(rz, &cur, sizeof(cur));
-                } else {
-                  for (int c_ = 0; c_ < 4; ++c_) row[iz[c_]] += qab * wz[c_];
-                }
-              }
-            }
-          }
-        }
-      }
+      (use_bspline ? spread_slab<true, PT, T> : spread_slab<false, PT, T>)(
+          pos, wt, sc, N, poff, pord, rho, t, nth);
       all.wait(nth, PME_SPIN);
     }
     const int fk = small_mesh ? 1 : nth;
@@ -384,19 +425,8 @@ static ffi::Error PmeMeshImpl(B<PD> R, B<PD> eps, B<PD> L0, B<DT> w, B<DT> K, B<
     const T W = (T)Wd;
     const T bgw = two_bg * W * inv_v;
     cpupin::run_blocks(n, BLK, t, nth, lo, hi);
-    for (int b = lo; b < hi; ++b) {
-      double se = 0;
-      for (int i = b * BLK; i < std::min(n, (b + 1) * BLK); ++i) {
-        T ph, gxi, gyi, gzi;
-        gather_one(pos, pot, sc, N, inv_v, i, ph, gxi, gyi, gzi);
-        const T p2 = ph - self * wt[i] - bgw;
-        se += (double)(half_sign * wt[i] * p2);
-        og[i] = sign * p2;
-        const T sw = neg_sign * wt[i];
-        of[3 * i] = sw * gxi; of[3 * i + 1] = sw * gyi; of[3 * i + 2] = sw * gzi;
-      }
-      esum[b] = se;
-    }
+    (use_bspline ? gather_blocks<true, PT, T> : gather_blocks<false, PT, T>)(
+        pos, pot, sc, N, inv_v, wt, self, bgw, half_sign, sign, neg_sign, og, of, esum, n, BLK, lo, hi);
   };
   if (nt == 1) {
     mesh_all(0, 1);
@@ -430,7 +460,7 @@ static ffi::Error PmeMeshImpl(B<PD> R, B<PD> eps, B<PD> L0, B<DT> w, B<DT> K, B<
       ffi::Ffi::Bind().Arg<B<PD>>().Arg<B<PD>>().Arg<B<PD>>().Arg<B<DT>>().Arg<B<DT>>().Arg<B<DT>>()   \
           .Arg<B<PD>>().Ret<B<DT>>().Ret<B<DT>>().Ret<B<DT>>().Ret<B<DT>>()                            \
           .Attr<int64_t>("n0").Attr<int64_t>("n1").Attr<int64_t>("n2").Attr<int64_t>("threads")        \
-          .Attr<int64_t>("strain"));
+          .Attr<int64_t>("strain").Attr<int64_t>("bspline"));
 DEFINE_PME(F32, ffi::F32, ffi::F32)
 DEFINE_PME(F64, ffi::F64, ffi::F64)
 DEFINE_PME(D32, ffi::F64, ffi::F32)

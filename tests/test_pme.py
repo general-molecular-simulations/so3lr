@@ -843,5 +843,102 @@ class TestKspaceHighLevelPathEnergies:
         )
 
 
+class TestFlashP3MElectrostatics:
+    """Flash's 4-node cardinal cubic B-spline P3M electrostatics matches jaxpme.solvers.p3m
+    in float64 and stays C^1 force-smooth across both integer and half-integer mesh planes."""
+
+    @pytest.mark.parametrize('chunk', [7, 1 << 20])
+    def test_flash_p3m_electrostatics_matches_jaxpme(self, chunk, x64):
+        """Per-atom energy, dE/dq, forces and per-axis strain/virial match jaxpme.solvers.p3m."""
+        import jaxpme
+        from so3lr.flash.engine import ASE_UNITS, pme_electrostatics
+
+        rng = np.random.default_rng(7)
+        n = 32
+        L = np.array([15.2, 16.4, 14.8], dtype=np.float64)
+        R = rng.uniform(-0.2 * L, 1.2 * L, size=(n, 3))
+        q = rng.normal(size=(n,))
+        q -= q.mean()
+        mesh = (16, 16, 16)
+        smearing = 2.5
+
+        cell = jnp.diag(jnp.asarray(L, jnp.float64))
+        Rj = jnp.asarray(R, jnp.float64)
+        qj = jnp.asarray(q, jnp.float64)
+
+        raw = jaxpme.potentials.coulomb()
+        pot_fn = jaxpme.potentials.potential(custom_potential=raw)
+        solver = jaxpme.solvers.p3m(pot_fn, interpolation_nodes=4)
+        kgrid = jnp.ones(mesh, dtype=jnp.float64)
+        pbc = jnp.array([True, True, True])
+
+        def ref_e_atoms(pos, charges, eps):
+            c_s = cell * (1.0 + eps)[:, None]
+            p_s = pos * (1.0 + eps)[None, :]
+            rc = jaxpme.kspace.get_reciprocal(c_s)
+            kv = jaxpme.kspace.generate_kvectors(rc, mesh, for_ewald=False)
+            vol = jnp.linalg.det(c_s)
+            pot = solver.kspace(smearing, charges, rc, kgrid, kv, p_s, vol, c_s, pbc)
+            return ASE_UNITS['ke'] * charges * pot
+
+        eps0 = jnp.zeros(3, jnp.float64)
+        e_ref_atoms = ref_e_atoms(Rj, qj, eps0)
+        gR_ref, gq_ref, geps_ref = jax.grad(
+            lambda p, c, e: ref_e_atoms(p, c, e).sum(), argnums=(0, 1, 2)
+        )(Rj, qj, eps0)
+
+        pos3 = tuple(Rj[:, a] for a in range(3))
+        e_at, gq, f3, w_strain = pme_electrostatics(
+            pos3, qj, jnp.asarray(L, jnp.float64), mesh, smearing, ASE_UNITS['ke'],
+            jnp.float64, chunk=chunk, bspline=True,
+        )
+        npt.assert_allclose(np.asarray(e_at), np.asarray(e_ref_atoms), rtol=0, atol=1e-13)
+        npt.assert_allclose(float(e_at.sum()), float(e_ref_atoms.sum()), rtol=0, atol=1e-13)
+        npt.assert_allclose(np.asarray(gq), np.asarray(gq_ref), rtol=0, atol=1e-13)
+        npt.assert_allclose(np.asarray(jnp.stack(f3, axis=-1)), np.asarray(-gR_ref), rtol=0, atol=1e-13)
+        npt.assert_allclose(np.asarray(w_strain), np.asarray(geps_ref), rtol=0, atol=1e-12)
+
+    def test_p3m_smooth_across_integer_and_half_integer_mesh_planes(self, x64):
+        """Lagrange-4 kinks (>1e-3 eV/A) crossing an integer mesh plane (u=8.0), while
+        cubic B-spline4 P3M stays smooth across both u=8.0 and its own stencil switch at u=8.5."""
+        from so3lr.flash.engine import ASE_UNITS, pme_electrostatics
+
+        rng = np.random.default_rng(11)
+        L = np.array([16.0, 16.0, 16.0], dtype=np.float64)
+        mesh = (16, 16, 16)
+        R = rng.uniform(0.0, L, size=(16, 3))
+        q = rng.normal(size=(16,))
+        q -= q.mean()
+        q[0] = 0.8
+        q[1] -= 0.8
+        qj = jnp.asarray(q, jnp.float64)
+        Lj = jnp.asarray(L, jnp.float64)
+
+        def force_at(x0, bspline):
+            Rp = R.copy()
+            Rp[0, 0] = x0
+            pos3 = tuple(jnp.asarray(Rp[:, c], jnp.float64) for c in range(3))
+            _, _, f3, _ = pme_electrostatics(
+                pos3, qj, Lj, mesh, 2.0, ASE_UNITS['ke'], jnp.float64, bspline=bspline
+            )
+            return float(f3[0][0])
+
+        d1, d2 = 1e-6, 1e-7
+        # Integer mesh plane u = 8.0 (Lagrange-4 stencil boundary): C^0 kink vs C^1 smooth
+        jump_lag_d1 = abs(force_at(8.0 + d1, False) - force_at(8.0 - d1, False))
+        jump_lag_d2 = abs(force_at(8.0 + d2, False) - force_at(8.0 - d2, False))
+        assert jump_lag_d1 > 1e-3 and abs(jump_lag_d1 - jump_lag_d2) / jump_lag_d1 < 1e-3
+
+        for plane in (8.0, 8.5):
+            jump_bsp_d1 = abs(force_at(plane + d1, True) - force_at(plane - d1, True))
+            jump_bsp_d2 = abs(force_at(plane + d2, True) - force_at(plane - d2, True))
+            assert jump_bsp_d1 < 1e-5, f'u={plane}: expected smooth B-spline4 at d={d1}, got {jump_bsp_d1}'
+            assert jump_bsp_d2 < 1e-6, f'u={plane}: expected smooth B-spline4 at d={d2}, got {jump_bsp_d2}'
+            assert jump_bsp_d1 / max(jump_bsp_d2, 1e-15) > 5.0, (
+                f'u={plane}: B-spline4 force difference did not shrink linearly with delta '
+                f'({jump_bsp_d1:.3e} vs {jump_bsp_d2:.3e})'
+            )
+
+
 if __name__ == '__main__':
     pytest.main([__file__, '-v'])

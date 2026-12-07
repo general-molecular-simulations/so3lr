@@ -1272,10 +1272,50 @@ def _k2_axes(shape, Lk, dt):
     return kx[:, None, None] ** 2, ky[None, :, None] ** 2, kz[None, None, :] ** 2
 
 
-def _pme_mesh(pos3, w, L, shape, Lk, kernel, dt, chunk, at=None, spread_fn=None, gather_fn=None):
+def _bspline4_weights(t):
+    """4-node cardinal cubic B-spline weights and d/dt at offset t = u - round(u) in [-0.5, 0.5)."""
+    t2 = t * t
+    t3 = t2 * t
+    inv48 = jnp.asarray(1.0 / 48.0, t.dtype)
+    w = (
+        (1.0 - 6.0 * t + 12.0 * t2 - 8.0 * t3) * inv48,
+        (23.0 - 30.0 * t - 12.0 * t2 + 24.0 * t3) * inv48,
+        (23.0 + 30.0 * t - 12.0 * t2 - 24.0 * t3) * inv48,
+        (1.0 + 6.0 * t + 12.0 * t2 + 8.0 * t3) * inv48,
+    )
+    dw = (
+        (-6.0 + 24.0 * t - 24.0 * t2) * inv48,
+        (-30.0 - 24.0 * t + 72.0 * t2) * inv48,
+        (30.0 - 24.0 * t - 72.0 * t2) * inv48,
+        (6.0 + 24.0 * t + 24.0 * t2) * inv48,
+    )
+    return w, dw
+
+
+def _bspline4(u, n, dt):
+    """jaxpme's 4-node cardinal cubic B-spline interpolation (C^2 smooth P3M) along one axis at
+    mesh coordinates u: mesh indices [4, m], weights and their d/du [4, m]."""
+    m = jnp.floor(u + 0.5)
+    w, dw = _bspline4_weights((u - m).astype(dt))
+    idx = jnp.remainder(m.astype(jnp.int32)[None, :] + jnp.arange(-2, 2, dtype=jnp.int32)[:, None], n)
+    return idx, jnp.stack(w), jnp.stack(dw)
+
+
+def _p3m_influence(shape, dt):
+    """Separable 4-node cardinal B-spline P3M influence factor prod_a sinc(m_a / N_a)^{-8} on
+    the half-spectrum mesh (matching jaxpme.solvers.p3m(interpolation_nodes=4)). Independent of
+    box lengths L, so d(inf)/d(strain) = 0."""
+    def ax(nn, half=False):
+        f = np.fft.rfftfreq(nn) if half else np.fft.fftfreq(nn)
+        return jnp.asarray(np.sinc(f) ** (-8), dt)
+    return ax(shape[0])[:, None, None] * ax(shape[1])[None, :, None] * ax(shape[2], half=True)[None, None, :]
+
+
+def _pme_mesh(pos3, w, L, shape, Lk, kernel, dt, chunk, at=None, spread_fn=None, gather_fn=None, bspline=False):
     """At every atom i, phi_i = sum_m W_i(m) (K * rho)(m) / V and d phi_i / d r_i (three
     arrays; W_j alone moves with r_j): rho = sum_j w_j W_j on the mesh, K = kernel(k2)
-    applied by FFT -- jaxpme's pme kspace without the corrections and the 1/2. Positions
+    applied by FFT -- jaxpme's pme (bspline=False) or p3m (bspline=True, C^2 cubic B-spline)
+    kspace without the corrections and the 1/2. Positions
     and L in one unit, Lk (k-vectors, V) in the kernel's; L and Lk may be traced (a box
     that changes). Atoms a chunk at a time, so what is held per atom and mesh point is
     one chunk's. Also d/de of sum_i w_i phi_i with box and positions scaled by 1 + e
@@ -1288,16 +1328,17 @@ def _pme_mesh(pos3, w, L, shape, Lk, kernel, dt, chunk, at=None, spread_fn=None,
     C = min(int(chunk), n)
     nch = -(-n // C)
     scale = [shape[a] / L[a] for a in range(3)]
+    interp = _bspline4 if bspline else _lagrange4
 
     def coords(start, p3=pos3, C=C):
-        out = [_lagrange4(lax.dynamic_slice_in_dim(p3[a], start, C) * scale[a], shape[a], dt)
+        out = [interp(lax.dynamic_slice_in_dim(p3[a], start, C) * scale[a], shape[a], dt)
                for a in range(3)]
         (ix, wx, dx), (iy, wy, dy), (iz, wz, dz) = out
         flat = (ix[:, None, None] * n1 + iy[None, :, None]) * n2 + iz[None, None, :]
         return flat, (wx, wy, wz), (dx, dy, dz)
 
     if spread_fn is not None:
-        rho = spread_fn(pos3, w, L, shape)
+        rho = spread_fn(pos3, w, L, shape, bspline=bspline)
     else:
         def spread(c, rho):
             # the last chunk is shifted back to end at n; its rows already spread add nothing
@@ -1314,6 +1355,9 @@ def _pme_mesh(pos3, w, L, shape, Lk, kernel, dt, chunk, at=None, spread_fn=None,
     rho_hat = jnp.fft.rfftn(rho.reshape(shape))
     del rho
     K, dK = jax.jvp(kernel, (k2,), (jnp.ones_like(k2),))
+    if bspline:
+        inf = _p3m_influence(shape, dt)
+        K, dK = K * inf, dK * inf
     inv_v = (1.0 / (jnp.asarray(Lk[0]) * Lk[1] * Lk[2])).astype(dt)
     # the half spectrum: the planes kz = 0 and n2/2 once, the others twice
     wz = jnp.asarray(np.where((np.arange(n2 // 2 + 1) == 0) | (np.arange(n2 // 2 + 1) * 2 == n2), 1.0, 2.0), dt)
@@ -1325,7 +1369,7 @@ def _pme_mesh(pos3, w, L, shape, Lk, kernel, dt, chunk, at=None, spread_fn=None,
     Cm = min(int(chunk), m)
 
     if gather_fn is not None:
-        return gather_fn(at, pot, L, shape, inv_v) + (vir,)
+        return gather_fn(at, pot, L, shape, inv_v, bspline=bspline) + (vir,)
 
     def gather(c, out):
         start = jnp.minimum(c * Cm, m - Cm)
@@ -1344,8 +1388,8 @@ def _pme_mesh(pos3, w, L, shape, Lk, kernel, dt, chunk, at=None, spread_fn=None,
 
 
 def _pme_part(pos3, w, L, mesh, Lk, smearing, kind, sign, dt, chunk, at=None, w_at=None,
-              spread_fn=None, gather_fn=None):
-    """The mesh part of PME as so3lr adds it (jaxpme's pme kspace with its self and
+              spread_fn=None, gather_fn=None, bspline=False):
+    """The mesh part of PME/P3M as so3lr adds it (jaxpme's pme/p3m kspace with its self and
     background corrections) for weights w (charges, or sqrt(C6)), smearing and Lk in the
     potential's unit: E = sign sum_i w_i pot_i, pot = (phi + c) / 2,
     c = -w self - 2 bg sum(w) / V. The per-atom energy, dE/dw, forces (three arrays) and
@@ -1354,7 +1398,7 @@ def _pme_part(pos3, w, L, mesh, Lk, smearing, kind, sign, dt, chunk, at=None, w_
     given: every device spreads all atoms."""
     pot, raw = _pme_potential(kind)
     phi, gx, gy, gz, vir = _pme_mesh(pos3, w, L, mesh, Lk, partial(pot.lr, smearing), dt, chunk, at,
-                                     spread_fn=spread_fn, gather_fn=gather_fn)
+                                     spread_fn=spread_fn, gather_fn=gather_fn, bspline=bspline)
     bg = raw.correction_background(smearing)
     inv_v = (1.0 / (jnp.asarray(Lk[0]) * Lk[1] * Lk[2])).astype(dt)
     acc = jnp.promote_types(w.dtype, pos3[0].dtype)
@@ -1500,10 +1544,10 @@ class FlashSO3LR:
     def __init__(self, params, statics, z, box, *, total_charge=0.0, total_spin=0.0,
                  equilibration_charge=None, tile=1 << 17, max_neighbours=None, lr_scratch=1024,
                  keep_layer_inputs=True, keep_attention=False, split_channels=False,
-                 split_blocks=False, pme_electrostatics=None, pme_dispersion=None, box_margin=0.0,
-                 devices=1, atoms_per_program=None, size=None, kernels=None, kernel_precision=None,
-                 _default_precision="strict", sort_atoms=True, staged=False, remove_net_force=False,
-                 masses=None, layer0_tables=None, elements=None,
+                 split_blocks=False, pme_electrostatics=None, pme_dispersion=None, pme_bspline=False,
+                 box_margin=0.0, devices=1, atoms_per_program=None, size=None, kernels=None,
+                 kernel_precision=None, _default_precision="strict", sort_atoms=True, staged=False,
+                 remove_net_force=False, masses=None, layer0_tables=None, elements=None,
                  table_intervals=TABLE_INTERVALS, pair_intervals=PAIR_INTERVALS, layout=True):
         degrees = [int(d) for d in statics["degrees"]]
         self.nh = int(statics["num_heads"])
@@ -1636,10 +1680,12 @@ class FlashSO3LR:
         sig = float(statics["electrostatic_energy_scale"])
         self.elec = sig != 0.0
         self.disp = float(statics["dispersion_energy_scale"]) != 0.0
-        # particle-mesh Ewald, (smearing, spacing) in A each: the real-space pair terms
-        # lose what the mesh adds back (_pme_terms)
+        # particle-mesh Ewald / P3M, (smearing, spacing) in A each: the real-space pair terms
+        # lose what the mesh adds back (_pme_terms). pme_bspline selects 4-node cardinal cubic
+        # B-spline P3M interpolation instead of 4-point Lagrange PME for electrostatics.
         self.pme_el = tuple(float(v) for v in pme_electrostatics) if pme_electrostatics and self.elec else None
         self.pme_disp = tuple(float(v) for v in pme_dispersion) if pme_dispersion and self.disp else None
+        self.pme_bspline = bool(pme_bspline) and bool(self.pme_el)
         if self.vacuum and (self.pme_el or self.pme_disp):
             raise ValueError("PME needs a box")
         # the mesh's net force taken out of the forces (the rest of the model has none)
@@ -2385,7 +2431,7 @@ class FlashSO3LR:
         pme_kw = dict(spread_fn=getattr(self, "_pme_spread", None), gather_fn=getattr(self, "_pme_gather", None))
         if self.pme_el:
             e, g, f, w = pme_electrostatics(pos3, q, L, self.mesh_el, self.pme_el[0], ASE_UNITS["ke"], dt,
-                                            PME_CHUNK, **share(q), **pme_kw)
+                                            PME_CHUNK, bspline=self.pme_bspline, **share(q), **pme_kw)
             e_atom, gq = add_mine(e_atom, e), add_mine(gq, g)
             f3 = add(f3, f, w)
             if self.pme_disp:

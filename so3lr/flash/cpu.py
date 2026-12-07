@@ -439,8 +439,8 @@ class CpuSO3LR:
     ones where they build."""
 
     def __init__(self, params, statics, z, box=None, *, total_charge=0.0, total_spin=0.0,
-                 equilibration_charge=None, pme_electrostatics=None, pme_dispersion=None, position_dtype=None,
-                 kernels="auto", positions=None, remove_net_force=False, masses=None):
+                 equilibration_charge=None, pme_electrostatics=None, pme_dispersion=None, pme_bspline=False,
+                 position_dtype=None, kernels="auto", positions=None, remove_net_force=False, masses=None):
         z = np.asarray(z).astype(np.int32).reshape(-1)
         self.n = int(z.shape[0])
         if self.n < 1:
@@ -480,7 +480,7 @@ class CpuSO3LR:
         self.m = m = E.FlashSO3LR(
             params, statics, z, None if box_L is None else np.diag(box_L), total_charge=total_charge,
             total_spin=total_spin, equilibration_charge=equilibration_charge,
-            pme_electrostatics=pme_electrostatics, pme_dispersion=pme_dispersion,
+            pme_electrostatics=pme_electrostatics, pme_dispersion=pme_dispersion, pme_bspline=pme_bspline,
             table_intervals=ti, pair_intervals=pi, layout=False)
         self.params, self.statics = params, statics
         self.box = box_L
@@ -701,7 +701,9 @@ class CpuSO3LR:
         (dE/d(strain) zero), for calls that do not differentiate by the strain."""
         dt, sds = self.dtype, jax.ShapeDtypeStruct
         pdt = self.position_dtype
-        kw = dict(n0=np.int64(shape[0]), n1=np.int64(shape[1]), n2=np.int64(shape[2]), strain=np.int64(bool(strain)))
+        bs = self.m.pme_bspline if kind == 0 else False
+        kw = dict(n0=np.int64(shape[0]), n1=np.int64(shape[1]), n2=np.int64(shape[2]),
+                  strain=np.int64(bool(strain)), bspline=np.int64(int(bs)))
         n = self.n
 
         def run(args, cst):
@@ -1235,11 +1237,15 @@ class CpuSO3LR:
             e = e + 0.5 * jnp.where(ok, c["hartree"] * w * v, 0.0).sum()
         return e
 
-    def _pme_kernel(self, shape, Lk, smearing, kind):
+    def _pme_kernel(self, shape, Lk, smearing, kind, bspline=False):
         """K(k^2) on the half spectrum of the mesh and dK/d(k^2): the box's (computed once per box)."""
         pot_fn, _ = E._pme_potential(kind)
         k2 = sum(E._k2_axes(shape, Lk, self.dtype))
-        return jax.jvp(functools.partial(pot_fn.lr, smearing), (k2,), (jnp.ones_like(k2),))
+        K, dK = jax.jvp(functools.partial(pot_fn.lr, smearing), (k2,), (jnp.ones_like(k2),))
+        if bspline:
+            inf = E._p3m_influence(shape, self.dtype)
+            K, dK = K * inf, dK * inf
+        return K, dK
 
     def _mesh_cpp(self, R, L0, eps, q, w_disp, kerns, strain, meshes, pme_cst):
         """PME mesh terms on the C++ path (pme.cc for power-of-two meshes, else XLA FFT fallback)."""
@@ -1263,7 +1269,8 @@ class CpuSO3LR:
             L = L0 * (1 + eps)
             pos3 = tuple((R * (1 + eps))[:, a] for a in range(3))
             if kind == 0:
-                e, g, f, s = E.pme_electrostatics(pos3, w, L, mesh_el, m.pme_el[0], c["ke"], dt)
+                e, g, f, s = E.pme_electrostatics(pos3, w, L, mesh_el, m.pme_el[0], c["ke"], dt,
+                                                  bspline=m.pme_bspline)
             else:
                 e, g, f, s = E.pme_dispersion(pos3, w, L, mesh_disp, m.pme_disp[0], c["bohr"], c["hartree"], dt)
             return e.sum(), (g.astype(w.dtype), jnp.stack(f, -1).astype(R.dtype), s.astype(eps.dtype), L0)
@@ -1289,7 +1296,8 @@ class CpuSO3LR:
         if self._kern_key != key:
             if self._kern_fn is None:
                 def f(L, ms):
-                    el = self._pme_kernel(ms[0], L, m.pme_el[0], "coulomb") if m.pme_el else None
+                    el = (self._pme_kernel(ms[0], L, m.pme_el[0], "coulomb", bspline=m.pme_bspline)
+                          if m.pme_el else None)
                     disp = (self._pme_kernel(ms[1], L / c["bohr"], m.pme_disp[0] / c["bohr"], "c6")
                             if m.pme_disp else None)
                     return el, disp

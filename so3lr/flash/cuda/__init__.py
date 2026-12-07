@@ -976,14 +976,15 @@ class CudaKernels:
         e, gq, ga0, gc6, f = res[:5]
         return e, gq, ga0, gc6, tuple(f), jnp.zeros((), jnp.int32)
 
-    def pme_spread(self, pos3, w, L, shape):
+    def pme_spread(self, pos3, w, L, shape, bspline=False):
         n0, n1, n2 = (int(v) for v in shape)
         box = jnp.stack([jnp.asarray(L[k], jnp.float64) for k in range(3)])
         return jax.ffi.ffi_call(
             f"{self.prefix}_pme_spread", jax.ShapeDtypeStruct((n0 * n1 * n2,), jnp.float32))(
-            *_f64(pos3), w.astype(jnp.float32), box, n0=np.int64(n0), n1=np.int64(n1), n2=np.int64(n2))
+            *_f64(pos3), w.astype(jnp.float32), box,
+            n0=np.int64(n0), n1=np.int64(n1), n2=np.int64(n2), bspline=np.int64(int(bspline)))
 
-    def pme_gather(self, at, pot, L, shape, inv_v):
+    def pme_gather(self, at, pot, L, shape, inv_v, bspline=False):
         n0, n1, n2 = (int(v) for v in shape)
         m = at[0].shape[0]
         box = jnp.stack([jnp.asarray(L[k], jnp.float64) for k in range(3)])
@@ -991,7 +992,7 @@ class CudaKernels:
         return jax.ffi.ffi_call(
             f"{self.prefix}_pme_gather", (S((m,), jnp.float32),) * 4)(
             *_f64(at), pot.astype(jnp.float32), box, jnp.asarray(inv_v, jnp.float32).reshape(1),
-            n0=np.int64(n0), n1=np.int64(n1), n2=np.int64(n2))
+            n0=np.int64(n0), n1=np.int64(n1), n2=np.int64(n2), bspline=np.int64(int(bspline)))
 
 
 def attach(eng, strict=False, chunk=None, precision=None):

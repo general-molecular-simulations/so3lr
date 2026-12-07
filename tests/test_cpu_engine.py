@@ -1513,3 +1513,75 @@ int main() {{
     env = dict(os.environ, SO3LR_CPU_PIN="1")
     run = subprocess.run([str(exe)], env=env, capture_output=True, text=True, timeout=30)
     assert run.returncode == 0, (run.returncode, run.stderr)
+
+
+@pytest.mark.parametrize("kernels", KERNELS)
+def test_cpu_engine_with_p3m_electrostatics(kernels):
+    """P3M electrostatics (4-node cubic B-spline) on CpuSO3LR matches So3lrCalculator
+    (jaxpme.solvers.p3m) in float64, and its strain derivative matches finite differences."""
+    from so3lr import So3lrCalculator
+    from so3lr.flash.cpu import CpuSO3LR
+    from so3lr.flash.loader import load_params
+
+    atoms = _water()
+    R, box, z = atoms.get_positions(), np.asarray(atoms.cell[:]), atoms.get_atomic_numbers()
+    params, statics = load_params("so3lr-tauri-s-2606", precision="float64", lr_cutoff=LR)
+    eng = CpuSO3LR(params, statics, z, box, kernels=kernels,
+                   pme_electrostatics=(1.0, 1.0), pme_bspline=True)
+    assert eng.kernels == kernels
+    assert all(v > 1 and (v & (v - 1)) == 0 for v in eng.meshes[0])
+
+    e, f, strain = eng.energy_forces_strain(R)
+    ref_atoms = atoms.copy()
+    ref_atoms.calc = So3lrCalculator(
+        model="so3lr-tauri-s-2606", lr_cutoff=LR, dtype=np.float64,
+        kspace_electrostatics="p3m", kspace_smearing=1.0, kspace_spacing=1.0,
+    )
+    _close(atoms, (e, f), (ref_atoms.get_potential_energy(), ref_atoms.get_forces()))
+
+    # Strain derivative matches finite difference of energy along axis 0
+    h = 1e-5
+    s_p, s_m = np.array([1.0 + h, 1.0, 1.0]), np.array([1.0 - h, 1.0, 1.0])
+    ep = eng.energy_forces(R * s_p, box * s_p[:, None])[0]
+    em = eng.energy_forces(R * s_m, box * s_m[:, None])[0]
+    assert abs(strain[0] - (ep - em) / (2 * h)) < 1e-5 * max(1.0, abs(strain[0]))
+
+
+@NEED_CPP
+@pytest.mark.parametrize("precision", ["float64", "float32"])
+def test_cpu_engine_cpp_p3m_matches_jax(precision):
+    """CPU C++ pme.cc B-spline4 P3M electrostatics (+ Lagrange-4 PME dispersion) matches JAX
+    on energy, forces, and per-axis strain in both float64 and float32, and differs from PME."""
+    from so3lr.flash.cpu import CpuSO3LR
+    from so3lr.flash.loader import load_params
+
+    atoms = _water()
+    R, box, z = atoms.get_positions(), np.asarray(atoms.cell[:]), atoms.get_atomic_numbers()
+    params, statics = load_params("so3lr-tauri-s-2606", precision=precision, lr_cutoff=LR)
+    kw = dict(pme_electrostatics=(1.5, 1.0), pme_dispersion=(1.5, 1.0), pme_bspline=True)
+    eng_j = CpuSO3LR(params, statics, z, box, kernels="jax", **kw)
+    eng_c = CpuSO3LR(params, statics, z, box, kernels="cpp", **kw)
+    assert eng_c.kernels == "cpp"
+    assert all(v > 1 and (v & (v - 1)) == 0 for v in eng_c.meshes[0])
+
+    ej, fj, wj = eng_j.energy_forces_strain(R)
+    ec, fc, wc = eng_c.energy_forces_strain(R)
+    ec_ns, fc_ns = eng_c.energy_forces(R)
+    if precision == "float64":
+        assert abs(ec - ej) < 1e-10
+        np.testing.assert_allclose(fc, fj, rtol=0, atol=1e-10)
+        np.testing.assert_allclose(wc, wj, rtol=0, atol=1e-10)
+        assert abs(ec_ns - ec) < 1e-12
+        np.testing.assert_allclose(fc_ns, fc, rtol=0, atol=1e-12)
+    else:
+        assert abs(ec - ej) / len(atoms) < 1e-5
+        np.testing.assert_allclose(fc, fj, rtol=1e-4, atol=5e-4)
+        np.testing.assert_allclose(wc, wj, rtol=5e-4, atol=5e-3)
+        assert abs(ec_ns - ec) / len(atoms) < 1e-6
+        np.testing.assert_allclose(fc_ns, fc, rtol=1e-5, atol=1e-5)
+
+    # Confirm bspline=True actually switches electrostatics away from Lagrange-4 PME in C++
+    eng_pme = CpuSO3LR(params, statics, z, box, kernels="cpp",
+                       pme_electrostatics=(1.5, 1.0), pme_dispersion=(1.5, 1.0), pme_bspline=False)
+    e_pme, _ = eng_pme.energy_forces(R)
+    assert abs(ec - e_pme) > 1e-5

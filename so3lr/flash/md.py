@@ -101,25 +101,30 @@ logger = logging.getLogger("SO3LR")
 
 
 def _pme(settings):
-    """(smearing, spacing) for electrostatics and for dispersion PME, None where off."""
+    """(smearing, spacing) for electrostatics (PME/P3M) and for dispersion (PME), None where off."""
     from so3lr.mlff.utils import kspace_utils as K
     s = settings
 
     def get(key, default):
         return float(s.get(key) if s.get(key) is not None else default)
     el = ((get("kspace_smearing", K.DEFAULT_KSPACE_SMEARING), get("kspace_spacing", K.DEFAULT_KSPACE_SPACING))
-          if s.get("kspace_electrostatics") == "pme" else None)
+          if s.get("kspace_electrostatics") in ("pme", "p3m") else None)
     disp = ((get("kspace_dispersion_smearing", K.DEFAULT_KSPACE_DISPERSION_SMEARING),
              get("kspace_dispersion_spacing", K.DEFAULT_KSPACE_DISPERSION_SPACING))
             if s.get("kspace_dispersion") == "pme" else None)
     return el, disp
 
 
+def _pme_bspline(settings):
+    """True where settings select 4-node cardinal cubic B-spline P3M electrostatics."""
+    return settings.get("kspace_electrostatics") == "p3m"
+
+
 def _engine_inputs(settings, dtype):
     """What both engines (FlashSO3LR, CpuSO3LR) take from settings: (params, statics) of the model
     in dtype's precision, and their keywords total_charge (what the charge embedding sees),
     equilibration_charge (what the charges sum to; each the total charge unless the settings
-    override it), total_spin (the unpaired electrons) and PME's (smearing, spacing) for
+    override it), total_spin (the unpaired electrons) and PME/P3M's (smearing, spacing) for
     electrostatics and dispersion (None where off)."""
     precision = "float64" if dtype == jnp.float64 else "float32"
     params, statics = load_params(settings.get("model_path"), precision=precision,
@@ -131,16 +136,18 @@ def _engine_inputs(settings, dtype):
     return params, statics, dict(total_charge=total_charge if embed is None else float(embed),
                                  total_spin=float(settings.get("num_unpaired_electrons") or 0),
                                  equilibration_charge=total_charge if equil is None else float(equil),
-                                 pme_electrostatics=pme_el, pme_dispersion=pme_disp)
+                                 pme_electrostatics=pme_el, pme_dispersion=pme_disp,
+                                 pme_bspline=_pme_bspline(settings))
 
 
-def _log_pme(label, pme, meshes, statics):
-    """The engines' log of their PME meshes, and the legacy model's warning for k-space."""
-    for what, p, mesh in zip(("electrostatics", "dispersion"), pme, meshes):
+def _log_pme(label, pme, meshes, statics, bspline=False):
+    """The engines' log of their PME/P3M meshes, and the legacy model's warning for k-space."""
+    for what, p, mesh, bs in zip(("electrostatics", "dispersion"), pme, meshes, (bspline, False)):
         if p:
-            logger.info(f"{label}: PME {what}, smearing {p[0]} A, mesh {tuple(mesh)}")
+            tag = "P3M" if bs else "PME"
+            logger.info(f"{label}: {tag} {what}, smearing {p[0]} A, mesh {tuple(mesh)}")
     if statics["legacy"] and pme[0]:
-        warn_legacy_kspace("pme")
+        warn_legacy_kspace("p3m" if bspline else "pme")
 
 
 def build_engine(atoms, settings, dtype, box_margin=None, positions=None):
@@ -234,7 +241,7 @@ def build_engine(atoms, settings, dtype, box_margin=None, positions=None):
         if alone != "fast":
             logger.warning(f"Flash: {n} atoms may not fit the fast mode each of the {eng.P} GPUs runs "
                            f"(one GPU would run {alone})")
-    _log_pme("Flash", (pme_el, pme_disp), (eng.mesh_el, eng.mesh_disp), statics)
+    _log_pme("Flash", (pme_el, pme_disp), (eng.mesh_el, eng.mesh_disp), statics, inputs["pme_bspline"])
     return eng, staged
 
 
@@ -265,7 +272,7 @@ class CpuEngine:
         self.vacuum = in_vacuum(atoms)
         self.rc = float(self.statics["cutoff"])
         if self.vacuum:
-            self._kw.update(pme_electrostatics=None, pme_dispersion=None)
+            self._kw.update(pme_electrostatics=None, pme_dispersion=None, pme_bspline=False)
         self.pme = (self._kw["pme_electrostatics"], self._kw["pme_dispersion"])
         self.net_free = remove_kspace_net_force(settings) and any(self.pme)
         self._kw.update(position_dtype=np.dtype(position_dtype), kernels="cpp", remove_net_force=self.net_free,
@@ -286,7 +293,7 @@ class CpuEngine:
                         "(SO3LR_CPU_INTERLEAVE=0: first touch)")
         if self.vacuum:
             logger.info(f"CPU engine: no box, long-range partners within {cpu.rc_lr:g} A")
-        _log_pme("CPU engine", self.pme, cpu.meshes, self.statics)
+        _log_pme("CPU engine", self.pme, cpu.meshes, self.statics, self._kw["pme_bspline"])
 
     def _meshes(self, L):
         return self.cpu.meshes_for(L)
