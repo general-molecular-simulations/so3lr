@@ -265,3 +265,85 @@ def test_dimer_labels_are_read_from_the_comment_lines(tmp_path, caplog):
     assert _dimer_pairs(path) is None and 'Binding energies skipped' in caplog.text
     (tmp_path / 'plain.xyz').write_text('1\nProperties=species:S:1:pos:R:3\nH 0 0 0\n')
     assert _dimer_pairs(tmp_path / 'plain.xyz') is None
+
+
+def test_evaluators_ignore_nonfinite_ground_truth_labels(monkeypatch):
+    """Unlabeled NaN frames do not poison energy/forces metrics in either
+    so3lr_eval.calculate_metrics or flash.evaluate.evaluate_flash."""
+    import numpy as np
+    from ase.build import molecule
+    from ase.calculators.singlepoint import SinglePointCalculator
+    from so3lr.cli.so3lr_eval import calculate_metrics
+    import so3lr.flash.evaluate as flash_eval
+
+    inputs = {
+        'graph_mask': np.array([True, True, True, False]),
+        'node_mask': np.array([True, True, True, True, False]),
+        'energy': np.array([1.0, np.nan, 3.0, 999.0]),
+        'forces': np.array([
+            [1.0, 0.0, 0.0],
+            [np.nan, np.nan, np.nan],
+            [0.0, 2.0, 0.0],
+            [0.0, 0.0, 3.0],
+            [9.0, 9.0, 9.0],
+        ]),
+    }
+    preds = {
+        'energy': np.array([1.5, 50.0, 2.0, 0.0]),
+        'forces': np.array([
+            [1.5, 0.0, 0.0],
+            [10.0, 10.0, 10.0],
+            [0.0, 3.0, 0.0],
+            [0.0, 0.0, 3.0],
+            [0.0, 0.0, 0.0],
+        ]),
+    }
+    m = calculate_metrics(preds, inputs, ['energy', 'forces'])
+    assert m['energy_count'] == 2
+    assert m['energy_abs_sum'] == pytest.approx(0.5 + 1.0)
+    assert m['energy_sq_sum'] == pytest.approx(0.25 + 1.0)
+    assert m['forces_count'] == 9
+    assert m['forces_abs_sum'] == pytest.approx(0.5 + 1.0)
+    assert m['forces_sq_sum'] == pytest.approx(0.25 + 1.0)
+
+    inputs_all_nan = dict(inputs, energy=np.array([np.nan, np.nan, np.nan, np.nan]))
+    m_nan = calculate_metrics(preds, inputs_all_nan, ['energy'])
+    assert m_nan['energy_count'] == 0
+    assert m_nan['energy_abs_sum'] == 0.0
+    assert m_nan['energy_sq_sum'] == 0.0
+
+    f1 = molecule('H2O')
+    f1.calc = SinglePointCalculator(f1, energy=-10.0, forces=np.zeros((3, 3)))
+    f2 = molecule('H2O')
+    f2.calc = SinglePointCalculator(f2, energy=float('nan'), forces=np.full((3, 3), np.nan))
+    f3 = molecule('H2O')
+    f3.calc = SinglePointCalculator(f3, energy=-12.0, forces=np.ones((3, 3)))
+
+    pred_iter = iter([
+        (-9.5, np.full((3, 3), 0.5)),
+        (-99.0, np.full((3, 3), 50.0)),
+        (-13.0, np.ones((3, 3))),
+    ])
+
+    class _FakeSP:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __call__(self, atoms, charge, spin):
+            e, F = next(pred_iter)
+            return e, F, False
+
+    monkeypatch.setattr(flash_eval, 'SinglePoints', _FakeSP)
+
+    (tot_abs, tot_sq, tot_n), _ = flash_eval.evaluate_flash(
+        frames=[f1, f2, f3],
+        settings={'model_path': 'so3lr-tauri-s-2606'},
+        targets=['energy', 'forces'],
+        keep_predictions=False,
+    )
+    assert tot_n['energy'] == 2
+    assert tot_abs['energy'] == pytest.approx(0.5 + 1.0)
+    assert tot_sq['energy'] == pytest.approx(0.25 + 1.0)
+    assert tot_n['forces'] == 18
+    assert tot_abs['forces'] == pytest.approx(9 * 0.5)
+    assert tot_sq['forces'] == pytest.approx(9 * 0.25)

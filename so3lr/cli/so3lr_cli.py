@@ -1222,6 +1222,30 @@ def _execute_md(settings: Dict[str, Any], settings_source=None, long_range_note=
 # Settings logging
 # ============================================================================
 
+def _to_yaml_plain(value: Any) -> Any:
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, dict):
+        return {_to_yaml_plain(k): _to_yaml_plain(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_to_yaml_plain(v) for v in value]
+    if hasattr(value, 'tolist') and not isinstance(value, (str, bytes)):
+        return value.tolist()
+    return value
+
+
+def _format_yaml_value(value: Any) -> str:
+    """Format a setting value as single-line YAML parseable by ``load_settings_yaml``."""
+    plain = _to_yaml_plain(value)
+    try:
+        dumped = yaml.safe_dump(plain, default_flow_style=True, sort_keys=True, width=10**9).strip()
+    except yaml.representer.RepresenterError:
+        dumped = yaml.safe_dump(str(value), default_flow_style=True, width=10**9).strip()
+    if dumped.endswith('\n...'):
+        dumped = dumped[:-4].strip()
+    return dumped
+
+
 def log_simulation_settings(s: Dict[str, Any], long_range_note: str = '') -> None:
     """Log all simulation settings from the internal settings dict."""
     ensemble = s.get('ensemble', 'nvt')
@@ -1302,11 +1326,7 @@ def log_simulation_settings(s: Dict[str, Any], long_range_note: str = '') -> Non
         elif _k == 'model_path' and _v is None:
             # CLI default is None; the real model resolved is _model (see above).
             _v = _model
-        elif _k == 'observables' and isinstance(_v, tuple):
-            # CLI's --observable is multiple=True (tuple); coerce so the dump
-            # is a YAML list, not a Python tuple repr.
-            _v = list(_v)
-        logger.info(f"    {_k}: {_v}")
+        logger.info(f"    {_k}: {_format_yaml_value(_v)}")
     logger.info("=" * 60)
 
 # ============================================================================

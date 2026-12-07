@@ -1130,6 +1130,70 @@ def test_ase_calculator_refuses_what_flash_cannot_take():
         atoms.get_potential_energy()
 
 
+def test_flash_calculator_metadata_spin_and_array_info_check_state(monkeypatch, caplog):
+    """FlashCalculator handles charge=None, reads OMol25 spin as 2S+1 with its log note,
+    never passes negative unpaired electrons on spin=0/multiplicity=0, invalidates cache
+    on metadata changes, and handles array-valued atoms.info in check_state."""
+    import logging
+    from ase.build import molecule
+    import so3lr.flash.calculator as fc_mod
+    import so3lr.flash.md as flash_md
+
+    calls = []
+
+    class _FakePoints:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __call__(self, atoms, charge=0.0, spin=0.0):
+            calls.append((charge, spin))
+            e = -10.0 + charge + 0.25 * spin
+            return e, np.zeros((len(atoms), 3), dtype=np.float64), False
+
+    monkeypatch.setattr(fc_mod, "validate_options", lambda s: None)
+    monkeypatch.setattr(flash_md, "SinglePoints", _FakePoints)
+
+    calc = fc_mod.FlashCalculator(model="so3lr-tauri-s-2606", precision="float32")
+    o2 = molecule("O2")
+    o2.calc = calc
+
+    with caplog.at_level(logging.INFO, logger="SO3LR"):
+        o2.info = {"charge": None, "spin": 3}
+        e1 = o2.get_potential_energy()
+    assert calls[-1] == (0.0, 2.0)
+    assert e1 == pytest.approx(-9.5)
+    assert "spin=3 in the file is read as 2S+1" in caplog.text
+
+    # In-place spin mutation invalidates the cache.
+    o2.info["spin"] = 1
+    e2 = o2.get_potential_energy()
+    assert calls[-1] == (0.0, 0.0)
+    assert e2 == pytest.approx(-10.0)
+
+    # spin=0 and multiplicity=0 must not produce -1 unpaired electrons.
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="SO3LR"):
+        o2.info = {"charge": 0, "spin": 0}
+        _ = o2.get_potential_energy()
+        assert calls[-1] == (0.0, 0.0)
+        o2.info = {"charge": 0, "multiplicity": 0}
+        _ = o2.get_potential_energy()
+        assert calls[-1] == (0.0, 0.0)
+    assert "read as 2S+1" not in caplog.text
+
+    # Canonical multiplicity takes precedence over spin.
+    o2.info = {"charge": 1, "multiplicity": 2, "spin": 5}
+    e3 = o2.get_potential_energy()
+    assert calls[-1] == (1.0, 1.0)
+    assert e3 == pytest.approx(-8.75)
+
+    # Array-valued atoms.info does not raise ValueError in check_state.
+    other = o2.copy()
+    other.info = {"charge": np.array([1, 2]), "multiplicity": 2}
+    assert "charge" in calc.check_state(other)
+    assert "multiplicity" not in calc.check_state(other)
+
+
 @GPU
 @pytest.mark.parametrize("pme", [None, "pme"])
 def test_eval_on_flash_matches_neighbour_lists(tmp_path, pme):

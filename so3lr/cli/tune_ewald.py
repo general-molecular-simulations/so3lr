@@ -523,7 +523,7 @@ class PMEErrorBounds(EwaldErrorBounds):
         mesh = np.asarray(kspace_grid_shape("pme", spacing, self.cell), np.float64)
         h = float(np.prod(self.sides / mesh) ** (1 / 3))
         return (self.prefactor * math.pi ** 0.25 * math.sqrt(6 * alpha / (2 * p + 1))
-                / self.volume ** (2 / 3) * (2 * alpha * h) ** p / math.factorial(p)
+                / math.sqrt(self.volume) * (2 * alpha * h) ** p / math.factorial(p)
                 * (p / (2 * math.e)) ** (p / 2) * PETERSEN_CONSTANTS[p])
 
 

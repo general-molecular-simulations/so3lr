@@ -66,7 +66,7 @@ def init_so3krates_sparse(
         dispersion_energy_bool: bool = False,
         dispersion_energy_cutoff_lr_damping: Optional[float] = None,
         dispersion_energy_scale: float = 1.0,
-        dispersion_energy_kspace_do_ewald_bool: bool = False,
+        dispersion_energy_kspace_do_ewald_bool: Optional[bool] = None,
         dispersion_energy_kspace_interp_nodes: int = 4,
         zbl_repulsion_bool: bool = False,
         legacy_so3lr_bool: bool = False,  # Use original vanilla-SO3LR heads (learnable ZBL, attention Hirshfeld, no c6 head).

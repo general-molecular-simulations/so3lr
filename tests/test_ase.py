@@ -290,3 +290,111 @@ def test_calculate_hessian_is_forwarded_by_make_ase_calculator():
         'calculate_hessian=True produced no hessian'
     )
     assert water.calc.results['hessian'].shape == (3, 3, 3, 3)
+
+
+def test_ase_calculator_metadata_cache_invalidation_spin_and_free_energy(caplog):
+    """So3lrCalculator invalidates its cache on atoms.info metadata changes, reads
+    OMol25 spin as 2S+1 while ignoring invalid spin<=0 / multiplicity<=0 instead of
+    passing negative unpaired counts, handles charge=None, and populates free_energy."""
+    import logging
+    from ase.build import molecule
+    from so3lr import So3lrCalculator
+
+    calc = So3lrCalculator(model='so3lr-tauri-s-2606', precision='float64')
+
+    o2 = molecule('O2')
+    o2.calc = calc
+    o2.info = {'charge': 0, 'multiplicity': 1}
+    e_singlet = o2.get_potential_energy()
+    assert o2.get_potential_energy(force_consistent=True) == pytest.approx(e_singlet, rel=1e-12, abs=1e-12)
+
+    # Mutating charge/multiplicity in place at fixed geometry invalidates the cache.
+    o2.info['charge'] = 1
+    o2.info['multiplicity'] = 2
+    e_cation = o2.get_potential_energy()
+    assert abs(e_cation - e_singlet) > 1.0
+
+    # OMol25 spin=3 matches multiplicity=3 and logs the convention note.
+    o2.info = {'charge': 0, 'multiplicity': 3}
+    e_triplet_mult = o2.get_potential_energy()
+    assert abs(e_triplet_mult - e_singlet) > 0.05
+    with caplog.at_level(logging.INFO, logger='SO3LR'):
+        o2.info = {'charge': 0, 'spin': 3}
+        e_triplet_spin = o2.get_potential_energy()
+    assert e_triplet_spin == pytest.approx(e_triplet_mult, rel=1e-12, abs=1e-12)
+    assert 'spin=3 in the file is read as 2S+1' in caplog.text
+
+    # spin=0 and multiplicity=0 must not produce -1 unpaired electrons; they fall back to singlet.
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger='SO3LR'):
+        o2.info = {'charge': 0, 'spin': 0}
+        e_spin_zero = o2.get_potential_energy()
+        o2.info = {'charge': 0, 'multiplicity': 0}
+        e_mult_zero = o2.get_potential_energy()
+    assert e_spin_zero == pytest.approx(e_singlet, rel=1e-12, abs=1e-12)
+    assert e_mult_zero == pytest.approx(e_singlet, rel=1e-12, abs=1e-12)
+    assert 'read as 2S+1' not in caplog.text
+
+    # charge=None defaults to neutral without crashing glp.atoms_to_system.
+    o2.info = {'charge': None, 'spin': 1}
+    assert o2.get_potential_energy() == pytest.approx(e_singlet, rel=1e-12, abs=1e-12)
+
+    # Array-valued k_grid/k_smearing in atoms.info compare cleanly in check_state.
+    a = o2.copy()
+    a.info = {'k_grid': np.zeros((4, 4, 4)), 'k_smearing': np.array([2.0])}
+    b = o2.copy()
+    b.info = {'k_grid': np.ones((4, 4, 4)), 'k_smearing': np.array([2.0])}
+    calc.atoms = a
+    changes = calc.check_state(b)
+    assert 'k_grid' in changes
+    assert 'k_smearing' not in changes
+
+
+def test_ase_calculator_reused_across_varying_atom_counts():
+    """Reusing one calculator across structures with different atom counts reallocates
+    its neighbour list cleanly instead of failing with a shape mismatch."""
+    from ase.build import molecule
+    from so3lr import So3lrCalculator
+
+    calc = So3lrCalculator(model='so3lr-tauri-s-2606', precision='float64')
+    h2o = molecule('H2O')
+    ch4 = molecule('CH4')
+
+    h2o.calc = calc
+    e_h2o_first = h2o.get_potential_energy()
+    ch4.calc = calc
+    e_ch4 = ch4.get_potential_energy()
+    h2o.calc = calc
+    e_h2o_second = h2o.get_potential_energy()
+
+    assert np.isfinite(e_ch4)
+    assert e_h2o_second == pytest.approx(e_h2o_first, rel=1e-12, abs=1e-12)
+
+
+def test_ase_calculator_rejects_stress_on_non_periodic_atoms():
+    """Requesting calculate_stress=True on a non-periodic structure raises ValueError."""
+    from ase.build import molecule
+    from so3lr import So3lrCalculator
+
+    atoms = molecule('H2O')
+    atoms.set_pbc(False)
+    atoms.calc = So3lrCalculator(model='so3lr-tauri-s-2606', precision='float64', calculate_stress=True)
+    with pytest.raises(ValueError, match='non-periodic'):
+        atoms.get_potential_energy()
+
+
+def test_ase_calculator_zero_sum_periodic_cell():
+    """A valid periodic cell whose entries sum to zero keeps system.cell populated."""
+    from ase.build import molecule
+    from so3lr import So3lrCalculator
+
+    cell = np.array([[10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [-15.0, -15.0, 10.0]])
+    assert np.isclose(cell.sum(), 0.0)
+    assert np.isclose(abs(np.linalg.det(cell)), 1000.0)
+
+    atoms = molecule('H2O')
+    atoms.set_cell(cell)
+    atoms.set_pbc(True)
+    atoms.calc = So3lrCalculator(model='so3lr-tauri-s-2606', precision='float64', lr_cutoff=10.0)
+    assert np.isfinite(atoms.get_potential_energy())
+    assert np.all(np.isfinite(atoms.get_forces()))
