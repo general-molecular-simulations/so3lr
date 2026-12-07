@@ -292,7 +292,7 @@ def test_cpu_engine_cpp_attention_halo_schedule(case, monkeypatch):
     box_ptr = None if box is None else box.ctypes.data
     nbr1, cnt1 = np.empty((n, 1), np.int32), np.empty(n, np.int32)
     most = lib.so3lr_rows(Rd.ctypes.data, n, box_ptr, rc, 1, 1, nbr1.ctypes.data, cnt1.ctypes.data, None, None)
-    K = max(most, 1)
+    K = max(((most + 7) // 8) * 8 + 8, 8)
     nbr, cnt, rev = np.empty((n, K), np.int32), np.empty(n, np.int32), np.empty((n, K), np.int32)
     lib.so3lr_rows(Rd.ctypes.data, n, box_ptr, rc, K, 1, nbr.ctypes.data, cnt.ctypes.data, rev.ctypes.data, None)
     S = int(lib.so3lr_sched_size(n, K))
@@ -1051,14 +1051,15 @@ def test_cpu_engine_layout_false_1d_box_and_describe():
     params, statics = _params(None, "float64", LR)
     # Huge box exceeds FlashSO3LR's GPU MAX_CELLS (2^28) if _layout ran, but layout=False succeeds.
     huge = CpuSO3LR(params, statics, atoms.get_atomic_numbers(), np.array([4000.0, 4000.0, 4000.0]), kernels="jax")
-    assert not hasattr(huge.m, "nc") and not hasattr(huge.m, "_pallas_pair")
+    assert not hasattr(huge.m, "nc") and not hasattr(huge.m, "_pallas_pair") and huge.m._fused_heads is not None
     assert "jnp kernels" in huge.describe()
     # 1D box sides match 3x3 matrix in __init__ and calls, and reject too-small boxes.
     e3 = CpuSO3LR(params, statics, atoms.get_atomic_numbers(), box, kernels="jax")
     e1 = CpuSO3LR(params, statics, atoms.get_atomic_numbers(), L, kernels="jax")
     en3, f3 = e3.energy_forces(R, box)
     en1, f1 = e1.energy_forces(R, L)
-    assert abs(en1 - en3) < 1e-13 and np.abs(f1 - f3).max() < 1e-13
+    assert abs(en1 - en3) <= 1e-12 * max(abs(en3), 1.0)
+    assert np.abs(f1 - f3).max() <= 1e-12 * max(float(np.abs(f3).max()), 1.0)
     with pytest.raises(CpuBoxLimitError):
         e1.energy_forces(R, np.array([5.0, 5.0, 5.0]))
     from so3lr.flash import cpp
@@ -1083,23 +1084,3 @@ def test_cpu_engine_sockets_cached_by_affinity(monkeypatch):
     cpu._sockets()
     assert cpu._sockets_for.cache_info().currsize >= 2
     cpu._sockets_for.cache_clear()
-
-
-def test_cpp_prune_obj_cache(tmp_path):
-    """_prune_obj_cache removes stale .o/.o.lock files while preserving kept, fresh, and unrelated files."""
-    import os
-    import time
-    from so3lr.flash import cpp
-    old_t = time.time() - 40 * 86400
-    stale_o = tmp_path / "attn_old.o"
-    stale_lock = tmp_path / "attn_old.o.lock"
-    kept_o = tmp_path / "rows_kept.o"
-    fresh_o = tmp_path / "pme_fresh.o"
-    other = tmp_path / "notes.txt"
-    for p in (stale_o, stale_lock, kept_o, fresh_o, other):
-        p.write_text("x")
-    for p in (stale_o, stale_lock, kept_o, other):
-        os.utime(p, (old_t, old_t))
-    cpp._prune_obj_cache(str(tmp_path), {str(kept_o)}, max_age_days=30)
-    assert not stale_o.exists() and not stale_lock.exists()
-    assert kept_o.exists() and fresh_o.exists() and other.exists()

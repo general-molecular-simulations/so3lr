@@ -1655,9 +1655,9 @@ class FlashSO3LR:
         self.maxh = min(self.lr_scratch, n)        # long-range scratch per atom; the layout adjusts it
         self.builds = 0
         self.atoms_per_program = atoms_per_program
+        self._fused_heads = self._build_fused_heads()
         if not layout:
             self.cuda_kernels = None
-            self._fused_heads = None
             self.mesh_el, self.mesh_disp = (None, None) if self.vacuum else check_pme_meshes(
                 self._meshes([float(v) for v in np.diag(box)]))
             return
@@ -1706,23 +1706,26 @@ class FlashSO3LR:
             if self.dtype == jnp.float32:
                 self._pme_spread = pallas_pair.pme_spread_pallas
                 self._pme_gather = pallas_pair.pme_gather_pallas
-        # Pre-fuse the 4 first-layer head GEMMs (energy, charge, a0, c6) for non-legacy models
-        self._fused_heads = None
-        if not self.statics["legacy"]:
-            ep = self.params["observables_0"]
-            pc = ep["electrostatic_energy"]["partial_charges"]
-            h_layers = [
-                ep["energy_dense_regression"],
-                pc["charge_dense_regression_vec"],
-                self.params["observables_2"]["hirshfeld_ratios_dense_regression"],
-                self.params["observables_3"]["c6_ratios_dense_regression"],
-            ]
-            if all("kernel" in l and "bias" in l and l["bias"] is not None for l in h_layers):
-                ws = [l["kernel"] for l in h_layers]
-                bs = [l["bias"] for l in h_layers]
-                splits = np.cumsum([w.shape[1] for w in ws[:-1]]).tolist()
-                self._fused_heads = (jnp.concatenate(ws, axis=1), jnp.concatenate(bs, axis=0), tuple(splits))
         self._build_jit()
+
+    def _build_fused_heads(self):
+        """Pre-fuse the 4 first-layer head GEMMs (energy, charge, a0, c6) for non-legacy models."""
+        if self.statics["legacy"]:
+            return None
+        ep = self.params["observables_0"]
+        pc = ep["electrostatic_energy"]["partial_charges"]
+        h_layers = [
+            ep["energy_dense_regression"],
+            pc["charge_dense_regression_vec"],
+            self.params["observables_2"]["hirshfeld_ratios_dense_regression"],
+            self.params["observables_3"]["c6_ratios_dense_regression"],
+        ]
+        if all("kernel" in l and "bias" in l and l["bias"] is not None for l in h_layers):
+            ws = [l["kernel"] for l in h_layers]
+            bs = [l["bias"] for l in h_layers]
+            splits = np.cumsum([w.shape[1] for w in ws[:-1]]).tolist()
+            return (jnp.concatenate(ws, axis=1), jnp.concatenate(bs, axis=0), tuple(splits))
+        return None
 
     def _layout(self, L):
         """What depends on the box beyond its value: the cell grid's cells per side and

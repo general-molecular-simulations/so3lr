@@ -15,7 +15,6 @@ import re
 import shutil
 import subprocess
 import sys
-import time
 
 try:
     import fcntl
@@ -715,26 +714,6 @@ def _produce(target, lock_path, cmd, label, live=None, live_lock=None, cancel=No
                 os.remove(tmp)
 
 
-OBJ_CACHE_MAX_AGE_DAYS = 30
-
-
-def _prune_obj_cache(obj_dir, keep, max_age_days=OBJ_CACHE_MAX_AGE_DAYS):
-    """Best-effort removal of stale per-source .o (and .o.lock) cache entries older than max_age_days."""
-    cutoff = time.time() - max_age_days * 86400.0
-    try:
-        entries = list(os.scandir(obj_dir))
-    except OSError:
-        return
-    for entry in entries:
-        if entry.path in keep or not entry.name.endswith((".o", ".o.lock")):
-            continue
-        try:
-            if entry.stat().st_mtime < cutoff:
-                os.remove(entry.path)
-        except OSError:
-            pass
-
-
 def _build(cxx, plan, link_flags, out, lock_path):
     """Compile any missing per-source objects in a rolling pool (shared across variants), then
     link into out atomically under its per-library lock. Cancels/kills in-flight compilers on
@@ -772,12 +751,4 @@ def _build(cxx, plan, link_flags, out, lock_path):
         else:
             pool.shutdown(wait=True)
     objs = [obj for _, _, obj in plan]
-    for obj in objs:
-        try:
-            os.utime(obj, None)
-        except OSError:
-            pass
     _produce(out, lock_path, [cxx, *link_flags, *objs], "the link")
-    if objs:
-        keep = set(objs) | {f"{obj}.lock" for obj in objs}
-        _prune_obj_cache(os.path.dirname(objs[0]), keep)
