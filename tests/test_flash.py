@@ -1628,15 +1628,17 @@ GPUS = pytest.mark.skipif(check.device_problem() is not None or len(jax.local_de
 
 
 @GPUS
-@pytest.mark.parametrize("precision,kprec,tol", [
-    ("float64", "strict", 1e-10),
-    ("float32", "strict", 1e-5),
-    ("float32", "fast", 2e-4),
+@pytest.mark.parametrize("precision,kprec,tol,tile", [
+    ("float64", "strict", 1e-10, 4096),
+    ("float32", "strict", 1e-5, 4096),
+    ("float32", "strict", 1e-5, 512),
+    ("float32", "fast", 2e-4, 4096),
+    ("float32", "fast", 2e-4, 512),
 ])
-def test_several_gpus_give_one_gpus_forces(precision, kprec, tol):
+def test_several_gpus_give_one_gpus_forces(precision, kprec, tol, tile):
     """Energy, forces and dE/d(strain) per axis on two and on all visible GPUs as on one: PME
-    for both, an atom count the GPUs do not divide (the last one shares rows); and with
-    neighbour rows too short, widened as on one GPU."""
+    for both, an atom count the GPUs do not divide (the last one shares rows), nl > tile when
+    tile < nl, heads VJP cache reuse on CUDA, and widening neighbour rows on overflow."""
     from so3lr.flash.loader import load_params
     atoms = _water((3, 3, 3))[:-3]
     params, statics = load_params(None, precision=precision, lr_cutoff=10.0)
@@ -1645,7 +1647,10 @@ def test_several_gpus_give_one_gpus_forces(precision, kprec, tol):
     R = jnp.asarray(atoms.get_positions(), statics["dtype"])
     e_ref, f_ref, w_ref = E.FlashSO3LR(*args, **kw).energy_forces_strain(R, diag=True)
     for P in sorted({2, len(jax.local_devices())}):
-        e, f, w = E.FlashSO3LR(*args, devices=P, **kw).energy_forces_strain(R, diag=True)
+        eng = E.FlashSO3LR(*args, devices=P, tile=tile, **kw)
+        e, f, w = eng.energy_forces_strain(R, diag=True)
+        if eng.cuda_kernels is not None:
+            assert eng.cuda_kernels._heads_vjp_hits > 0
         _check(f"energy on {P} GPUs", e, e_ref, tol / 100)
         _check(f"forces on {P} GPUs", f, f_ref, tol)
         _check(f"dE/d(strain) per axis on {P} GPUs", w, w_ref, tol)
@@ -1769,6 +1774,8 @@ CUDA = pytest.mark.skipif(_cuda_kernels_problem() is not None,
 
 # shared memory in bytes: per block (opt-in), per SM, reserved per block
 SMEM_227K, SMEM_163K, SMEM_99K = (232448, 233472, 1024), (166912, 167936, 1024), (101376, 102400, 1024)
+SMEM_208K, SMEM_205K = (208896, 209920, 1024), (204800, 205824, 1024)
+SMEM_80K, SMEM_48K = (81920, 82944, 1024), (49152, 50176, 1024)
 # the kernels' build variants of so3lr-tauri-m and -l (cuda.variant)
 M_VARIANT, L_VARIANT = (128, 4, 24, 32, 0x4321, 48), (256, 8, 48, 64, 0x44332211, 64)
 
@@ -1788,6 +1795,58 @@ def test_cuda_kernel_tiles(monkeypatch, limits, m, l):
         t = build.tiles(var)
         assert (None if t is None else (t["fwd"][:4], t["bwd"][:4])) == want
         assert t is None or max(t["fwd"].smem, t["bwd"].smem) <= limits[0]
+
+
+@pytest.mark.parametrize("limits,var,expect_fit,expect_split,expect_v4", [
+    (SMEM_227K, M_VARIANT, True, False, True),
+    (SMEM_163K, M_VARIANT, True, False, True),
+    (SMEM_99K, M_VARIANT, True, False, False),
+    (SMEM_80K, M_VARIANT, True, True, False),
+    (SMEM_48K, M_VARIANT, False, None, False),
+    (SMEM_227K, L_VARIANT, True, False, True),
+    (SMEM_208K, L_VARIANT, True, False, False),
+    (SMEM_205K, L_VARIANT, True, True, False),
+    (SMEM_163K, L_VARIANT, True, True, False),
+    (SMEM_99K, L_VARIANT, False, None, False),
+])
+def test_cuda_fast_tiles_smem_budget(monkeypatch, limits, var, expect_fit, expect_split, expect_v4):
+    """Fast-mode tile selection and kernel flags stay within total (dynamic + static) shared
+    memory across hardware tiers and gate -DUSE_BWD_V4 accurately."""
+    from so3lr.flash.cuda import build
+    monkeypatch.setattr(build, "smem", lambda: limits)
+    lim = min(limits[0], limits[1] - limits[2])
+    t = build.fast_tiles(var)
+    if not expect_fit:
+        assert t is None
+        return
+    assert t is not None
+    assert t["fwd"].smem <= lim and t["bwd"].smem <= lim
+    assert t["bwd"].split is expect_split
+    flags = build.kernel_flags(var, precision="fast")
+    assert ("-DUSE_BWD_V4" in flags["bwd"][1]) is expect_v4
+    assert f"-DSMEM={t['bwd'].smem}" in flags["bwd"][1]
+    assert f"-DSMEM={t['fwd'].smem}" in flags["fwd"][1]
+
+
+def test_cuda_build_preserves_umask_mode(tmp_path, monkeypatch):
+    """build._build installs compiled libraries with 0o777 & ~umask rather than mkstemp's 0o600."""
+    import os
+    from so3lr.flash.cuda import build
+
+    class _OkProc:
+        returncode = 0
+
+        def communicate(self):
+            return "", ""
+
+        def poll(self):
+            return 0
+
+    monkeypatch.setattr(jax.ffi, "include_dir", lambda: str(tmp_path))
+    monkeypatch.setattr(build.subprocess, "Popen", lambda cmd, **kw: _OkProc())
+    out = str(tmp_path / "lib_test.so")
+    build._build({"test": (out, "test.cu", [])}, "nvcc", "sm_90")
+    assert (os.stat(out).st_mode & 0o777) == (0o777 & ~build._UMASK)
 
 
 def _engine(model, atoms, precision, **kw):
@@ -1928,6 +1987,8 @@ def test_cuda_kernels_for_less_shared_memory(monkeypatch, limits, fits, declines
     shared memory than a block has takes the Pallas kernels."""
     from so3lr.flash import cuda
     from so3lr.flash.cuda import build
+    if build.smem()[0] < limits[0]:
+        pytest.skip(f"this GPU has less shared memory ({build.smem()[0]} B) than simulated {limits[0]} B")
     if build.arch() == "sm_80" and build.smem() == limits:
         pytest.skip("this GPU's own build")
     atoms = _water((3, 3, 3))
@@ -2378,6 +2439,9 @@ def test_cuda_fast_precision(model, monkeypatch):
     """CUDA fast precision (FP16 attention + 22-bit per-atom MLPs) matches float64 energy,
     forces (relative max and RMS), and per-axis strain across all bundled models (including
     non-multiple-of-4 atom counts), jitted and staged."""
+    from so3lr.flash.cuda import build
+    if "tauri-l" in model and build.fast_tiles(L_VARIANT) is None:
+        pytest.skip("the CUDA fast kernels for so3lr-tauri-l need more shared memory than this GPU has")
     for var in ("SO3LR_CUDA_PRECISION", "SO3LR_PALLAS_PRECISION", "SO3LR_FLASH_PRECISION"):
         monkeypatch.delenv(var, raising=False)
     atoms = _water((3, 3, 3))[:-3]  # N=5181 (odd atom count tests 16-byte vector alignment)
@@ -2398,9 +2462,6 @@ def test_cuda_fast_precision(model, monkeypatch):
     _check("staged dE/d(strain) per axis", w2, w, 1e-4)
 
 
-SMEM_80K = (81920, 82944, 1024)
-
-
 @CUDA
 @pytest.mark.parametrize("limits,fits,declines", [
     (SMEM_163K, ["so3lr-tauri-m-2606", "so3lr-tauri-l-2606"], []),
@@ -2412,6 +2473,8 @@ def test_cuda_fast_kernels_for_less_shared_memory(monkeypatch, limits, fits, dec
     tiles do not fit."""
     from so3lr.flash import cuda
     from so3lr.flash.cuda import build
+    if build.smem()[0] < limits[0]:
+        pytest.skip(f"this GPU has less shared memory ({build.smem()[0]} B) than simulated {limits[0]} B")
     atoms = _water((3, 3, 3))
     R = atoms.get_positions()
     refs = {m: _engine(m, atoms, "float64").energy_forces_strain(jnp.asarray(R, jnp.float64), diag=True)
@@ -2505,3 +2568,331 @@ def test_flash_cutoff_boundary_forces_match_float64(kernels):
         jnp.asarray(atoms.positions, jnp.float32))
     assert abs(float(e32) - e64) / len(atoms) < 5e-6
     assert float(np.abs(np.asarray(f32, np.float64) - f64).max()) <= 5e-5
+
+
+@pytest.mark.parametrize("dtype", [jnp.float64, jnp.float32])
+def test_canonical_periodic_wrap_and_grid_agree(dtype):
+    """_wrap, cuda._wrap_order, and build_grid wrap strictly into [0, L) and agree on cell indices
+    at negative subnormals and -1e-16 / -1e-7."""
+    from ase import Atoms
+    from so3lr.flash.cuda import _wrap_order
+
+    L = 200.0
+    np_dt = np.float64 if dtype == jnp.float64 else np.float32
+    sub = np_dt(-5e-324) if dtype == jnp.float64 else np_dt(-1.4e-45)
+    tiny = np_dt(-1e-16) if dtype == jnp.float64 else np_dt(-1e-7)
+    near_L = np.nextafter(np_dt(L), np_dt(0.0))
+    xs = jnp.asarray([sub, tiny, -0.0, 0.0, -tiny, 1.25, near_L, np_dt(L), np_dt(2.0 * L) + tiny, -np_dt(L) + tiny],
+                     dtype=dtype)
+    zeros = jnp.zeros_like(xs)
+    box_d = jnp.asarray([L, L, L], dtype=dtype)
+
+    w = E._wrap(xs, box_d[0])
+    assert bool(jnp.all((w >= 0.0) & (w < box_d[0]))), f"wrap out of [0, L): {w}"
+    assert float(w[0]) == 0.0 and float(w[1]) == 0.0
+
+    order = jnp.arange(xs.shape[0], dtype=jnp.int32)
+    wx_o, _, _ = _wrap_order((xs, zeros, zeros), order, box_d)
+    np.testing.assert_array_equal(np.asarray(wx_o), np.asarray(w))
+
+    atoms = Atoms(numbers=[8] * xs.shape[0], positions=np.zeros((xs.shape[0], 3)), cell=[L, L, L], pbc=True)
+    eng = _engine("so3lr-tauri-s-2606", atoms, "float32", kernels="pallas")
+    eng.box = box_d
+    _, _, cell_of = eng.build_grid((xs, zeros, zeros))
+    nx = eng.nc[0]
+    cx = np.asarray(cell_of) % nx
+    expected_cx = np.clip(np.floor(np.asarray(w) * (np_dt(nx) / np_dt(L))).astype(np.int32), 0, nx - 1)
+    np.testing.assert_array_equal(cx, expected_cx)
+    assert cx[0] == 0 and cx[1] == 0 and cx[2] == 0 and cx[3] == 0
+    assert cx[6] == nx - 1
+
+
+@pytest.mark.parametrize("n", [1, 2, 3, 4, 32, 64])
+@pytest.mark.parametrize("dtype", [jnp.float64, jnp.float32])
+def test_pme_lag4_triton_boundary_wrap(n, dtype):
+    """_pme_lag4_triton places 100% weight at node 0 for tiny negative u and matches _lagrange4."""
+    from so3lr.flash.pallas_pair import _pme_lag4_triton
+
+    np_dt = np.float64 if dtype == jnp.float64 else np.float32
+    tiny = np_dt(-1e-16) if dtype == jnp.float64 else np_dt(-1e-7)
+    sub = np_dt(-5e-324) if dtype == jnp.float64 else np_dt(-1.4e-45)
+    u = jnp.asarray([sub, tiny, -0.0, 0.0, -tiny, 0.37, n - 0.25, float(n) + tiny, float(n), 2.5 * n + 0.13],
+                    dtype=dtype)
+
+    idx_t, w_t, dw_t = _pme_lag4_triton(u, n)
+    idx_arr = np.stack([np.asarray(v) for v in idx_t], axis=0)
+    w_arr = np.stack([np.asarray(v) for v in w_t], axis=0)
+    dw_arr = np.stack([np.asarray(v) for v in dw_t], axis=0)
+
+    assert np.all((idx_arr >= 0) & (idx_arr < n))
+    np.testing.assert_allclose(w_arr.sum(axis=0), 1.0, atol=1e-6)
+    np.testing.assert_allclose(dw_arr.sum(axis=0), 0.0, atol=1e-5)
+
+    for col in (0, 1, 2, 3, 7, 8):
+        node_weights = np.zeros(n, dtype=np.float64)
+        for k in range(4):
+            node_weights[idx_arr[k, col]] += w_arr[k, col]
+        assert abs(node_weights[0] - 1.0) < 1e-6, f"n={n} dtype={dtype} col={col}: {node_weights}"
+
+    if n >= 4:
+        grid = np.sin(2.0 * np.pi * np.arange(n) / n)
+        idx_r, w_r, _ = E._lagrange4(u, n, jnp.float32)
+        val_t = sum(w_arr[k] * grid[idx_arr[k]] for k in range(4))
+        val_r = sum(np.asarray(w_r[k]) * grid[np.asarray(idx_r[k])] for k in range(4))
+        np.testing.assert_allclose(val_t, val_r, atol=1e-5)
+
+
+def test_switch_finite_at_boundaries():
+    """engine._switch produces finite values and analytic derivatives near on/off."""
+    for dt in (jnp.float32, jnp.float64):
+        np_dt = np.float32 if dt == jnp.float32 else np.float64
+        on, off = np_dt(0.0), np_dt(1.5)
+        xs = jnp.asarray([0.0, 1e-30, 1e-20, 1e-10, 0.5, 1.0, np.nextafter(off, np_dt(0.0)), off, 2.0], dtype=dt)
+        f, df = E._switch(xs, on, off)
+        assert bool(jnp.all(jnp.isfinite(f))) and bool(jnp.all(jnp.isfinite(df)))
+        assert float(f[0]) == 1.0 and float(df[0]) == 0.0
+        assert float(f[2]) == 1.0 and float(df[2]) == 0.0
+        assert float(f[-2]) == 0.0 and float(df[-2]) == 0.0
+        interior = jnp.asarray([0.5, 1.0], dtype=dt)
+        g_int = jax.vmap(jax.grad(lambda x: E._switch(x, on, off)[0]))(interior)
+        np.testing.assert_allclose(np.asarray(df[4:6]), np.asarray(g_int), rtol=1e-5, atol=1e-5)
+
+        rc = np_dt(58.35)
+        on2 = np_dt(0.45) * rc
+        x2 = jnp.asarray([on2, np.nextafter(on2, rc), np.nextafter(rc, np_dt(0.0)), rc], dtype=dt)
+        f2, df2 = E._switch(x2, on2, rc)
+        assert bool(jnp.all(jnp.isfinite(f2))) and bool(jnp.all(jnp.isfinite(df2)))
+
+
+def test_invalid_boxes_rejected():
+    """box_problem, _periodic_problem, FlashSO3LR, and So3lrEngine reject negative, zero, and
+    non-finite boxes (including off-diagonal NaNs)."""
+    import math
+    from ase import Atoms
+    from so3lr.engine import So3lrEngine
+    from so3lr.flash.loader import load_params
+
+    params, statics = load_params("so3lr-tauri-s-2606", precision="float32", lr_cutoff=12.0)
+    z = np.array([8, 1, 1], dtype=np.int32)
+    bad_sides = [
+        [-20.0, 20.0, 20.0],
+        [0.0, 20.0, 20.0],
+        [math.nan, 20.0, 20.0],
+        [math.inf, 20.0, 20.0],
+        [-math.inf, 20.0, 20.0],
+    ]
+    for bad_L in bad_sides:
+        assert check.box_problem(bad_L, 4.5, 12.0, images=True) is not None
+        assert check.box_problem(bad_L, 4.5, 12.0, images=False) is not None
+        with pytest.raises(ValueError):
+            E.FlashSO3LR(params, statics, z, np.diag(bad_L), kernels="pallas")
+
+    offdiag_nan = np.diag([30.0, 30.0, 30.0])
+    offdiag_nan[0, 1] = np.nan
+    atoms_nan = Atoms(numbers=z, positions=np.zeros((3, 3)), cell=offdiag_nan, pbc=True)
+    assert check._periodic_problem(atoms_nan) is not None
+    with pytest.raises(ValueError, match="non-finite"):
+        E.FlashSO3LR(params, statics, z, offdiag_nan, kernels="pallas")
+
+    eng = So3lrEngine(z, engine="standard")
+    for bad_box in (np.diag([np.nan, 30.0, 30.0]), offdiag_nan):
+        with pytest.raises(ValueError, match="non-finite"):
+            eng(np.zeros((3, 3)), box=bad_box)
+    assert not eng._minimum_image_works(np.diag([-30.0, 30.0, 30.0]))
+    assert not eng._minimum_image_works(np.diag([0.0, 30.0, 30.0]))
+    assert eng._minimum_image_works(np.diag([30.0, 30.0, 30.0]))
+
+
+def test_set_box_toggles_pallas_pair():
+    """set_box disables _pallas_pair when shrinking into images=True and re-enables it when the
+    box grows back to images=False."""
+    from ase import Atoms
+    from so3lr.flash.pallas_pair import PallasPair
+
+    atoms = Atoms(numbers=[8, 1, 1, 8, 1, 1], positions=np.zeros((6, 3)), cell=[30.0, 30.0, 30.0], pbc=True)
+    eng = _engine("so3lr-tauri-s-2606", atoms, "float32", keep_attention=True, kernels="pallas")
+    assert eng.images is False and isinstance(eng._pallas_pair, PallasPair)
+
+    eng.set_box([8.0, 8.0, 8.0])
+    assert eng.images is True and eng._pallas_pair is None
+
+    eng.set_box([30.0, 30.0, 30.0])
+    assert eng.images is False and isinstance(eng._pallas_pair, PallasPair)
+
+
+@pytest.mark.parametrize("n,nl,tile,r0", [
+    (20, 10, 4, 0),
+    (20, 10, 4, 10),
+    (19, 10, 4, 0),
+    (19, 10, 4, 9),
+])
+def test_multigpu_map_rows_and_heads_vjp_cache(n, nl, tile, r0):
+    """_map_rows indexes local (nl, ...) and global (n, ...) arrays consistently on P > 1, and
+    CudaKernels.head_backward hits the cached VJP for both local and global x."""
+    from so3lr.flash.cuda import CudaKernels
+
+    fake_cls = type("_FakeMultiGpuEng", (E.FlashSO3LR,), {"_r0": property(lambda self: jnp.int32(r0))})
+    eng = object.__new__(fake_cls)
+    eng.P, eng.n, eng.nl, eng.tile, eng.disp = 2, n, nl, tile, True
+
+    x_local = jnp.arange(r0, r0 + nl, dtype=jnp.float32)[:, None] * jnp.ones((1, 8), jnp.float32)
+    x_global = jnp.arange(n, dtype=jnp.float32)[:, None] * jnp.ones((1, 8), jnp.float32)
+    g_global = jnp.arange(n, dtype=jnp.float32) + 100.0
+    w_local = jnp.full((nl,), 2.0, jnp.float32)
+
+    assert eng._mine(x_local) is x_local
+    np.testing.assert_allclose(eng._mine(g_global), g_global[r0:r0 + nl])
+
+    (out,) = eng._map_rows(
+        lambda start, x_t, g_t, w_t: (x_t * 10.0 + g_t[:, None] + w_t[:, None],),
+        [x_local, g_global, w_local], [x_local],
+    )
+    assert out.shape == (nl, 8)
+    np.testing.assert_allclose(out, x_local * 10.0 + g_global[r0:r0 + nl, None] + w_local[:, None], rtol=0, atol=0)
+
+    ck = object.__new__(CudaKernels)
+    ck.eng, ck._heads_prec, ck._heads_vjp, ck._heads_vjp_hits = eng, "highest", None, 0
+    ck._orig_heads = lambda xx, zz: (xx.sum(-1) * zz.astype(jnp.float32), xx[:, 0] * 2.0, xx[:, 1] * 3.0, xx[:, 2] * 4.0)
+    ck._orig_head_backward = lambda *a, **kw: (_ for _ in ()).throw(AssertionError("expected VJP cache hit"))
+
+    z_global = jnp.arange(1, n + 1, dtype=jnp.int32)
+    z_local = eng._mine(z_global)
+    g_raw = jnp.arange(n, dtype=jnp.float32)
+    ga0 = jnp.arange(n, dtype=jnp.float32) * 0.5
+    gc6 = jnp.arange(n, dtype=jnp.float32) * 0.25
+    w_e = jnp.linspace(1.0, 2.0, n, dtype=jnp.float32)
+    expected = (w_e[r0:r0 + nl] * z_local.astype(jnp.float32))[:, None] * jnp.ones((1, 8), jnp.float32)
+    expected = expected.at[:, 0].add(2.0 * g_raw[r0:r0 + nl])
+    expected = expected.at[:, 1].add(3.0 * ga0[r0:r0 + nl])
+    expected = expected.at[:, 2].add(4.0 * gc6[r0:r0 + nl])
+
+    for i, x_arg in enumerate((x_local, x_global), start=1):
+        ck.heads(x_arg, z_global)
+        assert ck._heads_vjp is not None and ck._heads_vjp[0] is x_arg
+        gx = ck.head_backward(x_arg, g_raw, ga0, gc6, w_e=w_e)
+        assert ck._heads_vjp_hits == i and gx.shape == (nl, 8)
+        np.testing.assert_allclose(gx, expected, rtol=1e-5, atol=1e-5)
+
+
+@CUDA
+def test_cuda_boundary_wrap_large_box():
+    """CUDA energy and forces are continuous across x = +1e-16, -1e-16, and -5e-324 in a 200 A box
+    (ncells > 65536)."""
+    from so3lr.flash.loader import load_params
+
+    params, statics = load_params("so3lr-tauri-s-2606", precision="float32", lr_cutoff=12.0)
+    z = np.array([8, 1, 1, 8, 1, 1], dtype=np.int32)
+    box = np.diag([200.0, 200.0, 200.0])
+    R0 = np.array([
+        [0.0, 0.0, 0.0], [0.757, 0.586, 0.0], [-0.757, 0.586, 0.0],
+        [2.9, 0.0, 0.0], [3.657, 0.586, 0.0], [2.143, 0.586, 0.0],
+    ], dtype=np.float64)
+    eng = E.FlashSO3LR(params, statics, z, box, keep_attention=True, kernels="cuda")
+
+    R_pos = R0.copy()
+    R_pos[0, 0] = 1e-16
+    e_pos, f_pos = eng.energy_forces(jnp.asarray(R_pos, jnp.float64))
+    for x_neg in (-1e-16, -5e-324):
+        R_neg = R0.copy()
+        R_neg[0, 0] = x_neg
+        e_neg, f_neg = eng.energy_forces(jnp.asarray(R_neg, jnp.float64))
+        assert abs(float(e_neg) - float(e_pos)) < 1e-4
+        assert float(np.max(np.abs(np.asarray(f_neg) - np.asarray(f_pos)))) < 1e-4
+
+
+@GPU
+def test_gpu_set_box_toggles_pallas_pair():
+    """On GPU, shrinking a Pallas engine into images=True disables _pallas_pair and growing back
+    re-enables it with matching energy and forces."""
+    from so3lr.flash.loader import load_params
+    from so3lr.flash.pallas_pair import PallasPair
+
+    params, statics = load_params("so3lr-tauri-s-2606", precision="float32", lr_cutoff=12.0)
+    z = np.array([8, 1, 1, 8, 1, 1], dtype=np.int32)
+    R = jnp.asarray([
+        [1.0, 1.0, 1.0], [1.757, 1.586, 1.0], [0.243, 1.586, 1.0],
+        [4.0, 1.0, 1.0], [4.757, 1.586, 1.0], [3.243, 1.586, 1.0],
+    ], jnp.float64)
+    eng = E.FlashSO3LR(params, statics, z, np.diag([30.0, 30.0, 30.0]), keep_attention=True, kernels="pallas")
+    e0, f0 = eng.energy_forces(R)
+    assert isinstance(eng._pallas_pair, PallasPair)
+
+    eng.set_box([8.0, 8.0, 8.0])
+    assert eng.images is True and eng._pallas_pair is None
+    e_sm, f_sm = eng.energy_forces(R)
+    assert np.isfinite(float(e_sm)) and np.all(np.isfinite(np.asarray(f_sm)))
+
+    eng.set_box([30.0, 30.0, 30.0])
+    assert eng.images is False and isinstance(eng._pallas_pair, PallasPair)
+    e1, f1 = eng.energy_forces(R)
+    _check("energy after growing box back", e1, e0, 1e-5)
+    _check("forces after growing box back", f1, f0, 1e-4)
+
+
+@CUDA
+def test_cuda_switching_boundary_and_long_range_dispersion():
+    """CUDA switching stays finite and accurate near rc_lr (nextafter(rc_lr, 0)) and long-distance
+    dispersion at r >= 299 A avoids float32 batch-reciprocal overflow."""
+    from so3lr.flash.loader import load_params
+
+    params, statics = load_params("so3lr-tauri-s-2606", precision="float32", lr_cutoff=58.35)
+    z = np.array([8, 1, 1, 8, 1, 1], dtype=np.int32)
+    r_edge = float(np.nextafter(np.float32(58.35), np.float32(0.0)))
+    R = jnp.asarray([
+        [0.0, 0.0, 0.0], [0.757, 0.586, 0.0], [-0.757, 0.586, 0.0],
+        [r_edge, 0.0, 0.0], [r_edge + 0.757, 0.586, 0.0], [r_edge - 0.757, 0.586, 0.0],
+    ], jnp.float64)
+    box = np.diag([150.0, 150.0, 150.0])
+    e, f = E.FlashSO3LR(params, statics, z, box, keep_attention=True, kernels="cuda").energy_forces(R)
+    assert np.isfinite(float(e)) and np.all(np.isfinite(np.asarray(f)))
+    params64, statics64 = load_params("so3lr-tauri-s-2606", precision="float64", lr_cutoff=58.35)
+    e_ref, f_ref = E.FlashSO3LR(params64, statics64, z, box, kernels="pallas").energy_forces(R)
+    _check("switching boundary energy", e, e_ref, 5e-4)
+    _check("switching boundary forces", f, f_ref, 1e-3)
+
+    params_d, statics_d = load_params("so3lr-tauri-s-2606", precision="float32", lr_cutoff=400.0)
+    statics_d = dict(statics_d, electrostatic_energy_scale=0.0)
+    zc = np.array([6, 6], dtype=np.int32)
+    Rc = jnp.asarray([[0.0, 0.0, 0.0], [305.0, 0.0, 0.0]], jnp.float64)
+    box_c = np.diag([900.0, 900.0, 900.0])
+    _, fc = E.FlashSO3LR(params_d, statics_d, zc, box_c, keep_attention=True, kernels="cuda").energy_forces(Rc)
+    _, fp = E.FlashSO3LR(params_d, statics_d, zc, box_c, keep_attention=True, kernels="pallas").energy_forces(Rc)
+    assert float(fc[0, 0]) != 0.0
+    np.testing.assert_allclose(np.asarray(fc[0, 0]), np.asarray(fp[0, 0]), rtol=1e-2)
+
+
+@GPU
+def test_pallas_lr_newton_symmetric_per_atom_energy():
+    """The fallback Newton LR Pallas kernel splits each pair's electrostatic and dispersion energy
+    symmetrically (0.5 each) between both atoms, matching the float64 reference kernel."""
+    from so3lr.flash import pallas_pair
+    from so3lr.flash.loader import load_params
+
+    params32, statics32 = load_params("so3lr-tauri-s-2606", precision="float32", lr_cutoff=12.0)
+    params64, statics64 = load_params("so3lr-tauri-s-2606", precision="float64", lr_cutoff=12.0)
+    z = np.array([6, 6], dtype=np.int32)
+    box = np.diag([300.0, 300.0, 300.0])  # 66^3 = 287496 cells > 262144 -> _lr_newton_kernel
+    R = jnp.asarray([[0.0, 0.0, 0.0], [6.0, 0.0, 0.0]], jnp.float64)
+    eng32 = E.FlashSO3LR(params32, statics32, z, box, keep_attention=True, kernels="pallas")
+    eng64 = E.FlashSO3LR(params64, statics64, z, box, kernels="pallas")
+    assert eng32.nc[0] * eng32.nc[1] * eng32.nc[2] > 262144
+
+    pos3_32 = eng32._pos3(R)
+    grid32 = eng32.build_grid(pos3_32)
+    q32 = jnp.asarray([0.5, -0.5], jnp.float32)
+    ones32 = jnp.ones((2,), jnp.float32)
+    e_out, *_ = pallas_pair.lr_newton(
+        eng32, pos3_32, grid32, q32, ones32, ones32, jnp.zeros((2,), jnp.float32), eng32._fw_zeros()
+    )
+    pos3_64 = eng64._pos3(R)
+    grid64 = eng64.build_grid(pos3_64)
+    q64 = jnp.asarray([0.5, -0.5], jnp.float64)
+    ones64 = jnp.ones((2,), jnp.float64)
+    e_ref, *_ = eng64._long_range(
+        pos3_64, grid64, q64, ones64, ones64, jnp.zeros((2,), jnp.float64), eng64._fw_zeros()
+    )
+    e_out_np = np.asarray(e_out, np.float64)
+    e_ref_np = np.asarray(e_ref, np.float64)
+    assert e_out_np[0] != 0.0 and e_out_np[1] != 0.0
+    np.testing.assert_allclose(e_out_np[0], e_out_np[1], rtol=1e-6)
+    np.testing.assert_allclose(e_out_np, e_ref_np, rtol=1e-4)

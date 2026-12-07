@@ -338,8 +338,18 @@ static_assert(sizeof(B7V4Stage::DZ) + sizeof(B7V4Stage::DU) >= (size_t)3 * 4 * T
               "S.DU + S.DZ holds scr_cc + scr_ga + scr_gr");
 static_assert(TP * NH * 8 >= EPI_PARTS * TP * 3, "E.SCP holds epilogue angular partials");
 
+struct alignas(16) B7V4StaticSmem {
+  FilterW1 WA;
+  sm_t WA_sm[2][8][SH + 8];
+};
+
 constexpr int B4_W_BYTES = ((NCH_B * FC * KD_STR * (int)sizeof(sm_t) + 15) / 16) * 16;
 constexpr int B7_V4_SMEM = B4_W_BYTES + NST * (int)sizeof(B7V4Stage) + (int)sizeof(B7V4Epi);
+constexpr int B7_V4_STATIC_SMEM = (int)sizeof(B7V4StaticSmem);
+#ifdef SMEM
+static_assert(B7_V4_SMEM + B7_V4_STATIC_SMEM <= SMEM,
+              "bwd7_v4 total shared memory (dynamic + static) exceeds build.py SMEM budget");
+#endif
 
 template <int W>
 __device__ __forceinline__ void b4_prod_ev_quarter(const B7Params& p, B7V4Stage& S, bool rvalid, int4 pi,
@@ -764,8 +774,9 @@ __global__ void __launch_bounds__(NTH, CTAS) bwd7_v4(B7Params p) {
   sm_t* B = reinterpret_cast<sm_t*>(sm_raw);
   B7V4Stage* st = reinterpret_cast<B7V4Stage*>(sm_raw + B4_W_BYTES);
   B7V4Epi* Es = reinterpret_cast<B7V4Epi*>(st + NST);
-  __shared__ FilterW1 WA;
-  __shared__ sm_t WA_sm[2][8][SH + 8];
+  __shared__ B7V4StaticSmem sw;
+  auto& WA = sw.WA;
+  auto& WA_sm = sw.WA_sm;
 
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
   for (int i = tid; i < NCH_B * KD * FC; i += NTH) {
@@ -1272,7 +1283,19 @@ constexpr int B3_BV_BYTES = NCH_B * FC * BVW * (int)sizeof(float);
 constexpr int B3_BW_BYTES = NCH_B * SH * BSW * (int)sizeof(float);
 constexpr int B3_W_BYTES = B3_BV_BYTES + B3_BW_BYTES;
 #endif
+struct alignas(16) B7V3StaticSmem {
+  float WA[NCH_B][NH + 1][SH];
+#if PREC >= 2
+  sm_t WA_sm[NCH_B][8][SH + 8];
+#endif
+};
+
 constexpr int B7_V3_SMEM = B3_W_BYTES + NST * (int)sizeof(B7V3Stage) + (int)sizeof(B7V3Epi);
+constexpr int B7_V3_STATIC_SMEM = (int)sizeof(B7V3StaticSmem);
+#ifdef SMEM
+static_assert(B7_V3_SMEM + B7_V3_STATIC_SMEM <= SMEM,
+              "bwd7_v3 total shared memory (dynamic + static) exceeds build.py SMEM budget");
+#endif
 
 // NPW=4: 4 warps x 32 lanes (1 quarter per warp, 1 row per lane) with vectorized float4/float2 ev & gdev loads!
 constexpr int MQ_B3 = M / 4;
@@ -1662,9 +1685,10 @@ __global__ void __launch_bounds__(NTH, CTAS) bwd7_v3(B7Params p) {
 #endif
   B7V3Stage* st = reinterpret_cast<B7V3Stage*>(sm_raw + B3_W_BYTES);
   B7V3Epi* Es = reinterpret_cast<B7V3Epi*>(st + NST);
-  __shared__ FilterW1 WA;
+  __shared__ B7V3StaticSmem sw;
+  auto& WA = sw.WA;
 #if PREC >= 2
-  __shared__ sm_t WA_sm[2][8][SH + 8];
+  auto& WA_sm = sw.WA_sm;
 #endif
 
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
@@ -1678,9 +1702,9 @@ __global__ void __launch_bounds__(NTH, CTAS) bwd7_v3(B7Params p) {
                            : (ch ? p.vr2 : p.vr1)[(k - SH) * F + col];
     B[(cl * FC + col) * KD_STR + k] = b_to_sm(v);
   }
-  for (int i = tid; i < 2 * 8 * SH; i += NTH) {
-    const int ch = i / (8 * SH), d = (i / SH) % 8, k = i % SH;
-    WA_sm[ch][d][k] = b_to_sm(d < NH ? (ch ? p.wa2 : p.wa1)[d * SH + k] : 0.f);
+  for (int i = tid; i < NCH_B * 8 * SH; i += NTH) {
+    const int cl = i / (8 * SH), ch = ch0 + cl, d = (i / SH) % 8, k = i % SH;
+    WA_sm[cl][d][k] = b_to_sm(d < NH ? (ch ? p.wa2 : p.wa1)[d * SH + k] : 0.f);
   }
 #else
   for (int i = tid; i < NCH_B * R * FC; i += NTH) {
@@ -1692,9 +1716,9 @@ __global__ void __launch_bounds__(NTH, CTAS) bwd7_v3(B7Params p) {
     Bw[(cl * SH + k) * BSW + col] = (ch ? p.wb2 : p.wb1)[k * F + col];
   }
 #endif
-  for (int i = tid; i < 2 * (NH + 1) * SH; i += NTH) {
-    const int ch = i / ((NH + 1) * SH), r = (i / SH) % (NH + 1), k = i % SH;
-    WA[ch][r][k] = r < NH ? (ch ? p.wa2 : p.wa1)[r * SH + k] : (ch ? p.ba2 : p.ba1)[k];
+  for (int i = tid; i < NCH_B * (NH + 1) * SH; i += NTH) {
+    const int cl = i / ((NH + 1) * SH), ch = ch0 + cl, r = (i / SH) % (NH + 1), k = i % SH;
+    WA[cl][r][k] = r < NH ? (ch ? p.wa2 : p.wa1)[r * SH + k] : (ch ? p.ba2 : p.ba1)[k];
   }
   __syncthreads();
 
@@ -1865,9 +1889,9 @@ __global__ void __launch_bounds__(NTH, CTAS) bwd7_v3(B7Params p) {
 #pragma unroll
         for (int j = 0; j < HU; ++j) {
           const int k = j * NQ + qt;
-          float zz = WA[ch][NH][k];
+          float zz = WA[cl][NH][k];
 #pragma unroll
-          for (int d = 0; d < NH; ++d) zz = fmaf(cc_rd[rd][d], WA[ch][d][k], zz);
+          for (int d = 0; d < NH; ++d) zz = fmaf(cc_rd[rd][d], WA[cl][d][k], zz);
           const float sg = __fdividef(1.f, 1.f + __expf(-zz));
 #if PREC >= 2 && NCH_B == 2
           S.DZ[cl][row][k] = b_to_sm(sg * (1.f + zz * (1.f - sg)));
@@ -2117,7 +2141,7 @@ __global__ void __launch_bounds__(NTH, CTAS) bwd7_v3(B7Params p) {
           }
         }
         uint32_t wb0, wb1;
-        b_ldm_b1_16(wb0, wb1, &WA_sm[ch][0][nh0], SH + 8, lane);
+        b_ldm_b1_16(wb0, wb1, &WA_sm[cl][0][nh0], SH + 8, lane);
 #pragma unroll
         for (int mt = 0; mt < MT; ++mt) {
           const int r0 = mt * 16 + g, r1 = r0 + 8;
@@ -2349,8 +2373,8 @@ __global__ void __launch_bounds__(NTH, CTAS) bwd7_v3(B7Params p) {
             const float v10 = gz[mt][nt][2] * z1.x, v11 = gz[mt][nt][3] * z1.y;
 #pragma unroll
             for (int d = 0; d < NH; ++d) {
-              gc[mt][0][d] = fmaf(v00, WA[ch][d][k], fmaf(v01, WA[ch][d][k + 1], gc[mt][0][d]));
-              gc[mt][1][d] = fmaf(v10, WA[ch][d][k], fmaf(v11, WA[ch][d][k + 1], gc[mt][1][d]));
+              gc[mt][0][d] = fmaf(v00, WA[cl][d][k], fmaf(v01, WA[cl][d][k + 1], gc[mt][0][d]));
+              gc[mt][1][d] = fmaf(v10, WA[cl][d][k], fmaf(v11, WA[cl][d][k + 1], gc[mt][1][d]));
             }
           }
         }
@@ -2722,28 +2746,24 @@ __global__ void __launch_bounds__(GW_BWD * 32, GMINBLK) bwd_gather(GatherParams 
   else if (my_m < M + NFW) p.f_out[(size_t)(my_m - M) * p.n + a] = p.f_in[(size_t)(my_m - M) * p.n + a] + sv;
 }
 
-static uint64_t g_bwd_smem_mask = 0;
+static std::atomic<uint64_t> g_bwd_smem_mask{0};
 extern "C" int InitBwd7Smem(int dev) {
+  DeviceGuard guard(dev);
+  if (guard.err != cudaSuccess) return (int)guard.err;
   cudaError_t err = cudaSuccess;
-  int orig = 0;
-  const bool sw = (dev >= 0 && cudaGetDevice(&orig) == cudaSuccess && orig != dev);
-  if (sw) {
-    err = cudaSetDevice(dev);
-    if (err != cudaSuccess) return (int)err;
-  }
 #ifdef USE_BWD_V4
   if (B7_V4_SMEM > 48 * 1024) err = cudaFuncSetAttribute(bwd7_v4, cudaFuncAttributeMaxDynamicSharedMemorySize, B7_V4_SMEM);
 #else
   if (B7_V3_SMEM > 48 * 1024) err = cudaFuncSetAttribute(bwd7_v3, cudaFuncAttributeMaxDynamicSharedMemorySize, B7_V3_SMEM);
 #endif
-  if (sw) cudaSetDevice(orig);
-  if (err == cudaSuccess && dev >= 0 && dev < 64) g_bwd_smem_mask |= (1ULL << dev);
+  if (err == cudaSuccess && dev >= 0 && dev < 64)
+    g_bwd_smem_mask.fetch_or(1ULL << dev, std::memory_order_relaxed);
   return (int)err;
 }
 static void maybe_init_bwd_smem(cudaStream_t stream) {
   int dev = 0;
   if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return;
-  if (g_bwd_smem_mask & (1ULL << dev)) return;
+  if (g_bwd_smem_mask.load(std::memory_order_relaxed) & (1ULL << dev)) return;
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
   if (cudaStreamIsCapturing(stream, &cap) == cudaSuccess && cap == cudaStreamCaptureStatusNone) InitBwd7Smem(dev);
 }

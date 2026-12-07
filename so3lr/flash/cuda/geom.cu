@@ -25,11 +25,6 @@ __device__ __forceinline__ void geom_red_add(float* addr, float val) {
 // ===================================================================================== //
 // 1. BuildGridFast: CUDA counting sort for up to 65,536 cells (< 0.1 ms for 98k atoms)
 // ===================================================================================== //
-__device__ __forceinline__ double geom_wrap_box(double x, double L) {
-  double w = x - L * floor(x / L);
-  return (w >= L) ? (w - L) : (w < 0.0 ? w + L : w);
-}
-
 __global__ void bg_count_cells(const double* __restrict__ px, const double* __restrict__ py,
                                const double* __restrict__ pz, const double* __restrict__ box,
                                int* __restrict__ cell_of, int* __restrict__ cell_cnt,
@@ -37,9 +32,9 @@ __global__ void bg_count_cells(const double* __restrict__ px, const double* __re
   const int a = blockIdx.x * 256 + threadIdx.x;
   if (a >= n) return;
   const double Lx = box[0], Ly = box[1], Lz = box[2];
-  const double wx = geom_wrap_box(__ldg(px + a), Lx);
-  const double wy = geom_wrap_box(__ldg(py + a), Ly);
-  const double wz = geom_wrap_box(__ldg(pz + a), Lz);
+  const double wx = wrap_box(__ldg(px + a), Lx);
+  const double wy = wrap_box(__ldg(py + a), Ly);
+  const double wz = wrap_box(__ldg(pz + a), Lz);
   const int cx = min(max((int)floor(wx * ((double)NX / Lx)), 0), NX - 1);
   const int cy = min(max((int)floor(wy * ((double)NY / Ly)), 0), NY - 1);
   const int cz = min(max((int)floor(wz * ((double)NZ / Lz)), 0), NZ - 1);
@@ -125,9 +120,9 @@ __global__ void bg_scatter_atoms(const double* __restrict__ px, const double* __
   const int c = cell_of[a];
   const int slot = atomicAdd(cell_cur + c, 1);
   order[slot] = a;
-  px_o[slot] = geom_wrap_box(__ldg(px + a), box[0]);
-  py_o[slot] = geom_wrap_box(__ldg(py + a), box[1]);
-  pz_o[slot] = geom_wrap_box(__ldg(pz + a), box[2]);
+  px_o[slot] = wrap_box(__ldg(px + a), box[0]);
+  py_o[slot] = wrap_box(__ldg(py + a), box[1]);
+  pz_o[slot] = wrap_box(__ldg(pz + a), box[2]);
 }
 
 static ffi::Error BuildGridFastImpl(cudaStream_t stream,
@@ -192,9 +187,9 @@ __global__ void __launch_bounds__(ELL_WPB * 32, 4) ell_sort_kernel(EllSortParams
 
   const double Lx = p.box[0], Ly = p.box[1], Lz = p.box[2];
   const double inv_Lx = 1.0 / Lx, inv_Ly = 1.0 / Ly, inv_Lz = 1.0 / Lz;
-  const double ax = geom_wrap_box(p.px[a], Lx);
-  const double ay = geom_wrap_box(p.py[a], Ly);
-  const double az = geom_wrap_box(p.pz[a], Lz);
+  const double ax = wrap_box(p.px[a], Lx);
+  const double ay = wrap_box(p.py[a], Ly);
+  const double az = wrap_box(p.pz[a], Lz);
   const double rc2 = p.rc2;
 
   const int NX = p.NX, NY = p.NY, NZ = p.NZ, KS = p.KS, K = p.K, Kpow = p.Kpow;
@@ -488,16 +483,8 @@ __global__ void pair_prep_v2(PrepV2Params p) {
         yv += ex;
         dyv -= cb * ex;
       }
-      const float inv_span = 1.f / 1.5f;
-      const float cc = rr * inv_span, pp = 1.f - cc;
-      const float sa = pp > 0.f ? expf(-1.f / pp) : 0.f;
-      const float sb = cc > 0.f ? expf(-1.f / cc) : 0.f;
-      const float da = (pp > 0.f ? -sa / (pp * pp) : 0.f) * inv_span;
-      const float db = (cc > 0.f ? sb / (cc * cc) : 0.f) * inv_span;
-      const float den = sa + sb;
-      const float inv_ds = den > 0.f ? (1.f / den) : 0.f;
-      const float w = sa * inv_ds;
-      const float dw = (da * sb - sa * db) * (inv_ds * inv_ds);
+      float w, dw;
+      switching_fn(rr, 0.f, 1.f / 1.5f, w, dw);
       const float xk = p.sr_scal[0] * (float)(za * zb) * inv;
       const float e_half = 0.5f * w * ce * xk * yv;
       const float de = dw * ce * xk * yv + w * dce * xk * yv - w * ce * xk * inv * yv + w * ce * xk * dyv;

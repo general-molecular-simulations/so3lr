@@ -771,8 +771,9 @@ static ffi::Error FusedPostFwdImpl(
                ln1_s.typed_data(), ln1_b.typed_data(), ln2_s.typed_data(), ln2_b.typed_data(),
                mdeg.typed_data(), cdeg.typed_data(), y_x->typed_data(), y_ev->typed_data(),
                (int)x1.dimensions()[0], (int)ln1, (int)ln2, (int)rms_norm};
+  if (p.n <= 0) return launch_status();
   constexpr size_t smem = sizeof(PostFwdSmem);
-  const int grid = min(132, (p.n + PBT_F - 1) / PBT_F);
+  const int grid = min(num_sms(), (p.n + PBT_F - 1) / PBT_F);
   if (ln1 && !ln2 && rms_norm) fused_post_fwd_f128<USE_X3, true><<<grid, PNW_F * 32, smem, stream>>>(p);
   else fused_post_fwd_f128<USE_X3, false><<<grid, PNW_F * 32, smem, stream>>>(p);
   return launch_status();
@@ -791,8 +792,9 @@ static ffi::Error FusedPostBwdImpl(
                ln1_s.typed_data(), ln1_b.typed_data(), ln2_s.typed_data(), ln2_b.typed_data(),
                mdeg.typed_data(), cdeg.typed_data(), y_x->typed_data(), y_ev->typed_data(),
                (int)x1.dimensions()[0], (int)ln1, (int)ln2, (int)rms_norm};
+  if (p.n <= 0) return launch_status();
   constexpr size_t smem = sizeof(PostBwdSmem);
-  const int grid = min(132, (p.n + PBT_B - 1) / PBT_B);
+  const int grid = min(num_sms(), (p.n + PBT_B - 1) / PBT_B);
   if (ln1 && !ln2 && rms_norm) fused_post_bwd_f128<USE_X3, true><<<grid, PNW_B * 32, smem, stream>>>(p);
   else fused_post_bwd_f128<USE_X3, false><<<grid, PNW_B * 32, smem, stream>>>(p);
   return launch_status();
@@ -1081,9 +1083,10 @@ static ffi::Error FusedProjectFwdF32Impl(
     cudaStream_t stream, F32 xt, F32 W_qkv,
     RF32 qk1, RF32 v1, RF32 qk2, RF32 inv_rms, int64_t nh, int64_t do_norm) {
   const int n = (int)xt.dimensions()[0];
+  if (n <= 0) return launch_status();
   const size_t smem = ((size_t)160 * JSTR + (size_t)JNW * 16 * JSTR) * sizeof(float);
   const int total_tiles = (n + JBT - 1) / JBT;
-  const int gx = min(max(1, 264 / (int)nh), total_tiles);
+  const int gx = min(max(1, (2 * num_sms()) / (int)nh), total_tiles);
   fused_project_fwd_f32<TF32_X3><<<dim3(gx, (unsigned)nh), JNW * 32, smem, stream>>>(
       xt.typed_data(), W_qkv.typed_data(),
       qk1->typed_data(), v1->typed_data(), qk2->typed_data(),
@@ -1096,9 +1099,10 @@ static ffi::Error FusedProjectBwdF32Impl(
     cudaStream_t stream, F32 qk1, F32 qk2, F32 inv_rms, F32 gq1, F32 gk1, F32 gv1, F32 gq2, F32 gk2, F32 W_qkv,
     RF32 gx_out, int64_t nh, int64_t do_norm) {
   const int n = (int)gq1.dimensions()[0];
+  if (n <= 0) return launch_status();
   const size_t smem = ((size_t)160 * JSTR + (size_t)JNW * 16 * (JSTR + JSTR_QK)) * sizeof(float);
   const int total_tiles = (n + JBT - 1) / JBT;
-  const int gx = min(max(1, 264 / (int)nh), total_tiles);
+  const int gx = min(max(1, (2 * num_sms()) / (int)nh), total_tiles);
   fused_project_bwd_f32<TF32_X3><<<dim3(gx, (unsigned)nh), JNW * 32, smem, stream>>>(
       qk1.typed_data(), qk2.typed_data(),
       inv_rms.typed_data(), gq1.typed_data(), gk1.typed_data(), gv1.typed_data(),
@@ -1110,23 +1114,16 @@ static ffi::Error FusedProjectBwdF32Impl(
 
 extern "C" int InitPostSmem(int dev) {
   using namespace post_proj;
-  int orig = 0;
-  const bool sw = (dev >= 0 && cudaGetDevice(&orig) == cudaSuccess && orig != dev);
-  cudaError_t err = cudaSuccess;
-  if (sw) {
-    err = cudaSetDevice(dev);
-    if (err != cudaSuccess) return (int)err;
-  }
+  DeviceGuard guard(dev);
+  if (guard.err != cudaSuccess) return (int)guard.err;
   const int pf_smem = (int)sizeof(PostFwdSmem);
   const int pb_smem = (int)sizeof(PostBwdSmem);
   const int pjf_smem = (int)((160 * JSTR + JNW * 16 * JSTR) * sizeof(float));
   const int pjb_smem = (int)((160 * JSTR + JNW * 16 * (JSTR + JSTR_QK)) * sizeof(float));
   int max_optin = 0;
-  cudaError_t e = cudaDeviceGetAttribute(&max_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev >= 0 ? dev : orig);
-  if (e != cudaSuccess) {
-    if (sw) cudaSetDevice(orig);
-    return (int)e;
-  }
+  cudaError_t e = cudaDeviceGetAttribute(&max_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, guard.target);
+  if (e != cudaSuccess) return (int)e;
+  cudaError_t err = cudaSuccess;
   auto opt = [&](auto fn, int req) -> cudaError_t {
     return (req <= max_optin) ? cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, req) : cudaSuccess;
   };
@@ -1137,7 +1134,6 @@ extern "C" int InitPostSmem(int dev) {
   check(opt(fused_post_bwd_f128<true,  false>, pb_smem));
   check(opt(fused_project_fwd_f32<true>, pjf_smem));
   check(opt(fused_project_bwd_f32<true>, pjb_smem));
-  if (sw) cudaSetDevice(orig);
   return (int)err;
 }
 

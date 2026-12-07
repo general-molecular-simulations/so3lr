@@ -159,6 +159,8 @@ class So3lrEngine:
                 box = None                  # ASE's cell for a molecule: free space
         key = None if box is None else box.tobytes()
         if key != self._last_box:           # under a barostat every call: only the last box kept
+            if box is not None and not np.isfinite(box).all():
+                raise ValueError(f"So3lrEngine: the box has non-finite entries (lattice vectors {box.tolist()})")
             if box is not None and abs(np.linalg.det(box)) < 1e-6:
                 raise ValueError(f"So3lrEngine: the box spans no volume (lattice vectors {box.tolist()})")
             self.backend = self._route(positions, box)
@@ -209,7 +211,8 @@ class So3lrEngine:
     def _minimum_image_works(self, box):
         from so3lr.pbc import minimum_image_problem
         orthorhombic = np.allclose(box - np.diag(np.diag(box)), 0.0, atol=1e-6)
-        return orthorhombic and minimum_image_problem(box, self._list_cutoff) is None
+        return (orthorhombic and bool(np.all(np.diag(box) > 0.0))
+                and minimum_image_problem(box, self._list_cutoff) is None)
 
     def _ase_atoms(self, positions, box):
         """The atoms at positions in box: one ase.Atoms, updated."""

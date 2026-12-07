@@ -18,18 +18,6 @@ struct LrParams {
   int n, NX, NY, NZ, KC, ELEC, DISP, DPME, FAR, EL_SWITCH, DISP_SWITCH, IMG;
 };
 
-__device__ __forceinline__ void switching(float x, float on, float off, float& f, float& df) {
-  float c = (x - on) / (off - on), pp = 1.f - c;
-  float sa = pp > 0.f ? expf(-1.f / pp) : 0.f, sb = c > 0.f ? expf(-1.f / c) : 0.f;
-  float da = (pp > 0.f ? -sa / (pp * pp) : 0.f) / (off - on);
-  float db = (c > 0.f ? sb / (c * c) : 0.f) / (off - on);
-  float den = sa + sb;
-  bool ok = den > 0.f;
-  float ds = ok ? den : 1.f;
-  f = ok ? sa / ds : 0.f;
-  df = ok ? (da * sb - sa * db) / (ds * ds) : 0.f;
-}
-
 __device__ __forceinline__ void hermite(const float* tv, const float* td, int ti, float tu, float phs, float& v,
                                         float& dv) {
   float f0 = tv[ti], f1 = tv[ti + 1], d0 = td[ti], d1 = td[ti + 1];
@@ -64,7 +52,7 @@ __device__ __forceinline__ void pair_terms(const LrParams& p, const AtomA& A, fl
     hermite(p.phi_v, p.phi_d, ti, tu, phs, phi, dphi);
     if (p.FAR && r > rtab) {
       float inv = 1.f / r, fc = -1.f / (rc * rc), f = 1.f, df = 0.f;
-      if (p.EL_SWITCH) switching(r, 0.45f * rc, rc, f, df);
+      if (p.EL_SWITCH) switching_fn(r, 0.45f * rc, 1.f / (0.55f * rc), f, df);
       phi = inv - 1.f / rc - (1.f - f) * fc * (r - rc);
       dphi = -inv * inv - (1.f - f) * fc + df * fc * (r - rc);
     }
@@ -99,16 +87,16 @@ __device__ __forceinline__ void pair_terms(const LrParams& p, const AtomA& A, fl
     float dv_gam = 5.f * c6p * ig * ig * i8 + 2.f * 245.f / 8.f * c6p * ig * ig * ig * i10;
     float dv_p = 6.f * p2 * p2 * pp * c6p * i6 * i6 + 8.f * p6 * pp * c8 * i8 * i8 + 10.f * p6 * p2 * pp * c10 * i10 * i10;
     float w = 1.f, dw = 0.f;
-    if (p.DISP_SWITCH) switching(r, dstart, rc, w, dw);
+    if (p.DISP_SWITCH) switching_fn(r, dstart, 1.f / (rc - dstart), w, dw);
     float hw = hartree * w;
     float g6 = hw * dv_c6 * dc6_dc6;
     if (p.DPME) {
-      float c6g = sqrtf(c6_a * c6_b);
+      float c6g = sqrtf(fmaxf(c6_a * c6_b, 0.f));
       float lr6, dlr6;
       hermite(p.c6lr_v, p.c6lr_d, ti, tu, phs, lr6, dlr6);
       v += c6g * lr6;
       dvr += c6g * dlr6;
-      g6 += hw * lr6 * c6g / (2.f * c6_a);
+      if (c6_a > 0.f) g6 += hw * lr6 * c6g / (2.f * c6_a);
     }
     acc.e += 0.5f * hw * v;
     acc.gal += hw * (dv_c6 * dc6_dal + 0.5f * (dv_gam * dgam + dv_p * dp));
@@ -146,9 +134,9 @@ __global__ void __launch_bounds__(LW * 32) lr_kernel(LrParams p) {
   const float sx = (float)sxd, sy = (float)syd, sz = (float)szd;
   const int c = p.cell_of[a];
   const int cx = c % NX, cy = (c / NX) % NY, cz = c / (NX * NY);
-  const float ox = (float)fmin(fmax(ax - Lx * floor(ax / Lx) - cx * sxd, 0.0), sxd);
-  const float oy = (float)fmin(fmax(ay - Ly * floor(ay / Ly) - cy * syd, 0.0), syd);
-  const float oz = (float)fmin(fmax(az - Lz * floor(az / Lz) - cz * szd, 0.0), szd);
+  const float ox = (float)fmin(fmax(wrap_box(ax, Lx) - cx * sxd, 0.0), sxd);
+  const float oy = (float)fmin(fmax(wrap_box(ay, Ly) - cy * syd, 0.0), syd);
+  const float oz = (float)fmin(fmax(wrap_box(az, Lz) - cz * szd, 0.0), szd);
   AtomA A;
   const int za = p.z[wi] - 1;
   A.qa = p.q[wi];
@@ -330,20 +318,6 @@ struct Lr3Params {
   int n, NX, NY, NZ, KC, ELEC, DISP, DPME, FAR, EL_SWITCH, DISP_SWITCH, IMG;
 };
 
-__device__ __forceinline__ void lr3_switching(float x, float on, float off, float inv_span, float& f, float& df) {
-  if (x <= on) { f = 1.f; df = 0.f; return; }
-  if (x >= off) { f = 0.f; df = 0.f; return; }
-  const float c = (x - on) * inv_span, pp = 1.f - c;
-  const float inv_p = __fdividef(1.f, pp);
-  const float inv_c = __fdividef(1.f, c);
-  const float sa = __expf(-inv_p), sb = __expf(-inv_c);
-  const float da = (-sa * inv_p * inv_p) * inv_span;
-  const float db = (sb * inv_c * inv_c) * inv_span;
-  const float inv_ds = __fdividef(1.f, sa + sb);
-  f = sa * inv_ds;
-  df = (da * sb - sa * db) * (inv_ds * inv_ds);
-}
-
 __device__ __forceinline__ void lr3_hermite(const float* tv, const float* td, int ti, float tu, float phs,
                                             float inv_phs, float& v, float& dv) {
   const float f0 = __ldg(tv + ti), f1 = __ldg(tv + ti + 1);
@@ -426,7 +400,7 @@ __device__ __forceinline__ void lr3_pair_newton(
     lr3_hermite(p.phi_v, p.phi_d, ti, tu, C.phs, C.inv_phs, phi, dphi);
     if (FAR && r > C.rtab) {
       float f = 1.f, df = 0.f;
-      if (EL_SWITCH) lr3_switching(r, 0.45f * C.rc, C.rc, C.inv_elspan, f, df);
+      if (EL_SWITCH) switching_fn(r, 0.45f * C.rc, C.inv_elspan, f, df);
       const float rmrc = r - C.rc;
       phi = inv_r - C.inv_rc - (1.f - f) * C.fc * rmrc;
       dphi = -inv_r * inv_r - (1.f - f) * C.fc + df * C.fc * rmrc;
@@ -471,19 +445,18 @@ __device__ __forceinline__ void lr3_pair_newton(
     const float d6  = R6 + p6;
     const float d8  = fmaf(R6, R2, p6 * p2);
     const float d10 = fmaf(R6, R4, p6 * p4);
-    const float d68 = d6 * d8;
     float i6, i8, i10;
     if (d10 < 1e14f) {
       // Safe Montgomery 3-way batch reciprocal (r <= 14 A: d6*d8*d10 < 1e35 << 3.4e38)
+      const float d68 = d6 * d8;
       const float inv_all = __fdividef(1.f, d68 * d10);
       i10 = d68 * inv_all;
       const float inv_68 = d10 * inv_all;
       i6 = d8 * inv_68;
       i8 = d6 * inv_68;
     } else {
-      const float inv_68 = __fdividef(1.f, d68);
-      i6 = d8 * inv_68;
-      i8 = d6 * inv_68;
+      i6 = __fdividef(1.f, d6);
+      i8 = __fdividef(1.f, d8);
       i10 = __fdividef(1.f, d10);
     }
 
@@ -499,7 +472,7 @@ __device__ __forceinline__ void lr3_pair_newton(
     const float dv_p = pp * fmaf(p6 * p2, t10, fmaf(p6, t8, p4 * t6));
 
     float w = 1.f, dw = 0.f;
-    if (DISP_SWITCH) lr3_switching(r, C.dstart, C.rc, C.inv_dspan, w, dw);
+    if (DISP_SWITCH) switching_fn(r, C.dstart, C.inv_dspan, w, dw);
     const float hw = C.hartree * w;
     const float sym_gal = 0.5f * fmaf(dv_p, dp, dv_gam_dgam);
     float g6_a = hw * dv_c6 * dc6_dc6_a;
@@ -857,10 +830,9 @@ static ffi::Error LrFast3Impl(cudaStream_t stream, F64 px, F64 py, F64 pz, F64 b
 // Fused 4-point Lagrange PME Spread & Gather (0 intermediate HBM arrays!)
 // ===================================================================================== //
 __device__ __forceinline__ void pme_lag4(double u, int n, int idx[4], float w[4], float dw[4]) {
-  const double dn = (double)n;
-  const double uw = u - dn * floor(u / dn);
+  const double uw = wrap_box(u, (double)n);
   const double i0d = floor(uw);
-  const int i0 = (int)i0d;
+  const int i0 = min(max((int)i0d, 0), n - 1);
   const float x = (float)(uw - (i0d + 0.5));
   const float x2 = x * x, x3 = x2 * x;
   constexpr float INV48 = 1.f / 48.f;
