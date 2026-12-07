@@ -190,7 +190,8 @@ inline const std::vector<CpuTopo>& sysfs_topo() {
     tab.resize((size_t)n);
     for (int c = 0; c < n; ++c) {
       int pkg = sysfs_int(c, "physical_package_id"), core = sysfs_int(c, "core_id");
-      if (core < 0) { pkg = 0; core = c; }
+      if (pkg < 0) pkg = 0;
+      if (core < 0) core = c;
       tab[(size_t)c] = {pkg, core};
     }
   });
@@ -201,7 +202,8 @@ inline CpuTopo cpu_topo(int c) {
   const auto& tab = sysfs_topo();
   if (c >= 0 && (size_t)c < tab.size()) return tab[(size_t)c];
   int pkg = sysfs_int(c, "physical_package_id"), core = sysfs_int(c, "core_id");
-  if (core < 0) { pkg = 0; core = c; }
+  if (pkg < 0) pkg = 0;
+  if (core < 0) core = c;
   return {pkg, core};
 }
 
@@ -213,10 +215,9 @@ inline CpuTopo cpu_topo(int c) {
 inline void ordered_cpus(const cpu_set_t& set, std::vector<int>& out, int& cores) {
   struct C { int cpu, pkg, core, rank, size; };
   std::vector<C> v;
-  const auto& topo = sysfs_topo();
   for (int c = 0; c < CPU_SETSIZE; ++c)
     if (CPU_ISSET(c, &set)) {
-      const CpuTopo tp = (size_t)c < topo.size() ? topo[(size_t)c] : cpu_topo(c);
+      const CpuTopo tp = cpu_topo(c);
       v.push_back({c, tp.pkg, tp.core, 0, 0});
     }
   std::sort(v.begin(), v.end(), [](const C& a, const C& b) {
@@ -347,6 +348,14 @@ struct MmapAlloc {
 };
 template <typename X>
 using tvector = std::vector<X, MmapAlloc<X>>;
+
+// Round element count up to a stride whose byte size is an odd multiple of 128 B, preventing
+// multi-array L1D cache-set aliasing on 4 KiB and 16 KiB set-associative caches.
+template <typename X>
+inline size_t stagger_stride(size_t n) {
+  const size_t blk = 256 / sizeof(X);
+  return ((n + blk - 1) & ~(blk - 1)) + (128 / sizeof(X));
+}
 
 // the calling thread's own array of at least n X, kept (grown, never shrunk) between calls; Tag
 // tells a caller's arrays apart. Its contents are left from the last use (not zeroed).

@@ -125,12 +125,6 @@ struct StridedC {
   inline __attribute__((always_inline)) T* operator()(int r) const __arm_streaming { return base + (size_t)r * lo; }
 };
 
-template <typename T>
-struct PtrsC {
-  T* const* rows;
-  inline __attribute__((always_inline)) T* operator()(int r) const __arm_streaming { return rows[r]; }
-};
-
 // Store ZA tile Z rows [0, mr) to row_c(row_off + r) + cb, optionally adding bias vector b.
 template <typename T, uint64_t Z, typename RowC>
 SME2_INLINE void store_tile(RowC row_c, int row_off, int mr, int cb, svbool_t pm, const T* bias)
@@ -208,7 +202,7 @@ SME2_INLINE void mopa_step(int k, svbool_t pt, svbool_t pm, const T* At0, const 
 }
 
 // Tile pass over NR (1, 2, or 4) row blocks by NC (1, 2, or 4) column panels starting at column cb.
-template <typename T, bool ADD, int NR, int NC, bool TAIL, typename RowC>
+template <typename T, int NR, int NC, bool TAIL, typename RowC>
 SME2_INLINE void pass(const T* At0, const T* At1, const T* At2, const T* At3, const T* Wp, int K, int N, const T* bias,
                       RowC row_c, int mr0, int mr1, int mr2, int mr3, int cb, svbool_t pt)
     __arm_streaming __arm_inout("za") {
@@ -219,41 +213,7 @@ SME2_INLINE void pass(const T* At0, const T* At1, const T* At2, const T* At3, co
   const T* wp1 = NC >= 2 ? Wp + (size_t)(cb + S) * K : nullptr;
   const T* wp2 = NC == 4 ? Wp + (size_t)(cb + 2 * S) * K : nullptr;
   const T* wp3 = NC == 4 ? Wp + (size_t)(cb + 3 * S) * K : nullptr;
-  if constexpr (ADD) {
-    for (int r = 0; r < mr0; ++r) {
-      O::template ld_hor<0>(r, pm, row_c(r) + cb);
-      if constexpr (NC >= 2) O::template ld_hor<1>(r, pm, row_c(r) + cb + S);
-      if constexpr (NC == 4) {
-        O::template ld_hor<2>(r, pm, row_c(r) + cb + 2 * S);
-        O::template ld_hor<3>(r, pm, row_c(r) + cb + 3 * S);
-      }
-    }
-    if constexpr (NR == 2 && NC == 4 && O::NTILES >= 8) {
-      for (int r = 0; r < mr1; ++r) {
-        O::template ld_hor<4>(r, pm, row_c(S + r) + cb);
-        O::template ld_hor<5>(r, pm, row_c(S + r) + cb + S);
-        O::template ld_hor<6>(r, pm, row_c(S + r) + cb + 2 * S);
-        O::template ld_hor<7>(r, pm, row_c(S + r) + cb + 3 * S);
-      }
-    } else if constexpr (NR >= 2) {
-      for (int r = 0; r < mr1; ++r) {
-        O::template ld_hor<2>(r, pm, row_c(S + r) + cb);
-        if constexpr (NC >= 2) O::template ld_hor<3>(r, pm, row_c(S + r) + cb + S);
-      }
-      if constexpr (NR == 4 && O::NTILES >= 8) {
-        for (int r = 0; r < mr2; ++r) {
-          O::template ld_hor<4>(r, pm, row_c(2 * S + r) + cb);
-          if constexpr (NC >= 2) O::template ld_hor<5>(r, pm, row_c(2 * S + r) + cb + S);
-        }
-        for (int r = 0; r < mr3; ++r) {
-          O::template ld_hor<6>(r, pm, row_c(3 * S + r) + cb);
-          if constexpr (NC >= 2) O::template ld_hor<7>(r, pm, row_c(3 * S + r) + cb + S);
-        }
-      }
-    }
-  } else {
-    svzero_za();
-  }
+  svzero_za();
   int k = 0;
   if constexpr ((NR == 2 && NC >= 2) || (NR == 4 && NC == 2)) {
     for (; k + 2 <= K; k += 2) {
@@ -285,10 +245,10 @@ SME2_INLINE void pass(const T* At0, const T* At1, const T* At2, const T* At3, co
   }
 }
 
-// Core streaming panel-GEMM: C[0..np-1][0..N-1] (+= or = bias +) A[0..np-1][0..K-1] * Wp.
+// Core streaming panel-GEMM: C[0..np-1][0..N-1] = (bias +) A[0..np-1][0..K-1] * Wp.
 // Wp holds nfull = (N / SVL) * SVL in SVL-col panels [K][SVL] + optional trailing TAIL-col panel [K][TAIL].
 // np <= MAX_ROWS (32), N % TAIL == 0. At must hold up to (MAX_ROWS / SVL) * K * SVL elements.
-template <typename T, bool ADD, typename RowC>
+template <typename T, typename RowC>
 SME2_INLINE void gemm_body(const T* A, int li, const T* Wp, int K, int N, const T* bias, RowC row_c, int np,
                            T* At) __arm_streaming __arm_inout("za") {
   using O = Ops<T>;
@@ -342,34 +302,34 @@ SME2_INLINE void gemm_body(const T* A, int li, const T* Wp, int K, int N, const 
   if constexpr (O::NTILES >= 8) {
     if (mr2 > 0) {
       for (; cb + 2 * S <= nfull; cb += 2 * S)
-        pass<T, ADD, 4, 2, false>(At0, At1, At2, At3, Wp, K, N, bias, row_c, mr0, mr1, mr2, mr3, cb, pt);
+        pass<T, 4, 2, false>(At0, At1, At2, At3, Wp, K, N, bias, row_c, mr0, mr1, mr2, mr3, cb, pt);
       for (; cb < nfull; cb += S)
-        pass<T, ADD, 4, 1, false>(At0, At1, At2, At3, Wp, K, N, bias, row_c, mr0, mr1, mr2, mr3, cb, pt);
+        pass<T, 4, 1, false>(At0, At1, At2, At3, Wp, K, N, bias, row_c, mr0, mr1, mr2, mr3, cb, pt);
       if (cb < N)
-        pass<T, ADD, 4, 1, true>(At0, At1, At2, At3, Wp, K, N, bias, row_c, mr0, mr1, mr2, mr3, cb, pt);
+        pass<T, 4, 1, true>(At0, At1, At2, At3, Wp, K, N, bias, row_c, mr0, mr1, mr2, mr3, cb, pt);
       return;
     }
   }
   if (mr1 > 0) {
     if constexpr (O::NTILES >= 8) {
       for (; cb + 4 * S <= nfull; cb += 4 * S)
-        pass<T, ADD, 2, 4, false>(At0, At1, At2, At3, Wp, K, N, bias, row_c, mr0, mr1, 0, 0, cb, pt);
+        pass<T, 2, 4, false>(At0, At1, At2, At3, Wp, K, N, bias, row_c, mr0, mr1, 0, 0, cb, pt);
     }
     for (; cb + 2 * S <= nfull; cb += 2 * S)
-      pass<T, ADD, 2, 2, false>(At0, At1, At2, At3, Wp, K, N, bias, row_c, mr0, mr1, 0, 0, cb, pt);
+      pass<T, 2, 2, false>(At0, At1, At2, At3, Wp, K, N, bias, row_c, mr0, mr1, 0, 0, cb, pt);
     for (; cb < nfull; cb += S)
-      pass<T, ADD, 2, 1, false>(At0, At1, At2, At3, Wp, K, N, bias, row_c, mr0, mr1, 0, 0, cb, pt);
+      pass<T, 2, 1, false>(At0, At1, At2, At3, Wp, K, N, bias, row_c, mr0, mr1, 0, 0, cb, pt);
     if (cb < N)
-      pass<T, ADD, 2, 1, true>(At0, At1, At2, At3, Wp, K, N, bias, row_c, mr0, mr1, 0, 0, cb, pt);
+      pass<T, 2, 1, true>(At0, At1, At2, At3, Wp, K, N, bias, row_c, mr0, mr1, 0, 0, cb, pt);
   } else {
     for (; cb + 4 * S <= nfull; cb += 4 * S)
-      pass<T, ADD, 1, 4, false>(At0, At1, At2, At3, Wp, K, N, bias, row_c, mr0, 0, 0, 0, cb, pt);
+      pass<T, 1, 4, false>(At0, At1, At2, At3, Wp, K, N, bias, row_c, mr0, 0, 0, 0, cb, pt);
     for (; cb + 2 * S <= nfull; cb += 2 * S)
-      pass<T, ADD, 1, 2, false>(At0, At1, At2, At3, Wp, K, N, bias, row_c, mr0, 0, 0, 0, cb, pt);
+      pass<T, 1, 2, false>(At0, At1, At2, At3, Wp, K, N, bias, row_c, mr0, 0, 0, 0, cb, pt);
     for (; cb < nfull; cb += S)
-      pass<T, ADD, 1, 1, false>(At0, At1, At2, At3, Wp, K, N, bias, row_c, mr0, 0, 0, 0, cb, pt);
+      pass<T, 1, 1, false>(At0, At1, At2, At3, Wp, K, N, bias, row_c, mr0, 0, 0, 0, cb, pt);
     if (cb < N)
-      pass<T, ADD, 1, 1, true>(At0, At1, At2, At3, Wp, K, N, bias, row_c, mr0, 0, 0, 0, cb, pt);
+      pass<T, 1, 1, true>(At0, At1, At2, At3, Wp, K, N, bias, row_c, mr0, 0, 0, 0, cb, pt);
   }
 }
 
@@ -380,7 +340,7 @@ static __attribute__((noinline)) void gemm_strided_entry(const T* A, int li, con
   constexpr int MR_BLK = Ops<T>::MAX_ROWS;
   for (int a = 0; a < R; a += MR_BLK) {
     const int mr = (R - a) < MR_BLK ? (R - a) : MR_BLK;
-    gemm_body<T, false>(A + (size_t)a * li, li, Wp, K, N, bias, StridedC<T>{C + (size_t)a * lo, lo}, mr, At);
+    gemm_body<T>(A + (size_t)a * li, li, Wp, K, N, bias, StridedC<T>{C + (size_t)a * lo, lo}, mr, At);
   }
 }
 
@@ -393,13 +353,13 @@ static __attribute__((noinline)) void gemm_strided(const T* A, int li, const T* 
   gemm_strided_entry<T>(A, li, Wp, K, N, bias, C, lo, R, buf);
 }
 
-// Paired GEMM (two channels in one streaming entry) for attn.cc Phase 2 and B2 (ADD=false, StridedC).
-template <typename T, bool ADD, typename RowC>
+// Paired GEMM (two channels in one streaming entry) for attn.cc Phase 2 and B2.
+template <typename T, typename RowC>
 __arm_locally_streaming __arm_new("za")
 static __attribute__((noinline)) void gemm_pair_entry(const T* A1, const T* A2, int li, const T* Wp1, const T* Wp2,
                                                       int K, int N, RowC c1, RowC c2, int np, T* At) {
-  gemm_body<T, ADD>(A1, li, Wp1, K, N, nullptr, c1, np, At);
-  gemm_body<T, ADD>(A2, li, Wp2, K, N, nullptr, c2, np, At);
+  gemm_body<T>(A1, li, Wp1, K, N, nullptr, c1, np, At);
+  gemm_body<T>(A2, li, Wp2, K, N, nullptr, c2, np, At);
 }
 
 // Unified callers' dispatchers: return true if SME2 handled the GEMM, false to fall back to SIMD.
@@ -421,14 +381,14 @@ static inline bool dense_rows(const T* in, int li, const T* Wp, int K, int N, co
   return false;
 }
 
-template <typename T, bool ADD, typename RowC>
+template <typename T, typename RowC>
 static inline bool pair_gemm(const T* A1, const T* A2, int li, const T* Wp1, const T* Wp2, int K, int N,
                              RowC c1, RowC c2, int np) {
   if constexpr (enabled<T>) {
     constexpr int S = Ops<T>::SVL;
     if (available<T>() && (N % S == 0) && K <= MAX_PAIR_K && np <= 2 * S) {
       T* buf = cpupin::scratch<T, struct Sme2PairAtBuf>((size_t)2 * K * S);
-      gemm_pair_entry<T, ADD>(A1, A2, li, Wp1, Wp2, K, N, c1, c2, np, buf);
+      gemm_pair_entry<T>(A1, A2, li, Wp1, Wp2, K, N, c1, c2, np, buf);
       return true;
     }
   }
@@ -452,12 +412,8 @@ struct StridedC {
   int lo;
 };
 template <typename T>
-struct PtrsC {
-  T* const* rows;
-};
-template <typename T>
 static inline bool dense_rows(const T*, int, const T*, int, int, const T*, T*, int, int) { return false; }
-template <typename T, bool ADD, typename RowC>
+template <typename T, typename RowC>
 static inline bool pair_gemm(const T*, const T*, int, const T*, const T*, int, int, RowC, RowC, int) { return false; }
 }  // namespace sme2
 #endif

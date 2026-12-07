@@ -168,16 +168,23 @@ static void post_forward(const PostP<T>& p, const PostEdges<T>& g, T* x, T* ev, 
   cpupin::Steal st(p.n, AB, p.threads);    // (pin.h: the split, then stealing)
   par::run(p.threads, [&](int t, int) {
   cpupin::pin(pins, t);
+  const size_t sf = cpupin::stagger_stride<T>((size_t)AB * F);
+  const size_t sfp = cpupin::stagger_stride<T>((size_t)AB * FP);
+  T* fbuf = cpupin::scratch<T, struct PostFwdBuf>(3 * sf + 2 * sfp);
+  auto* xn = reinterpret_cast<T (*)[F]>(fbuf);
+  auto* s = reinterpret_cast<T (*)[F]>(fbuf + sf);
+  auto* hp = reinterpret_cast<T (*)[F]>(fbuf + 2 * sf);
+  auto* feat = reinterpret_cast<T (*)[FP]>(fbuf + 3 * sf);
+  auto* up = reinterpret_cast<T (*)[FP]>(fbuf + 3 * sf + sfp);
   auto* pxb = g.pWf ? reinterpret_cast<T (*)[PF]>(cpupin::scratch<T, struct PostProjXb>((size_t)PB * PF)) : nullptr;
   auto* pob = g.pWf ? reinterpret_cast<T (*)[P5]>(cpupin::scratch<T, struct PostProjOb>((size_t)PB * P5)) : nullptr;
   T* hxb = g.hd ? cpupin::scratch<T, struct PostHeadsXb>((size_t)HB * HF) : nullptr;
   T* hpre = g.hd ? cpupin::scratch<T, struct PostHeadsPre>((size_t)HB * g.hd->HP) : nullptr;
   st.claim(t, [&](int blk) {
-    alignas(64) T xn[AB][F], s[AB][F], hp[AB][F], feat[AB][FP], up[AB][FP];
     alignas(64) T x1r[F];
     T ev1[AB][M];
     const int i0 = blk * AB, nb = p.n - i0 < AB ? p.n - i0 : AB;
-    const int R = (NB == 2 && sme2::available<T>()) ? nb : ((nb + MR - 1) / MR) * MR;
+    const int R = (NB == 2 && sme2::can_dense<T>(F) && sme2::can_dense<T>(FP)) ? nb : ((nb + MR - 1) / MR) * MR;
     cpupin::prefetchw_span(x + (size_t)i0 * F, sizeof(T) * nb * F);          // the outputs' lines (pin.h)
     if (ev) cpupin::prefetchw_span(ev + (size_t)i0 * M, sizeof(T) * nb * M);
     for (int a = 0; a < nb; ++a) {
@@ -298,15 +305,22 @@ static void post_backward(const PostBP<T>& p, const PostBEdges<T>& g, T* gx1, T*
   cpupin::Steal st(p.n, AB, p.threads);    // (pin.h: the split, then stealing)
   par::run(p.threads, [&](int t, int) {
   cpupin::pin(pins, t);
-  auto* gxp = reinterpret_cast<T (*)[F]>(cpupin::scratch<T, struct PostBwdGxp>((size_t)AB * F));
+  const size_t sf = cpupin::stagger_stride<T>((size_t)AB * F);
+  const size_t sfp = cpupin::stagger_stride<T>((size_t)AB * FP);
+  T* bbuf = cpupin::scratch<T, struct PostBwdBuf>(4 * sf + 2 * sfp);
+  auto* gxp = reinterpret_cast<T (*)[F]>(bbuf);
+  auto* gx2 = reinterpret_cast<T (*)[F]>(bbuf + sf);
+  auto* gh = reinterpret_cast<T (*)[F]>(bbuf + 2 * sf);
+  auto* gs = reinterpret_cast<T (*)[F]>(bbuf + 3 * sf);
+  auto* gup = reinterpret_cast<T (*)[FP]>(bbuf + 4 * sf);
+  auto* gfeat = reinterpret_cast<T (*)[FP]>(bbuf + 4 * sf + sfp);
   auto* pgo = g.proj ? reinterpret_cast<T (*)[P5]>(cpupin::scratch<T, struct PostProjGo>((size_t)PB * P5)) : nullptr;
   T* hxb = g.hd ? cpupin::scratch<T, struct PostHeadsXb>((size_t)HB * HF) : nullptr;
   T* hpre = g.hd ? cpupin::scratch<T, struct PostHeadsPre>((size_t)HB * g.hd->HP) : nullptr;
   st.claim(t, [&](int blk) {
-    alignas(64) T gup[AB][FP], gfeat[AB][FP], gx2[AB][F], gh[AB][F], gs[AB][F];
     T ev1[AB][M], gev1b[AB][M];
     const int i0 = blk * AB, nb = p.n - i0 < AB ? p.n - i0 : AB;
-    const int R = (NB == 2 && sme2::available<T>()) ? nb : ((nb + MR - 1) / MR) * MR;
+    const int R = (NB == 2 && sme2::can_dense<T>(F) && sme2::can_dense<T>(FP)) ? nb : ((nb + MR - 1) / MR) * MR;
     if (g.mode != 2) cpupin::prefetchw_span(gx1 + (size_t)i0 * F, sizeof(T) * nb * F);   // the outputs' lines (pin.h)
     cpupin::prefetchw_span(gev1 + (size_t)i0 * M, sizeof(T) * nb * M);
     if (g.proj) proj_bwd_block(g.py, g.pinv, g.pWb, i0, nb, g.pnorm, g.pg, gxp[0], pgo);
