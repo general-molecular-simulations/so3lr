@@ -49,8 +49,8 @@ __host__ __device__ constexpr int ev_start(int e) {
 __host__ __device__ constexpr int y_off(int e) { return deg_of(e) * deg_of(e) - 1; }
 
 // Quintic polynomial cutoff (1 - x)^3 (1 + 3x + 6x^2) and its derivative -30 x^2 (1 - x)^2 / rc
-// in factored form (no float32 cancellation as x = r / rc -> 1). layer0 masks live edges by
-// r < rc while PG-backed kernels check ce != 0; with the factored form both agree for all float32 r < rc.
+// in factored form (no float32 cancellation as x = r / rc -> 1), so cut > 0 iff r < rc for every
+// float32 distance (including 1 ULP below rc) and downstream cut != 0 / ce != 0 checks never drop pairs.
 __device__ __forceinline__ void cutoff_poly(float r, float rc, float& cut, float& dcut) {
   const bool inside = r < rc;
   const float x = r / rc, y = 1.f - x, y2 = y * y;

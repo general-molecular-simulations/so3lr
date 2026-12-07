@@ -2478,11 +2478,8 @@ def test_flash_factored_cutoff_stays_positive_near_rc():
         assert np.abs(c32 - c64).max() < 1e-6 and np.abs(d32 - d64).max() < 1e-5
 
 
-@GPU
-@pytest.mark.parametrize("kernels", ["pallas", "cuda"])
-def test_flash_cutoff_boundary_forces_match_float64(kernels):
-    """Pairs 0.03 A to 1e-4 A inside the short-range cutoff keep non-dropped radial force
-    derivatives in float32 on both Pallas and CUDA kernels, matching float64 forces."""
+@functools.cache
+def _cutoff_boundary_ref():
     from ase import Atoms
     from so3lr.flash.loader import load_params
     rc = float(load_params(None, precision="float32", lr_cutoff=12.0)[1]["cutoff"])
@@ -2495,9 +2492,15 @@ def test_flash_cutoff_boundary_forces_match_float64(kernels):
     R[1::2, 0] += rc - gaps
     atoms = Atoms(numbers=np.tile([8, 1], len(gaps)), positions=R, cell=[80.0, 100.0, 40.0], pbc=True)
     e64, f64 = _engine(None, atoms, "float64").energy_forces(jnp.asarray(R, jnp.float64))
-    eng = _engine(None, atoms, "float32", kernels=kernels)
-    if kernels == "cuda" and eng.cuda_kernels is None:
-        pytest.skip("CUDA kernels unavailable")
-    e32, f32 = eng.energy_forces(jnp.asarray(R, jnp.float32))
-    assert abs(float(e32) - float(e64)) / len(atoms) < 2e-5
-    assert float(np.abs(np.asarray(f32, np.float64) - np.asarray(f64, np.float64)).max()) <= 1e-3
+    return atoms, R, float(e64), np.asarray(f64, np.float64)
+
+
+@GPU
+@pytest.mark.parametrize("kernels", ["pallas", pytest.param("cuda", marks=CUDA)])
+def test_flash_cutoff_boundary_forces_match_float64(kernels):
+    """Pairs 0.03 A to 1e-4 A inside the short-range cutoff keep non-dropped radial force
+    derivatives in float32 on both Pallas and CUDA kernels, matching float64 forces."""
+    atoms, R, e64, f64 = _cutoff_boundary_ref()
+    e32, f32 = _engine(None, atoms, "float32", kernels=kernels).energy_forces(jnp.asarray(R, jnp.float32))
+    assert abs(float(e32) - e64) / len(atoms) < 5e-6
+    assert float(np.abs(np.asarray(f32, np.float64) - f64).max()) <= 5e-5
