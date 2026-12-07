@@ -145,7 +145,8 @@ struct QosGuard {
   pthread_override_t ov = nullptr;
   static inline int& depth() { static thread_local int d = 0; return d; }
   QosGuard() {
-    if (depth()++ == 0) ov = pthread_override_qos_class_start_np(pthread_self(), QOS_CLASS_USER_INTERACTIVE, 0);
+    if (depth()++ == 0 && qos_class_self() != QOS_CLASS_USER_INTERACTIVE)
+      ov = pthread_override_qos_class_start_np(pthread_self(), QOS_CLASS_USER_INTERACTIVE, 0);
   }
   ~QosGuard() {
     if (--depth() == 0 && ov) pthread_override_qos_class_end_np(ov);

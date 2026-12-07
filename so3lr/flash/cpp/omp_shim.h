@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <type_traits>
 
 #ifdef _OPENMP
 #include <omp.h>
@@ -67,7 +68,8 @@ static inline void run(int nt, Fn&& fn) {
     fn(0, 1);
     return;
   }
-  auto tramp = [](void* p, int t, int n) { (*static_cast<Fn*>(p))(t, n); };
+  using F = std::remove_reference_t<Fn>;
+  auto tramp = [](void* p, int t, int n) { (*static_cast<F*>(p))(t, n); };
   so3lr_par_run(nt, tramp, &fn);
 }
 

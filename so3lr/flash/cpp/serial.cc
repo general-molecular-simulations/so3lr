@@ -30,11 +30,13 @@
 
 #include "pin.h"
 #include "xla/ffi/api/c_api.h"
+#if defined(__unix__) || defined(__APPLE__)
+#include <pthread.h>
+#endif
 #if defined(__APPLE__)
 #include <time.h>
 #endif
 #if defined(__linux__)
-#include <pthread.h>
 #include <sched.h>
 #endif
 
@@ -72,7 +74,7 @@ struct ParPool {
   uint64_t spin_ns = 35000;
 
   ParPool() {
-    if (const char* e = std::getenv("SO3LR_MAC_SPIN_US")) spin_ns = (uint64_t)std::max(0, std::atoi(e)) * 1000ULL;
+    spin_ns = (uint64_t)std::max<int64_t>(0, cpupin::env_int("SO3LR_MAC_SPIN_US", 35)) * 1000ULL;
   }
   struct StartArg { ParPool* pool; int id; uint64_t init_gen; };
   static void* worker_entry(void* p) {
@@ -198,10 +200,50 @@ struct ParPool {
     while ((d = done.load(std::memory_order_seq_cst)) < want) cpupin::futex_wait(&done, d);
     master_wait.store(0, std::memory_order_relaxed);
   }
+  static std::atomic<ParPool*>& slot() {
+    static std::atomic<ParPool*> p{nullptr};
+    return p;
+  }
+#if defined(__unix__) || defined(__APPLE__)
+  static pthread_mutex_t& init_mu() {
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    return mu;
+  }
+  static void atfork_prepare() {
+    pthread_mutex_lock(&init_mu());
+    if (ParPool* p = slot().load(std::memory_order_acquire)) p->run_mu.lock();
+  }
+  static void atfork_parent() {
+    if (ParPool* p = slot().load(std::memory_order_acquire)) p->run_mu.unlock();
+    pthread_mutex_unlock(&init_mu());
+  }
+  static void atfork_child() {
+    // Worker threads do not survive fork(); reset the pointer and init mutex so the child lazily builds a fresh pool.
+    slot().store(nullptr, std::memory_order_relaxed);
+    pthread_mutex_init(&init_mu(), nullptr);
+  }
+  static ParPool& get() {
+    if (ParPool* p = slot().load(std::memory_order_acquire)) return *p;
+    pthread_mutex_lock(&init_mu());
+    ParPool* p = slot().load(std::memory_order_relaxed);
+    if (!p) {
+      static bool atfork_registered = false;
+      if (!atfork_registered) {
+        pthread_atfork(atfork_prepare, atfork_parent, atfork_child);
+        atfork_registered = true;
+      }
+      p = new ParPool();
+      slot().store(p, std::memory_order_release);
+    }
+    pthread_mutex_unlock(&init_mu());
+    return *p;
+  }
+#else
   static ParPool& get() {
     static ParPool* p = new ParPool();
     return *p;
   }
+#endif
 };
 #endif
 
@@ -270,6 +312,10 @@ struct Server {
   cpu_set_t mask;
 #endif
 
+  static void* server_entry(void* p) {
+    static_cast<Server*>(p)->loop();
+    return nullptr;
+  }
   Server() {
 #if defined(__linux__) && defined(_OPENMP)
     CPU_ZERO(&mask);
@@ -280,7 +326,22 @@ struct Server {
       if (cores > 1 && !ordered.empty()) home = ordered[0];
     }
 #endif
+#if defined(__APPLE__)
+    bool started = false;
+    pthread_t th;
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) == 0) {
+      pthread_attr_setstacksize(&attr, 4 * 1024 * 1024);
+      if (pthread_create(&th, &attr, server_entry, this) == 0) {
+        pthread_detach(th);
+        started = true;
+      }
+      pthread_attr_destroy(&attr);
+    }
+    if (!started) std::thread([this] { loop(); }).detach();
+#else
     std::thread([this] { loop(); }).detach();
+#endif
   }
   // onto the home CPU (pinned to it for a moment), the mask then the process's again: it stays
   // there (no team's worker is pinned to the master's CPU), and the plans see the whole mask

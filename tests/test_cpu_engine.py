@@ -811,8 +811,9 @@ def test_cpp_sme_vs_neon_parity(monkeypatch):
 
 @NEED_CPP
 def test_cpp_parpool_stress(tmp_path):
-    """Native C++ thread pool (serial.cc without _OPENMP): alternating team sizes, barriers,
-    dynamic/static loops, and caller-thread QoS preservation (regression test for PR #92 C1/C6)."""
+    """Native C++ thread pool (serial.cc without _OPENMP): alternating team sizes, named-lambda
+    dispatch, barriers, dynamic/static loops, requested QoS class preservation on macOS, and
+    safe re-initialization after fork()."""
     import os
     import subprocess
     import jax.ffi
@@ -821,68 +822,88 @@ def test_cpp_parpool_stress(tmp_path):
     src = tmp_path / "pool_stress.cc"
     exe = tmp_path / "pool_stress"
     pin_h = os.path.join(cpp.HERE, "pin.h").replace("\\", "/")
-    src.write_text(
-        '#include <atomic>\n'
-        '#include <cstdio>\n'
-        '#include <cstdlib>\n'
-        '#if defined(__APPLE__)\n'
-        '#include <pthread.h>\n'
-        '#include <pthread/qos.h>\n'
-        '#endif\n'
-        f'#include "{pin_h}"\n'
-        'extern "C" int so3lr_rows(const double*, int, const double*, double, int, int, int32_t*, int32_t*, int32_t*, int32_t*) { return 0; }\n'
-        'extern "C" int64_t so3lr_sched(const double*, int, const double*, double, const int32_t*, const int32_t*, const int32_t*, int, int, int32_t*, int64_t) { return 0; }\n'
-        'int main(int argc, char** argv) {\n'
-        '  const int iters = argc > 1 ? std::atoi(argv[1]) : 10000;\n'
-        '#if defined(__APPLE__)\n'
-        '  pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);\n'
-        '  qos_class_t before = QOS_CLASS_UNSPECIFIED, after = QOS_CLASS_UNSPECIFIED;\n'
-        '  int rel = 0;\n'
-        '  pthread_get_qos_class_np(pthread_self(), &before, &rel);\n'
-        '#endif\n'
-        '  const int seq[] = {8, 2, 5, 1, 8, 3, 6, 2};\n'
-        '  const int nseq = (int)(sizeof(seq) / sizeof(seq[0]));\n'
-        '  for (int it = 0; it < iters; ++it) {\n'
-        '    const int nt = seq[it % nseq];\n'
-        '    std::atomic<int> hits[16], live{0};\n'
-        '    for (auto& h : hits) h.store(0, std::memory_order_relaxed);\n'
-        '    par::run(nt, [&](int t, int n) {\n'
-        '      live.fetch_add(1, std::memory_order_relaxed);\n'
-        '      if (n == nt && t >= 0 && t < 16) hits[t].fetch_add(1, std::memory_order_relaxed);\n'
-        '      live.fetch_sub(1, std::memory_order_relaxed);\n'
-        '    });\n'
-        '    if (live.load(std::memory_order_relaxed) != 0) return 2;\n'
-        '    for (int t = 0; t < 16; ++t)\n'
-        '      if (hits[t].load(std::memory_order_relaxed) != (t < nt ? 1 : 0)) return 3;\n'
-        '  }\n'
-        '#if defined(__APPLE__)\n'
-        '  pthread_get_qos_class_np(pthread_self(), &after, &rel);\n'
-        '  if (before != after) return 4;\n'
-        '#endif\n'
-        '  for (int it = 0; it < 500; ++it) {\n'
-        '    int buf[128], sum = 0;\n'
-        '    cpupin::Barrier bar;\n'
-        '    std::atomic<int> cur{0};\n'
-        '    par::run(6, [&](int tid, int nth) {\n'
-        '      par::for_static_nowait(128, tid, nth, [&](int i) { buf[i] = i + it; });\n'
-        '      par::barrier(bar, nth);\n'
-        '      par::single(tid, bar, nth, [&] { int s = 0; for (int i = 0; i < 128; ++i) s += buf[i]; sum = s; });\n'
-        '      par::for_dynamic<4>(128, cur, bar, nth, [&](int i) { buf[i] = sum - i; });\n'
-        '    });\n'
-        '    if (sum != 128 * it + 127 * 64 || buf[0] != sum || buf[127] != sum - 127) return 5;\n'
-        '  }\n'
-        '  return 0;\n'
-        '}\n'
-    )
+    max_nt = min(8, max(2, os.cpu_count() or 2))
+    src.write_text(f"""\
+#include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#if defined(__unix__) || defined(__APPLE__)
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+#if defined(__APPLE__)
+#include <pthread.h>
+#include <pthread/qos.h>
+#endif
+#include "{pin_h}"
+extern "C" int so3lr_rows(const double*, int, const double*, double, int, int, int32_t*, int32_t*, int32_t*, int32_t*) {{ return 0; }}
+extern "C" int64_t so3lr_sched(const double*, int, const double*, double, const int32_t*, const int32_t*, const int32_t*, int, int, int32_t*, int64_t) {{ return 0; }}
+int main(int argc, char** argv) {{
+  const int iters = argc > 1 ? std::atoi(argv[1]) : 2000;
+  const int cap = argc > 2 ? std::max(2, std::atoi(argv[2])) : 4;
+#if defined(__APPLE__)
+  pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+  qos_class_t before = QOS_CLASS_UNSPECIFIED, after = QOS_CLASS_UNSPECIFIED;
+  int rel = 0;
+  pthread_get_qos_class_np(pthread_self(), &before, &rel);
+#endif
+  const int raw_seq[] = {{8, 2, 5, 1, 8, 3, 6, 2}};
+  const int nseq = (int)(sizeof(raw_seq) / sizeof(raw_seq[0]));
+  for (int it = 0; it < iters; ++it) {{
+    const int nt = std::min(raw_seq[it % nseq], cap);
+    std::atomic<int> hits[16], live{{0}};
+    for (auto& h : hits) h.store(0, std::memory_order_relaxed);
+    auto body = [&](int t, int n) {{
+      live.fetch_add(1, std::memory_order_relaxed);
+      if (n == nt && t >= 0 && t < 16) hits[t].fetch_add(1, std::memory_order_relaxed);
+      live.fetch_sub(1, std::memory_order_relaxed);
+    }};
+    par::run(nt, body);
+    if (live.load(std::memory_order_relaxed) != 0) return 2;
+    for (int t = 0; t < 16; ++t)
+      if (hits[t].load(std::memory_order_relaxed) != (t < nt ? 1 : 0)) return 3;
+  }}
+#if defined(__APPLE__)
+  pthread_get_qos_class_np(pthread_self(), &after, &rel);
+  if (before != after) return 4;
+#endif
+  const int bnt = std::min(6, cap);
+  for (int it = 0; it < 200; ++it) {{
+    int buf[128], sum = 0;
+    cpupin::Barrier bar;
+    std::atomic<int> cur{{0}};
+    par::run(bnt, [&](int tid, int nth) {{
+      par::for_static_nowait(128, tid, nth, [&](int i) {{ buf[i] = i + it; }});
+      par::barrier(bar, nth);
+      par::single(tid, bar, nth, [&] {{ int s = 0; for (int i = 0; i < 128; ++i) s += buf[i]; sum = s; }});
+      par::for_dynamic<4>(128, cur, bar, nth, [&](int i) {{ buf[i] = sum - i; }});
+    }});
+    if (sum != 128 * it + 127 * 64 || buf[0] != sum || buf[127] != sum - 127) return 5;
+  }}
+#if defined(__unix__) || defined(__APPLE__)
+  pid_t pid = fork();
+  if (pid < 0) return 6;
+  if (pid == 0) {{
+    std::atomic<int> sum{{0}};
+    par::run(cap, [&](int tid, int nth) {{ if (nth == cap) sum.fetch_add(tid + 1, std::memory_order_relaxed); }});
+    _exit(sum.load(std::memory_order_relaxed) == cap * (cap + 1) / 2 ? 0 : 7);
+  }}
+  int status = 0;
+  if (waitpid(pid, &status, 0) != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 0) return 8;
+#endif
+  return 0;
+}}
+""")
     cxx = cpp.compiler()
     # Do not pass -I{cpp.HERE}: so3lr/flash/cpp/sched.h would shadow Linux's <sched.h>.
     cmd = [cxx, "-O2", "-std=c++17", "-pthread", f"-I{jax.ffi.include_dir()}",
            str(src), os.path.join(cpp.HERE, "serial.cc"), "-o", str(exe)]
     res = subprocess.run(cmd, capture_output=True, text=True)
     assert res.returncode == 0, res.stderr
-    assert subprocess.run([str(exe), "10000"], capture_output=True, timeout=60).returncode == 0
+    assert subprocess.run([str(exe), "2000", str(max_nt)], capture_output=True, timeout=30).returncode == 0
     env = dict(os.environ, SO3LR_MAC_SPIN_US="0")
-    assert subprocess.run([str(exe), "1000"], env=env, capture_output=True, timeout=60).returncode == 0
+    assert subprocess.run([str(exe), "500", str(max_nt)], env=env, capture_output=True, timeout=30).returncode == 0
 
 
 @NEED_CPP

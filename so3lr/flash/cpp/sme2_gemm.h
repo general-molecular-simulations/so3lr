@@ -10,7 +10,7 @@
 #if defined(__ARM_FEATURE_SME2)
 #include <arm_sme.h>
 
-#include <vector>
+#include "pin.h"
 
 namespace sme2 {
 
@@ -105,7 +105,10 @@ struct Ops<double> {
 #endif
 
 template <typename T>
-static inline bool available() { return Ops<T>::ok(); }
+static inline bool available() {
+  if constexpr (enabled<T>) return Ops<T>::ok();
+  return false;
+}
 
 template <typename T>
 struct StridedC {
@@ -269,25 +272,15 @@ template <typename T>
 static __attribute__((noinline)) void gemm_strided(const T* A, int li, const T* Wp, int K, int N,
                                                    const T* bias, T* C, int lo, int np) {
   constexpr int S = Ops<T>::SVL;
-  if (K <= MAX_PAIR_K) {
-    alignas(64) T At0[MAX_PAIR_K * S];
-    alignas(64) T At1[MAX_PAIR_K * S];
-    gemm_strided_entry<T>(A, li, Wp, K, N, bias, C, lo, np, At0, At1);
-  } else {
-    static thread_local std::vector<T> buf;
-    if (buf.size() < (size_t)K * 2 * S) buf.resize((size_t)K * 2 * S);
-    gemm_strided_entry<T>(A, li, Wp, K, N, bias, C, lo, np, buf.data(), buf.data() + (size_t)K * S);
-  }
+  T* buf = cpupin::scratch<T, struct Sme2AtBuf>((size_t)K * 2 * S);
+  gemm_strided_entry<T>(A, li, Wp, K, N, bias, C, lo, np, buf, buf + (size_t)K * S);
 }
 
 // Paired GEMM (two channels in one streaming entry) for attn.cc Phase 3 (ADD=true, PtrsC) and B2 (ADD=false, StridedC).
 template <typename T, bool ADD, typename RowC>
 __arm_locally_streaming __arm_new("za")
 static __attribute__((noinline)) void gemm_pair_entry(const T* A1, const T* A2, int li, const T* Wp1, const T* Wp2,
-                                                      int K, int N, RowC c1, RowC c2, int np) {
-  constexpr int S = Ops<T>::SVL;
-  alignas(64) T At0[MAX_PAIR_K * S];
-  alignas(64) T At1[MAX_PAIR_K * S];
+                                                      int K, int N, RowC c1, RowC c2, int np, T* At0, T* At1) {
   gemm_body<T, ADD>(A1, li, Wp1, K, N, nullptr, c1, np, At0, At1);
   gemm_body<T, ADD>(A2, li, Wp2, K, N, nullptr, c2, np, At0, At1);
 }
@@ -314,7 +307,8 @@ static inline bool pair_gemm(const T* A1, const T* A2, int li, const T* Wp1, con
   if constexpr (enabled<T>) {
     constexpr int S = Ops<T>::SVL;
     if (available<T>() && (N % S == 0) && K <= MAX_PAIR_K && np <= 2 * S) {
-      gemm_pair_entry<T, ADD>(A1, A2, li, Wp1, Wp2, K, N, c1, c2, np);
+      T* buf = cpupin::scratch<T, struct Sme2PairAtBuf>((size_t)K * 2 * S);
+      gemm_pair_entry<T, ADD>(A1, A2, li, Wp1, Wp2, K, N, c1, c2, np, buf, buf + (size_t)K * S);
       return true;
     }
   }
