@@ -265,10 +265,11 @@ def _far_field(r, rc, switch=True):
 
 
 def _cutoff(r, rc):
-    """Quintic polynomial cutoff (1 - x)^3 (1 + 3x + 6x^2) and its derivative -30 x^2 (1 - x)^2 / rc
-    in factored form (avoids float32 cancellation near x = r / rc -> 1)."""
+    """Quintic polynomial cutoff y^3 (1 + 3x + 6x^2) and its derivative -30 x^2 y^2 / rc with
+    x = r / rc and y = (rc - r) / rc (Sterbenz-exact near rc, avoiding float32 cancellation and
+    ensuring y > 0 even under approximate divides)."""
     x = r / rc
-    y = 1.0 - x
+    y = (rc - r) / rc
     y2 = y * y
     inside = r < rc
     cut = jnp.where(inside, (y2 * y) * (1.0 + x * (3.0 + 6.0 * x)), 0.0)
