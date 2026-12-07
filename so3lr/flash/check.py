@@ -219,6 +219,8 @@ def cpu_box_problem(box, cutoff, lr_cutoff):
     if box is None:
         return None
     arr = np.asarray(box, np.float64)
+    if not np.all(np.isfinite(arr)):
+        return "the box has non-finite entries"
     if arr.shape == (3,):
         L = arr
     else:
@@ -226,6 +228,8 @@ def cpu_box_problem(box, cutoff, lr_cutoff):
         L = np.diag(arr)
         if np.abs(arr - np.diag(L)).max() > 1e-9:
             return "it takes orthorhombic boxes only"
+    if L.min() <= 0.0:
+        return f"the box ({', '.join(f'{v:g}' for v in L)} A) has non-positive side lengths"
     reach = max(float(cutoff), float(lr_cutoff))
     if L.min() < 2.0 * reach:
         return (f"the box ({', '.join(f'{v:g}' for v in L)} A) is under twice the long-range "

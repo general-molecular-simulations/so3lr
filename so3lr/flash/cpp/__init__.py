@@ -590,9 +590,12 @@ def _set_interleave(nodes):
 
 
 def numa_interleave(n):
-    """For a run of n atoms, before JAX starts its CPU client: the process's pages interleaved
-    over NUMA nodes (set_mempolicy, which every thread started after inherits: XLA's, the
-    kernels' teams), where its CPUs span several. With first touch a kernel's per-atom pages stay
+    """For a run of n atoms (int, None to skip, or a zero-argument callable returning int or
+    None, evaluated only in ``auto`` mode after cheap platform/env/JAX/topology gates pass so
+    explicit ``socket``/``all`` modes avoid reading the input file), before JAX starts its CPU
+    client: the process's pages interleaved over NUMA nodes (set_mempolicy, which every thread
+    started after inherits: XLA's, the kernels' teams), where its CPUs span several. With first
+    touch a kernel's per-atom pages stay
     wherever they were first written, and XLA reuses its scratch for arrays of other shapes, so
     a page faulted for one thread's rows serves another's: on a two-socket node of 2x 64 cores in
     NPS4 (8 nodes), 35-57% of each kernel's pages sat on the node of the thread that used them at 12k

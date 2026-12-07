@@ -474,14 +474,18 @@ def test_numa_interleave_policy(monkeypatch):
         assert run(20000) == [0, 1]
         # Lazy callable is not invoked when cheap gates exit early (or in socket/all modes), only in auto on NPS4.
         counted = []
-        monkeypatch.setenv("SO3LR_CPU_INTERLEAVE", "all")
-        assert run(lambda: counted.append(1) or 1536) == [0, 1] and not counted
+
+        def count():
+            counted.append(1)
+            return 1536
+
+        assert run(count) == [0, 1] and not counted
         monkeypatch.setenv("SO3LR_CPU_INTERLEAVE", "auto")
-        assert run(lambda: counted.append(1) or 1536) is None and not counted   # NPS1 exits before calling
+        assert run(count) is None and not counted   # NPS1 exits before calling
         monkeypatch.setattr(cpp, "_cpu_topology", lambda cpus: {c: topo[c] for c in cpus})
-        assert run(lambda: counted.append(1) or 1536) == socket0 and len(counted) == 1
+        assert run(count) == socket0 and len(counted) == 1
         monkeypatch.setattr(cpp.sys, "platform", "darwin")
-        assert run(lambda: counted.append(1) or 1536) is None and len(counted) == 1
+        assert run(count) is None and len(counted) == 1
     finally:
         cpp._INTERLEAVE.clear()
 

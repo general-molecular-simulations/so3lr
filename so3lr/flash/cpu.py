@@ -142,6 +142,19 @@ _GAMMA_FIT = (-0.00433008, 0.24428889, 0.04125273, -0.00078893)    # so3lr's gam
 _WARNED = {}
 
 
+def _checked_sides(box, cutoff, lr_cutoff):
+    """Validate an orthorhombic box (3x3 or 3 side lengths, or None for free space) and return
+    a float64 (3,) copy of its side lengths, or None."""
+    if box is None:
+        return None
+    arr = np.asarray(box, np.float64)
+    why = box_problem(arr, cutoff, lr_cutoff)
+    if why:
+        raise CpuBoxLimitError(
+            f"CPU engine: {why}. Use --engine flash or --engine standard, or a smaller --lr-cutoff.")
+    return (arr if arr.shape == (3,) else np.diag(arr.reshape(3, 3))).copy()
+
+
 def _spatial_order(R, box, cell):
     """Atoms by the 3D Hilbert curve index (Skilling 2004) of their cells (cell-wide, the box's
     or the positions' bounding box), stable within a cell. Continuous distance-1 steps eliminate
@@ -222,19 +235,28 @@ def _workers(n=0):
         return ncpu
 
 
-@functools.cache
+_SYSFS_CPU = "/sys/devices/system/cpu"
+_SOCKETS_CACHE = {}
+
+
 def _sockets_for(cpus):
+    cached = _SOCKETS_CACHE.get(cpus)
+    if cached is not None:
+        return cached
     cores = {}
     for c in cpus:
         try:
-            with open(f"/sys/devices/system/cpu/cpu{c}/topology/physical_package_id") as f:
+            with open(f"{_SYSFS_CPU}/cpu{c}/topology/physical_package_id") as f:
                 pkg = int(f.read())
-            with open(f"/sys/devices/system/cpu/cpu{c}/topology/core_id") as f:
+            with open(f"{_SYSFS_CPU}/cpu{c}/topology/core_id") as f:
                 core = int(f.read())
         except (OSError, ValueError):
             return ()
         cores.setdefault(pkg, set()).add(core)
-    return tuple(sorted((len(v) for v in cores.values()), reverse=True))
+    out = tuple(sorted((len(v) for v in cores.values()), reverse=True))
+    if out:
+        _SOCKETS_CACHE[cpus] = out
+    return out
 
 
 def _sockets():
@@ -420,20 +442,17 @@ class CpuSO3LR:
                  kernels="auto", positions=None, remove_net_force=False):
         z = np.asarray(z).astype(np.int32).reshape(-1)
         self.n = int(z.shape[0])
+        box_L = _checked_sides(box, statics["cutoff"], statics["long_range_cutoff"])
         # atoms in space-filling-curve order of ``positions`` (each atom's partners near it in
         # memory); the calls take and give the caller's order
         self.perm = None if positions is None else _spatial_order(
-            np.asarray(positions, np.float64).reshape(self.n, 3), box, float(statics["cutoff"]))
+            np.asarray(positions, np.float64).reshape(self.n, 3), box_L, float(statics["cutoff"]))
         self._unperm = None
         if self.perm is not None:
             z = z[self.perm]
             self._unperm = np.argsort(self.perm)        # the caller's order from the engine's (forces)
             # flattened [n, 3] gather indices for np.take on the jnp host-row path
             self._pidx3 = (self.perm[:, None] * 3 + np.arange(3)).reshape(-1).astype(np.intp)
-        why = box_problem(box, statics["cutoff"], statics["long_range_cutoff"])
-        if why:
-            raise CpuBoxLimitError(
-                f"CPU engine: {why}. Use --engine flash or --engine standard, or a smaller --lr-cutoff.")
         if self.n >= ARENA_ATOMS and single_arena() is False and not _WARNED.get("arena"):
             _WARNED["arena"] = True
             import logging
@@ -442,7 +461,7 @@ class CpuSO3LR:
                 "(~80 KiB an atom) is mmapped and munmapped by glibc every call (40% of an MD step at 1.5k-12k "
                 "atoms). Set MALLOC_ARENA_MAX=1 in the environment, or import so3lr.flash.cpu (or build "
                 "So3lrEngine(engine='cpu')) before any JAX computation.")
-        self.periodic = box is not None
+        self.periodic = box_L is not None
         model_dt = np.dtype(statics.get("dtype", jnp.float32))
         pos_dt = (np.dtype(position_dtype) if position_dtype is not None
                   else np.dtype(np.float64 if jax.config.jax_enable_x64 else model_dt))
@@ -455,10 +474,6 @@ class CpuSO3LR:
         ti = int(os.environ.get("SO3LR_CPU_TABLE_INTERVALS", ti_default))
         pi = int(os.environ.get("SO3LR_CPU_PAIR_INTERVALS", pi_default))
         # the flash engine's model: its parameters, tables and per-atom functions (no GPU layout/kernels)
-        box_L = None
-        if box is not None:
-            arr = np.asarray(box, np.float64)
-            box_L = (arr if arr.shape == (3,) else np.diag(arr.reshape(3, 3))).copy()
         self.m = m = E.FlashSO3LR(
             params, statics, z, None if box_L is None else np.diag(box_L), total_charge=total_charge,
             total_spin=total_spin, equilibration_charge=equilibration_charge,
@@ -1218,10 +1233,9 @@ class CpuSO3LR:
 
     def _pme_kernel(self, shape, Lk, smearing, kind):
         """K(k^2) on the half spectrum of the mesh and dK/d(k^2): the box's (computed once per box)."""
-        from functools import partial
         pot_fn, _ = E._pme_potential(kind)
         k2 = sum(E._k2_axes(shape, Lk, self.dtype))
-        return jax.jvp(partial(pot_fn.lr, smearing), (k2,), (jnp.ones_like(k2),))
+        return jax.jvp(functools.partial(pot_fn.lr, smearing), (k2,), (jnp.ones_like(k2),))
 
     def _mesh_cpp(self, R, L0, eps, q, w_disp, kerns, strain, meshes, pme_cst):
         """PME mesh terms on the C++ path (pme.cc for power-of-two meshes, else XLA FFT fallback)."""
@@ -1377,13 +1391,10 @@ class CpuSO3LR:
         arr = np.asarray(box, np.float64)
         key = (arr.shape, arr.tobytes())
         if key != self._box_key:
-            why = box_problem(arr, self.rc, self.rc_lr)
-            if why:
-                raise CpuBoxLimitError(
-                    f"CPU engine: {why}. Use --engine flash or --engine standard, or a smaller --lr-cutoff.")
+            sides = _checked_sides(arr, self.rc, self.rc_lr)
             if not self.periodic:
                 raise ValueError("CPU engine: a box for an engine built for free space")
-            self._box_L = (arr if arr.shape == (3,) else np.diag(arr.reshape(3, 3))).copy()
+            self._box_L = sides
             self._box_key = key
         return self._box_L
 

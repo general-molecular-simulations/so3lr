@@ -1656,6 +1656,7 @@ class FlashSO3LR:
         self.builds = 0
         self.atoms_per_program = atoms_per_program
         self._fused_heads = self._build_fused_heads()
+        self._layout_built = bool(layout)
         if not layout:
             self.cuda_kernels = None
             self.mesh_el, self.mesh_disp = (None, None) if self.vacuum else check_pme_meshes(
@@ -2608,9 +2609,15 @@ class FlashSO3LR:
             del g_xin
         return energy, f3, most
 
+    def _require_layout(self):
+        if not self._layout_built:
+            raise RuntimeError(
+                "FlashSO3LR was initialized with layout=False; GPU layout and evaluation methods are unavailable")
+
     def energy_forces_strain_staged(self, R, diag=False):
         """energy_forces_staged and dE/d(strain) (box and positions scaled together; diag:
         per axis, shape [3], whose sum that is)."""
+        self._require_layout()
         def step(Rs):
             st = self._forward_staged(Rs)
             cnt = st["nb"][4]
@@ -2644,6 +2651,7 @@ class FlashSO3LR:
         """(charges, a0 ratios, c6 ratios) per atom, in R's order: the heads after the layers'
         forward, with no long range and no backward (so3lr tune-ewald's charges). The charges
         add up to the total charge, as the force call's do. One device (the staged forward)."""
+        self._require_layout()
         def step(Rs):
             st = self._forward_staged(Rs)
             overflowed = int(jnp.max(st["nb"][4])) > self.K
@@ -2655,6 +2663,7 @@ class FlashSO3LR:
 
     def widen(self):
         """Wider neighbour rows and long-range scratch after an overflow; recompiles."""
+        self._require_layout()
         self.K = int(math.ceil(self.K * 1.25 / 16) * 16)
         self.maxh = int(self.maxh * 1.5) if self.images else min(int(self.maxh * 1.5), self.n)
         if self.cuda_kernels is not None:
@@ -2678,6 +2687,7 @@ class FlashSO3LR:
         scaled together, or with diag per axis (dE/d(strain_aa), shape [3], for
         semi-isotropic NPT; their sum is the isotropic one). Rebuilds with wider tables if a
         row or scratch overflowed, in free space laid out again if the atoms outgrew it."""
+        self._require_layout()
         for _ in range(MAX_REBUILDS + 1):
             e, f, over, w = self._jit(R, self.box)
             if not self._recover(R, int(over)):
@@ -2694,6 +2704,7 @@ class FlashSO3LR:
         grid (and the PME mesh, as so3lr's re-tuning would) is laid out again for L.
         exact_mesh: also lay out again where L's PME mesh differs from the current one,
         so each box gets the mesh a single point of it builds (so3lr eval, ASE)."""
+        self._require_layout()
         L = [float(v) for v in np.asarray(L, np.float64).reshape(-1)[:3]]
         hi = 1.0 + self.box_margin
         same_mesh = not exact_mesh or self._meshes(L) == (self.mesh_el, self.mesh_disp)

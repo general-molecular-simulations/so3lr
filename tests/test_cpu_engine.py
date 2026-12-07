@@ -33,7 +33,7 @@ def _molecule():
 
 
 @functools.cache
-def _params(model=None, precision="float64", lr=LR):
+def _params(model, precision, lr):
     from so3lr.flash.loader import load_params
     return load_params(model, precision=precision, lr_cutoff=lr)
 
@@ -281,18 +281,18 @@ def test_cpu_engine_cpp_attention_halo_schedule(case, monkeypatch):
     one of the computing range's, added up by the partner's range; each thread's run of ranges
     the gather path's run of chunks."""
     from ase.io import read
-    from so3lr.flash import cpp
+    from so3lr.flash import check, cpp, cpu
     atoms = {"periodic": lambda: read(DATA / "water_1536.xyz"), "small": _water,
              "free": lambda: _boxed_cluster(200)}[case]()
     _, lib = cpp.load((128, 4, 24, 32))
-    rc = 4.5
+    rc = check.model_cutoff(None)
     Rd = np.ascontiguousarray(atoms.get_positions(), np.float64)
     n = len(atoms)
     box = np.ascontiguousarray(np.diag(atoms.cell[:]), np.float64) if atoms.pbc.any() else None
     box_ptr = None if box is None else box.ctypes.data
     nbr1, cnt1 = np.empty((n, 1), np.int32), np.empty(n, np.int32)
     most = lib.so3lr_rows(Rd.ctypes.data, n, box_ptr, rc, 1, 1, nbr1.ctypes.data, cnt1.ctypes.data, None, None)
-    K = max(((most + 7) // 8) * 8 + 8, 8)
+    K = int(np.ceil(max(most, 1) * cpu.ROW_HEADROOM / cpu.ROW_MULTIPLE) * cpu.ROW_MULTIPLE)
     nbr, cnt, rev = np.empty((n, K), np.int32), np.empty(n, np.int32), np.empty((n, K), np.int32)
     lib.so3lr_rows(Rd.ctypes.data, n, box_ptr, rc, K, 1, nbr.ctypes.data, cnt.ctypes.data, rev.ctypes.data, None)
     S = int(lib.so3lr_sched_size(n, K))
@@ -1042,45 +1042,60 @@ def test_cpu_engine_partial_tail_blocks_exact(n_atoms, monkeypatch):
 
 def test_cpu_engine_layout_false_1d_box_and_describe():
     """CpuSO3LR builds FlashSO3LR with layout=False (skipping GPU cell-grid limits and Pallas
-    setup), accepts 1D orthorhombic box sides directly, and exposes describe()."""
+    setup while guarding GPU-only methods), accepts 1D orthorhombic box sides directly, rejects
+    invalid/non-finite boxes, and exposes describe()."""
     from so3lr.flash.check import CpuBoxLimitError
     from so3lr.flash.cpu import CpuSO3LR
     atoms = _water()
     R, box = atoms.get_positions(), np.asarray(atoms.cell[:])
-    L = np.diag(box).copy()
+    L = np.diag(box)
     params, statics = _params(None, "float64", LR)
     # Huge box exceeds FlashSO3LR's GPU MAX_CELLS (2^28) if _layout ran, but layout=False succeeds.
     huge = CpuSO3LR(params, statics, atoms.get_atomic_numbers(), np.array([4000.0, 4000.0, 4000.0]), kernels="jax")
     assert not hasattr(huge.m, "nc") and not hasattr(huge.m, "_pallas_pair") and huge.m._fused_heads is not None
     assert "jnp kernels" in huge.describe()
-    # 1D box sides match 3x3 matrix in __init__ and calls, and reject too-small boxes.
-    e3 = CpuSO3LR(params, statics, atoms.get_atomic_numbers(), box, kernels="jax")
+    with pytest.raises(RuntimeError, match="layout=False"):
+        huge.m.energy_forces(R)
+    with pytest.raises(RuntimeError, match="layout=False"):
+        huge.m.set_box(L)
+    # 1D box sides match 3x3 matrix on the same engine, and reject too-small / non-finite boxes.
     e1 = CpuSO3LR(params, statics, atoms.get_atomic_numbers(), L, kernels="jax")
-    en3, f3 = e3.energy_forces(R, box)
+    en3, f3 = e1.energy_forces(R, box)
     en1, f1 = e1.energy_forces(R, L)
     assert abs(en1 - en3) <= 1e-12 * max(abs(en3), 1.0)
     assert np.abs(f1 - f3).max() <= 1e-12 * max(float(np.abs(f3).max()), 1.0)
-    with pytest.raises(CpuBoxLimitError):
-        e1.energy_forces(R, np.array([5.0, 5.0, 5.0]))
+    for bad in (np.array([5.0, 5.0, 5.0]), np.array([np.nan, 12.4, 12.4]), np.array([np.inf, 12.4, 12.4])):
+        with pytest.raises(CpuBoxLimitError):
+            e1.energy_forces(R, bad)
     from so3lr.flash import cpp
     if cpp.problem() is None:
         ec = CpuSO3LR(params, statics, atoms.get_atomic_numbers(), L, kernels="cpp")
         assert "C++ kernels on" in ec.describe()
 
 
-def test_cpu_engine_sockets_cached_by_affinity(monkeypatch):
-    """cpu._sockets caches topology per affinity mask and updates if the mask changes."""
+def test_cpu_engine_sockets_cached_by_affinity(tmp_path, monkeypatch):
+    """cpu._sockets caches valid sysfs topology per affinity mask, does not cache failed reads,
+    protects cached values from caller mutation, and updates when affinity changes."""
     import os
     from so3lr.flash import cpu
-    cpu._sockets_for.cache_clear()
-    mask = {0, 1}
+    monkeypatch.setattr(cpu, "_SYSFS_CPU", str(tmp_path))
+    monkeypatch.setattr(cpu, "_SOCKETS_CACHE", {})
+    mask = {0, 1, 2}
     monkeypatch.setattr(os, "sched_getaffinity", lambda pid: set(mask), raising=False)
+    # Unreadable sysfs returns [] and is NOT cached.
+    assert cpu._sockets() == [] and not cpu._SOCKETS_CACHE
+    # Populate fake sysfs: socket 0 has 2 cores (cpus 0, 1), socket 1 has 1 core (cpu 2).
+    for c, pkg, core in ((0, 0, 0), (1, 0, 1), (2, 1, 0)):
+        d = tmp_path / f"cpu{c}" / "topology"
+        d.mkdir(parents=True)
+        (d / "physical_package_id").write_text(f"{pkg}\n")
+        (d / "core_id").write_text(f"{core}\n")
     a = cpu._sockets()
-    h0 = cpu._sockets_for.cache_info().hits
-    b = cpu._sockets()
-    assert b == a and cpu._sockets_for.cache_info().hits == h0 + 1
-    assert b is not a or not a     # mutating the returned list cannot corrupt the cache
-    mask = {0}
-    cpu._sockets()
-    assert cpu._sockets_for.cache_info().currsize >= 2
-    cpu._sockets_for.cache_clear()
+    assert a == [2, 1] and (0, 1, 2) in cpu._SOCKETS_CACHE
+    a.append(99)
+    # Cached result is reused (even if files vanish) and unaffected by mutating `a`.
+    (tmp_path / "cpu0" / "topology" / "core_id").unlink()
+    assert cpu._sockets() == [2, 1]
+    # Changing affinity queries the new mask directly (cpu 1 only -> [1]).
+    mask = {1}
+    assert cpu._sockets() == [1] and len(cpu._SOCKETS_CACHE) == 2
