@@ -103,11 +103,23 @@ jobs:
             name: "cpu-engine"
             sync_extra: ""
             # The CPU engine (so3lr.flash.cpu, --engine cpu): its C++ kernels are built with the
-            # runner's g++ on first use (a library per model width, cached under ~/.cache for the
-            # job), then checked against the neighbour-list potential.
+            # runner's compiler on first use (a library per model width, cached under ~/.cache),
+            # then checked against the neighbour-list potential.
             run_short: "uv run --no-sync pytest tests/test_cpu_engine.py tests/test_cpu_cli.py -v --tb=short"
             run_full: "uv run --no-sync pytest tests/test_cpu_engine.py tests/test_cpu_cli.py -v --tb=short --full"
-    runs-on: ubuntu-latest
+          - group: 10
+            name: "cpu-engine-arm64"
+            os: "ubuntu-24.04-arm"
+            sync_extra: ""
+            run_short: "uv run --no-sync pytest tests/test_cpu_engine.py tests/test_cpu_cli.py -v --tb=short"
+            run_full: "uv run --no-sync pytest tests/test_cpu_engine.py tests/test_cpu_cli.py -v --tb=short --full"
+          - group: 11
+            name: "cpu-engine-macos"
+            os: "macos-15"
+            sync_extra: ""
+            run_short: "uv run --no-sync pytest tests/test_cpu_engine.py tests/test_cpu_cli.py -v --tb=short"
+            run_full: "uv run --no-sync pytest tests/test_cpu_engine.py tests/test_cpu_cli.py -v --tb=short --full"
+    runs-on: ${{ matrix.os || 'ubuntu-latest' }}
     name: "${{ matrix.name }}"
     # The full md-regressions lane launches every drift case in a fresh Python
     # process. Jitting the drift loop cut those cases from about 61 minutes on
@@ -126,9 +138,21 @@ jobs:
       - name: Install the locked test environment
         run: uv sync --locked --group dev ${{ matrix.sync_extra }}
 
+      - name: Cache compiled CPU kernels
+        if: startsWith(matrix.name, 'cpu-engine')
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/so3lr/flash_cpu
+          key: flash-cpu-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('so3lr/flash/cpp/**', 'uv.lock') }}
+
       - name: Runner facts (for stalls that only reproduce here)
         run: |
-          nproc; free -g | head -2; lscpu | grep -E 'Model name|Flags' | cut -c1-200
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            sysctl -n machdep.cpu.brand_string hw.ncpu hw.perflevel0.physicalcpu 2>/dev/null || true
+            sysctl -n hw.optional.arm.FEAT_SME2 hw.optional.arm.FEAT_SME_F64F64 2>/dev/null || true
+          else
+            nproc; free -g | head -2; lscpu | grep -E 'Model name|Flags' | cut -c1-200
+          fi
       - name: Test with pytest
         # TEST_MODE / HEAD_COMMIT_MESSAGE are passed through the environment
         # rather than interpolated into the script body: a commit message

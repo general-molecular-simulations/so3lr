@@ -23,22 +23,13 @@ namespace ffi = xla::ffi;
 #if !defined(VF) || !defined(VNH) || !defined(VM)
 #error "VF, VNH and VM must be defined"
 #endif
-#ifndef POST_MR
-#define POST_MR 6
-#endif
-#ifndef POST_NB
-#define POST_NB 2
-#endif
-#ifndef POST_AB
-#define POST_AB 24
-#endif
 constexpr int F = VF, NE = VNH, M = VM, FE = VF + VNH;
 // A dense layer's register tile: MR atoms by NB vectors of columns, AB atoms per block. With AVX2
 // (float32, F = 128): 6 x 2 (12 accumulators, 2 weight vectors and a broadcast in AVX2's 16
 // registers), 5 x 2 and 4 x 2 ran the same, 4 x 3, 12 x 1 and 8 x 1 5-10% slower; blocks of 6 to
 // 48 atoms the same, and dynamic scheduling no faster.
-constexpr int MR = POST_MR, NB = POST_NB;
-constexpr int AB = POST_AB;
+constexpr int MR = DENSE_MR, NB = DENSE_NB;
+constexpr int AB = DENSE_AB;
 static_assert(AB % MR == 0, "a block is whole register tiles");
 static_assert(AB == PB && F == PF, "the folded projections' blocks are the post block's (projblk.h)");
 static_assert(AB == HB && F == HF, "the folded heads' blocks are the post block's (headsblk.h)");
@@ -88,6 +79,7 @@ static inline void tile(const T (*in)[LI], const T* P, const T* bias, T (*out)[L
 // each NB-vector panel goes through all the block's tiles before the next
 template <typename T, int K, int N, int LI, int LO>
 static inline void dense(const T (*in)[LI], const T* Wp, const T* bias, T (*out)[LO]) {
+  if (NB == 2 && sme2::dense_rows(&in[0][0], LI, Wp, K, N, bias, &out[0][0], LO, AB)) return;
   constexpr int W = W8<T>, BLK = NB * W, NFULL = N / BLK * BLK;
   static_assert(N % W == 0, "the columns are padded to whole vectors");
   for (int c = 0; c < NFULL; c += BLK)
@@ -173,10 +165,9 @@ static void post_forward(const PostP<T>& p, const PostEdges<T>& g, T* x, T* ev, 
   constexpr int FP = FEP<T>;
   const cpupin::Plan& pins = cpupin::plan(p.threads);
   cpupin::Steal st(p.n, AB, p.threads);    // (pin.h: the split, then stealing)
-#pragma omp parallel num_threads(p.threads)
-  {
-  cpupin::pin(pins);
-  st.claim([&](int blk) {
+  par::run(p.threads, [&](int t, int) {
+  cpupin::pin(pins, t);
+  st.claim(t, [&](int blk) {
     alignas(64) T xn[AB][F], s[AB][F], hp[AB][F], feat[AB][FP], up[AB][FP];
     alignas(64) T x1r[F];
     T ev1[AB][M];
@@ -187,13 +178,12 @@ static void post_forward(const PostP<T>& p, const PostEdges<T>& g, T* x, T* ev, 
       if (a < nb) {
         edge_in(g, (size_t)(i0 + a), x1r, ev1[a]);
         const T ri = T(1) / std::sqrt(dotf(x1r, x1r) / T(F) + T(1e-6));
-#ifdef DENSE_FAST_SIG
+#ifdef DENSE_VEC_SIG
         if constexpr (std::is_same<T, float>::value && F % 8 == 0) {
-          const __m256 vri = _mm256_set1_ps(ri);
           for (int f = 0; f < F; f += 8) {
-            const __m256 v = _mm256_mul_ps(_mm256_loadu_ps(x1r + f), vri);
-            _mm256_storeu_ps(&xn[a][f], v);
-            _mm256_storeu_ps(&s[a][f], _mm256_mul_ps(v, psig8(v)));
+            const PV<float> v = pload(x1r + f) * ri;
+            pstore(&xn[a][f], v);
+            pstore(&s[a][f], v * psig(v));
           }
         } else
 #endif
@@ -215,13 +205,12 @@ static void post_forward(const PostP<T>& p, const PostEdges<T>& g, T* x, T* ev, 
     for (int a = 0; a < AB; ++a) {
       if (sp && a < nb) {
         T* o = sp + (size_t)(i0 + a) * F;
-#ifdef DENSE_FAST_SIG
+#ifdef DENSE_VEC_SIG
         if constexpr (std::is_same<T, float>::value && F % 8 == 0) {
-          const __m256 one = _mm256_set1_ps(1.0f);
           for (int f = 0; f < F; f += 8) {
-            const __m256 z = _mm256_loadu_ps(&hp[a][f]), gg = psig8(z);
-            _mm256_storeu_ps(&s[a][f], _mm256_mul_ps(z, gg));
-            _mm256_storeu_ps(o + f, _mm256_mul_ps(gg, _mm256_fmadd_ps(z, _mm256_sub_ps(one, gg), one)));
+            const PV<float> z = pload(&hp[a][f]), gg = psig(z);
+            pstore(&s[a][f], z * gg);
+            pstore(o + f, gg * (1.0f + z * (1.0f - gg)));
           }
         } else
 #endif
@@ -234,11 +223,11 @@ static void post_forward(const PostP<T>& p, const PostEdges<T>& g, T* x, T* ev, 
           }
         }
       } else {
-#ifdef DENSE_FAST_SIG
+#ifdef DENSE_VEC_SIG
         if constexpr (std::is_same<T, float>::value && F % 8 == 0) {
           for (int f = 0; f < F; f += 8) {
-            const __m256 z = _mm256_loadu_ps(&hp[a][f]);
-            _mm256_storeu_ps(&s[a][f], _mm256_mul_ps(z, psig8(z)));
+            const PV<float> z = pload(&hp[a][f]);
+            pstore(&s[a][f], z * psig(z));
           }
         } else
 #endif
@@ -282,7 +271,7 @@ static void post_forward(const PostP<T>& p, const PostEdges<T>& g, T* x, T* ev, 
       heads_fwd_block(*g.hd, i0, nb, hxb, hpre, g.hq, g.hal, g.hc6, g.hw, g.hes[blk], g.hqs[blk]);
     }
   });
-  }
+  });
 }
 
 // The folded backward's edges: the outputs' cotangents (x's, two arrays that add, then times lr
@@ -312,10 +301,9 @@ static void post_backward(const PostBP<T>& p, const PostBEdges<T>& g, T* gx1, T*
   constexpr int FP = FEP<T>, G = F / NE;
   const cpupin::Plan& pins = cpupin::plan(p.threads);
   cpupin::Steal st(p.n, AB, p.threads);    // (pin.h: the split, then stealing)
-#pragma omp parallel num_threads(p.threads)
-  {
-  cpupin::pin(pins);
-  st.claim([&](int blk) {
+  par::run(p.threads, [&](int t, int) {
+  cpupin::pin(pins, t);
+  st.claim(t, [&](int blk) {
     alignas(64) T gup[AB][FP], gfeat[AB][FP], gx2[AB][F], gh[AB][F], gs[AB][F];
     T ev1[AB][M], gev1b[AB][M];
     const int i0 = blk * AB, nb = p.n - i0 < AB ? p.n - i0 : AB;
@@ -384,13 +372,11 @@ static void post_backward(const PostBP<T>& p, const PostBEdges<T>& g, T* gx1, T*
       const T* xr = p.x1 + i * F;
       const T ri = T(1) / std::sqrt(dotf(xr, xr) / T(F) + T(1e-6));
       alignas(64) T gxn[F], gxr[F];
-#ifdef DENSE_FAST_SIG
+#ifdef DENSE_VEC_SIG
       if constexpr (std::is_same<T, float>::value && F % 8 == 0) {
-        const __m256 vri = _mm256_set1_ps(ri), one = _mm256_set1_ps(1.0f);
         for (int f = 0; f < F; f += 8) {
-          const __m256 v = _mm256_mul_ps(_mm256_loadu_ps(xr + f), vri), sg = psig8(v);
-          const __m256 sd = _mm256_mul_ps(sg, _mm256_fmadd_ps(v, _mm256_sub_ps(one, sg), one));
-          _mm256_storeu_ps(gxn + f, _mm256_fmadd_ps(_mm256_loadu_ps(&gs[a][f]), sd, _mm256_loadu_ps(&gx2[a][f])));
+          const PV<float> v = pload(xr + f) * ri, sg = psig(v);
+          pstore(gxn + f, pload(&gx2[a][f]) + pload(&gs[a][f]) * (sg * (1.0f + v * (1.0f - sg))));
         }
       } else
 #endif
@@ -419,7 +405,7 @@ static void post_backward(const PostBP<T>& p, const PostBEdges<T>& g, T* gx1, T*
       std::memcpy(gev1 + i * M, gev1b[a], sizeof(T) * M);
     }
   });
-  }
+  });
 }
 
 template <ffi::DataType DT>

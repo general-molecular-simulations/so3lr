@@ -13,7 +13,7 @@
 #error "VF must be defined"
 #endif
 constexpr int HF = VF;
-constexpr int HMR = 6, HNB = 2, HB = 24;            // post.cc's register tile and block
+constexpr int HMR = DENSE_MR, HNB = DENSE_NB, HB = DENSE_AB;
 static_assert(HB % HMR == 0, "a block is whole register tiles");
 
 template <typename T>
@@ -55,12 +55,12 @@ static inline void heads_fwd_block(const Heads<T>& p, int i0, int nb, T* xb, T* 
   double se = 0, sq = 0;                              // (locals: es, qs are the team's, a line per 8 blocks)
   for (int a = 0; a < nb; ++a) {
     T* s = pre + (size_t)a * p.HP;
-#ifdef DENSE_FAST_SIG
+#ifdef DENSE_VEC_SIG
     if constexpr (std::is_same<T, float>::value) {
       int u = 0;
       for (; u + 8 <= p.H; u += 8) {
-        const __m256 z = _mm256_loadu_ps(s + u);
-        _mm256_storeu_ps(s + u, _mm256_mul_ps(z, psig8(z)));
+        const PV<float> z = pload(s + u);
+        pstore(s + u, z * psig(z));
       }
       for (; u < p.H; ++u) s[u] = s[u] * sigm(s[u]);
     } else
@@ -133,10 +133,10 @@ static inline void heads_bwd_block(const Heads<T>& p, int i0, int nb, T ge, cons
     const T* t = p.tab + 8 * p.elem[i];
     // the A and C heads' signs (|.|'s derivative) need their values: s . w again
     T* sgb = cpupin::scratch<T, struct HeadsSgB>((size_t)p.HP);
-#ifdef DENSE_FAST_SIG
+#ifdef DENSE_VEC_SIG
     if constexpr (std::is_same<T, float>::value) {
       int u = 0;
-      for (; u + 8 <= p.H; u += 8) _mm256_storeu_ps(sgb + u, psig8(_mm256_loadu_ps(g + u)));
+      for (; u + 8 <= p.H; u += 8) pstore(sgb + u, psig(pload(g + u)));
       for (; u < p.H; ++u) sgb[u] = sigm(g[u]);
     } else
 #endif

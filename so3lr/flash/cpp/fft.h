@@ -30,7 +30,7 @@ struct Tw {
   }
 };
 
-struct alignas(64) FftCur { std::atomic<int> v{0}; };
+struct alignas(cpupin::CACHE_LINE) FftCur { std::atomic<int> v{0}; };
 struct Team {
   int t, k;
   cpupin::Barrier* bar;

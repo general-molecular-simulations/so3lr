@@ -733,6 +733,179 @@ def test_cpp_unwritable_cache_falls_back_under_auto(tmp_path, monkeypatch):
         cpp._load.cache_clear()
 
 
+def test_cpu_engine_macos_small_system_perflevel0_cap(monkeypatch):
+    """On macOS (no os.sched_getaffinity), small systems (0 < n <= 256) cap workers at
+    perflevel0's physical core count, larger systems use all cores, and SO3LR_CPU_THREADS wins."""
+    import os
+    from so3lr.flash import cpu
+    monkeypatch.delenv("SO3LR_CPU_THREADS", raising=False)
+    monkeypatch.setattr(cpu, "_sockets", lambda: [])
+    monkeypatch.delattr(os, "sched_getaffinity", raising=False)
+    monkeypatch.setattr(os, "cpu_count", lambda: 15)
+    monkeypatch.setattr(cpu, "_mac_perf0_cores", lambda: 5)
+    assert cpu._workers(192) == 5
+    assert cpu._workers(256) == 5
+    assert cpu._workers(257) == 15
+    assert cpu._workers(0) == 15
+    monkeypatch.setenv("SO3LR_CPU_THREADS", "8")
+    assert cpu._workers(192) == 8
+
+
+@NEED_CPP
+def test_cpp_sme_env_parsing(tmp_path, monkeypatch):
+    """SO3LR_CPU_SME disables +sme2/-DSO3LR_SME2_F64 for 0/false/off/no values."""
+    from so3lr.flash import cpp
+    monkeypatch.setenv("SO3LR_CPU_CACHE", str(tmp_path))
+    for val in ("0", "false", "OFF", "no"):
+        monkeypatch.setenv("SO3LR_CPU_SME", val)
+        cpp._platform_flags.cache_clear()
+        try:
+            flags = cpp.platform_flags(cpp.compiler())
+            assert not any("sme" in f.lower() for f in flags), (val, flags)
+        finally:
+            cpp._platform_flags.cache_clear()
+
+
+@NEED_CPP
+def test_cpp_sme_vs_neon_parity(monkeypatch):
+    """On SME2-capable hardware, SME2 and NEON-only builds match in float64 (<= 1e-12) and
+    float32 (<= 5e-5) across gather and hybrid attention paths."""
+    from so3lr.flash import cpp
+    from so3lr.flash.cpu import CpuSO3LR
+    from so3lr.flash.loader import load_params
+
+    cxx = cpp.compiler()
+    monkeypatch.setenv("SO3LR_CPU_SME", "1")
+    cpp._platform_flags.cache_clear()
+    sme_flags = cpp.platform_flags(cxx)
+    if not any("sme2" in f.lower() for f in sme_flags):
+        pytest.skip("host/compiler does not support SME2")
+
+    atoms = _water()
+    R = atoms.get_positions()
+    box = np.asarray(atoms.cell[:])
+    z = atoms.get_atomic_numbers()
+    kw = dict(pme_electrostatics=(1.0, 1.0), pme_dispersion=(1.0, 1.0))
+
+    def eval_build(sme_val, precision, attn_mode):
+        monkeypatch.setenv("SO3LR_CPU_SME", sme_val)
+        monkeypatch.setenv("SO3LR_CPU_ATTN", attn_mode)
+        cpp._platform_flags.cache_clear()
+        cpp._load.cache_clear()
+        params, statics = load_params(None, precision=precision, lr_cutoff=LR)
+        eng = CpuSO3LR(params, statics, z, box, kernels="cpp", **kw)
+        e, f = eng.energy_forces(R)
+        return float(e), np.asarray(f)
+
+    try:
+        for precision, etol, ftol in (("float64", 1e-12, 1e-12), ("float32", 1e-5, 5e-5)):
+            for mode in ("gather", "hybrid"):
+                e_sme, f_sme = eval_build("1", precision, mode)
+                e_neon, f_neon = eval_build("0", precision, mode)
+                assert abs(e_sme - e_neon) / len(atoms) <= etol, (precision, mode, e_sme, e_neon)
+                assert np.abs(f_sme - f_neon).max() <= ftol, (precision, mode, np.abs(f_sme - f_neon).max())
+    finally:
+        cpp._platform_flags.cache_clear()
+        cpp._load.cache_clear()
+
+
+@NEED_CPP
+def test_cpp_parpool_stress(tmp_path):
+    """Native C++ thread pool (serial.cc without _OPENMP): alternating team sizes, named-lambda
+    dispatch, barriers, dynamic/static loops, requested QoS class preservation on macOS, and
+    safe re-initialization after fork()."""
+    import os
+    import subprocess
+    import jax.ffi
+    from so3lr.flash import cpp
+
+    src = tmp_path / "pool_stress.cc"
+    exe = tmp_path / "pool_stress"
+    pin_h = os.path.join(cpp.HERE, "pin.h").replace("\\", "/")
+    max_nt = min(8, max(2, os.cpu_count() or 2))
+    src.write_text(f"""\
+#include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#if defined(__unix__) || defined(__APPLE__)
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+#if defined(__APPLE__)
+#include <pthread.h>
+#include <pthread/qos.h>
+#endif
+#include "{pin_h}"
+extern "C" int so3lr_rows(const double*, int, const double*, double, int, int, int32_t*, int32_t*, int32_t*, int32_t*) {{ return 0; }}
+extern "C" int64_t so3lr_sched(const double*, int, const double*, double, const int32_t*, const int32_t*, const int32_t*, int, int, int32_t*, int64_t) {{ return 0; }}
+int main(int argc, char** argv) {{
+  const int iters = argc > 1 ? std::atoi(argv[1]) : 2000;
+  const int cap = argc > 2 ? std::max(2, std::atoi(argv[2])) : 4;
+#if defined(__APPLE__)
+  pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+  qos_class_t before = QOS_CLASS_UNSPECIFIED, after = QOS_CLASS_UNSPECIFIED;
+  int rel = 0;
+  pthread_get_qos_class_np(pthread_self(), &before, &rel);
+#endif
+  const int raw_seq[] = {{8, 2, 5, 1, 8, 3, 6, 2}};
+  const int nseq = (int)(sizeof(raw_seq) / sizeof(raw_seq[0]));
+  for (int it = 0; it < iters; ++it) {{
+    const int nt = std::min(raw_seq[it % nseq], cap);
+    std::atomic<int> hits[16], live{{0}};
+    for (auto& h : hits) h.store(0, std::memory_order_relaxed);
+    auto body = [&](int t, int n) {{
+      live.fetch_add(1, std::memory_order_relaxed);
+      if (n == nt && t >= 0 && t < 16) hits[t].fetch_add(1, std::memory_order_relaxed);
+      live.fetch_sub(1, std::memory_order_relaxed);
+    }};
+    par::run(nt, body);
+    if (live.load(std::memory_order_relaxed) != 0) return 2;
+    for (int t = 0; t < 16; ++t)
+      if (hits[t].load(std::memory_order_relaxed) != (t < nt ? 1 : 0)) return 3;
+  }}
+#if defined(__APPLE__)
+  pthread_get_qos_class_np(pthread_self(), &after, &rel);
+  if (before != after) return 4;
+#endif
+  const int bnt = std::min(6, cap);
+  for (int it = 0; it < 200; ++it) {{
+    int buf[128], sum = 0;
+    cpupin::Barrier bar;
+    std::atomic<int> cur{{0}};
+    par::run(bnt, [&](int tid, int nth) {{
+      par::for_static_nowait(128, tid, nth, [&](int i) {{ buf[i] = i + it; }});
+      par::barrier(bar, nth);
+      par::single(tid, bar, nth, [&] {{ int s = 0; for (int i = 0; i < 128; ++i) s += buf[i]; sum = s; }});
+      par::for_dynamic<4>(128, cur, bar, nth, [&](int i) {{ buf[i] = sum - i; }});
+    }});
+    if (sum != 128 * it + 127 * 64 || buf[0] != sum || buf[127] != sum - 127) return 5;
+  }}
+#if defined(__unix__) || defined(__APPLE__)
+  pid_t pid = fork();
+  if (pid < 0) return 6;
+  if (pid == 0) {{
+    std::atomic<int> sum{{0}};
+    par::run(cap, [&](int tid, int nth) {{ if (nth == cap) sum.fetch_add(tid + 1, std::memory_order_relaxed); }});
+    _exit(sum.load(std::memory_order_relaxed) == cap * (cap + 1) / 2 ? 0 : 7);
+  }}
+  int status = 0;
+  if (waitpid(pid, &status, 0) != pid || !WIFEXITED(status) || WEXITSTATUS(status) != 0) return 8;
+#endif
+  return 0;
+}}
+""")
+    cxx = cpp.compiler()
+    # Do not pass -I{cpp.HERE}: so3lr/flash/cpp/sched.h would shadow Linux's <sched.h>.
+    cmd = [cxx, "-O2", "-std=c++17", "-pthread", f"-I{jax.ffi.include_dir()}",
+           str(src), os.path.join(cpp.HERE, "serial.cc"), "-o", str(exe)]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    assert res.returncode == 0, res.stderr
+    assert subprocess.run([str(exe), "2000", str(max_nt)], capture_output=True, timeout=30).returncode == 0
+    env = dict(os.environ, SO3LR_MAC_SPIN_US="0")
+    assert subprocess.run([str(exe), "500", str(max_nt)], env=env, capture_output=True, timeout=30).returncode == 0
+
+
 @NEED_CPP
 def test_cpp_per_source_object_cache_shares_objects(tmp_path):
     """Derived per-source defines cover every width macro referenced in each source and its
