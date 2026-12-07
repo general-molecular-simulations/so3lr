@@ -31,8 +31,8 @@ exists), and tiled execution (the per-atom work runs over fixed-size atom tiles)
   dispersion (``pme_electrostatics=(smearing, spacing)``, ``pme_dispersion=...``: the
   mesh as jaxpme builds it for ``--kspace-electrostatics pme`` /
   ``kspace_dispersion: pme``). The mesh is fixed in space, so its forces leave a small
-  net force; with ``remove_net_force`` (MD and opt: ``md.build_engine``) the forces are
-  returned minus their mean (as AMBER's netfrc), which keeps an MD box from drifting as a whole.
+  net force; with ``remove_net_force`` (MD and opt: ``md.build_engine``) the net force is
+  subtracted (mass-weighted when ``masses`` are given, else uniform), which keeps an MD box from drifting as a whole.
 * ``energy_forces_strain`` also returns dE/d(strain) (the isotropic virial, box and
   positions scaled together, as jax-md's NPT takes it; ``diag=True``: per axis, for
   semi-isotropic NPT); the box is an argument of the compiled programs (``set_box``), so a
@@ -75,7 +75,7 @@ from so3lr.flash import blocks
 from so3lr.flash.check import KERNELS, box_problem, grid_problem, is_rocm, layout as grid_layout, vacuum_box, vacuum_fits, vacuum_size
 from so3lr.mlff.nn.embed.embed_sparse import PAIR_FLOOR_WIDTH, nlh_reference_distance
 from so3lr.mlff.nn.observable.observable_sparse import c6_raw_potential
-from so3lr.mlff.utils.kspace_utils import kspace_grid_shape
+from so3lr.mlff.utils.kspace_utils import kspace_grid_shape, net_force_weights, remove_net_force_array
 
 logger = logging.getLogger("SO3LR")
 BE = 16              # edges per chunk in the pair kernels
@@ -1500,7 +1500,7 @@ class FlashSO3LR:
                  split_blocks=False, pme_electrostatics=None, pme_dispersion=None, box_margin=0.0,
                  devices=1, atoms_per_program=None, size=None, kernels=None, kernel_precision=None,
                  _default_precision="strict", sort_atoms=True, staged=False, remove_net_force=False,
-                 layer0_tables=None, elements=None,
+                 masses=None, layer0_tables=None, elements=None,
                  table_intervals=TABLE_INTERVALS, pair_intervals=PAIR_INTERVALS, layout=True):
         degrees = [int(d) for d in statics["degrees"]]
         self.nh = int(statics["num_heads"])
@@ -1639,6 +1639,7 @@ class FlashSO3LR:
             raise ValueError("PME needs a box")
         # the mesh's net force taken out of the forces (the rest of the model has none)
         self.net_free = bool(remove_net_force) and bool(self.pme_el or self.pme_disp)
+        self._net_weights = None if masses is None else net_force_weights(n, masses)
         # the pair tables' end: 8 sigma, past which phi is in closed form (_far_field); with
         # PME the cutoff (the dispersion mesh's table shares the grid)
         self.r_tab = self.rc_lr if self.pme_el or self.pme_disp or not self.elec else min(self.rc_lr, 8.0 * sig)
@@ -2436,8 +2437,8 @@ class FlashSO3LR:
             self.z, self.elem, self._Lt = keep
 
     def _net_free(self, forces):
-        """The forces minus their mean with PME (``remove_net_force``)."""
-        return forces - jnp.mean(forces, axis=0, keepdims=True) if self.net_free else forces
+        """The forces with PME's net force removed (``remove_net_force``; mass-weighted when ``masses`` given)."""
+        return remove_net_force_array(forces, self._net_weights) if self.net_free else forces
 
     def _energy_forces_rows(self, R):
         n, dt, M = self.n, self.dtype, self.M

@@ -143,7 +143,7 @@ def build_engine(atoms, settings, dtype, box_margin=None, positions=None):
     """FlashSO3LR for ``atoms`` with the model, charges, PME and memory mode of
     ``settings``; the cell grid laid out for a box ``box_margin`` smaller (default: NPT's
     margin in NPT, else none). Atoms in free space (``check.in_vacuum``): the engine's box
-    laid out for them at ``positions`` (default the atoms'). The forces minus their mean
+    laid out for them at ``positions`` (default the atoms'). Mass-weighted net-force removal
     with PME as ``remove_kspace_net_force(settings)`` says (MD and opt; SinglePoints turns
     it off: single points keep the model's forces). With ``engine: cpu`` the CPU engine
     (``CpuEngine``, staged; no cell grid, so no box_margin)."""
@@ -203,7 +203,8 @@ def build_engine(atoms, settings, dtype, box_margin=None, positions=None):
                           box_margin=box_margin, devices=devices,
                           size=size, **kw,
                           kernels=kernels, _default_precision=default_prec, staged=staged,
-                          remove_net_force=remove_kspace_net_force(settings))
+                          remove_net_force=remove_kspace_net_force(settings),
+                          masses=atoms.get_masses())
     kw, staged = MODES[mode][:2]
     reporter.phase('Compiling', 'Preparing the Flash engine')
     eng = make(kw, staged, kernels)
@@ -239,7 +240,7 @@ class CpuEngine:
     engine (``engine: cpu``; ``build_engine`` builds it): every MD or FIRE step runs as two small
     jitted calls around one force call from Python, so the integrators, thermostats, barostats,
     logs, trajectories and restart files are flash's (and perform_md's). Its forces are the
-    model's minus their mean with PME where ``remove_kspace_net_force`` says so, as on the other
+    model's with mass-weighted net-force removal under PME where ``remove_kspace_net_force`` says so, as on the other
     engines. The box is an argument of every call; under NPT the engine keeps its PME meshes
     while each side stays within NPT_BOX_MARGIN of the box they were made for, and outside that
     switches PME meshes in place (reusing CpuSO3LR, compiling once per distinct mesh)."""
@@ -263,7 +264,8 @@ class CpuEngine:
             self._kw.update(pme_electrostatics=None, pme_dispersion=None)
         self.pme = (self._kw["pme_electrostatics"], self._kw["pme_dispersion"])
         self.net_free = remove_kspace_net_force(settings) and any(self.pme)
-        self._kw.update(position_dtype=np.dtype(position_dtype), kernels="cpp", remove_net_force=self.net_free)
+        self._kw.update(position_dtype=np.dtype(position_dtype), kernels="cpp", remove_net_force=self.net_free,
+                        masses=atoms.get_masses())
         R = np.asarray(atoms.get_positions() if positions is None else positions, np.float64)
         L = None if self.vacuum else np.diag(np.asarray(atoms.cell[:], np.float64)).copy()
         from .cpu import CpuSO3LR
@@ -676,9 +678,12 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
             geo["momenta"] = jnp.asarray(loaded["momentum"], sdt)
             if com_free_restart:
                 geo["momenta"] = remove_restart_com_momentum(geo["momenta"], geo["masses"])
+        atoms = atoms.copy()
         if not vacuum:
-            atoms = atoms.copy()
             atoms.set_cell(np.diag(np.asarray(box, np.float64)))      # the engine starts in this box
+        ckpt_mass = np.asarray(geo["masses"] if state is None else state.mass, np.float64).reshape(-1)
+        if ckpt_mass.shape == (len(atoms),):
+            atoms.set_masses(ckpt_mass)
         if restart_pysages:
             logger.info("Restarting from previous PySAGES run.")
             pysages_result = load_pysages_restart(s["restart_pysages_load_path"], sdt)

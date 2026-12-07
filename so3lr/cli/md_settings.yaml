@@ -75,7 +75,7 @@ kspace_electrostatics: auto               # K-space method: "auto" (PME for a pe
 # kspace_spacing:                         # Grid spacing for k-space summation in Å. Leave unset for 1.55 Å (1 Å below a 10 Å cutoff).  (CLI: --kspace-spacing)
 kspace_interp_nodes: 4                    # Number of interpolation nodes for PME/P3M [Default: 4]
 kspace_npt_cycles: 100                    # Re-tune the k-space grid every this many MD cycles in NPT; null disables [Default: 100]
-kspace_remove_net_force: true             # MD/opt forces with k-space minus their mean, so the box does not drift (PME's net force) [Default: true]
+kspace_remove_net_force: true             # Mass-weighted net-force removal for MD/opt with k-space, so the box does not drift (PME's net force) [Default: true]
 
 ## Charge overrides (optional; both default to following total_charge)
 charge_embed_total_charge: null            # Total charge seen by the charge EMBEDDING: null = follow total_charge, 0.0 = neutral embedding. [Default: null]  (CLI: --charge-embed-total-charge)

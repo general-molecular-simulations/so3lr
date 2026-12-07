@@ -71,18 +71,20 @@ def _md(tmp_path, monkeypatch, name, ensemble, structure, engine, *args):
 
 def _verlet(atoms, steps, lr, kspace=None):
     """Velocity Verlet (0.5 fs) on the neighbour-list potential's forces (So3lrEngine, engine
-    standard, float64; minus their mean with PME, as the CLI's) from atoms' positions and momenta
-    minus their mean (as the CLI loads them): positions, momenta and energies after each step."""
+    standard, float64; mass-weighted net force removed with PME, as the CLI's) from atoms'
+    positions and momenta minus their mean (as the CLI loads them): positions, momenta and
+    energies after each step."""
     from ase import units
     from so3lr import So3lrEngine
     kspace = kspace or {}
     eng = So3lrEngine(atoms.numbers, precision="float64", lr_cutoff=lr, engine="standard", **kspace)
     box = np.asarray(atoms.cell[:]) if atoms.pbc.any() else None
+    m = atoms.get_masses()[:, None]
+    w = m / m.sum()
 
     def ef(R):
         e, F = eng(R, box)
-        return e, (F - F.mean(0) if kspace else F)
-    m = atoms.get_masses()[:, None]
+        return e, (F - w * F.sum(0, keepdims=True) if kspace else F)
     R, P = atoms.get_positions().copy(), atoms.get_momenta() - atoms.get_momenta().mean(0)
     e, F = ef(R)
     h = 0.5 * units.fs
@@ -99,8 +101,8 @@ def _verlet(atoms, steps, lr, kspace=None):
 @RUNS
 @pytest.mark.parametrize("case", ["pme", "free"])
 def test_nve_on_the_cpu_engine_is_verlet_on_neighbour_list_forces(tmp_path, monkeypatch, case):
-    """`so3lr nve --engine cpu`, float64, 6 steps: 64 waters with PME (the forces minus their mean,
-    as on the neighbour-list potential) and a 42-atom molecule in free space (12 A cutoff). The
+    """`so3lr nve --engine cpu`, float64, 6 steps: 64 waters with PME (mass-weighted net force
+    removed, as on the neighbour-list potential) and a 42-atom molecule in free space (12 A cutoff). The
     trajectory, momenta, logged energies and final forces are velocity Verlet's on the
     neighbour-list potential's forces (So3lrEngine, engine standard)."""
     from ase import units

@@ -111,6 +111,7 @@ single_arena()          # before anything starts JAX's CPU client (cpp.single_ar
 compile_cache()         # $SO3LR_CPU_COMPILE_CACHE: JAX's persistent compilation cache (opt-in)
 
 from so3lr.mlff.nn.embed.embed_sparse import PAIR_FLOOR_WIDTH  # noqa: E402
+from so3lr.mlff.utils.kspace_utils import net_force_weights, remove_net_force_array  # noqa: E402
 from . import engine as E  # noqa: E402
 
 ROW_HEADROOM = 1.10           # partners per row allowed over the most found when a row is sized
@@ -439,7 +440,7 @@ class CpuSO3LR:
 
     def __init__(self, params, statics, z, box=None, *, total_charge=0.0, total_spin=0.0,
                  equilibration_charge=None, pme_electrostatics=None, pme_dispersion=None, position_dtype=None,
-                 kernels="auto", positions=None, remove_net_force=False):
+                 kernels="auto", positions=None, remove_net_force=False, masses=None):
         z = np.asarray(z).astype(np.int32).reshape(-1)
         self.n = int(z.shape[0])
         box_L = _checked_sides(box, statics["cutoff"], statics["long_range_cutoff"])
@@ -504,6 +505,7 @@ class CpuSO3LR:
         self.team_times = None
         self.position_dtype = pos_dt
         self._remove_net_force = bool(remove_net_force)
+        self._net_weights = None if masses is None else net_force_weights(self.n, masses)
         self.meshes = (m.mesh_el, m.mesh_disp)
         self.K = {"sr": None, "lr": None}
         self.builds = 0
@@ -591,6 +593,8 @@ class CpuSO3LR:
             if self.perm is not None:
                 state["perm"] = jnp.asarray(self.perm, jnp.int32)
                 state["unperm"] = jnp.asarray(self._unperm, jnp.int32)
+            if self._remove_net_force and self._net_weights is not None:
+                state["net_weights"] = self._net_weights
             self._cpp_layers, state["layers"] = {}, {}
             for li in range(1, st["num_layers"]):
                 self._cpp_layers[li], state["layers"][li] = self._make_cpp_attend(li)
@@ -1445,6 +1449,7 @@ class CpuSO3LR:
         if meshes not in self._vg_calls:
             unperm = None if self._unperm is None else jnp.asarray(self._unperm, jnp.int32)
             net_free = self._remove_net_force
+            net_weights = self._net_weights
 
             def call(R, L, eps, sr, lr):
                 e, (gR, geps) = jax.value_and_grad(
@@ -1453,7 +1458,7 @@ class CpuSO3LR:
                 if unperm is not None:
                     F = F[unperm]
                 if net_free:
-                    F = F - jnp.mean(F, axis=0, keepdims=True)
+                    F = remove_net_force_array(F, net_weights)
                 return e, F, geps
             self._vg_calls[meshes] = jax.jit(call)
         return self._vg_calls[meshes]
@@ -1552,7 +1557,7 @@ class CpuSO3LR:
                 if has_perm:
                     F = F[state["unperm"]]
                 if net_free:
-                    F = F - jnp.mean(F, axis=0, keepdims=True)
+                    F = remove_net_force_array(F, state.get("net_weights"))
                 return e, F, geps, most[0]
             self._calls[key] = jax.jit(call)
         return self._calls[key]
