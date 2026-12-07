@@ -697,35 +697,71 @@ static inline LV<double> llog(LV<double> x) {
   return r;
 }
 // Direct IEEE-754 x^(1/7) for normal positive float32 (max 3 ULP over [1e-30, 1e30]):
-// replaces lexp(llog(x) / 7) (~40 ops) with exponent div-7 + 8-lane table lookup + degree-7 poly (~12 ops).
+// replaces lexp(llog(x) / 7) (~40 ops) with exponent div-7 + table lookup + degree-7 poly (~12 ops).
 #if defined(LR_AVX2_SIMD) || defined(__ARM_NEON)
+typedef float LV4F __attribute__((vector_size(16)));
+typedef int32_t LI4 __attribute__((vector_size(16)));
+static constexpr float lroot7_p2_tbl[8] = {1.0f, 1.1040895136738123f, 1.2190136542044754f, 1.3459001926323562f,
+                                           1.4859942891369484f, 1.6406707120152759f, 1.8114473285278132f, 2.0f};
+static inline LV4F lroot7_tbl4(LI4 rem) {
+#ifdef LR_AVX2_SIMD
+  __m128i rv;
+  __builtin_memcpy(&rv, &rem, sizeof(rv));
+  const __m128 res = _mm256_castps256_ps128(_mm256_permutevar8x32_ps(_mm256_loadu_ps(lroot7_p2_tbl),
+                                                                     _mm256_castsi128_si256(rv)));
+  LV4F out;
+  __builtin_memcpy(&out, &res, sizeof(out));
+  return out;
+#else
+  const uint8x16x2_t tbl_b = {vld1q_u8(reinterpret_cast<const uint8_t*>(lroot7_p2_tbl)),
+                              vld1q_u8(reinterpret_cast<const uint8_t*>(lroot7_p2_tbl + 4))};
+  const uint8x16_t byte_off = {0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3};
+  int32x4_t r;
+  __builtin_memcpy(&r, &rem, 16);
+  const uint32x4_t b4 = vmulq_u32(vreinterpretq_u32_s32(vshlq_n_s32(r, 2)), vdupq_n_u32(0x01010101u));
+  const float32x4_t res = vreinterpretq_f32_u8(vqtbl2q_u8(tbl_b, vaddq_u8(vreinterpretq_u8_u32(b4), byte_off)));
+  LV4F out;
+  __builtin_memcpy(&out, &res, 16);
+  return out;
+#endif
+}
 static inline LV<float> lroot7_tbl(LI<float> rem) {
-  static constexpr float p2_tbl[8] = {1.0f, 1.1040895136738123f, 1.2190136542044754f, 1.3459001926323562f,
-                                      1.4859942891369484f, 1.6406707120152759f, 1.8114473285278132f, 2.0f};
 #ifdef LR_AVX2_SIMD
   __m256i rv;
   __builtin_memcpy(&rv, &rem, sizeof(rv));
-  const __m256 res = _mm256_permutevar8x32_ps(_mm256_loadu_ps(p2_tbl), rv);
+  const __m256 res = _mm256_permutevar8x32_ps(_mm256_loadu_ps(lroot7_p2_tbl), rv);
   LV<float> out;
   __builtin_memcpy(&out, &res, sizeof(out));
   return out;
 #else
-  const uint8x16x2_t tbl_b = {vld1q_u8(reinterpret_cast<const uint8_t*>(p2_tbl)),
-                              vld1q_u8(reinterpret_cast<const uint8_t*>(p2_tbl + 4))};
-  const uint8x16_t byte_off = {0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3};
-  auto look = [&](int32x4_t r) {
-    const uint32x4_t b4 = vmulq_u32(vreinterpretq_u32_s32(vshlq_n_s32(r, 2)), vdupq_n_u32(0x01010101u));
-    return vreinterpretq_f32_u8(vqtbl2q_u8(tbl_b, vaddq_u8(vreinterpretq_u8_u32(b4), byte_off)));
-  };
-  int32x4_t a, b;
+  LI4 a, b;
   __builtin_memcpy(&a, &rem, 16);
   __builtin_memcpy(&b, reinterpret_cast<const char*>(&rem) + 16, 16);
-  const float32x4_t ra = look(a), rb = look(b);
+  const LV4F ra = lroot7_tbl4(a), rb = lroot7_tbl4(b);
   LV<float> out;
   __builtin_memcpy(&out, &ra, 16);
   __builtin_memcpy(reinterpret_cast<char*>(&out) + 16, &rb, 16);
   return out;
 #endif
+}
+static inline LV4F lroot7_f4(LV4F x) {
+  LI4 bits;
+  __builtin_memcpy(&bits, &x, sizeof(bits));
+  const LI4 eu = ((bits >> 23) & 0xff) - 1;
+  const LI4 qu = (eu * 9363) >> 16;
+  const LI4 rem = eu - qu * 7;
+  const LI4 sc_bits = (qu - 18 + 127) << 23;
+  const LI4 mf_bits = (bits & 0x007fffff) | 0x3f800000;
+  LV4F scale, mf;
+  __builtin_memcpy(&scale, &sc_bits, sizeof(scale));
+  __builtin_memcpy(&mf, &mf_bits, sizeof(mf));
+  const LV4F p2r = lroot7_tbl4(rem);
+  const LV4F u = mf - 1.5f, u2 = u * u, u4 = u2 * u2;
+  const LV4F p03 = (1.0596340894699097f + 1.0091747343540192e-1f * u)
+                   + (-2.8835944831371307e-2f + 1.1902211233973503e-2f * u) * u2;
+  const LV4F p47 = (-5.620107986032963e-3f + 2.877038437873125e-3f * u)
+                   + (-1.857404364272952e-3f + 1.066509517841041e-3f * u) * u2;
+  return ((p03 + p47 * u4) * p2r) * scale;
 }
 #endif
 template <typename T>
@@ -751,13 +787,10 @@ static inline LV<T> lroot7(LV<T> x) {
                           + (-1.857404364272952e-3f + 1.066509517841041e-3f * u) * u2;
     return ((p03 + p47 * u4) * p2r) * scale;
   } else {
-    // Full float64 precision via float32 lroot7 initial guess (~2e-7) + 1 cubic Halley step (< 2e-15).
+    // Full float64 precision via 4-lane float32 lroot7 initial guess (~2e-7) + 1 cubic Halley step (< 2e-15).
     if (!lany<double>((x < 1e-25) | (x > 1e25))) {
-      LV<float> xf = lsplat(1.0f);
-      for (int l = 0; l < 4; ++l) xf[l] = (float)x[l];
-      const LV<float> yf = lroot7<float>(xf);
-      LV<double> y;
-      for (int l = 0; l < 4; ++l) y[l] = (double)yf[l];
+      const LV4F xf = __builtin_convertvector(x, LV4F);
+      const LV<double> y = __builtin_convertvector(lroot7_f4(xf), LV<double>);
       const LV<double> y2 = y * y, y7 = y * y2 * (y2 * y2);
       return y * (3.0 * y7 + 4.0 * x) / (4.0 * y7 + 3.0 * x);
     }
@@ -886,7 +919,7 @@ struct LrGrid {
     ncell = nc[0] * nc[1] * nc[2];
     start.assign(ncell + 1, 0);
     order.alloc(n); cell.alloc(n); cof.alloc(n); pos.alloc((size_t)3 * n);
-    const size_t x_stride = (((size_t)n + LW + 63) & ~(size_t)63) + (128 / sizeof(PT));
+    const size_t x_stride = cpupin::stagger_stride<PT>((size_t)n + LW);
     xbuf.alloc(3 * x_stride);
     for (int a = 0; a < 3; ++a) {
       x[a] = xbuf.get() + (size_t)a * x_stride;
@@ -960,10 +993,8 @@ struct LrHits {
   int cap = 0;
   __attribute__((noinline)) void grow(int need) {
     cap = (2 * need + 63) & ~63;
-    const size_t pad = 128 / sizeof(T);
-    const size_t t_stride = (size_t)cap + pad;                 // odd multiple of 128 B
-    const size_t j_bytes = ((size_t)cap * sizeof(int) + 255) & ~(size_t)255;
-    const size_t j_off = j_bytes + 128;
+    const size_t t_stride = cpupin::stagger_stride<T>((size_t)cap);
+    const size_t j_off = cpupin::stagger_stride<int>((size_t)cap) * sizeof(int);
     char* base = buf.get<char>(j_off + (size_t)LRV * t_stride * sizeof(T));
     jp = reinterpret_cast<int*>(base);
     T* tbase = reinterpret_cast<T*>(base + j_off);
@@ -1352,141 +1383,95 @@ static int lr_runs(const LrGrid<PT>& g, int c, LrRun<PT>* out) {
   return nr;
 }
 
-// the tables' 8 values of each lane's interval: the nodes are 4 values each (phi v, phi d, then
-// the dispersion residual's v, d), and a lane's interval i reads nodes i and i + 1 (8 contiguous
-// values at tab + 4 ti[l]: v0 d0 c0 e0 v1 d1 c1 e1) to 8 vectors. (Rows of 8 a node before, each
-// value twice: twice the lines, and at 12k atoms on 64 threads each thread's ~40k pairs read most
-// of the table's lines; the table's reads are ~5% of the pairs' time)
-template <typename T>
+// Gather 2 * NV values for each lane's interval [ti[l], ti[l] + 1]: NV = 4 for ELEC + DPME
+// ({v0, d0, c0, e0, v1, d1, c1, e1}) and NV = 2 for ELEC without DPME ({v0, d0, v1, d1}).
+template <int NV, typename T>
 static inline void lr_rows(const T* tab, const int* ti, LV<T>* out) {
+#ifdef LR_AVX2
+  if constexpr (std::is_same<T, float>::value) {
+    if constexpr (NV == 4) {
+      __m256 r[8], t[8], u[8];
+      for (int l = 0; l < 8; ++l) r[l] = _mm256_loadu_ps(tab + 4 * (size_t)ti[l]);
+      for (int l = 0; l < 8; l += 2) { t[l] = _mm256_unpacklo_ps(r[l], r[l + 1]); t[l + 1] = _mm256_unpackhi_ps(r[l], r[l + 1]); }
+      for (int b = 0; b < 8; b += 4) {
+        u[b] = _mm256_shuffle_ps(t[b], t[b + 2], _MM_SHUFFLE(1, 0, 1, 0));
+        u[b + 1] = _mm256_shuffle_ps(t[b], t[b + 2], _MM_SHUFFLE(3, 2, 3, 2));
+        u[b + 2] = _mm256_shuffle_ps(t[b + 1], t[b + 3], _MM_SHUFFLE(1, 0, 1, 0));
+        u[b + 3] = _mm256_shuffle_ps(t[b + 1], t[b + 3], _MM_SHUFFLE(3, 2, 3, 2));
+      }
+      for (int k = 0; k < 4; ++k) {
+        const __m256 a = _mm256_permute2f128_ps(u[k], u[k + 4], 0x20), b = _mm256_permute2f128_ps(u[k], u[k + 4], 0x31);
+        __builtin_memcpy(&out[k], &a, sizeof(a));
+        __builtin_memcpy(&out[k + 4], &b, sizeof(b));
+      }
+      return;
+    } else if constexpr (NV == 2) {
+      auto tr4 = [](const float* p0, const float* p1, const float* p2, const float* p3, __m128& c0, __m128& c1,
+                    __m128& c2, __m128& c3) {
+        __m128 r0 = _mm_loadu_ps(p0), r1 = _mm_loadu_ps(p1), r2 = _mm_loadu_ps(p2), r3 = _mm_loadu_ps(p3);
+        _MM_TRANSPOSE4_PS(r0, r1, r2, r3);
+        c0 = r0; c1 = r1; c2 = r2; c3 = r3;
+      };
+      __m128 lo[4], hi[4];
+      tr4(tab + 2 * (size_t)ti[0], tab + 2 * (size_t)ti[1], tab + 2 * (size_t)ti[2], tab + 2 * (size_t)ti[3],
+          lo[0], lo[1], lo[2], lo[3]);
+      tr4(tab + 2 * (size_t)ti[4], tab + 2 * (size_t)ti[5], tab + 2 * (size_t)ti[6], tab + 2 * (size_t)ti[7],
+          hi[0], hi[1], hi[2], hi[3]);
+      for (int k = 0; k < 4; ++k) {
+        const __m256 v = _mm256_set_m128(hi[k], lo[k]);
+        __builtin_memcpy(&out[k], &v, sizeof(v));
+      }
+      return;
+    }
+  }
+#elif defined(__ARM_NEON)
+  if constexpr (std::is_same<T, float>::value) {
+    auto tr4 = [](const float* p0, const float* p1, const float* p2, const float* p3,
+                  float32x4_t& c0, float32x4_t& c1, float32x4_t& c2, float32x4_t& c3) {
+      float32x4_t r0 = vld1q_f32(p0), r1 = vld1q_f32(p1), r2 = vld1q_f32(p2), r3 = vld1q_f32(p3);
+      float32x4_t t0 = vtrn1q_f32(r0, r1), t1 = vtrn2q_f32(r0, r1);
+      float32x4_t t2 = vtrn1q_f32(r2, r3), t3 = vtrn2q_f32(r2, r3);
+      c0 = vcombine_f32(vget_low_f32(t0), vget_low_f32(t2));
+      c1 = vcombine_f32(vget_low_f32(t1), vget_low_f32(t3));
+      c2 = vcombine_f32(vget_high_f32(t0), vget_high_f32(t2));
+      c3 = vcombine_f32(vget_high_f32(t1), vget_high_f32(t3));
+    };
+    const float *a0 = tab + NV * (size_t)ti[0], *a1 = tab + NV * (size_t)ti[1],
+                *a2 = tab + NV * (size_t)ti[2], *a3 = tab + NV * (size_t)ti[3];
+    const float *b0 = tab + NV * (size_t)ti[4], *b1 = tab + NV * (size_t)ti[5],
+                *b2 = tab + NV * (size_t)ti[6], *b3 = tab + NV * (size_t)ti[7];
+    float32x4_t lo[4], hi[4];
+    for (int blk = 0; blk < 2 * NV; blk += 4) {
+      tr4(a0 + blk, a1 + blk, a2 + blk, a3 + blk, lo[0], lo[1], lo[2], lo[3]);
+      tr4(b0 + blk, b1 + blk, b2 + blk, b3 + blk, hi[0], hi[1], hi[2], hi[3]);
+      for (int k = 0; k < 4; ++k) {
+        __builtin_memcpy(&out[blk + k], &lo[k], 16);
+        __builtin_memcpy((char*)&out[blk + k] + 16, &hi[k], 16);
+      }
+    }
+    return;
+  } else {
+    const double *p0 = tab + NV * (size_t)ti[0], *p1 = tab + NV * (size_t)ti[1],
+                 *p2 = tab + NV * (size_t)ti[2], *p3 = tab + NV * (size_t)ti[3];
+    for (int blk = 0; blk < 2 * NV; blk += 2) {
+      const float64x2_t a0 = vld1q_f64(p0 + blk), a1 = vld1q_f64(p1 + blk);
+      const float64x2_t a2 = vld1q_f64(p2 + blk), a3 = vld1q_f64(p3 + blk);
+      const float64x2_t lo0 = vtrn1q_f64(a0, a1), hi0 = vtrn1q_f64(a2, a3);
+      const float64x2_t lo1 = vtrn2q_f64(a0, a1), hi1 = vtrn2q_f64(a2, a3);
+      __builtin_memcpy(&out[blk], &lo0, 16);
+      __builtin_memcpy((char*)&out[blk] + 16, &hi0, 16);
+      __builtin_memcpy(&out[blk + 1], &lo1, 16);
+      __builtin_memcpy((char*)&out[blk + 1] + 16, &hi1, 16);
+    }
+    return;
+  }
+#endif
   constexpr int W = LVT<T>::W;
   for (int l = 0; l < W; ++l) {
-    const T* rec = tab + 4 * (size_t)ti[l];
-    for (int k = 0; k < 8; ++k) out[k][l] = rec[k];
+    const T* rec = tab + NV * (size_t)ti[l];
+    for (int k = 0; k < 2 * NV; ++k) out[k][l] = rec[k];
   }
 }
-#ifdef LR_AVX2
-template <>
-inline void lr_rows<float>(const float* tab, const int* ti, LV<float>* out) {
-  __m256 r[8], t[8], u[8];
-  for (int l = 0; l < 8; ++l) r[l] = _mm256_loadu_ps(tab + 4 * (size_t)ti[l]);
-  for (int l = 0; l < 8; l += 2) { t[l] = _mm256_unpacklo_ps(r[l], r[l + 1]); t[l + 1] = _mm256_unpackhi_ps(r[l], r[l + 1]); }
-  for (int b = 0; b < 8; b += 4) {
-    u[b] = _mm256_shuffle_ps(t[b], t[b + 2], _MM_SHUFFLE(1, 0, 1, 0));
-    u[b + 1] = _mm256_shuffle_ps(t[b], t[b + 2], _MM_SHUFFLE(3, 2, 3, 2));
-    u[b + 2] = _mm256_shuffle_ps(t[b + 1], t[b + 3], _MM_SHUFFLE(1, 0, 1, 0));
-    u[b + 3] = _mm256_shuffle_ps(t[b + 1], t[b + 3], _MM_SHUFFLE(3, 2, 3, 2));
-  }
-  for (int k = 0; k < 4; ++k) {
-    const __m256 a = _mm256_permute2f128_ps(u[k], u[k + 4], 0x20), b = _mm256_permute2f128_ps(u[k], u[k + 4], 0x31);
-    __builtin_memcpy(&out[k], &a, sizeof(a));
-    __builtin_memcpy(&out[k + 4], &b, sizeof(b));
-  }
-}
-#elif defined(__ARM_NEON)
-template <>
-inline void lr_rows<float>(const float* tab, const int* ti, LV<float>* out) {
-  auto tr4 = [](const float* p0, const float* p1, const float* p2, const float* p3,
-                float32x4_t& c0, float32x4_t& c1, float32x4_t& c2, float32x4_t& c3) {
-    float32x4_t r0 = vld1q_f32(p0), r1 = vld1q_f32(p1), r2 = vld1q_f32(p2), r3 = vld1q_f32(p3);
-    float32x4_t t0 = vtrn1q_f32(r0, r1), t1 = vtrn2q_f32(r0, r1);
-    float32x4_t t2 = vtrn1q_f32(r2, r3), t3 = vtrn2q_f32(r2, r3);
-    c0 = vcombine_f32(vget_low_f32(t0), vget_low_f32(t2));
-    c1 = vcombine_f32(vget_low_f32(t1), vget_low_f32(t3));
-    c2 = vcombine_f32(vget_high_f32(t0), vget_high_f32(t2));
-    c3 = vcombine_f32(vget_high_f32(t1), vget_high_f32(t3));
-  };
-  const float *a0 = tab + 4 * (size_t)ti[0], *a1 = tab + 4 * (size_t)ti[1], *a2 = tab + 4 * (size_t)ti[2], *a3 = tab + 4 * (size_t)ti[3];
-  const float *b0 = tab + 4 * (size_t)ti[4], *b1 = tab + 4 * (size_t)ti[5], *b2 = tab + 4 * (size_t)ti[6], *b3 = tab + 4 * (size_t)ti[7];
-  float32x4_t lo[4], hi[4];
-  tr4(a0, a1, a2, a3, lo[0], lo[1], lo[2], lo[3]);
-  tr4(b0, b1, b2, b3, hi[0], hi[1], hi[2], hi[3]);
-  for (int k = 0; k < 4; ++k) { __builtin_memcpy(&out[k], &lo[k], 16); __builtin_memcpy((char*)&out[k] + 16, &hi[k], 16); }
-  tr4(a0 + 4, a1 + 4, a2 + 4, a3 + 4, lo[0], lo[1], lo[2], lo[3]);
-  tr4(b0 + 4, b1 + 4, b2 + 4, b3 + 4, hi[0], hi[1], hi[2], hi[3]);
-  for (int k = 0; k < 4; ++k) { __builtin_memcpy(&out[k + 4], &lo[k], 16); __builtin_memcpy((char*)&out[k + 4] + 16, &hi[k], 16); }
-}
-template <>
-inline void lr_rows<double>(const double* tab, const int* ti, LV<double>* out) {
-  const double *p0 = tab + 4 * (size_t)ti[0], *p1 = tab + 4 * (size_t)ti[1],
-               *p2 = tab + 4 * (size_t)ti[2], *p3 = tab + 4 * (size_t)ti[3];
-  for (int blk = 0; blk < 8; blk += 2) {
-    const float64x2_t a0 = vld1q_f64(p0 + blk), a1 = vld1q_f64(p1 + blk);
-    const float64x2_t a2 = vld1q_f64(p2 + blk), a3 = vld1q_f64(p3 + blk);
-    const float64x2_t lo0 = vtrn1q_f64(a0, a1), hi0 = vtrn1q_f64(a2, a3);
-    const float64x2_t lo1 = vtrn2q_f64(a0, a1), hi1 = vtrn2q_f64(a2, a3);
-    __builtin_memcpy(&out[blk], &lo0, 16);
-    __builtin_memcpy((char*)&out[blk] + 16, &hi0, 16);
-    __builtin_memcpy(&out[blk + 1], &lo1, 16);
-    __builtin_memcpy((char*)&out[blk + 1] + 16, &hi1, 16);
-  }
-}
-#endif
-
-// Compact 2-value-per-node table gather for ELEC && !DPME (reads {v0, d0, v1, d1} into out[0..3]).
-template <typename T>
-static inline void lr_rows2(const T* tab, const int* ti, LV<T>* out) {
-  constexpr int W = LVT<T>::W;
-  for (int l = 0; l < W; ++l) {
-    const T* rec = tab + 2 * (size_t)ti[l];
-    for (int k = 0; k < 4; ++k) out[k][l] = rec[k];
-  }
-}
-#ifdef LR_AVX2
-template <>
-inline void lr_rows2<float>(const float* tab, const int* ti, LV<float>* out) {
-  auto tr4 = [](const float* p0, const float* p1, const float* p2, const float* p3, __m128& c0, __m128& c1,
-                __m128& c2, __m128& c3) {
-    __m128 r0 = _mm_loadu_ps(p0), r1 = _mm_loadu_ps(p1), r2 = _mm_loadu_ps(p2), r3 = _mm_loadu_ps(p3);
-    _MM_TRANSPOSE4_PS(r0, r1, r2, r3);
-    c0 = r0; c1 = r1; c2 = r2; c3 = r3;
-  };
-  __m128 lo[4], hi[4];
-  tr4(tab + 2 * (size_t)ti[0], tab + 2 * (size_t)ti[1], tab + 2 * (size_t)ti[2], tab + 2 * (size_t)ti[3],
-      lo[0], lo[1], lo[2], lo[3]);
-  tr4(tab + 2 * (size_t)ti[4], tab + 2 * (size_t)ti[5], tab + 2 * (size_t)ti[6], tab + 2 * (size_t)ti[7],
-      hi[0], hi[1], hi[2], hi[3]);
-  for (int k = 0; k < 4; ++k) {
-    const __m256 v = _mm256_set_m128(hi[k], lo[k]);
-    __builtin_memcpy(&out[k], &v, sizeof(v));
-  }
-}
-#elif defined(__ARM_NEON)
-template <>
-inline void lr_rows2<float>(const float* tab, const int* ti, LV<float>* out) {
-  auto tr4 = [](const float* p0, const float* p1, const float* p2, const float* p3,
-                float32x4_t& c0, float32x4_t& c1, float32x4_t& c2, float32x4_t& c3) {
-    float32x4_t r0 = vld1q_f32(p0), r1 = vld1q_f32(p1), r2 = vld1q_f32(p2), r3 = vld1q_f32(p3);
-    float32x4_t t0 = vtrn1q_f32(r0, r1), t1 = vtrn2q_f32(r0, r1);
-    float32x4_t t2 = vtrn1q_f32(r2, r3), t3 = vtrn2q_f32(r2, r3);
-    c0 = vcombine_f32(vget_low_f32(t0), vget_low_f32(t2));
-    c1 = vcombine_f32(vget_low_f32(t1), vget_low_f32(t3));
-    c2 = vcombine_f32(vget_high_f32(t0), vget_high_f32(t2));
-    c3 = vcombine_f32(vget_high_f32(t1), vget_high_f32(t3));
-  };
-  float32x4_t lo[4], hi[4];
-  tr4(tab + 2 * (size_t)ti[0], tab + 2 * (size_t)ti[1], tab + 2 * (size_t)ti[2], tab + 2 * (size_t)ti[3],
-      lo[0], lo[1], lo[2], lo[3]);
-  tr4(tab + 2 * (size_t)ti[4], tab + 2 * (size_t)ti[5], tab + 2 * (size_t)ti[6], tab + 2 * (size_t)ti[7],
-      hi[0], hi[1], hi[2], hi[3]);
-  for (int k = 0; k < 4; ++k) { __builtin_memcpy(&out[k], &lo[k], 16); __builtin_memcpy((char*)&out[k] + 16, &hi[k], 16); }
-}
-template <>
-inline void lr_rows2<double>(const double* tab, const int* ti, LV<double>* out) {
-  const double *p0 = tab + 2 * (size_t)ti[0], *p1 = tab + 2 * (size_t)ti[1],
-               *p2 = tab + 2 * (size_t)ti[2], *p3 = tab + 2 * (size_t)ti[3];
-  for (int blk = 0; blk < 4; blk += 2) {
-    const float64x2_t a0 = vld1q_f64(p0 + blk), a1 = vld1q_f64(p1 + blk);
-    const float64x2_t a2 = vld1q_f64(p2 + blk), a3 = vld1q_f64(p3 + blk);
-    const float64x2_t lo0 = vtrn1q_f64(a0, a1), hi0 = vtrn1q_f64(a2, a3);
-    const float64x2_t lo1 = vtrn2q_f64(a0, a1), hi1 = vtrn2q_f64(a2, a3);
-    __builtin_memcpy(&out[blk], &lo0, 16);
-    __builtin_memcpy((char*)&out[blk] + 16, &hi0, 16);
-    __builtin_memcpy(&out[blk + 1], &lo1, 16);
-    __builtin_memcpy((char*)&out[blk + 1] + 16, &hi1, 16);
-  }
-}
-#endif
 
 // Interleaved pair-store helper for partner gradient accumulation (2 values per partner).
 template <typename T>
@@ -1563,7 +1548,7 @@ static T long_range_t(const LR<PT, T>& p, T* gR, T* gW, T* gq, T* gal, T* gc6) {
   LrGrid<PT>& g = g_keep;
   g.shape(p.R, n, p.box, (double)rc);
   // the atoms' q, alpha, C6, sqrt(C6), 1 / (2 sqrt(C6)) by slot (odd-128B staggered stride to avoid L1D aliasing)
-  const size_t by_s = (((size_t)n + LW + 63) & ~(size_t)63) + (128 / sizeof(T));
+  const size_t by_s = cpupin::stagger_stride<T>((size_t)n + LW);
   T *Q = k_by.get<T>(5 * by_s), *AL = Q + by_s, *C6 = AL + by_s, *SQ = C6 + by_s, *HQ = SQ + by_s;
   const T* const by[LRV - 4] = {Q, AL, C6, SQ, HQ};
   const int nodes = p.nodes;
@@ -1741,7 +1726,7 @@ static T long_range_t(const LR<PT, T>& p, T* gR, T* gW, T* gq, T* gal, T* gc6) {
         J[t] = J[m - 1];
         for (int k = 0; k < 4 + NBY; ++k) V[k][t] = V[k][m - 1];
       }
-      const size_t stride = (((size_t)m + W + 31) & ~(size_t)31) + (64 / sizeof(T));
+      const size_t stride = cpupin::stagger_stride<T>(2 * (size_t)(m + W)) / 2;
       if (tgrad.size() < 6 * stride) tgrad.resize(12 * stride);
       const T *X = V[0], *Yv = V[1], *Z = V[2], *R2 = V[3], *HQb = V[4];
       const T *HAL = DISP ? V[5] : nullptr, *HC6 = DISP ? V[6] : nullptr;
@@ -1782,9 +1767,8 @@ static T long_range_t(const LR<PT, T>& p, T* gR, T* gW, T* gq, T* gal, T* gc6) {
         } else {
           for (int l = 0; l < W; ++l) ti[l] = (int)fi[l];
         }
-        LV<T> tr[DPME ? 8 : 4];
-        if constexpr (DPME) lr_rows<T>(tab, ti, tr);
-        else if constexpr (ELEC) lr_rows2<T>(tab, ti, tr);
+        LV<T> tr[2 * NODE_W];
+        if constexpr (ELEC || DPME) lr_rows<NODE_W, T>(tab, ti, tr);
         LV<T> de{}, e2{}, gqb{}, galb{}, gc6b{};
         if constexpr (ELEC) {
           const LV<T> f0 = tr[0], df = f0 - tr[DPME ? 4 : 2], d0 = tr[1], d1 = tr[DPME ? 5 : 3];

@@ -48,13 +48,10 @@ static inline float pexp(float x) {
   const float n = std::floor(x * 1.44269504088896341f + 0.5f);
   float r = x - n * 0.693359375f;
   r = r - n * -2.12194440e-4f;
-  float pz = 1.9875691500E-4f;
-  pz = pz * r + 1.3981999507E-3f;
-  pz = pz * r + 8.3334519073E-3f;
-  pz = pz * r + 4.1665795894E-2f;
-  pz = pz * r + 1.6666665459E-1f;
-  pz = pz * r + 5.0000001201E-1f;
-  return (pz * r * r + r + 1.0f) * __builtin_bit_cast(float, ((int32_t)n + 127) << 23);
+  const float r2 = r * r, r4 = r2 * r2;
+  const float p03 = (1.0f + r) + (5.0000001201E-1f + 1.6666665459E-1f * r) * r2;
+  const float p47 = (4.1665795894E-2f + 8.3334519073E-3f * r) + (1.3981999507E-3f + 1.9875691500E-4f * r) * r2;
+  return (p03 + p47 * r4) * __builtin_bit_cast(float, ((int32_t)n + 127) << 23);
 }
 static inline double pexp(double x) { return std::exp(x); }
 template <typename T>

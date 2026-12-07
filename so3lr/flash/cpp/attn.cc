@@ -195,14 +195,11 @@ static inline __m256 perm_g(__m256 g, const int32_t* md8) {
 // Panel-packed 2-vector column microkernel (64 B sequential stride, zero L1d power-of-2 set
 // conflicts) with MR=6/4/1 register blocking (12 accum + 2 weight + 1 bcast = 15/16 AVX2 YMMs).
 // gemm_packed is kept noinline so GCC dedicates all 16 YMMs to the GEMM with zero register spills.
-template <typename T, int K, int MR, bool ADD, typename RowA, typename RowC>
+template <typename T, int K, int MR, typename RowA, typename RowC>
 static inline __attribute__((always_inline)) void gemm_panel_mr(RowA row_a, const T* wp0, RowC row_c, int q0, int cb) {
   constexpr int W = VW<T>, BLK = 2 * W;
   V<T> acc[MR][2];
-  for (int m = 0; m < MR; ++m) {
-    if constexpr (ADD) { acc[m][0] = vload(row_c(q0 + m) + cb); acc[m][1] = vload(row_c(q0 + m) + cb + W); }
-    else               { acc[m][0] = V<T>{}; acc[m][1] = V<T>{}; }
-  }
+  for (int m = 0; m < MR; ++m) { acc[m][0] = V<T>{}; acc[m][1] = V<T>{}; }
   const T* wp = wp0;
   for (int k = 0; k < K; ++k, wp += BLK) {
     V<T> w0 = vload(wp), w1 = vload(wp + W);
@@ -219,22 +216,22 @@ static inline __attribute__((always_inline)) void gemm_panel_mr(RowA row_a, cons
   }
 }
 
-template <typename T, int K, int N, bool ADD, typename RowA, typename RowC>
+template <typename T, int K, int N, typename RowA, typename RowC>
 static __attribute__((noinline)) void gemm_packed(RowA row_a, const T* wp_all, RowC row_c, int np) {
   constexpr int BLK = 2 * VW<T>;
   if constexpr (N % BLK == 0) {
     for (int cb = 0; cb < N; cb += BLK) {
       const T* const wp0 = wp_all + (size_t)cb * K;
       int q0 = 0;
-      for (; q0 + 6 <= np; q0 += 6) gemm_panel_mr<T, K, 6, ADD>(row_a, wp0, row_c, q0, cb);
-      if (q0 + 4 <= np) { gemm_panel_mr<T, K, 4, ADD>(row_a, wp0, row_c, q0, cb); q0 += 4; }
-      for (; q0 < np; ++q0) gemm_panel_mr<T, K, 1, ADD>(row_a, wp0, row_c, q0, cb);
+      for (; q0 + 6 <= np; q0 += 6) gemm_panel_mr<T, K, 6>(row_a, wp0, row_c, q0, cb);
+      if (q0 + 4 <= np) { gemm_panel_mr<T, K, 4>(row_a, wp0, row_c, q0, cb); q0 += 4; }
+      for (; q0 < np; ++q0) gemm_panel_mr<T, K, 1>(row_a, wp0, row_c, q0, cb);
     }
     return;
   }
   for (int c = 0; c < N; ++c)
     for (int q = 0; q < np; ++q) {
-      T a = ADD ? row_c(q)[c] : T(0);
+      T a = T(0);
       for (int k = 0; k < K; ++k) a += row_a(q)[k] * wp_all[(size_t)k * N + c];
       row_c(q)[c] = a;
     }
@@ -242,26 +239,26 @@ static __attribute__((noinline)) void gemm_packed(RowA row_a, const T* wp_all, R
 
 template <typename T>
 static inline void gemm_h_wb_blk(const T (*h)[SH], const T* wb, T (*loc)[2 * F], int off, int np) {
-  gemm_packed<T, SH, F, false>([&](int q) { return h[q]; }, wb, [&](int q) { return loc[q] + off; }, np);
+  gemm_packed<T, SH, F>([&](int q) { return h[q]; }, wb, [&](int q) { return loc[q] + off; }, np);
 }
 template <typename T>
 static inline void gemm_h_wb_pair(const T (*h1)[SH], const T (*h2)[SH], const T* wb1, const T* wb2,
                                   T (*loc)[2 * F], int np) {
-  if (sme2::pair_gemm<T, false>(&h1[0][0], &h2[0][0], SH, wb1, wb2, SH, F,
-                                sme2::StridedC<T>{&loc[0][0], 2 * F}, sme2::StridedC<T>{&loc[0][F], 2 * F}, np))
+  if (sme2::pair_gemm<T>(&h1[0][0], &h2[0][0], SH, wb1, wb2, SH, F,
+                         sme2::StridedC<T>{&loc[0][0], 2 * F}, sme2::StridedC<T>{&loc[0][F], 2 * F}, np))
     return;
   gemm_h_wb_blk<T>(h1, wb1, loc, 0, np);
   gemm_h_wb_blk<T>(h2, wb2, loc, F, np);
 }
 template <typename T>
 static inline void gemm_gt_wbt_blk(const T (*gt)[F], const T* wbt, T (*gh)[SH], int np) {
-  gemm_packed<T, F, SH, false>([&](int q) { return gt[q]; }, wbt, [&](int q) { return gh[q]; }, np);
+  gemm_packed<T, F, SH>([&](int q) { return gt[q]; }, wbt, [&](int q) { return gh[q]; }, np);
 }
 template <typename T>
 static inline void gemm_gt_wbt_pair(const T (*gt1)[F], const T (*gt2)[F], const T* wbt1, const T* wbt2,
                                     T (*gh1)[SH], T (*gh2)[SH], int np) {
-  if (sme2::pair_gemm<T, false>(&gt1[0][0], &gt2[0][0], F, wbt1, wbt2, F, SH,
-                                sme2::StridedC<T>{&gh1[0][0], SH}, sme2::StridedC<T>{&gh2[0][0], SH}, np))
+  if (sme2::pair_gemm<T>(&gt1[0][0], &gt2[0][0], F, wbt1, wbt2, F, SH,
+                         sme2::StridedC<T>{&gh1[0][0], SH}, sme2::StridedC<T>{&gh2[0][0], SH}, np))
     return;
   gemm_gt_wbt_blk<T>(gt1, wbt1, gh1, np);
   gemm_gt_wbt_blk<T>(gt2, wbt2, gh2, np);

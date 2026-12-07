@@ -1025,11 +1025,16 @@ def test_cpu_engine_set_meshes_guard_jnp_and_eviction():
 @pytest.mark.parametrize("n_atoms", [19, 35])
 def test_cpu_engine_partial_tail_blocks_exact(n_atoms, monkeypatch):
     """Non-multiple-of-block atom counts (19 exercises 17..24-row SME2 FP64 8-tile tail with
-    mr3 == 0; 35 exercises a 3-atom partial second block) match the neighbour-list reference in
-    float64 across both gather and hybrid attention paths."""
+    mr3 == 0; 35 exercises a 3-atom partial second block) match both CpuSO3LR JAX kernels
+    (<= 1e-12 E/atom, <= 1e-11 forces) and the neighbour-list reference in float64 across
+    gather and hybrid attention."""
     atoms = _water()[:n_atoms].copy()
-    ref = _standard(atoms, pme=True)
+    R = atoms.get_positions()
+    ref_std = _standard(atoms, pme=True)
+    ref_jax = _cpu(atoms, pme=True, kernels="jax").energy_forces(R)
     for mode in ("gather", "hybrid"):
         monkeypatch.setenv("SO3LR_CPU_ATTN", mode)
-        eng = _cpu(atoms, pme=True, kernels="cpp")
-        _close(atoms, eng.energy_forces(atoms.get_positions()), ref)
+        out = _cpu(atoms, pme=True, kernels="cpp").energy_forces(R)
+        assert abs(out[0] - ref_jax[0]) / len(atoms) < 1e-12, (out[0], ref_jax[0])
+        _close(atoms, out, ref_jax, f_tol=1e-12)
+        _close(atoms, out, ref_std)
