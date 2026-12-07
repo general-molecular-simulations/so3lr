@@ -42,6 +42,7 @@ from jax.experimental.pallas import triton as plgpu
 from so3lr.flash import engine as E
 
 MAX_ELEMENTS = 16             # elements a system may have for the tables (the CUDA kernels: built per power of two)
+TABLE_SUB = 8                 # float32 subsampling (513 nodes for 4096 intervals, shared by Pallas and CUDA)
 BE_L0, WARPS_L0 = 32, 2       # the Pallas kernels' edges per chunk and warps (the fastest measured)
 HI = lax.Precision.HIGHEST
 
@@ -186,7 +187,10 @@ def _bwd_kernel(px, py, pz, nbr, cnt, z, elem, rmin, tab, C, P, gdev, scal, fw_i
                 v, dw = _term(tab, C, pidx, e, spacing, NH, NODES, deriv=True)
                 return v * sc, v * dsc + dw * dsr
             s1, ds1 = term(ea * T + eb)                     # a <- j (a the receiver)
-            s2, ds2 = term(eb * T + ea)                     # j <- a
+            if T == 1:
+                s2, ds2 = s1, ds1
+            else:
+                s2, ds2 = term(eb * T + ea)                 # j <- a
             Pa = plgpu.load(P.at[(jj * 0 + a)[:, None], (eb * NH)[:, None] + h2[None, :]], mask=m2 & hmask, other=0.0)
             Pj = plgpu.load(P.at[jj[:, None], (ea * NH + h2)[None, :]], mask=m2 & hmask, other=0.0)
             g_r = jnp.sum(Pa * ds1 + Pj * ds2, axis=1)
@@ -196,8 +200,9 @@ def _bwd_kernel(px, py, pz, nbr, cnt, z, elem, rmin, tab, C, P, gdev, scal, fw_i
             b2 = [_col(s2, h2, NH + i) for i in range(NH)]
             zero = jnp.zeros_like(r)
             gb1, gb2, gY = [zero] * NH, [zero] * NH, [zero] * 24
+            gj_all = plgpu.load(gdev.at[jj[:, None], mo[None, :]], mask=m2 & (mo < M)[None, :], other=0.0)
             for i, (en, m, cc, p) in enumerate(COLS):
-                gj = plgpu.load(gdev.at[jj, m], mask=e.emask, other=0.0)
+                gj = _col(gj_all, mo, m)
                 gb1[en] = gb1[en] + ga[i] * Yc[cc]
                 gb2[en] = gb2[en] + p * gj * Yc[cc]            # Y_m(-u) = (-1)^l Y_m(u)
                 gY[cc] = gY[cc] + ga[i] * b1[en] + p * gj * b2[en]
@@ -237,7 +242,15 @@ class Layer0Tables:
         eng = self.eng
         dt = eng.dtype
         p = eng.params["layers_0"]["attention_block"]
-        T, NH, G, nodes = self.T, self.NH, eng.G, self.nodes
+        T, NH, G = self.T, self.NH, eng.G
+        # Float32 uses TABLE_SUB=8 (L2-resident and lower float32 Hermite derivative ripple,
+        # built once and shared by Pallas and CUDA); float64 keeps full resolution.
+        sub = TABLE_SUB if (dt == jnp.float32 and (eng.table_grid.size - 1) % TABLE_SUB == 0) else 1
+        grid = eng.table_grid[::sub]
+        nodes = grid.size
+        self.sub = sub
+        self.nodes = nodes
+        self.scal = eng.scal.at[1].multiply(sub).at[2].divide(sub) if sub > 1 else eng.scal
         xt = eng._x_in(0, None, jnp.arange(T))
         self.x0 = jnp.asarray(xt, dt)                                   # [T, F]
         q1, k1, v1, q2, k2 = [np.asarray(o, np.float64).reshape(T, NH, G) for o in eng._project(0, xt)]
@@ -258,8 +271,7 @@ class Layer0Tables:
         # [T^2, G] @ [G, 2 nodes] product per head
         tab = np.empty((T * T, nodes, 4 * NH))
         for i, (f, qk) in enumerate((("radial_filter1", qk1), ("radial_filter2", qk2))):
-            v, d = E._radial_table(p, (f + "_layer_1", f + "_layer_2"), eng.statics["num_radial_basis_fn"],
-                                   eng.table_grid)
+            v, d = E._radial_table(p, (f + "_layer_1", f + "_layer_2"), eng.statics["num_radial_basis_fn"], grid)
             vd = np.concatenate([np.asarray(v, np.float64), np.asarray(d, np.float64)]).reshape(2 * nodes, NH, G)
             out = np.matmul(qk.transpose(2, 0, 1, 3).reshape(NH, T * T, G), vd.transpose(1, 2, 0))
             out = out.reshape(NH, T * T, 2, nodes).transpose(1, 3, 2, 0)     # [T^2, nodes, value | derivative, NH]
@@ -315,7 +327,7 @@ class Layer0Tables:
             progs, warps, meta = self._pallas()
             S, dev = pl.pallas_call(partial(_fwd_kernel, **meta), grid=(progs,), compiler_params=E._cp(warps),
                                     out_shape=out_shape)(
-                px, py, pz, nbr, cnt, eng.z, eng.elem, eng.rmin, self.tab, self.C, eng.scal, eng._box(px),
+                px, py, pz, nbr, cnt, eng.z, eng.elem, eng.rmin, self.tab, self.C, self.scal, eng._box(px),
                 eng._row_arg())
         dx = jnp.einsum("nfh,fhg->nhg", S.reshape(n, T, NH), self.v1, precision=HI).reshape(n, -1)
         return eng._x_in(0, None, eng.elem) + dx, dev
@@ -347,7 +359,7 @@ class Layer0Tables:
             partial(_bwd_kernel, **meta), grid=(progs,), compiler_params=E._cp(warps),
             out_shape=((jax.ShapeDtypeStruct((n,), dt),) * E.NFW,),
             input_output_aliases={13 + k: k for k in range(E.NFW)},
-        )(px, py, pz, nbr, cnt, eng.z, eng.elem, eng.rmin, self.tab, self.C, P, gdev, eng.scal,
+        )(px, py, pz, nbr, cnt, eng.z, eng.elem, eng.rmin, self.tab, self.C, P, gdev, self.scal,
           tuple(f.astype(dt) for f in fw), eng._box(px), eng._row_arg())
         return tuple(o.astype(f.dtype) for o, f in zip(out[0], fw))
 

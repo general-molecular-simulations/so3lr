@@ -1357,7 +1357,8 @@ def _pme_part(pos3, w, L, mesh, Lk, smearing, kind, sign, dt, chunk, at=None, w_
                                      spread_fn=spread_fn, gather_fn=gather_fn)
     bg = raw.correction_background(smearing)
     inv_v = (1.0 / (jnp.asarray(Lk[0]) * Lk[1] * Lk[2])).astype(dt)
-    W = w.sum()
+    acc = jnp.promote_types(w.dtype, pos3[0].dtype)
+    W = w.astype(acc).sum().astype(dt)
     w = w if w_at is None else w_at
     pot2 = phi - raw.correction_self(smearing) * w - 2.0 * bg * W * inv_v
     dstrain = 0.5 * sign * vir + sign * bg * W * W * inv_v       # per axis (three)
@@ -1671,6 +1672,20 @@ class FlashSO3LR:
         self.builds = 0
         self.atoms_per_program = atoms_per_program
         self._fused_heads = self._build_fused_heads()
+        # Pre-concatenate QKV projection weights per layer when heads and degree entries share
+        # the same (nh, G, G) block layout (1 batched GEMM instead of 5 in _project, also reused
+        # by CudaKernels and layout=False CpuSO3LR).
+        qkv_names = ("Wq1", "Wk1", "Wv1", "Wq2", "Wk2")
+        if self.nh == nd and all(
+            len({params[f"layers_{li}"]["attention_block"][w].shape for w in qkv_names}) == 1
+            for li in range(statics["num_layers"])
+        ):
+            self._W_qkv = [
+                jnp.concatenate([params[f"layers_{li}"]["attention_block"][w] for w in qkv_names], axis=1)
+                for li in range(statics["num_layers"])
+            ]
+        else:
+            self._W_qkv = None
         self._layout_built = bool(layout)
         if not layout:
             self.cuda_kernels = None
@@ -1837,15 +1852,17 @@ class FlashSO3LR:
 
     def _project(self, li, x_in):
         with self._mlp_prec_ctx():
-            p = self.params[f"layers_{li}"]["attention_block"]
             n = x_in.shape[0]
-            nh = self.statics["num_heads"]
-            nd = len(self.statics["degrees"])
-            x1 = x_in.reshape(n, nh, -1)
-            x2 = x_in.reshape(n, nd, -1)
-            out = [jnp.einsum("hij,nhj->nhi", p["Wq1"], x1), jnp.einsum("hij,nhj->nhi", p["Wk1"], x1),
-                   jnp.einsum("hij,nhj->nhi", p["Wv1"], x1), jnp.einsum("hij,nhj->nhi", p["Wq2"], x2),
-                   jnp.einsum("hij,nhj->nhi", p["Wk2"], x2)]
+            if self._W_qkv is not None:
+                y = jnp.einsum("hki,nhi->nhk", self._W_qkv[li], x_in.reshape(n, self.nh, -1))
+                out = list(jnp.split(y, 5, axis=2))
+            else:
+                p = self.params[f"layers_{li}"]["attention_block"]
+                x1 = x_in.reshape(n, self.nh, -1)
+                x2 = x_in.reshape(n, len(self.statics["degrees"]), -1)
+                out = [jnp.einsum("hij,nhj->nhi", p["Wq1"], x1), jnp.einsum("hij,nhj->nhi", p["Wk1"], x1),
+                       jnp.einsum("hij,nhj->nhi", p["Wv1"], x1), jnp.einsum("hij,nhj->nhi", p["Wq2"], x2),
+                       jnp.einsum("hij,nhj->nhi", p["Wk2"], x2)]
             if self.statics["qk_norm"]:
                 for i in (0, 1, 3, 4):
                     out[i] = blocks.functional_rms_norm(out[i])
@@ -1973,11 +1990,19 @@ class FlashSO3LR:
         return jnp.where((i >= lax.axis_index(AXIS) * self.nl).reshape((-1,) + (1,) * (v.ndim - 1)), v, 0)
 
     def _gather_rows(self, *rows):
-        """Full arrays from each device's rows (all-gather)."""
+        """Full arrays from each device's rows (all-gather; packs same-dtype tuples into one collective)."""
         if self.P == 1:
             return rows
         extra = self.P * self.nl - self.n            # rows the last device shares
         cut = (self.P - 1) * self.nl
+        if len(rows) > 1 and all(v.dtype == rows[0].dtype and v.ndim in (1, 2) for v in rows):
+            widths = [1 if v.ndim == 1 else v.shape[1] for v in rows]
+            packed = jnp.concatenate([v[:, None] if v.ndim == 1 else v for v in rows], axis=1)
+            g = lax.all_gather(packed, AXIS, axis=0, tiled=True)
+            if extra:
+                g = jnp.concatenate([g[:cut], g[cut + extra:]], 0)
+            parts = jnp.split(g, np.cumsum(widths[:-1]).tolist(), axis=1)
+            return tuple(p[:, 0] if v.ndim == 1 else p for p, v in zip(parts, rows))
         out = []
         for v in rows:
             g = lax.all_gather(v, AXIS, axis=0, tiled=True)
@@ -2262,16 +2287,18 @@ class FlashSO3LR:
         if self.pme_el or self.pme_disp:
             e_atom, gq, gc6, f3 = self._pme_terms(pos3, q, c6, e_atom, gq, gc6, f3)
         px = pos3[0]
+        acc = jnp.promote_types(e_atom.dtype, px.dtype)
         # summed in float64 with float64 positions (a float32 total of 10^7 atoms rounds to eV)
         e_atom = self._counted(self._mine(e_atom))
-        energy = self._sum(e_atom.astype(jnp.promote_types(e_atom.dtype, px.dtype)).sum())
-        g_mean = self._sum(self._counted(self._mine(gq)).sum()) / self.n
+        energy = self._sum(e_atom.astype(acc).sum())
+        g_mean = (self._sum(self._counted(self._mine(gq)).astype(acc).sum()) / self.n).astype(gq.dtype)
         g_x = self._head_backward(x, gq - g_mean, ga0, gc6)
         return energy, g_x, f3, most
 
     def _equilibrated(self, raw_q):
         """The charges from the heads' raw ones: their sum moved to the total charge."""
-        return raw_q + (self.total_charge - raw_q.sum()) / self.n
+        q_sum = raw_q.astype(jnp.float64).sum() if jax.config.jax_enable_x64 else raw_q.sum()
+        return raw_q + ((self.total_charge - q_sum) / self.n).astype(raw_q.dtype)
 
     def _head_local(self, x, pos3, nb):
         """Repulsion and heads: per-atom energy without the long range, raw charge, a0 and
@@ -2418,14 +2445,17 @@ class FlashSO3LR:
         return g_xin * self.params["resid_lambdas"][li] if li > 0 else None
 
     # ---- one jitted program (usable inside jax-md's jitted steps) --------------------
-    def _energy_forces(self, R, L=None):
+    def _energy_forces(self, R, L=None, perm=None):
         """(energy, forces, overflow, dE/d(strain)) in the box L (default the engine's; an
-        argument of the jitted program), the atoms in a spatial order inside (sort_atoms) and
+        argument of the jitted program), the atoms in a spatial order inside (sort_atoms, or
+        a caller-supplied permutation ``perm`` reused across a cycle of MD steps) and
         the forces in R's; on several devices one program per device (shard_map), each
         computing its own rows, R and the results the same on all."""
         L = self.box if L is None else L
-        perm, Rs, z, elem = None, R, self.z, self.elem
-        if self.sort_atoms:
+        Rs, z, elem = R, self.z, self.elem
+        if perm is not None:
+            Rs, z, elem = R[perm], z[perm], elem[perm]
+        elif self.sort_atoms:
             perm, Rs, z, elem = _sorted(R, L.astype(R.dtype), z, elem)
 
         def rows(R, L, z, elem):
@@ -2500,8 +2530,8 @@ class FlashSO3LR:
             tables = (jnp.max(self._mine(cnt)) > self.K) | (most > self.maxh)
             overflow = ((self._sum(tables.astype(jnp.int32)) > 0).astype(jnp.int32)
                         + 2 * (self._sum(self._outgrown(R).astype(jnp.int32)) > 0).astype(jnp.int32))
-            f3 = self._gather(*f3)
-            return energy, jnp.stack(f3[:3], -1), overflow, self._strain(f3[3:], R)
+            f_xyz = self._gather(*f3[:3])
+            return energy, jnp.stack(f_xyz, -1), overflow, self._strain(f3[3:], R)
         finally:
             if self.cuda_kernels is not None:
                 self.cuda_kernels.clear()
@@ -2510,7 +2540,8 @@ class FlashSO3LR:
         """dE/d(strain_aa) per axis (box side a and positions along a scaled by 1 + e_a),
         shape [3]: half the per-atom sums, which count every pair from both ends. Their sum
         is the isotropic dE/d(strain) (box and positions scaled together)."""
-        return jnp.stack([0.5 * w.astype(jnp.promote_types(w.dtype, R.dtype)).sum() for w in w3])
+        acc = jnp.promote_types(w3[0].dtype, R.dtype)
+        return self._sum(jnp.stack([0.5 * self._counted(self._mine(w)).astype(acc).sum() for w in w3]))
 
     # ---- separately jitted stages (the most atoms: nothing can be hoisted across) ---
     def _stage(self, fn, donate=()):

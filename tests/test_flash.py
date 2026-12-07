@@ -679,7 +679,7 @@ class _StandInEngine:
         self._ef, self._jit = ef, jax.jit(ef)
         self.rc, self.loops, self.overflows, self._overflowed = float(pot.cutoff), {}, overflows, False
 
-    def _energy_forces(self, R):
+    def _energy_forces(self, R, L=None, perm=None):
         e, f = self._ef(R)
         # traced when a jitted loop compiles: that loop overflows
         self._overflowed |= self.overflows > 0
@@ -2384,8 +2384,8 @@ def test_flash_precision_routing(monkeypatch):
 
 
 def test_jitted_npt_overflow_fallback_cpu(monkeypatch, tmp_path):
-    """Jitted NPT loop (_run_jitted) matches two-call NPT steps and falls back cleanly to
-    step-at-a-time execution when a step overflows (table or box-margin) on CPU."""
+    """Jitted NPT loop (_run_jitted_pe) matches two-call NPT steps, syncs set_box after each
+    successful jitted cycle, and falls back cleanly to step-at-a-time execution on overflow."""
     from ase.io import read, write
     from so3lr.cli.so3lr_cli import YAML_DEFAULTS
     from so3lr.flash import md as flash_md
@@ -2424,7 +2424,7 @@ def test_jitted_npt_overflow_fallback_cpu(monkeypatch, tmp_path):
             w3 = jnp.full((3,), 20.0 * (vr - 1.0) * vr, jnp.float64)
             return e, f, w3
 
-        def _energy_forces(self, R, L=None):
+        def _energy_forces(self, R, L=None, perm=None):
             L = jnp.asarray(self.L, jnp.float64) if L is None else L
             e, f, w3 = self._ef(R, L)
             self._overflowed |= self.overflows > 0
@@ -2468,7 +2468,9 @@ def test_jitted_npt_overflow_fallback_cpu(monkeypatch, tmp_path):
         _check(f"{label} box", box, box_ref, 1e-12)
     assert "cycle repeated a step at a time" in results["jitted_overflow"][2]
     assert results["jitted_overflow"][3].overflows == 0
+    assert results["jitted"][3].set_box_calls == 2
     assert results["jitted"][3].set_box_calls < results["two_call"][3].set_box_calls
+    np.testing.assert_allclose(results["jitted"][3].L, box_ref[-1], rtol=0, atol=1e-12)
 
 
 @GPU
@@ -2960,3 +2962,278 @@ def test_pallas_lr_newton_symmetric_per_atom_energy():
     assert e_out_np[0] != 0.0 and e_out_np[1] != 0.0
     np.testing.assert_allclose(e_out_np[0], e_out_np[1], rtol=1e-6)
     np.testing.assert_allclose(e_out_np, e_ref_np, rtol=1e-4)
+
+
+@pytest.mark.parametrize("sort_atoms", [False, True])
+def test_run_jitted_pe_cycle_parity_and_overflow_fallback(sort_atoms):
+    """_run_jitted_pe matches k single-step integrations (state and carried potential energy)
+    with and without once-per-cycle Morton sorting, and recovers identically on overflow."""
+    import jax_md
+    from so3lr.flash import md as flash_md
+
+    n = 12
+    box = jnp.asarray([10.0, 10.0, 10.0], jnp.float64)
+    rng = np.random.default_rng(7)
+    R0 = jnp.asarray(rng.uniform(0.5, 9.5, (n, 3)), jnp.float64)
+    V0 = jnp.asarray(rng.normal(0.0, 0.05, (n, 3)), jnp.float64)
+    masses = jnp.full((n,), 12.0, jnp.float64)
+    R_eq = R0 + jnp.asarray(rng.normal(0.0, 0.1, (n, 3)), jnp.float64)
+    seen_perms = []
+
+    class _HarmonicEng:
+        P, K, maxh, vacuum = 1, 16, 16, False
+
+        def __init__(self, sort_flag, overflow_once=False):
+            self.box = box
+            self.sort_atoms = sort_flag
+            self.loops = {}
+            self.overflow_once = overflow_once
+
+        def _ef(self, R):
+            d = R - R_eq
+            return 0.5 * jnp.sum(d * d), -d
+
+        def _energy_forces(self, R, L=None, perm=None):
+            seen_perms.append(perm)
+            if perm is not None:
+                # Verify round-trip through perm/unperm gives exact same energy and forces
+                Rp = R[perm]
+                ep, fp = 0.5 * jnp.sum((Rp - R_eq[perm]) ** 2), -(Rp - R_eq[perm])
+                f = jnp.empty_like(fp).at[perm].set(fp)
+                e = ep
+            else:
+                e, f = self._ef(R)
+            over = jnp.asarray(1 if self.overflow_once else 0, jnp.int32)
+            return e, f, over, jnp.zeros((3,), R.dtype)
+
+        def energy_forces(self, R):
+            self.overflow_once = False
+            self.loops = {}
+            return self._ef(R)
+
+    _, shift = jax_md.space.free()
+    dt = jnp.float64(0.02)
+
+    def make_pair(eng):
+        init_fn, apply_fn = jax_md.simulate.nve(lambda R, F=None, **kw: F, shift, dt)
+
+        def make_step_pe():
+            def step_pe(st, perm):
+                R1 = apply_fn(st, F=jnp.zeros_like(st.position)).position
+                e1, F1, over, _ = eng._energy_forces(R1, perm=perm)
+                ok = (over == 0)
+                return apply_fn(st, F=jnp.where(ok, F1, jnp.nan)), jnp.where(ok, e1, jnp.nan)
+            return step_pe
+
+        def fallback(st):
+            R1 = apply_fn(st, F=jnp.zeros_like(st.position)).position
+            e, F = eng.energy_forces(R1)
+            return apply_fn(st, F=F), e, True
+
+        return init_fn, apply_fn, make_step_pe, fallback
+
+    eng_ref = _HarmonicEng(False)
+    init_fn, apply_fn, _, fallback = make_pair(eng_ref)
+    _, F0 = eng_ref._ef(R0)
+    st0 = init_fn(jax.random.PRNGKey(0), R0, kT=jnp.float64(0.01), mass=masses, F=F0)
+    st0 = st0.set(momentum=masses[:, None] * V0)
+
+    k = 5
+    st_ref, pe_ref = st0, jnp.float64(0.0)
+    for _ in range(k):
+        st_ref, pe_ref, _ = fallback(st_ref)
+
+    for overflow_once in (False, True):
+        seen_perms.clear()
+        eng = _HarmonicEng(sort_atoms, overflow_once=overflow_once)
+        _, _, make_step_pe, fb = make_pair(eng)
+        st_out, pe_out = flash_md._run_jitted_pe(eng, make_step_pe, st0, k, fb)
+        np.testing.assert_allclose(np.asarray(st_out.position), np.asarray(st_ref.position), rtol=0, atol=1e-12)
+        np.testing.assert_allclose(np.asarray(st_out.momentum), np.asarray(st_ref.momentum), rtol=0, atol=1e-12)
+        np.testing.assert_allclose(float(pe_out), float(pe_ref), rtol=0, atol=1e-12)
+        if sort_atoms:
+            assert seen_perms and seen_perms[0] is not None and seen_perms[0].shape == (n,)
+        else:
+            assert seen_perms == [None]
+
+
+def test_equilibrated_float64_charge_neutrality():
+    """_equilibrated sums float32 raw charges in float64 when x64 is enabled, preserving
+    neutrality when large opposite-sign charges cancel."""
+    atoms = _water((1, 1, 1))
+    eng = _engine("so3lr-tauri-s-2606", atoms, "float32", kernels="pallas")
+    raw_q = np.full(eng.n, 1e-4, dtype=np.float32)
+    raw_q[0] = np.float32(1e6)
+    raw_q[-1] = np.float32(-1e6)
+    raw_q_j = jnp.asarray(raw_q, jnp.float32)
+    true_sum = float(raw_q.astype(np.float64).sum())
+
+    q_eq = eng._equilibrated(raw_q_j)
+    assert q_eq.dtype == jnp.float32
+    expected_shift = (eng.total_charge - true_sum) / eng.n
+    np.testing.assert_allclose(float(q_eq[2] - raw_q_j[2]), expected_shift, rtol=1e-5, atol=0)
+    residual_f64 = abs(float(np.asarray(q_eq, np.float64).sum()) - eng.total_charge)
+    # Naive float32 sum loses the O(1e-2) tail against +/-1e6 cancellation:
+    naive_sum = float(raw_q_j.sum())
+    naive_q = raw_q_j + np.float32((eng.total_charge - naive_sum) / eng.n)
+    residual_f32 = abs(float(np.asarray(naive_q, np.float64).sum()) - eng.total_charge)
+    assert residual_f64 < 5e-4
+    assert residual_f64 < residual_f32 * 0.05
+
+
+def test_qkv_fusion_layer0_subsampling_smem_and_batched_gather_rows(monkeypatch):
+    """Fused _W_qkv matches unfused _project (and falls back when non-uniform), Layer0Tables
+    subsamples float32 once while keeping float64 full, bwd_smem accounts for GFV_STR padding,
+    should_use_pair budgets gfv buffers, and _gather_rows packs same-dtype tuples cleanly."""
+    from so3lr.flash import layer0, pallas_pair
+    from so3lr.flash.cuda import build
+
+    atoms = _water((1, 1, 1))
+    eng32 = _engine("so3lr-tauri-s-2606", atoms, "float32", keep_attention=True, kernels="pallas")
+    eng64 = _engine("so3lr-tauri-s-2606", atoms, "float64", kernels="pallas")
+
+    # 1. Fused _W_qkv matches unfused fallback (highest matmul precision avoids GPU TF32 rounding)
+    assert eng32._W_qkv is not None and len(eng32._W_qkv) == eng32.statics["num_layers"]
+    x_in = eng32._x_in(0, None, eng32.elem)
+    with jax.default_matmul_precision("highest"):
+        fused_out = eng32._project(0, x_in)
+        saved_w = eng32._W_qkv
+        eng32._W_qkv = None
+        try:
+            unfused_out = eng32._project(0, x_in)
+        finally:
+            eng32._W_qkv = saved_w
+    for a, b in zip(fused_out, unfused_out):
+        np.testing.assert_allclose(np.asarray(a), np.asarray(b), rtol=1e-4, atol=1e-3)
+    # layout=False (used by CpuSO3LR) also initializes _W_qkv cleanly so _project works
+    eng_nolayout = _engine("so3lr-tauri-s-2606", atoms, "float32", layout=False)
+    assert eng_nolayout._W_qkv is not None
+    with jax.default_matmul_precision("highest"):
+        nl_out = eng_nolayout._project(0, x_in)
+    for a, b in zip(nl_out, fused_out):
+        np.testing.assert_allclose(np.asarray(a), np.asarray(b), rtol=1e-4, atol=1e-3)
+
+    # 2. Layer0Tables subsamples once in float32 (TABLE_SUB=8) and keeps full resolution in float64
+    assert eng32._l0.sub == layer0.TABLE_SUB == 8
+    assert eng32._l0.nodes == (eng32.table_grid.size - 1) // 8 + 1 == 513
+    np.testing.assert_allclose(float(eng32._l0.scal[1]), float(eng32.scal[1]) * 8.0, rtol=1e-6)
+    assert eng64._l0.sub == 1 and eng64._l0.nodes == eng64.table_grid.size == 4097
+
+    # 3. bwd_smem / bwd_fast_smem include +16*pairs bytes for GFV_STR = GFVS + 4
+    for var in (M_VARIANT, L_VARIANT):
+        _, nh, m, sh, _, r = var
+        gfvs = ((m + 6 + 31) // 32) * 32
+        unpadded = (4 * 2 * (32 * nh * (r + 4) + sh * (32 * nh + 4))
+                    + 2 * 32 * (4 * 2 * (sh + r + 12) + 32 * nh + 48)
+                    + 4 * 32 * (2 * nh * nh + 4 * nh + 8 * nh + gfvs)
+                    + 4 * 2 * (nh + 1) * sh)
+        assert build.bwd_smem(var, 32, 2, False) - unpadded == 16 * 32
+
+    # 4. should_use_pair budget includes gfv_ev + gfv_f (use >= 2*rc_lr box so images=False)
+    eng32.set_box([30.0, 30.0, 30.0])
+    assert eng32.images is False
+    n_att = eng32.statics["num_layers"] - 1
+    pmax = max(1, eng32.n * eng32.K // 2)
+    need = pmax * (n_att * (2 * eng32.F + 4 * eng32.nh) + eng32.MP + 16) * 4
+    assert pallas_pair.should_use_pair(eng32, avail=int(need / 0.35) + 4096) is True
+    assert pallas_pair.should_use_pair(eng32, avail=int(need / 0.35) - 4096) is False
+
+    # 5. _gather_rows batches same-dtype 1D/2D arrays into a single all_gather and preserves values
+    for n_rows, nl in ((10, 5), (9, 5)):
+        gather_calls = []
+
+        def fake_all_gather(x, axis_name, axis=0, tiled=True):
+            gather_calls.append(x.shape)
+            return jnp.concatenate([x, x + 100], axis=0)
+
+        monkeypatch.setattr(E.lax, "all_gather", fake_all_gather)
+        eng_g = object.__new__(E.FlashSO3LR)
+        eng_g.P, eng_g.n, eng_g.nl = 2, n_rows, nl
+        a = jnp.arange(nl, dtype=jnp.float32)
+        b = jnp.arange(nl * 3, dtype=jnp.float32).reshape(nl, 3)
+        c = jnp.arange(nl, dtype=jnp.float32) * 2.0
+        ga, gb, gc = eng_g._gather_rows(a, b, c)
+        assert len(gather_calls) == 1 and gather_calls[0] == (nl, 5)
+        assert ga.shape == (n_rows,) and gb.shape == (n_rows, 3) and gc.shape == (n_rows,)
+        extra = 2 * nl - n_rows
+        np.testing.assert_array_equal(np.asarray(ga), np.concatenate([np.asarray(a), np.asarray(a + 100)[extra:]]))
+        np.testing.assert_array_equal(np.asarray(gb), np.concatenate([np.asarray(b), np.asarray(b + 100)[extra:]]))
+        np.testing.assert_array_equal(np.asarray(gc), np.concatenate([np.asarray(c), np.asarray(c + 100)[extra:]]))
+        # Mixed dtypes fall back cleanly without packing
+        gather_calls.clear()
+        gd, ge = eng_g._gather_rows(a, b.astype(jnp.float64))
+        assert len(gather_calls) == 2 and gd.dtype == jnp.float32 and ge.dtype == jnp.float64
+
+
+@GPU
+@pytest.mark.parametrize("pme", [False, True], ids=["cutoff", "pme"])
+def test_pallas_perf_kernels_parity_and_determinism(pme):
+    """Pallas pair-tiled engine (PAIR_SUB=64, BT=16 direct-virial LR, TABLE_SUB=8 layer-0
+    tables with coalesced 2D gdev load, bounded rev-pidx scan, and atomic-free deterministic
+    gfv backward) matches float64 reference and runs deterministically in attention_backward."""
+    atoms = _water((3, 3, 3))
+    R = atoms.get_positions()
+    kw = dict(pme_electrostatics=(2.0, 1.55)) if pme else {}
+    e_ref, f_ref, w_ref = _engine("so3lr-tauri-m-2606", atoms, "float64", **kw).energy_forces_strain(
+        jnp.asarray(R, jnp.float64), diag=True)
+    eng = _engine("so3lr-tauri-m-2606", atoms, "float32", keep_attention=True, kernels="pallas", **kw)
+    assert eng._pallas_pair is not None and eng._l0 is not None and eng._l0.sub == 8
+    R32 = jnp.asarray(R, jnp.float32)
+    e, f, w = eng.energy_forces_strain(R32, diag=True)
+    _check("pallas energy", e, e_ref, 1e-5)
+    _check("pallas forces", f, f_ref, 2e-4)
+    _check("pallas dE/d(strain)", w, w_ref, 2e-4)
+
+    # Layer-0 subsampled float32 tables closely match layer0_tables=False
+    eng_nol0 = _engine("so3lr-tauri-m-2606", atoms, "float32", keep_attention=True, kernels="pallas",
+                       layer0_tables=False, **kw)
+    e2, f2, w2 = eng_nol0.energy_forces_strain(R32, diag=True)
+    _check("l0 vs attention energy", e, e2, 1e-5)
+    _check("l0 vs attention forces", f, f2, 2e-4)
+
+    # Atomic-free attention_backward produces bit-identical g_ev and force/virial sums across calls
+    if not pme:
+        pos3 = eng._pos3(R32)
+        nb = eng.build(pos3)
+        pp = eng._pallas_pair.prep(pos3, nb[3], nb[4])
+        x0, ev0 = eng._layer_forward(0, None, jnp.zeros((eng.n, eng.M), jnp.float32), pos3, nb[3], nb[4])[:2]
+        x1, ev1, wst = eng._pallas_pair.attend(1, x0, ev0, pos3, nb[3], nb[4], pp)
+        gdx, gdev = jnp.ones_like(x1), jnp.ones_like(ev1)
+        out_a = eng._pallas_pair.attention_backward(
+            1, x0, ev0, pos3, nb[3], nb[4], gdx, gdev, jnp.zeros_like(ev0), eng._fw_zeros(), pp, wst)
+        out_b = eng._pallas_pair.attention_backward(
+            1, x0, ev0, pos3, nb[3], nb[4], gdx, gdev, jnp.zeros_like(ev0), eng._fw_zeros(), pp, wst)
+        for a, b in zip(out_a, out_b):
+            np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+
+
+@CUDA
+@pytest.mark.parametrize("prec", ["strict", "fast"])
+def test_cuda_perf_kernels_parity_and_shared_tables(prec):
+    """CUDA kernels with GFV_STR/PF_STR padding, 4-way post ev norm/store, fused lr3_pack_atoms/
+    lr3_scatter, branchless PME stencil wrap, and idle-CTA early exit share layer-0 and QKV
+    tables with FlashSO3LR and match float64 reference on both regular and small-N boxes."""
+    atoms = _water((3, 3, 3))
+    R = atoms.get_positions()
+    kw = dict(pme_electrostatics=(2.0, 1.55))
+    e_ref, f_ref, w_ref = _engine("so3lr-tauri-m-2606", atoms, "float64", **kw).energy_forces_strain(
+        jnp.asarray(R, jnp.float64), diag=True)
+    eng = _engine("so3lr-tauri-m-2606", atoms, "float32", keep_attention=True, kernels="cuda",
+                  kernel_precision=prec, **kw)
+    assert eng.cuda_kernels is not None
+    assert eng.cuda_kernels.l0_tab is eng._l0.tab
+    assert eng.cuda_kernels._W_qkv is eng._W_qkv
+    e, f, w = eng.energy_forces_strain(jnp.asarray(R, jnp.float32), diag=True)
+    etol, ftol = (1e-6, 1e-4) if prec == "strict" else (5e-4, 2e-2)
+    _check(f"cuda {prec} energy", e, e_ref, etol)
+    _check(f"cuda {prec} forces", f, f_ref, ftol)
+    _check(f"cuda {prec} dE/d(strain)", w, w_ref, ftol)
+
+    # Small-N box exercises idle-CTA early exit in att_pair_v3 / bwd7_v3 / bwd7_v4
+    small = _water((1, 1, 1))
+    Rs = small.get_positions()
+    es_ref, fs_ref = _engine("so3lr-tauri-m-2606", small, "float64").energy_forces(jnp.asarray(Rs, jnp.float64))
+    es, fs = _engine("so3lr-tauri-m-2606", small, "float32", keep_attention=True, kernels="cuda",
+                     kernel_precision=prec).energy_forces(jnp.asarray(Rs, jnp.float32))
+    _check(f"cuda small-N {prec} energy", es, es_ref, etol)
+    _check(f"cuda small-N {prec} forces", fs, fs_ref, ftol)
