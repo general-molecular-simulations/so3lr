@@ -15,6 +15,7 @@ import logging
 import os
 import shutil
 import subprocess
+import tempfile
 from typing import NamedTuple
 
 import jax
@@ -23,6 +24,8 @@ from ..check import is_rocm
 
 logger = logging.getLogger("SO3LR")
 HERE = os.path.dirname(os.path.abspath(__file__))
+_UMASK = os.umask(0o022)
+os.umask(_UMASK)
 
 
 class BuildError(RuntimeError):
@@ -63,10 +66,12 @@ def kernel_flags(variant, precision=None):
         vf = _variant_defines(variant[:5] + (32,))
         fwd_f = vf + tf["fwd"].flags() + ["-DPREC=3", "-DWST_FMT=1", "-DQKV16=0", "-DCHUNK_SCHED=8"] + extra
         bwd_extra = []
-        if NH == 4 and not tf["bwd"].split:
-            bwd_extra += ["-DUSE_BWD_V4", "-DGUNROLL=2", "-DGMINBLK=3"]
-        elif NH == 8 and not tf["bwd"].split:
-            bwd_extra += (["-DUSE_BWD_V4"] if tf["bwd"].smem >= 220000 else []) + ["-DNPW=8", "-DGUNROLL=2", "-DGMINBLK=3"]
+        if not tf["bwd"].split:
+            if tf["bwd"].smem >= bwd_fast_smem(variant, 32, 2, False, v4=True):
+                bwd_extra.append("-DUSE_BWD_V4")
+            if NH == 8:
+                bwd_extra.append("-DNPW=8")
+            bwd_extra += ["-DGUNROLL=2", "-DGMINBLK=3"]
         bwd_f = vf + tf["bwd"].flags() + ["-DPREC=3", "-DWST_FMT=1", "-DQKV16=0", "-DSC16=0",
                                           "-DGFV16=0", "-DGSPLIT=2"] + bwd_extra + extra
     return {
@@ -126,15 +131,56 @@ def fwd_smem(variant, pairs, stages, split):
 
 
 def bwd_smem(variant, pairs, stages, split):
-    """The backward's shared memory per CTA in bytes (strict TF32 x3; attn_bwd7.cu asserts the
-    same): its channels' weights (V transposed, wb), the stages of a tile of pairs, the
-    epilogue's partials, the filters' first layer. split: a CTA per channel."""
-    _, NH, _, SH, _, R = variant
+    """The backward's total (dynamic + static) shared memory per CTA in bytes (strict TF32 x3;
+    attn_bwd7.cu asserts the same): its channels' weights (V transposed, wb), the stages of a
+    tile of pairs, the epilogue's partials, and the filters' first layer WA[NCH_B]. split: a
+    CTA per channel."""
+    _, NH, M, SH, _, R = variant
     FC, nch = 32 * NH, 1 if split else 2
     ncw = nch * NH                                       # consumer warps
+    gfvs = ((M + 6 + 31) // 32) * 32
+    w_bytes = 4 * nch * (FC * (R + 4) + SH * (FC + 4))
     stage = pairs * (4 * nch * (SH + R + 12) + 32 * NH + 48)
-    epi = 4 * pairs * (ncw * NH + 2 * ncw + 10 * NH)
-    return 4 * (nch * FC * (R + 4) + nch * SH * (FC + 4) + 2 * (NH + 1) * SH) + stages * stage + epi
+    epi = 4 * pairs * (ncw * NH + 2 * ncw + 8 * NH + gfvs)
+    static = 4 * nch * (NH + 1) * SH
+    return w_bytes + stages * stage + epi + static
+
+
+def fwd_fast_smem(variant, pairs, stages, split):
+    """Exact total (dynamic + static) shared memory per CTA in bytes for fast (PREC=3, R=32)
+    att_pair_v3 (attn_pair7.cu asserts the same)."""
+    _, NH, _, SH, _, _ = variant
+    R = 32
+    FC, nch = 32 * NH, 1 if split else 2
+    kd_str = SH + R + 8
+    bs_bytes = ((2 * nch * FC * kd_str + 15) // 16) * 16
+    a_bytes = ((2 * nch * pairs * kd_str + 15) // 16) * 16
+    stage = a_bytes + pairs * (20 + 8 * nch * NH)
+    static = 4 * 2 * (NH + 1) * SH
+    return bs_bytes + stages * stage + static
+
+
+def bwd_fast_smem(variant, pairs, stages, split, v4=False):
+    """Exact total (dynamic + static) shared memory per CTA in bytes for fast (PREC=3, R=32)
+    bwd7_v3 / bwd7_v4 (attn_bwd7.cu asserts the same)."""
+    _, NH, M, SH, _, _ = variant
+    R = 32
+    FC, nch = 32 * NH, 1 if split else 2
+    ncw = nch * NH
+    kd_str = SH + R + 8
+    gfvs = ((M + 6 + 31) // 32) * 32
+    w_bytes = ((2 * nch * FC * kd_str + 15) // 16) * 16
+    dz_elem = 2 if (v4 or nch == 2) else 4
+    stage_row = dz_elem * nch * (SH + 8) + 4 * nch * (R + 4) + 32 * NH + 48
+    if v4:
+        mq = M // 4
+        gang_str = M + 4 if mq % 4 == 0 else M + 2
+        stage_row += 2 * (M + 4) + 4 * gang_str
+    stage = ((pairs * stage_row + 15) // 16) * 16
+    epi = 4 * pairs * (ncw * NH + 2 * ncw + 8 * NH + gfvs)
+    wa_nch = 2 if v4 else nch
+    static = 4 * wa_nch * (NH + 1) * SH + 2 * wa_nch * 8 * (SH + 8)
+    return w_bytes + stages * stage + epi + static
 
 
 def tiles(variant):
@@ -179,26 +225,17 @@ def _fast_tiles(variant, limits):
     per_block, per_sm, reserved = limits
     lim = min(per_block, per_sm - reserved)
     NH = variant[1]
-    if NH == 4:
-        if lim < 64000:
-            return None
-        fwd = Tile(32, 2, False, 2 if per_sm >= 2 * (62000 + reserved) else 1, 61952)
-        if lim >= 92000:
-            bwd = Tile(32, 2, False, 2 if per_sm >= 2 * (93184 + reserved) else 1, 90624)
-        else:
-            bwd = Tile(32, 2, True, 1, 56000)
-        return {"fwd": fwd, "bwd": bwd}
-    # NH == 8 (so3lr-tauri-l)
-    if lim < 118000:
+    fwd_split = (NH == 8)
+    fwd_s = fwd_fast_smem(variant, 32, 2, fwd_split)
+    if lim < fwd_s:
         return None
-    fwd = Tile(32, 2, True, 2 if per_sm >= 2 * (77000 + reserved) else 1, 76544)
-    if lim >= 227000:
-        bwd = Tile(32, 2, False, 1, 220160)
-    elif lim >= 204800:
-        bwd = Tile(32, 2, False, 1, 200448)
-    else:
-        bwd = Tile(32, 2, True, 1, 114000)
-    return {"fwd": fwd, "bwd": bwd}
+    fwd = Tile(32, 2, fwd_split, 2 if per_sm >= 2 * (fwd_s + reserved) else 1, fwd_s)
+    for split, v4 in ((False, True), (False, False), (True, False)):
+        bwd_s = bwd_fast_smem(variant, 32, 2, split, v4=v4)
+        if lim >= bwd_s:
+            ctas = 2 if (NH == 4 and not split and per_sm >= 2 * (bwd_s + reserved)) else 1
+            return {"fwd": fwd, "bwd": Tile(32, 2, split, ctas, bwd_s)}
+    return None
 
 
 @functools.cache
@@ -233,8 +270,8 @@ def nvcc_version(nvcc):
 
 
 def arch():
-    """The sm_XX of the first GPU (sm_90a for compute capability 9)."""
-    major, minor = jax.devices()[0].compute_capability.split(".")
+    """The sm_XX of the first local GPU (sm_90a for compute capability 9)."""
+    major, minor = jax.local_devices()[0].compute_capability.split(".")
     return f"sm_{major}{minor}{'a' if major == '9' else ''}"
 
 
@@ -243,7 +280,7 @@ def problem():
     """Why the kernels cannot be built here (None: they can): no GPU, an AMD GPU, one of compute
     capability below 8.0 (the kernels' tensor-core products), no nvcc. Decided once per process."""
     try:
-        dev = jax.devices()[0]
+        dev = jax.local_devices()[0]
     except Exception as exc:
         return f"no JAX device ({exc})"
     if dev.platform != "gpu":
@@ -309,7 +346,7 @@ def _load(specs):
         outs[name] = (os.path.join(root, f"lib_{name}_{h.hexdigest()[:16]}.so"), src, flags)
     if not all(os.path.isfile(out) for out, _, _ in outs.values()):
         import fcntl
-        with open(os.path.join(root, ".lock"), "w") as lock:
+        with open(os.path.join(root, ".lock"), "a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             _build({name: v for name, v in outs.items() if not os.path.isfile(v[0])}, nvcc, sm)
     libs = {}
@@ -326,21 +363,34 @@ def _build(todo, nvcc, sm):
     path when done."""
     inc = jax.ffi.include_dir()
     procs = {}
-    for name, (out, src, flags) in todo.items():
-        tmp = f"{out}.{os.getpid()}.tmp"
-        cmd = [nvcc, "-O3", f"-arch={sm}", "-std=c++17", "--shared", "-Xcompiler", "-fPIC",
-               "-diag-suppress", "940,2473,177,550", f"-I{inc}", f"-I{HERE}", *flags, os.path.join(HERE, src), "-o", tmp]
-        logger.info("Flash: building CUDA kernel library %s (%s, once)", name, sm)
-        procs[name] = (subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True), tmp, out, src)
     try:
+        for name, (out, src, flags) in todo.items():
+            fd, tmp = tempfile.mkstemp(prefix=f"{os.path.basename(out)}.", suffix=".tmp", dir=os.path.dirname(out))
+            os.close(fd)
+            cmd = [nvcc, "-O3", f"-arch={sm}", "-std=c++17", "--shared", "-Xcompiler", "-fPIC",
+                   "-diag-suppress", "940,2473,177,550", f"-I{inc}", f"-I{HERE}", *flags,
+                   os.path.join(HERE, src), "-o", tmp]
+            logger.info("Flash: building CUDA kernel library %s (%s, once)", name, sm)
+            try:
+                proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            except BaseException:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+                raise
+            procs[name] = (proc, tmp, out, src)
         for proc, tmp, out, src in procs.values():
             _, err = proc.communicate()
             if proc.returncode != 0:
                 raise BuildError(f"Flash CUDA kernels: nvcc failed for {src}:\n{err[-4000:]}")
+            os.chmod(tmp, 0o777 & ~_UMASK)
             os.replace(tmp, out)
     finally:
         for proc, tmp, _, _ in procs.values():
             if proc.poll() is None:
                 proc.kill()
+                proc.wait()
             if os.path.exists(tmp):
-                os.remove(tmp)
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass

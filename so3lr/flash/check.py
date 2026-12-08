@@ -458,6 +458,9 @@ def box_problem(L, rc, rc_lr, images=True):
     every side is at least 2 rc_lr and the cell grid (``cell_grid``) exists, both ranges
     take the minimum image; otherwise (images) they sum over the periodic images
     (``image_grid``). Free space's box (images False) is always the minimum image's."""
+    if not all(math.isfinite(v) and v > 0.0 for v in L):
+        shown = [round(v, 2) if math.isfinite(v) else v for v in L]
+        return f"box {shown} A must have finite positive sides"
     if not images:
         if min(L) < 2.0 * max(rc, rc_lr):
             return f"box {[round(v, 2) for v in L]} A narrower than twice the cutoff {max(rc, rc_lr)} A"
@@ -535,7 +538,12 @@ def _restart_box(settings):
 def _periodic_problem(atoms):
     """Why a structure with a box is not one the engines take (None if it is): periodic in all
     three directions."""
-    if not atoms.pbc.all() or atoms.cell.rank < 3:
+    if not atoms.pbc.all():
+        return "it needs a box periodic in all three directions, or no box"
+    cell = np.asarray(atoms.cell[:], np.float64)
+    if not np.isfinite(cell).all():
+        return "the box has non-finite entries"
+    if atoms.cell.rank < 3:
         return "it needs a box periodic in all three directions, or no box"
     return None
 

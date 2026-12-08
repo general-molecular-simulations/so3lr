@@ -226,6 +226,10 @@ struct StageV3 {
 };
 
 constexpr int PAIR_V3_SMEM = BS_BYTES + NST * (int)sizeof(StageV3);
+#ifdef SMEM
+static_assert(PAIR_V3_SMEM + (int)sizeof(FilterW1) <= SMEM,
+              "att_pair_v3 total shared memory (dynamic + static) exceeds build.py SMEM budget");
+#endif
 
 template <bool KEEPW>
 __global__ void __launch_bounds__(NTH, CTAS) att_pair_v3(PairV3Params p) {
@@ -772,28 +776,24 @@ __global__ void __launch_bounds__(MW_V3 * 32, 3) att_msg_v3(MsgV3Params p) {
   }
 }
 
-static uint64_t g_pair_v3_smem_mask = 0;
+static std::atomic<uint64_t> g_pair_v3_smem_mask{0};
 extern "C" int InitPair7Smem(int dev) {
   cudaError_t err = cudaSuccess;
   if (PAIR_V3_SMEM > 48 * 1024) {
-    int orig = 0;
-    const bool sw = (dev >= 0 && cudaGetDevice(&orig) == cudaSuccess && orig != dev);
-    if (sw) {
-      err = cudaSetDevice(dev);
-      if (err != cudaSuccess) return (int)err;
-    }
+    DeviceGuard guard(dev);
+    if (guard.err != cudaSuccess) return (int)guard.err;
     cudaError_t e1 = cudaFuncSetAttribute(att_pair_v3<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, PAIR_V3_SMEM);
     cudaError_t e2 = cudaFuncSetAttribute(att_pair_v3<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, PAIR_V3_SMEM);
     err = (e1 != cudaSuccess) ? e1 : e2;
-    if (sw) cudaSetDevice(orig);
   }
-  if (err == cudaSuccess && dev >= 0 && dev < 64) g_pair_v3_smem_mask |= (1ULL << dev);
+  if (err == cudaSuccess && dev >= 0 && dev < 64)
+    g_pair_v3_smem_mask.fetch_or(1ULL << dev, std::memory_order_relaxed);
   return (int)err;
 }
 static void maybe_init_pair_v3_smem(cudaStream_t stream) {
   int dev = 0;
   if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return;
-  if (g_pair_v3_smem_mask & (1ULL << dev)) return;
+  if (g_pair_v3_smem_mask.load(std::memory_order_relaxed) & (1ULL << dev)) return;
   cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
   if (cudaStreamIsCapturing(stream, &cap) == cudaSuccess && cap == cudaStreamCaptureStatusNone) InitPair7Smem(dev);
 }

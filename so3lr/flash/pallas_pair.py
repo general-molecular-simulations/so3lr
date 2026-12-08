@@ -312,6 +312,7 @@ def _att_bwd_pair_both_zerospill(
             gc_ = gc_ + jnp.where(pmask, ga * s_ab + gar * s_ba, 0.0)
             return ag, gc_
         ag, gc = lax.fori_loop(0, NH, pre_deg, (jnp.zeros((BP, MP), dt), gc))
+        plgpu.debug_barrier()
         gx, gy_, gz_ = E._ylm_vjp(ux, uy, uz, jnp.where(m2, ag, 0.0), yc)
 
         def degree(h, c2):
@@ -577,6 +578,7 @@ def _lr_newton_kernel(px_o, py_o, pz_o, q_o, al_o, c6_o, cell_start, cell_of_o,
             dz = E._min_image(plgpu.load(pz_o.at[k], mask=hit, other=0.0) - az, Lz).astype(dt)
             r = jnp.sqrt(jnp.where(hit, dx * dx + dy * dy + dz * dz, reach2 * 0.25))
             de = jnp.zeros_like(r)
+            e_k = jnp.zeros_like(r)
             ti, tu = E._table_coords(jnp.minimum(r, rtab) if FAR else r, phs, phn, column=False)
             if ELEC:
                 qb = plgpu.load(q_o.at[k], mask=hit, other=0.0)
@@ -595,7 +597,9 @@ def _lr_newton_kernel(px_o, py_o, pz_o, q_o, al_o, c6_o, cell_start, cell_of_o,
                     phi = jnp.where(r > rtab, far_phi, phi)
                     dphi = jnp.where(r > rtab, far_dphi, dphi)
                 ke_phi = ke * phi
-                e_a = e_a + jnp.sum(jnp.where(hit, ke_phi * qa * qb, 0.0))
+                e_el = 0.5 * ke_phi * qa * qb
+                e_a = e_a + jnp.sum(jnp.where(hit, e_el, 0.0))
+                e_k = e_k + e_el
                 gq_a = gq_a + jnp.sum(jnp.where(hit, ke_phi * qb, 0.0))
                 plgpu.atomic_add(gq, (k,), ke_phi * qa, mask=hit)
                 de = de + ke * qa * qb * dphi
@@ -637,12 +641,15 @@ def _lr_newton_kernel(px_o, py_o, pz_o, q_o, al_o, c6_o, cell_start, cell_of_o,
                 w, dw = E._switch(r, dstart, rc) if DISP_SWITCH else (1.0, 0.0)
                 hw = hartree * w
                 shared_al = 0.5 * (dv_gam * dgam + dv_p * dp)
-                e_a = e_a + jnp.sum(jnp.where(hit, hw * v, 0.0))
+                e_dp = 0.5 * hw * v
+                e_a = e_a + jnp.sum(jnp.where(hit, e_dp, 0.0))
+                e_k = e_k + e_dp
                 gal_a = gal_a + jnp.sum(jnp.where(hit, hw * (dv_c6 * dc6_dal_a + shared_al), 0.0))
                 gc6_a = gc6_a + jnp.sum(jnp.where(hit, hw * dv_c6 * dc6_dc6_a, 0.0))
                 plgpu.atomic_add(gal, (k,), hw * (dv_c6 * dc6_dal_b + shared_al), mask=hit)
                 plgpu.atomic_add(gc6, (k,), hw * dv_c6 * dc6_dc6_b, mask=hit)
                 de = de + hartree * (w * dvr + dw * v)
+            plgpu.atomic_add(energy, (k,), e_k, mask=hit)
             fr = jnp.where(hit, de / r, 0.0)
             fx, fy, fz = fr * dx, fr * dy, fr * dz
             plgpu.atomic_add(fw_o[0], (k,), -fx, mask=hit)
@@ -890,7 +897,16 @@ def _lr_cell_newton_kernel(px_o, py_o, pz_o, q_o, al_o, c6_o, cell_start,
 # =========================================================================== #
 # Driver helper attached to FlashSO3LR when running Pallas-Triton
 # =========================================================================== #
-def should_use_pair(eng):
+def _available_bytes():
+    """Free bytes on the first local device, or 0 where memory_stats is unavailable."""
+    try:
+        stats = jax.local_devices()[0].memory_stats() or {}
+        return max(0, stats.get("bytes_limit", 0) - stats.get("bytes_in_use", 0))
+    except Exception:
+        return 0
+
+
+def should_use_pair(eng, avail=None):
     """Whether pair-tiled Wst Pallas fits and applies for this FlashSO3LR engine."""
     if eng.dtype != jnp.float32 or eng.P != 1 or eng.images or eng.staged:
         return False
@@ -902,13 +918,10 @@ def should_use_pair(eng):
         return False
     pmax = max(1, eng.n * eng.K // 2)
     need_bytes = pmax * (n_att * (2 * eng.F + 4 * eng.nh) + 10) * 4
-    try:
-        stats = jax.local_devices()[0].memory_stats() or {}
-        avail = stats.get("bytes_limit", 0) - stats.get("bytes_in_use", 0)
-        if avail > 0 and need_bytes > 0.35 * avail:
-            return False
-    except Exception:
-        pass
+    if avail is None:
+        avail = _available_bytes()
+    if avail > 0 and need_bytes > 0.35 * avail:
+        return False
     return True
 
 
@@ -1108,7 +1121,7 @@ def lr_newton(eng, pos3, grid, q, a0, c6, e_atom, f3):
 # =========================================================================== #
 def _pme_lag4_triton(u, n):
     dn = jnp.asarray(n, u.dtype)
-    uw = u - dn * jnp.floor(u / dn)
+    uw = E._wrap(u, dn)
     i0 = jnp.floor(uw)
     x = (uw - (i0 + 0.5)).astype(jnp.float32)
     x2 = x * x
@@ -1126,7 +1139,7 @@ def _pme_lag4_triton(u, n):
         (54.0 - 24.0 * x - 72.0 * x2) * inv48,
         (-2.0 + 24.0 * x + 24.0 * x2) * inv48,
     )
-    i0i = jnp.clip(i0.astype(jnp.int32), 0, n - 1)
+    i0i = E._rem(i0.astype(jnp.int32), n)
     idx = tuple(E._rem(i0i + k - 1 + n, n) for k in range(4))
     return idx, w, dw
 

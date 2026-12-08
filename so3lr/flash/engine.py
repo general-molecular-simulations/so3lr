@@ -208,8 +208,10 @@ def _min_image(d, L):
 
 
 def _wrap(x, L):
-    """x in [0, L) (up to rounding): the coordinate the cell grid bins (build_grid)."""
-    return x - L * jnp.floor(x / L)
+    """x wrapped strictly into [0, L): the canonical coordinate used by _pos3 and build_grid."""
+    w = x - L * jnp.floor(x / L)
+    w = jnp.where(w < 0.0, w + L, w)
+    return jnp.where(w >= L, w - L, w)
 
 
 def _pack(sh, K):
@@ -248,8 +250,8 @@ def _switch(x, on, off):
     p = 1.0 - c
     sa = jnp.where(p > 0.0, jnp.exp(-1.0 / jnp.where(p > 0.0, p, 1.0)), 0.0)
     sb = jnp.where(c > 0.0, jnp.exp(-1.0 / jnp.where(c > 0.0, c, 1.0)), 0.0)
-    da = jnp.where(p > 0.0, -sa / jnp.where(p > 0.0, p * p, 1.0), 0.0) / (off - on)
-    db = jnp.where(c > 0.0, sb / jnp.where(c > 0.0, c * c, 1.0), 0.0) / (off - on)
+    da = jnp.where(sa > 0.0, -sa / jnp.where(sa > 0.0, p * p, 1.0), 0.0) / (off - on)
+    db = jnp.where(sb > 0.0, sb / jnp.where(sb > 0.0, c * c, 1.0), 0.0) / (off - on)
     den = sa + sb
     ok = den > 0.0
     ds = jnp.where(ok, den, 1.0)
@@ -921,9 +923,9 @@ def _lr_kernel(px, py, pz, z, q, a0r, c6r, alphas, c6tab, order, cell_start, cel
         cx = _rem(c, NX)
         cy = _rem(_div(c, NX), NY)
         cz = _div(c, NX * NY)
-        ox = jnp.clip(ax - Lx * jnp.floor(ax / Lx) - cx.astype(ax.dtype) * sxd, 0.0, sxd).astype(dt)
-        oy = jnp.clip(ay - Ly * jnp.floor(ay / Ly) - cy.astype(ay.dtype) * syd, 0.0, syd).astype(dt)
-        oz = jnp.clip(az - Lz * jnp.floor(az / Lz) - cz.astype(az.dtype) * szd, 0.0, szd).astype(dt)
+        ox = jnp.clip(_wrap(ax, Lx) - cx.astype(ax.dtype) * sxd, 0.0, sxd).astype(dt)
+        oy = jnp.clip(_wrap(ay, Ly) - cy.astype(ay.dtype) * syd, 0.0, syd).astype(dt)
+        oz = jnp.clip(_wrap(az, Lz) - cz.astype(az.dtype) * szd, 0.0, szd).astype(dt)
 
         def image_d(j, m, sh):
             """IMG: the displacement to atom j's image shifted by sh (boxes per axis; the
@@ -1100,11 +1102,11 @@ def _lr_kernel(px, py, pz, z, q, a0r, c6r, alphas, c6tab, order, cell_start, cel
                     # with dispersion PME the mesh adds sqrt(C6_a C6_b) lr(R) for every
                     # pair, so the real-space part is the residual (so3lr's split);
                     # lr is a table of r like phi
-                    c6g = jnp.sqrt(c6_a * c6_b)
+                    c6g = jnp.sqrt(jnp.maximum(c6_a * c6_b, 0.0))
                     lr6, dlr6 = hermite(c6lr_v, c6lr_d)
                     v = v + c6g * lr6
                     dvr = dvr + c6g * dlr6
-                    g6 = g6 + hw * lr6 * c6g / (2.0 * c6_a)
+                    g6 = g6 + jnp.where(c6_a > 0.0, hw * lr6 * c6g / jnp.where(c6_a > 0.0, 2.0 * c6_a, 1.0), 0.0)
                 e_a = e_a + 0.5 * jnp.sum(jnp.where(hit, hw * v, 0.0))
                 gal_a = gal_a + jnp.sum(jnp.where(hit, hw * (dv_c6 * dc6_dal + 0.5 * (dv_gam * dgam + dv_p * dp)), 0.0))
                 gc6_a = gc6_a + jnp.sum(jnp.where(hit, g6, 0.0))
@@ -1520,6 +1522,8 @@ class FlashSO3LR:
             raise ValueError("free space (box None) needs the atoms' size")
         if not self.vacuum:
             box = np.asarray(box, np.float64).reshape(3, 3)
+            if not np.isfinite(box).all():
+                raise ValueError("box has non-finite entries")
             if np.abs(box - np.diag(np.diag(box))).max() > 0:
                 raise ValueError("needs an orthorhombic box")
         self.rc = float(statics["cutoff"])
@@ -1711,10 +1715,10 @@ class FlashSO3LR:
             self._scal_pallas = self.scal
             self._tables_pallas = self.tables
         self._pallas_pair = None
+        self._pair_avail = 0
         if self.cuda_kernels is None:
             from . import pallas_pair
-            if pallas_pair.should_use_pair(self):
-                self._pallas_pair = pallas_pair.PallasPair(self)
+            self._pair_avail = pallas_pair._available_bytes()
             if self.dtype == jnp.float32:
                 self._pme_spread = pallas_pair.pme_spread_pallas
                 self._pme_gather = pallas_pair.pme_gather_pallas
@@ -1878,6 +1882,10 @@ class FlashSO3LR:
             return x, ev
 
     def _heads(self, x, z):
+        if x.shape[0] == self.n:
+            x = self._mine(x)
+        if z.shape[0] == self.n:
+            z = self._mine(z)
         with self._mlp_prec_ctx():
             return self._heads_inner(x, z)
 
@@ -1942,9 +1950,13 @@ class FlashSO3LR:
             max(1, -(-self.nl // ((2 ** 32 - 1) // (warps * 64) - 1))) if is_rocm() else 1)
         return -(-self.nl // app), app
 
+    def _is_local(self, a):
+        """Whether a holds only this device's nl rows (P > 1) rather than all n."""
+        return self.P > 1 and a.shape[0] == self.nl
+
     def _mine(self, a):
-        """This device's rows of a (all of a on one device)."""
-        return a if self.P == 1 else lax.dynamic_slice_in_dim(a, self._r0, self.nl)
+        """This device's rows of a (all of a on one device, or already local)."""
+        return a if self.P == 1 or self._is_local(a) else lax.dynamic_slice_in_dim(a, self._r0, self.nl)
 
     def _add_mine(self, a, v):
         """a with v added to this device's rows."""
@@ -1987,20 +1999,25 @@ class FlashSO3LR:
 
     def _map_rows(self, fn, arrays, outs):
         """outs[i][rows] = fn(*arrays[rows])[i] for every tile (new rows only). An input
-        that is also an output is read from the loop carry, so the update is in place."""
+        that is also an output is read from the loop carry, so the update is in place.
+        Arrays with local shape[0] == self.nl (< self.n) are indexed relative to self._r0."""
         T = self.tile
         alias = [next((k for k, o in enumerate(outs) if o is a), None) for a in arrays]
 
+        def row_of(a, start):
+            return start - self._r0 if self._is_local(a) else start
+
         def body(start, first_new, outs):
             src = [outs[k] if k is not None else a for a, k in zip(arrays, alias)]
-            tiles = [lax.dynamic_slice_in_dim(a, start, T) if a is not None else None for a in src]
+            tiles = [lax.dynamic_slice_in_dim(a, row_of(a, start), T) if a is not None else None for a in src]
             res = fn(start, *tiles)
             keep = self._rows_mask(start, first_new)
             new = []
             for o, r in zip(outs, res):
-                old = lax.dynamic_slice_in_dim(o, start, T)
+                idx = row_of(o, start)
+                old = lax.dynamic_slice_in_dim(o, idx, T)
                 k = keep if o.ndim == 2 else keep[:, 0]
-                new.append(lax.dynamic_update_slice_in_dim(o, jnp.where(k, r.astype(o.dtype), old), start, 0))
+                new.append(lax.dynamic_update_slice_in_dim(o, jnp.where(k, r.astype(o.dtype), old), idx, 0))
             return tuple(new)
         return self._tile_loop(body, tuple(outs))
 
@@ -2175,9 +2192,8 @@ class FlashSO3LR:
         nx, ny, nz = self.nc
         px = pos3[0]
         L = self._box(px)
-        frac = jnp.stack(pos3, -1) / L
-        frac = frac - jnp.floor(frac)
-        cell = jnp.clip((frac * jnp.asarray(self.nc, self.dtype)).astype(jnp.int32), 0,
+        w = _wrap(jnp.stack(pos3, -1), L)
+        cell = jnp.clip(jnp.floor(w * (jnp.asarray(self.nc, px.dtype) / L)).astype(jnp.int32), 0,
                         jnp.asarray(self.nc, jnp.int32) - 1)
         cell_of = (cell[:, 2] * ny + cell[:, 1]) * nx + cell[:, 0]
         order = jnp.argsort(cell_of).astype(jnp.int32)
@@ -2207,11 +2223,9 @@ class FlashSO3LR:
         R = R if R.dtype == jnp.float64 else R.astype(self.dtype)
         if self.images:
             # over the periodic images each pair's shift is the image's in boxes, so every
-            # kernel takes the same positions wrapped into the box (an atom on the far face
-            # rounded onto it is at 0)
+            # kernel takes the same positions wrapped strictly into [0, L)
             L = self._box(R[:, 0])
             R = _wrap(R, L)
-            R = jnp.where(R >= L, R - L, R)
         return (R[:, 0], R[:, 1], R[:, 2])
 
     def _box(self, px):
@@ -2277,7 +2291,7 @@ class FlashSO3LR:
             input_output_aliases={9 + k: 1 + k for k in range(NFW)},
         )(px, py, pz, self.z, nbr, cnt, self.rep_a, self.rep_b, self.sr_scal, self._fw_zeros(), self._box(px),
           self._row_arg())
-        e_loc, raw_q, a0, c6 = self._heads(self._mine(x), self._mine(self.z))
+        e_loc, raw_q, a0, c6 = self._heads(x, self.z)
         raw_q, a0, c6 = self._gather_rows(raw_q, a0, c6)
         return self._add_mine(e_atom, e_loc), raw_q, a0, c6, fw
 
@@ -2679,13 +2693,18 @@ class FlashSO3LR:
         self.maxh = int(self.maxh * 1.5) if self.images else min(int(self.maxh * 1.5), self.n)
         if self.cuda_kernels is not None:
             self.cuda_kernels.replan()   # the per-pair data in chunks where kept it no longer fits
-        elif self._pallas_pair is not None:
-            from . import pallas_pair
-            if not pallas_pair.should_use_pair(self):
-                self._pallas_pair = None
         self._build_jit()
 
     def _build_jit(self):
+        if self.cuda_kernels is None:
+            from . import pallas_pair
+            if pallas_pair.should_use_pair(self, avail=self._pair_avail):
+                if self._pallas_pair is None:
+                    self._pallas_pair = pallas_pair.PallasPair(self)
+            else:
+                self._pallas_pair = None
+        else:
+            self._pallas_pair = None
         self._jit = jax.jit(self._energy_forces)
         self._stage_cache = None
         self.builds += 1                 # programs to compile at the next call

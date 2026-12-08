@@ -59,13 +59,8 @@ def _f64(pos3):
 
 def _wrap_order(pos3, order, box_d):
     """Gather positions in cell ``order`` and wrap strictly into ``[0, L)``."""
-    out = []
-    for k, x in enumerate(pos3):
-        L = box_d[k]
-        xo = x[order]
-        w = xo - L * jnp.floor(xo / L)
-        out.append(jnp.where(w >= L, w - L, w))
-    return tuple(out)
+    from .. import engine as E
+    return tuple(E._wrap(x[order], box_d[k]) for k, x in enumerate(pos3))
 
 
 def _row_arg(start, first_new):
@@ -262,7 +257,7 @@ def ffi_prefix(var, precision=None):
     t = build.tiles(var) if prec == "strict" else build.fast_tiles(var)
     ptag = "" if prec == "strict" else f"_{prec}"
     prefix = (f"so3lr_flash_cuda_{_var_tag(var)}{ptag}_"
-              + "_".join(str(int(v)) for tile in t.values() for v in tile[:4]))
+              + "_".join(str(int(v)) for tile in t.values() for v in tile))
     _register(prefix, var, prec)
     return prefix
 
@@ -383,6 +378,7 @@ class CudaKernels:
         self._pp = None                   # the current trace's pair records (PI, PG, PIDX, off)
         self._pord = None                 # optional pre-wrapped ordered positions from BuildGridFast
         self._post_vjp, self._proj, self._heads_vjp = {}, {}, None
+        self._heads_vjp_hits = 0
         # Fused per-atom kernels: TF32x3 FP32-QKV _project (both strict and fast) and
         # 22-bit FP16x3 _post (F=128, fast mode only).
         st = eng.statics
@@ -525,16 +521,17 @@ class CudaKernels:
                                          **{k: np.int64(v) for k, v in attrs.items()})
 
             scores = S((pmax * 4 * NH,), f32)
-            # in chunks the gather writes the projections' gradients of the chunk's rows only
-            # (local), into a carry of the dE/dev and force sums (aliased)
-            local = self.chunk is not None
+            # in chunks (or multi-GPU nl < n) the gather writes the projections' gradients of
+            # the chunk's / device's rows only (local), into a carry of dE/dev and force sums
+            chunked = self.chunk is not None
+            gather_local = chunked or nl < n
             self._calls[K, nl, KS] = dict(
                 pmax=pmax, tiles16=-(-pmax // 16),
                 # the pair records + fused short-range repulsion (when not chunked); PIDX from
                 # a zeroed input (an unused slot reads pair 0 rather than uninitialized memory)
                 prep=call("prep", (S((pmax * 4,), i32), S((pmax * 8,), f32), S((slots,), i32),
-                                   S((1 if local else n,), f32), S((1,), f32) if local else S((6, n), f32)),
-                          {14: 2}, zmax=eng.zmax, nk=eng.nk, P=pmax, NL=nl, KS=KS, do_sr=int(not local)),
+                                   S((1 if chunked else n,), f32), S((1,), f32) if chunked else S((6, n), f32)),
+                          {14: 2}, zmax=eng.zmax, nk=eng.nk, P=pmax, NL=nl, KS=KS, do_sr=int(not chunked)),
                 # pair-indexed scores, with head-major filters Wst per pair for the backward
                 fwd=call("fwd", (scores, S((pmax * 2 * F,), dt_w)), P=pmax, keep_w=1),
                 scores=call("fwd", (scores, S((1,), dt_w)), P=pmax, keep_w=0),
@@ -542,10 +539,10 @@ class CudaKernels:
                 # the backward: pair-indexed scalars (SC_pair) and padded force/virial/ev
                 # gradients (GFV_pair; a copy per channel where each channel runs its own CTA)
                 bwd=call("bwd", (S((pmax * NSCP,), dt_sc), S((self.copies * pmax * GFVS,), f32)), P=pmax),
-                gather=call("gather", tuple(S((nl if local else n, F), f32) for _ in range(5))
+                gather=call("gather", tuple(S((nl if gather_local else n, F), f32) for _ in range(5))
                             + (S((n, M), f32), S((6, n), f32)),
-                            {6: 5, 7: 6} if local else al({6: 5, 7: 6}),
-                            P=pmax, NL=nl, local=int(local), KS=KS),
+                            {6: 5, 7: 6} if chunked else al({6: 5, 7: 6}),
+                            P=pmax, NL=nl, local=int(gather_local), KS=KS),
                 lr=call("lr", tuple(S((n,), f32) for _ in range(4)) + (S((6, n), f32),), al({18: 0, 19: 4})),
                 lr_fast=call("lr_fast", tuple(S((n,), f32) for _ in range(4)) + (S((6, n), f32), S((14, n), f32)), al({18: 0, 19: 4})),
             )
@@ -800,8 +797,11 @@ class CudaKernels:
         f = tuple(f)                          # forces and the per-axis virial
         if li == 0:                           # no layer below takes dE/dx_in (_g_x_below)
             return gdx, gev, f
+        first, inv_rms, fused = psaved
+        psaved = (tuple(eng._mine(a) for a in first) if fused else eng._mine(first),
+                  eng._mine(inv_rms), fused)
         gx = self._proj_bwd(li, psaved, g)
-        return gdx + gx, gev, f
+        return eng._mine(gdx) + gx, gev, f
 
     def layer_backward(self, li, x_l, ev_l, kept, g_x, g_ev, f3, pos3, nbr, cnt):
         eng = self.eng
@@ -902,17 +902,21 @@ class CudaKernels:
             return self._orig_head_local(x, pos3, nb)
         eng = self.eng
         e_sr, fw_sr = nb[9], nb[10]
-        e_loc, raw_q, a0, c6 = eng._heads(eng._mine(x), eng._mine(eng.z))
+        e_loc, raw_q, a0, c6 = eng._heads(x, eng.z)
         raw_q, a0, c6 = eng._gather_rows(raw_q, a0, c6)
         return eng._add_mine(e_sr, e_loc), raw_q, a0, c6, tuple(fw_sr)
 
     def heads(self, x, z):
+        eng = self.eng
+        if x.shape[0] != eng.n and not eng._is_local(x):
+            with jax.default_matmul_precision(self._heads_prec):
+                return self._orig_heads(x, z)
+        xl, zl = eng._mine(x), eng._mine(z)
+
         def _h(xx):
             with jax.default_matmul_precision(self._heads_prec):
-                return self._orig_heads(xx, z)
-        if x.shape[0] != self.eng.n:
-            return _h(x)
-        out, vjp = jax.vjp(_h, x)
+                return self._orig_heads(xx, zl)
+        out, vjp = jax.vjp(_h, xl)
         self._heads_vjp = (x, vjp)
         return out
 
@@ -921,8 +925,11 @@ class CudaKernels:
         if cached is None or cached[0] is not x:
             with jax.default_matmul_precision(self._heads_prec):
                 return self._orig_head_backward(x, g_raw, ga0, gc6, w_e)
-        e_l = jnp.ones_like(g_raw) if w_e is None else w_e
-        if not self.eng.disp:
+        self._heads_vjp_hits += 1
+        eng = self.eng
+        g_raw, ga0, gc6 = eng._mine(g_raw), eng._mine(ga0), eng._mine(gc6)
+        e_l = jnp.ones_like(g_raw) if w_e is None else eng._mine(w_e)
+        if not eng.disp:
             ga0, gc6 = jnp.zeros_like(ga0), jnp.zeros_like(gc6)
         return cached[1]((e_l.astype(g_raw.dtype), g_raw, ga0.astype(g_raw.dtype), gc6.astype(g_raw.dtype)))[0]
 

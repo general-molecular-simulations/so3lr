@@ -180,9 +180,9 @@ __device__ __forceinline__ void edge_disp(const double* px, const double* py, co
     dy += ((code / W) % W - KS) * Ly;
     dz += (code / (W * W) - KS) * Lz;
   } else {
-    dx -= Lx * floor(dx * (1.0 / Lx) + 0.5);
-    dy -= Ly * floor(dy * (1.0 / Ly) + 0.5);
-    dz -= Lz * floor(dz * (1.0 / Lz) + 0.5);
+    dx -= Lx * floor(dx / Lx + 0.5);
+    dy -= Ly * floor(dy / Ly + 0.5);
+    dz -= Lz * floor(dz / Lz + 0.5);
   }
 }
 
