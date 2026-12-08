@@ -302,7 +302,7 @@ struct L0PairParams {
   const float *__restrict__ tab, *__restrict__ C, *__restrict__ scal;
   const float *__restrict__ P_in, *__restrict__ gdev;
   float *__restrict__ S, *__restrict__ dev, *__restrict__ fw;
-  int n, nl, pmax, nodes, te;
+  int n, nl, pmax, nodes, te, halo_H;
 };
 
 template <bool DERIV>
@@ -340,8 +340,12 @@ __global__ void __launch_bounds__(256, 2) l0_bwd_pair(L0PairParams p) {
   const float4 g0 = valid ? p.PG[2 * q] : make_float4(1.f, 0.f, 0.f, 1.f);
   const float4 g1 = valid ? p.PG[2 * q + 1] : make_float4(0.f, 0.f, 1.f, 0.f);
   const bool live = valid && (pi.z >= 0) && (g1.x != 0.f);
-  const bool a_key = valid && (pi.z >= 0) && (pi.x >= r0 && pi.x < r_end);
-  const bool b_loc = live && (pi.w >= 0) && (pi.y >= r0 && pi.y < r_end);
+  const int w0 = p.halo_H ? p.halo_H : r0;
+  const int w1 = p.halo_H ? (p.halo_H + p.nl) : r_end;
+  const bool a_key = valid && (pi.z >= 0) && (pi.x >= w0 && pi.x < w1);
+  const bool b_loc = live && (pi.w >= 0) && (pi.y >= w0 && pi.y < w1);
+  const int ga = p.halo_H ? (r0 + (pi.x - p.halo_H)) : pi.x;
+  const int gb = p.halo_H ? (r0 + (pi.y - p.halo_H)) : pi.y;
 
   float fx = 0.f, fy = 0.f, fz = 0.f, wx = 0.f, wy = 0.f, wz = 0.f;
   if (live) {
@@ -401,19 +405,19 @@ __global__ void __launch_bounds__(256, 2) l0_bwd_pair(L0PairParams p) {
     wx = fx * rr * ux; wy = fy * rr * uy; wz = fz * rr * uz;
   }
 
-  l0_warp_seg_add(p.fw + (size_t)0 * p.n, pi.x, 1, 0, fx, a_key);
-  l0_warp_seg_add(p.fw + (size_t)1 * p.n, pi.x, 1, 0, fy, a_key);
-  l0_warp_seg_add(p.fw + (size_t)2 * p.n, pi.x, 1, 0, fz, a_key);
-  l0_warp_seg_add(p.fw + (size_t)3 * p.n, pi.x, 1, 0, wx, a_key);
-  l0_warp_seg_add(p.fw + (size_t)4 * p.n, pi.x, 1, 0, wy, a_key);
-  l0_warp_seg_add(p.fw + (size_t)5 * p.n, pi.x, 1, 0, wz, a_key);
+  l0_warp_seg_add(p.fw + (size_t)0 * p.n, ga, 1, 0, fx, a_key);
+  l0_warp_seg_add(p.fw + (size_t)1 * p.n, ga, 1, 0, fy, a_key);
+  l0_warp_seg_add(p.fw + (size_t)2 * p.n, ga, 1, 0, fz, a_key);
+  l0_warp_seg_add(p.fw + (size_t)3 * p.n, ga, 1, 0, wx, a_key);
+  l0_warp_seg_add(p.fw + (size_t)4 * p.n, ga, 1, 0, wy, a_key);
+  l0_warp_seg_add(p.fw + (size_t)5 * p.n, ga, 1, 0, wz, a_key);
   if (b_loc) {
-    l0_red_add(p.fw + (size_t)0 * p.n + pi.y, -fx);
-    l0_red_add(p.fw + (size_t)1 * p.n + pi.y, -fy);
-    l0_red_add(p.fw + (size_t)2 * p.n + pi.y, -fz);
-    l0_red_add(p.fw + (size_t)3 * p.n + pi.y,  wx);
-    l0_red_add(p.fw + (size_t)4 * p.n + pi.y,  wy);
-    l0_red_add(p.fw + (size_t)5 * p.n + pi.y,  wz);
+    l0_red_add(p.fw + (size_t)0 * p.n + gb, -fx);
+    l0_red_add(p.fw + (size_t)1 * p.n + gb, -fy);
+    l0_red_add(p.fw + (size_t)2 * p.n + gb, -fz);
+    l0_red_add(p.fw + (size_t)3 * p.n + gb,  wx);
+    l0_red_add(p.fw + (size_t)4 * p.n + gb,  wy);
+    l0_red_add(p.fw + (size_t)5 * p.n + gb,  wz);
   }
 }
 
@@ -431,7 +435,7 @@ struct L0FwdAtomParams {
   const int *__restrict__ PIDX, *__restrict__ cnt, *__restrict__ elem, *__restrict__ row0;
   const float *__restrict__ tab, *__restrict__ C, *__restrict__ scal, *__restrict__ x0, *__restrict__ v1;
   float *__restrict__ x_out, *__restrict__ dev;
-  int n, K, nl, nodes, te;
+  int n, K, nl, nodes, te, halo_H, local_out;
 };
 
 constexpr int L0_WPB = 8;
@@ -452,13 +456,14 @@ __global__ void __launch_bounds__(L0_WPB * 32, 3) l0_fwd_atom_pg(L0FwdAtomParams
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
   const int e = lane & 15, half = lane >> 4;
   const int r0 = p.row0[0];
-  const int a = r0 + blockIdx.x * L0_WPB + warp;
-  if (a < r0 || a >= r0 + p.nl || a >= p.n) return;
+  const int al = blockIdx.x * L0_WPB + warp;
+  const int a = r0 + al;
+  if (al >= p.nl || a >= p.n) return;
 
   const int n_a = min(p.cnt[a], p.K);
-  const int ea = __ldg(p.elem + a);
+  const int ea = __ldg(p.elem + (p.halo_H ? (p.halo_H + al) : a));
   const float inv_nc = p.scal[0], spacing = p.scal[1], n_int = p.scal[2];
-  const size_t srow = (size_t)(a - r0) * p.K;
+  const size_t srow = (size_t)al * p.K;
 
   __shared__ float sa_sm[L0_WPB][T][NH];
   float sa[T <= 4 ? T : 1][NH];
@@ -556,9 +561,10 @@ __global__ void __launch_bounds__(L0_WPB * 32, 3) l0_fwd_atom_pg(L0FwdAtomParams
     }
   }
   __syncwarp();
-  // Coalesced 32-lane output projection: x_out[a, h*32 + lane] = x0[ea, h*32 + lane] + sum_f S[f, h] * v1[f, h, lane]
+  // Coalesced 32-lane output projection: x_out[out_row, h*32 + lane] = x0[ea, h*32 + lane] + sum_f S[f, h] * v1[f, h, lane]
+  const int out_row = p.local_out ? al : a;
   const float* x0_a = p.x0 + (size_t)ea * F;
-  float* xo_a = p.x_out + (size_t)a * F;
+  float* xo_a = p.x_out + (size_t)out_row * F;
 #pragma unroll
   for (int h = 0; h < NH; ++h) {
     float x = __ldg(x0_a + h * 32 + lane);
@@ -579,13 +585,13 @@ __global__ void __launch_bounds__(L0_WPB * 32, 3) l0_fwd_atom_pg(L0FwdAtomParams
     float v = dev_h[i];
 #pragma unroll
     for (int o = 8; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffff, v, o);
-    if (e == 0) p.dev[(size_t)a * M + half * L0_MH + i] = v;
+    if (e == 0) p.dev[(size_t)out_row * M + half * L0_MH + i] = v;
   }
 }
 
 static ffi::Error L0FwdAtomPGImpl(cudaStream_t stream, S32 PI, F32 PG, S32 PIDX, S32 cnt, S32 elem, F32 tab, F32 C,
                                   F32 scal, S32 row0, F32 x0, F32 v1, RF32 x_out, RF32 dev,
-                                  int64_t nodes, int64_t K, int64_t NL) {
+                                  int64_t nodes, int64_t K, int64_t NL, int64_t halo_H, int64_t local_out) {
   L0FwdAtomParams p{};
   p.PI = reinterpret_cast<const int4*>(PI.typed_data());
   p.PG = reinterpret_cast<const float4*>(PG.typed_data());
@@ -593,10 +599,11 @@ static ffi::Error L0FwdAtomPGImpl(cudaStream_t stream, S32 PI, F32 PG, S32 PIDX,
   p.tab = tab.typed_data(); p.C = C.typed_data(); p.scal = scal.typed_data();
   p.x0 = x0.typed_data(); p.v1 = v1.typed_data();
   p.x_out = x_out->typed_data(); p.dev = dev->typed_data();
-  p.n = (int)elem.dimensions()[0]; p.K = (int)K; p.nl = (int)NL; p.nodes = (int)nodes;
+  p.n = (int)cnt.dimensions()[0]; p.K = (int)K; p.nl = (int)NL; p.nodes = (int)nodes;
+  p.halo_H = (int)halo_H; p.local_out = (int)local_out;
   p.te = l0_elements(C);
   if (p.te > T) return ffi::Error(ffi::ErrorCode::kInvalidArgument, "layer0_fast: more elements than built for");
-  if (p.nl < p.n) {
+  if (!p.local_out && p.nl < p.n) {
     cudaMemsetAsync(p.x_out, 0, (size_t)p.n * F * sizeof(float), stream);
     cudaMemsetAsync(p.dev, 0, (size_t)p.n * M * sizeof(float), stream);
   }
@@ -606,7 +613,7 @@ static ffi::Error L0FwdAtomPGImpl(cudaStream_t stream, S32 PI, F32 PG, S32 PIDX,
 
 static ffi::Error L0BwdPairImpl(cudaStream_t stream, S32 PI, F32 PG, S32 off, S32 elem, F32 tab, F32 C, F32 scal,
                                 S32 row0, F32 P_in, F32 gdev, F32 fw_in, RF32 fw, int64_t nodes, int64_t P,
-                                int64_t NL) {
+                                int64_t NL, int64_t halo_H) {
   L0PairParams p{};
   p.PI = reinterpret_cast<const int4*>(PI.typed_data());
   p.PG = reinterpret_cast<const float4*>(PG.typed_data());
@@ -614,7 +621,8 @@ static ffi::Error L0BwdPairImpl(cudaStream_t stream, S32 PI, F32 PG, S32 off, S3
   p.tab = tab.typed_data(); p.C = C.typed_data(); p.scal = scal.typed_data();
   p.P_in = P_in.typed_data(); p.gdev = gdev.typed_data();
   p.fw = fw->typed_data();
-  p.n = (int)elem.dimensions()[0]; p.nl = (int)NL; p.pmax = (int)P; p.nodes = (int)nodes;
+  p.n = (int)fw->dimensions()[1]; p.nl = (int)NL; p.pmax = (int)P; p.nodes = (int)nodes;
+  p.halo_H = (int)halo_H;
   p.te = l0_elements(C);
   if (p.te > T) return ffi::Error(ffi::ErrorCode::kInvalidArgument, "layer0_fast: more elements than built for");
   if (p.fw != fw_in.typed_data())
@@ -644,11 +652,13 @@ SO3LR_FFI_HANDLER(L0FwdAtomPG, l0_fast::L0FwdAtomPGImpl,
     ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>()
         .Arg<S32>().Arg<F32>().Arg<S32>().Arg<S32>().Arg<S32>()
         .Arg<F32>().Arg<F32>().Arg<F32>().Arg<S32>().Arg<F32>().Arg<F32>()
-        .Ret<F32>().Ret<F32>().Attr<int64_t>("nodes").Attr<int64_t>("K").Attr<int64_t>("NL"));
+        .Ret<F32>().Ret<F32>().Attr<int64_t>("nodes").Attr<int64_t>("K").Attr<int64_t>("NL")
+        .Attr<int64_t>("halo_H").Attr<int64_t>("local_out"));
 
 SO3LR_FFI_HANDLER(L0BwdPair, l0_fast::L0BwdPairImpl,
     ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>()
         .Arg<S32>().Arg<F32>().Arg<S32>().Arg<S32>()
         .Arg<F32>().Arg<F32>().Arg<F32>().Arg<S32>()
         .Arg<F32>().Arg<F32>().Arg<F32>()
-        .Ret<F32>().Attr<int64_t>("nodes").Attr<int64_t>("P").Attr<int64_t>("NL"));
+        .Ret<F32>().Attr<int64_t>("nodes").Attr<int64_t>("P").Attr<int64_t>("NL")
+        .Attr<int64_t>("halo_H"));
