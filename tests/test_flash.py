@@ -955,17 +955,11 @@ def test_flash_runs_chargeseparation_charge_sites_as_perform_md(tmp_path, monkey
     pytest.importorskip("pysages")
     from ase import Atoms
     from ase.io import read, write
-    # benzoic_acid_aq_1.xyz has only the solute; append two neutral waters in the 25 A box
-    # so chargeseparation has water oxygens alongside the carboxyl reference sites [4, 7].
+    # benzoic_acid_aq_1.xyz has only the solute; add an H-bonded neutral water next to the
+    # carboxyl group so chargeseparation has a solvent water oxygen and a non-tiny CV signal.
     solute = read(DATA / "benzoic_acid_aq_1.xyz")
-    waters = Atoms(
-        "OH2OH2",
-        positions=[
-            [5.0, 5.0, 5.0], [5.96, 5.0, 5.0], [4.76, 5.93, 5.0],
-            [18.0, 5.0, 5.0], [18.96, 5.0, 5.0], [17.76, 5.93, 5.0],
-        ],
-    )
-    solvated = solute + waters
+    water = Atoms("OH2", positions=[[13.80, 17.55, 12.30], [14.56, 18.14, 12.30], [13.04, 18.14, 12.30]])
+    solvated = solute + water
     solvated.set_cell(solute.cell)
     solvated.set_pbc(True)
     xyz = tmp_path / "benzoic_acid_wat.xyz"
@@ -977,7 +971,7 @@ def test_flash_runs_chargeseparation_charge_sites_as_perform_md(tmp_path, monkey
     out = _pysages_run(tmp_path, "flash", "flash", monkeypatch, **kw)
     for d in (ref, out):
         assert "neutral H counts from the input structure" in (d / "out.log").read_text()
-    _check("CVs", _pysages_outputs(out)[3], _pysages_outputs(ref)[3], 1e-9)
+    np.testing.assert_allclose(_pysages_outputs(out)[3], _pysages_outputs(ref)[3], rtol=1e-9, atol=1e-12)
     restart = dict(restart_load_path=str(ref / "r.npz"), restart_pysages_load_path=str(ref / "r.pkl"),
                    pysages={"method": "unbiased", "cv": [dict(cv, charge_sites="water")]}, input_file=xyz)
     for engine in ("standard", "flash"):
