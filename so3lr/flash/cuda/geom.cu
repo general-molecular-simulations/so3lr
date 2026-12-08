@@ -23,7 +23,7 @@ __device__ __forceinline__ void geom_red_add(float* addr, float val) {
 }
 
 // ===================================================================================== //
-// 1. BuildGridFast: CUDA counting sort for up to 65,536 cells (< 0.1 ms for 98k atoms)
+// 1. BuildGridFast: CUDA counting sort for arbitrary cell counts (< 0.1 ms for 98k atoms)
 // ===================================================================================== //
 __global__ void bg_count_cells(const double* __restrict__ px, const double* __restrict__ py,
                                const double* __restrict__ pz, const double* __restrict__ box,
@@ -73,31 +73,39 @@ __global__ void bg_scan_blocks(const int* __restrict__ in, int* __restrict__ out
 }
 
 __global__ void bg_scan_top(int* __restrict__ blk_sums, int* __restrict__ cell_start_end, int nblks) {
-  const int tid = threadIdx.x;
-  const int orig = (tid < nblks) ? blk_sums[tid] : 0;
-  int v = orig;
-  const int lane = tid & 31, warp = tid >> 5;
-#pragma unroll
-  for (int d = 1; d < 32; d <<= 1) {
-    int t = __shfl_up_sync(0xffffffff, v, d);
-    if (lane >= d) v += t;
-  }
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
   __shared__ int wsum[8];
-  if (lane == 31) wsum[warp] = v;
-  __syncthreads();
-  if (warp == 0) {
-    int ws = (lane < 8) ? wsum[lane] : 0;
+  __shared__ int chunk_tot;
+  int running = 0;
+  for (int base = 0; base < nblks; base += 256) {
+    const int i = base + tid;
+    const int orig = (i < nblks) ? blk_sums[i] : 0;
+    int v = orig;
 #pragma unroll
-    for (int d = 1; d < 8; d <<= 1) {
-      int t = __shfl_up_sync(0xffffffff, ws, d);
-      if (lane >= d) ws += t;
+    for (int d = 1; d < 32; d <<= 1) {
+      int t = __shfl_up_sync(0xffffffff, v, d);
+      if (lane >= d) v += t;
     }
-    if (lane < 8) wsum[lane] = ws;
+    if (lane == 31) wsum[warp] = v;
+    __syncthreads();
+    if (warp == 0) {
+      int ws = (lane < 8) ? wsum[lane] : 0;
+#pragma unroll
+      for (int d = 1; d < 8; d <<= 1) {
+        int t = __shfl_up_sync(0xffffffff, ws, d);
+        if (lane >= d) ws += t;
+      }
+      if (lane < 8) wsum[lane] = ws;
+    }
+    __syncthreads();
+    const int inc = v + ((warp > 0) ? wsum[warp - 1] : 0);
+    if (i < nblks) blk_sums[i] = running + (inc - orig);
+    if (tid == 255) chunk_tot = inc;
+    __syncthreads();
+    running += chunk_tot;
+    __syncthreads();
   }
-  __syncthreads();
-  const int inc = v + ((warp > 0) ? wsum[warp - 1] : 0);
-  if (tid < nblks) blk_sums[tid] = inc - orig;
-  if (tid == nblks - 1) cell_start_end[0] = inc;
+  if (tid == 0) cell_start_end[0] = running;
 }
 
 __global__ void bg_add_offsets(int* __restrict__ cell_start, int* __restrict__ cell_cur,
@@ -183,7 +191,10 @@ __global__ void __launch_bounds__(ELL_WPB * 32, 4) ell_sort_kernel(EllSortParams
   const int al = blockIdx.x * ELL_WPB + warp;
   if (al >= p.nl) return;
   const int a = r0 + al;
-  if (a >= p.n) return;
+  if (a >= p.n) {
+    if (lane == 0) { p.lo[al] = 0; p.hi[al] = 0; }
+    return;
+  }
 
   const double Lx = p.box[0], Ly = p.box[1], Lz = p.box[2];
   const double inv_Lx = 1.0 / Lx, inv_Ly = 1.0 / Ly, inv_Lz = 1.0 / Lz;
@@ -415,7 +426,8 @@ struct PrepV2Params {
   float4* PG;  // [2*q]: (ux, uy, uz, r), [2*q+1]: (ce, dce, drt, rt / spacing)
   int* PIDX;   // directed slot -> q (forward) or ~q (reverse, negative!)
   float *energy, *fw;
-  int n, K, zmax, nk, nl, pmax, KS, do_sr;
+  int *nbr_w, *halo_over;
+  int n, K, zmax, nk, nl, pmax, KS, do_sr, halo_H;
 };
 
 __global__ void pair_prep_v2(PrepV2Params p) {
@@ -462,7 +474,21 @@ __global__ void pair_prep_v2(PrepV2Params p) {
   float rt = above ? rr : d_off - FLOOR_W_GEOM * th;
   float drt = above ? 1.f : 1.f - th * th;
   const float ux = ok ? dx * inv : 1.f, uy = ok ? dy * inv : 0.f, uz = ok ? dz * inv : 0.f;
-  p.PI[q] = make_int4(a, b, al * p.K + c, sba);
+  if (p.halo_H > 0) {
+    const int nw = p.nl + 2 * p.halo_H;
+    const int wa = p.halo_H + al;
+    int wb = (b - r0 + p.halo_H) % p.n;
+    if (wb < 0) wb += p.n;
+    if (wb >= nw) {
+      atomicExch(p.halo_over, 1);
+      wb = 0;
+    }
+    p.PI[q] = make_int4(wa, wb, al * p.K + c, sba);
+    p.nbr_w[al * p.K + c] = wb;
+    if (found) p.nbr_w[(b - r0) * p.K + lo] = wa;
+  } else {
+    p.PI[q] = make_int4(a, b, al * p.K + c, sba);
+  }
   p.PIDX[al * p.K + c] = q;
   if (found) p.PIDX[(b - r0) * p.K + lo] = ~q;
   p.PG[2 * q] = make_float4(ux, uy, uz, rr);
@@ -505,33 +531,258 @@ __global__ void pair_prep_v2(PrepV2Params p) {
   }
 }
 
+__global__ void prep_scan_blocks(const int* __restrict__ cnt, const int* __restrict__ lo,
+                                 const int* __restrict__ hi, const int* __restrict__ row0,
+                                 int* __restrict__ off, int* __restrict__ blk_sums, int n, int nl, int K) {
+  const int tid = threadIdx.x, al = blockIdx.x * 256 + tid;
+  const int r0 = row0[0];
+  const int orig = (al < nl && r0 + al < n) ? (min(cnt[r0 + al], K) - (hi[al] - lo[al])) : 0;
+  int v = orig;
+  const int lane = tid & 31, warp = tid >> 5;
+#pragma unroll
+  for (int d = 1; d < 32; d <<= 1) {
+    int t = __shfl_up_sync(0xffffffff, v, d);
+    if (lane >= d) v += t;
+  }
+  __shared__ int wsum[8];
+  if (lane == 31) wsum[warp] = v;
+  __syncthreads();
+  if (warp == 0) {
+    int ws = (lane < 8) ? wsum[lane] : 0;
+#pragma unroll
+    for (int d = 1; d < 8; d <<= 1) {
+      int t = __shfl_up_sync(0xffffffff, ws, d);
+      if (lane >= d) ws += t;
+    }
+    if (lane < 8) wsum[lane] = ws;
+  }
+  __syncthreads();
+  const int inc = v + ((warp > 0) ? wsum[warp - 1] : 0);
+  if (al < nl) off[al] = inc - orig;
+  if (tid == 255) blk_sums[blockIdx.x] = inc;
+}
+
+__global__ void prep_add_off(int* __restrict__ off, const int* __restrict__ blk_sums, int nl) {
+  const int al = blockIdx.x * 256 + threadIdx.x;
+  if (al < nl) off[al] += blk_sums[blockIdx.x];
+}
+
+__global__ void prep_tile_atom(const int* __restrict__ off, int* __restrict__ tile_atom,
+                               int nl, int pmax, int tiles16) {
+  const int P = min(off[nl], pmax);
+  const int nt = min((P + 15) >> 4, tiles16);
+  const int t = blockIdx.x * 256 + threadIdx.x;
+  if (t >= nt) return;
+  const int key = t << 4;
+  int lo = 0, hi = nl + 1;
+  while (lo < hi) {
+    const int mid = (lo + hi) >> 1;
+    if (off[mid] <= key) lo = mid + 1; else hi = mid;
+  }
+  tile_atom[t] = min(max(lo - 1, 0), nl - 1);
+}
+
 static ffi::Error PairPrepV2Impl(cudaStream_t stream,
                                  F64 px, F64 py, F64 pz, F64 box,
-                                 S32 nbr, S32 cnt, S32 z, S32 off, S32 lo, S32 hi, S32 tile_atom, S32 row0,
+                                 S32 nbr, S32 cnt, S32 z, S32 lo, S32 hi, S32 row0,
                                  F32 rmin, F32 scal, S32 pidx_in, F32 rep_a, F32 rep_b, F32 sr_scal,
-                                 RS32 PI, RF32 PG, RS32 PIDX, RF32 energy, RF32 fw,
-                                 int64_t zmax, int64_t nk, int64_t P, int64_t NL, int64_t KS, int64_t do_sr) {
+                                 RS32 PI, RF32 PG, RS32 PIDX, RS32 off_out, RF32 energy, RF32 fw,
+                                 RS32 nbr_w, RS32 halo_over, RS32 scratch,
+                                 int64_t zmax, int64_t nk, int64_t P, int64_t NL, int64_t KS, int64_t do_sr,
+                                 int64_t halo_H) {
   PrepV2Params p{};
   p.px = px.typed_data(); p.py = py.typed_data(); p.pz = pz.typed_data(); p.box = box.typed_data();
   p.nbr = nbr.typed_data(); p.cnt = cnt.typed_data(); p.z = z.typed_data();
-  p.off = off.typed_data(); p.lo = lo.typed_data(); p.hi = hi.typed_data();
-  p.tile_atom = tile_atom.typed_data(); p.row0 = row0.typed_data();
+  p.lo = lo.typed_data(); p.hi = hi.typed_data();
+  p.row0 = row0.typed_data();
   p.rmin = rmin.typed_data(); p.scal = scal.typed_data();
   p.rep_a = rep_a.typed_data(); p.rep_b = rep_b.typed_data(); p.sr_scal = sr_scal.typed_data();
   p.PI = reinterpret_cast<int4*>(PI->typed_data());
   p.PG = reinterpret_cast<float4*>(PG->typed_data());
   p.PIDX = PIDX->typed_data();
   p.energy = energy->typed_data(); p.fw = fw->typed_data();
+  p.nbr_w = nbr_w->typed_data(); p.halo_over = halo_over->typed_data();
   auto d = nbr.dimensions();
   p.n = (int)d[0]; p.K = (int)d[1]; p.zmax = (int)zmax; p.nk = (int)nk; p.nl = (int)NL;
-  p.pmax = (int)P; p.KS = (int)KS; p.do_sr = (int)do_sr;
+  p.pmax = (int)P; p.KS = (int)KS; p.do_sr = (int)do_sr; p.halo_H = (int)halo_H;
+  const int nblks_nl = (p.nl + 255) / 256;
+  const int tiles16 = (p.pmax + 15) / 16;
+  int* off_p = off_out->typed_data();
+  int* blk_sums = scratch->typed_data();
+  int* tile_atom_p = blk_sums + nblks_nl;
+  p.off = off_p;
+  p.tile_atom = tile_atom_p;
+  if (p.nl > 0) {
+    prep_scan_blocks<<<nblks_nl, 256, 0, stream>>>(p.cnt, p.lo, p.hi, p.row0, off_p, blk_sums, p.n, p.nl, p.K);
+    bg_scan_top<<<1, 256, 0, stream>>>(blk_sums, off_p + p.nl, nblks_nl);
+    prep_add_off<<<nblks_nl, 256, 0, stream>>>(off_p, blk_sums, p.nl);
+    if (tiles16 > 0) {
+      prep_tile_atom<<<(tiles16 + 255) / 256, 256, 0, stream>>>(off_p, tile_atom_p, p.nl, p.pmax, tiles16);
+    }
+  } else {
+    cudaMemsetAsync(off_p, 0, sizeof(int), stream);
+  }
   if (p.PIDX != pidx_in.typed_data())
     cudaMemcpyAsync(p.PIDX, pidx_in.typed_data(), (size_t)p.nl * p.K * sizeof(int), cudaMemcpyDeviceToDevice, stream);
   if (p.do_sr) {
     cudaMemsetAsync(p.energy, 0, (size_t)p.n * sizeof(float), stream);
     cudaMemsetAsync(p.fw, 0, (size_t)6 * p.n * sizeof(float), stream);
   }
-  pair_prep_v2<<<((int)P + 255) / 256, 256, 0, stream>>>(p);
+  cudaMemsetAsync(p.halo_over, 0, sizeof(int), stream);
+  if (p.halo_H > 0) {
+    cudaMemsetAsync(p.nbr_w, 0, (size_t)p.nl * p.K * sizeof(int), stream);
+  }
+  if (p.pmax > 0) pair_prep_v2<<<(p.pmax + 255) / 256, 256, 0, stream>>>(p);
+  return launch_status();
+}
+
+// ===================================================================================== //
+// 4. Deterministic 65536-bin Slab/Morton Sort + Coalesced Force Unsort (< 0.06 ms!)
+// ===================================================================================== //
+__device__ __forceinline__ int ss_spread2_4(int v) {
+  v = (v | (v << 2)) & 0x33;
+  return (v | (v << 1)) & 0x55;
+}
+
+__device__ __forceinline__ int ss_spread3_5(int v) {
+  v = (v | (v << 8)) & 0x100F;
+  v = (v | (v << 4)) & 0x10C3;
+  return (v | (v << 2)) & 0x1249;
+}
+
+__global__ void ss_count_bins(const double* __restrict__ R, const double* __restrict__ L,
+                              int* __restrict__ bin_of, int* __restrict__ bin_cnt, int n, int axis) {
+  const int a = blockIdx.x * 256 + threadIdx.x;
+  if (a >= n) return;
+  const double inv_Lx = 1.0 / L[0], inv_Ly = 1.0 / L[1], inv_Lz = 1.0 / L[2];
+  double fx = __ldg(R + (size_t)a * 3 + 0) * inv_Lx; fx -= floor(fx); if (fx >= 1.0) fx -= 1.0;
+  double fy = __ldg(R + (size_t)a * 3 + 1) * inv_Ly; fy -= floor(fy); if (fy >= 1.0) fy -= 1.0;
+  double fz = __ldg(R + (size_t)a * 3 + 2) * inv_Lz; fz -= floor(fz); if (fz >= 1.0) fz -= 1.0;
+  int bin;
+  if (axis < 0) {
+    const int bx = min(max((int)floor(fx * 64.0), 0), 63);
+    const int by = min(max((int)floor(fy * 32.0), 0), 31);
+    const int bz = min(max((int)floor(fz * 32.0), 0), 31);
+    bin = ((bx >> 5) << 15) | ss_spread3_5(bx & 31) | (ss_spread3_5(by) << 1) | (ss_spread3_5(bz) << 2);
+  } else {
+    const double f0 = (axis == 0) ? fx : ((axis == 1) ? fy : fz);
+    const double f1 = (axis == 0) ? fy : ((axis == 1) ? fz : fx);
+    const double f2 = (axis == 0) ? fz : ((axis == 1) ? fx : fy);
+    const int b0 = min(max((int)floor(f0 * 256.0), 0), 255);
+    const int b1 = min(max((int)floor(f1 * 16.0), 0), 15);
+    const int b2 = min(max((int)floor(f2 * 16.0), 0), 15);
+    bin = (b0 << 8) | ss_spread2_4(b1) | (ss_spread2_4(b2) << 1);
+  }
+  bin_of[a] = bin;
+  atomicAdd(bin_cnt + bin, 1);
+}
+
+__global__ void ss_scatter_perm(const int* __restrict__ bin_of, int* __restrict__ bin_cur,
+                                int* __restrict__ perm, int n) {
+  const int a = blockIdx.x * 256 + threadIdx.x;
+  if (a >= n) return;
+  const int slot = atomicAdd(bin_cur + bin_of[a], 1);
+  perm[slot] = a;
+}
+
+__global__ void ss_sort_bins(const int* __restrict__ bin_start, int* __restrict__ perm) {
+  const int b = blockIdx.x * 256 + threadIdx.x;
+  if (b >= 65536) return;
+  const int s = bin_start[b], e = bin_start[b + 1], len = e - s;
+  if (len <= 1) return;
+  int* arr = perm + s;
+  if (len <= 32) {
+    for (int i = 1; i < len; ++i) {
+      const int v = arr[i];
+      int j = i;
+      while (j > 0 && arr[j - 1] > v) {
+        arr[j] = arr[j - 1];
+        --j;
+      }
+      arr[j] = v;
+    }
+    return;
+  }
+  // In-place O(m log m) heapsort for clustered/non-uniform boxes where a single bin holds many atoms.
+  auto sift_down = [arr](int root, int end) {
+    while (true) {
+      int child = 2 * root + 1;
+      if (child >= end) break;
+      if (child + 1 < end && arr[child] < arr[child + 1]) ++child;
+      if (arr[root] < arr[child]) {
+        const int tmp = arr[root]; arr[root] = arr[child]; arr[child] = tmp;
+        root = child;
+      } else {
+        break;
+      }
+    }
+  };
+  for (int start = (len - 2) >> 1; start >= 0; --start) sift_down(start, len);
+  for (int end = len - 1; end > 0; --end) {
+    const int tmp = arr[0]; arr[0] = arr[end]; arr[end] = tmp;
+    sift_down(0, end);
+  }
+}
+
+__global__ void ss_gather_atoms(const double* __restrict__ R, const int* __restrict__ z,
+                                const int* __restrict__ elem, const int* __restrict__ perm,
+                                double* __restrict__ Rs, int* __restrict__ zs, int* __restrict__ elems, int n) {
+  const int i = blockIdx.x * 256 + threadIdx.x;
+  if (i >= n) return;
+  const int a = perm[i];
+  Rs[(size_t)i * 3 + 0] = __ldg(R + (size_t)a * 3 + 0);
+  Rs[(size_t)i * 3 + 1] = __ldg(R + (size_t)a * 3 + 1);
+  Rs[(size_t)i * 3 + 2] = __ldg(R + (size_t)a * 3 + 2);
+  zs[i] = __ldg(z + a);
+  elems[i] = __ldg(elem + a);
+}
+
+static ffi::Error SlabSortImpl(cudaStream_t stream,
+                               F64 R, F64 L, S32 z, S32 elem,
+                               RS32 perm, RF64 Rs, RS32 zs, RS32 elems, RS32 scratch,
+                               int64_t axis) {
+  const int n = (int)z.dimensions()[0];
+  if (n <= 0) return launch_status();
+  constexpr int NBINS = 65536;
+  constexpr int NBLKS = NBINS / 256;
+  int* bin_cnt = scratch->typed_data();
+  int* bin_start = bin_cnt + NBINS;
+  int* bin_cur = bin_start + (NBINS + 1);
+  int* blk_sums = bin_cur + NBINS;
+  int* bin_of = blk_sums + NBLKS;
+  cudaMemsetAsync(bin_cnt, 0, (size_t)NBINS * sizeof(int), stream);
+  const int blk_n = (n + 255) / 256;
+  ss_count_bins<<<blk_n, 256, 0, stream>>>(R.typed_data(), L.typed_data(), bin_of, bin_cnt, n, (int)axis);
+  bg_scan_blocks<<<NBLKS, 256, 0, stream>>>(bin_cnt, bin_start, blk_sums, NBINS);
+  bg_scan_top<<<1, 256, 0, stream>>>(blk_sums, bin_start + NBINS, NBLKS);
+  bg_add_offsets<<<NBLKS, 256, 0, stream>>>(bin_start, bin_cur, blk_sums, NBINS);
+  ss_scatter_perm<<<blk_n, 256, 0, stream>>>(bin_of, bin_cur, perm->typed_data(), n);
+  ss_sort_bins<<<NBLKS, 256, 0, stream>>>(bin_start, perm->typed_data());
+  ss_gather_atoms<<<blk_n, 256, 0, stream>>>(
+      R.typed_data(), z.typed_data(), elem.typed_data(), perm->typed_data(),
+      Rs->typed_data(), zs->typed_data(), elems->typed_data(), n);
+  return launch_status();
+}
+
+__global__ void unsort_f3_kernel(const float* __restrict__ f_in, const int* __restrict__ perm,
+                                 const float* __restrict__ mean_f, float* __restrict__ f_out,
+                                 int n, int sub_mean) {
+  const int i = blockIdx.x * 256 + threadIdx.x;
+  if (i >= n) return;
+  const int a = perm[i];
+  const float m0 = sub_mean ? mean_f[0] : 0.f;
+  const float m1 = sub_mean ? mean_f[1] : 0.f;
+  const float m2 = sub_mean ? mean_f[2] : 0.f;
+  f_out[(size_t)a * 3 + 0] = f_in[(size_t)i * 3 + 0] - m0;
+  f_out[(size_t)a * 3 + 1] = f_in[(size_t)i * 3 + 1] - m1;
+  f_out[(size_t)a * 3 + 2] = f_in[(size_t)i * 3 + 2] - m2;
+}
+
+static ffi::Error UnsortF3Impl(cudaStream_t stream, F32 f_in, S32 perm, F32 mean_f, RF32 f_out, int64_t sub_mean) {
+  const int n = (int)perm.dimensions()[0];
+  if (n <= 0) return launch_status();
+  unsort_f3_kernel<<<(n + 255) / 256, 256, 0, stream>>>(
+      f_in.typed_data(), perm.typed_data(), mean_f.typed_data(), f_out->typed_data(), n, (int)sub_mean);
   return launch_status();
 }
 
@@ -553,11 +804,22 @@ SO3LR_FFI_HANDLER(EllSort, EllSortImpl,
 SO3LR_FFI_HANDLER(PairPrepV2, PairPrepV2Impl,
     ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>()
         .Arg<F64>().Arg<F64>().Arg<F64>().Arg<F64>()
-        .Arg<S32>().Arg<S32>().Arg<S32>().Arg<S32>().Arg<S32>().Arg<S32>().Arg<S32>().Arg<S32>()
+        .Arg<S32>().Arg<S32>().Arg<S32>().Arg<S32>().Arg<S32>().Arg<S32>()
         .Arg<F32>().Arg<F32>().Arg<S32>().Arg<F32>().Arg<F32>().Arg<F32>()
-        .Ret<S32>().Ret<F32>().Ret<S32>().Ret<F32>().Ret<F32>()
+        .Ret<S32>().Ret<F32>().Ret<S32>().Ret<S32>().Ret<F32>().Ret<F32>().Ret<S32>().Ret<S32>().Ret<S32>()
         .Attr<int64_t>("zmax").Attr<int64_t>("nk").Attr<int64_t>("P").Attr<int64_t>("NL")
-        .Attr<int64_t>("KS").Attr<int64_t>("do_sr"));
+        .Attr<int64_t>("KS").Attr<int64_t>("do_sr").Attr<int64_t>("halo_H"));
+
+SO3LR_FFI_HANDLER(SlabSort, SlabSortImpl,
+    ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>()
+        .Arg<F64>().Arg<F64>().Arg<S32>().Arg<S32>()
+        .Ret<S32>().Ret<F64>().Ret<S32>().Ret<S32>().Ret<S32>()
+        .Attr<int64_t>("axis"));
+
+SO3LR_FFI_HANDLER(UnsortF3, UnsortF3Impl,
+    ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>()
+        .Arg<F32>().Arg<S32>().Arg<F32>().Ret<F32>()
+        .Attr<int64_t>("sub_mean"));
 
 // ===================================================================================== //
 // 5. FusedQKNormPack (F16 / F32) & FusedQKNormBwd:

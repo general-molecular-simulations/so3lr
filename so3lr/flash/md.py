@@ -478,7 +478,7 @@ def _run_jitted_pe(eng, make_pe, state, k, step_fallback, pos_box=None):
         step_pe = make_pe()
 
         def loop_fn(s):
-            if getattr(eng, "sort_atoms", False):
+            if getattr(eng, "sort_atoms", False) and not getattr(eng, "halo_H", 0):
                 R0, L0 = (s.position, eng.box) if pos_box is None else pos_box(s)
                 perm = spatial_order(R0, L0.astype(R0.dtype))
             else:
@@ -518,7 +518,7 @@ def relax_flash(eng, staged, position, shift, box, settings, atoms, start, opt_f
     ef = eng.energy_forces_staged if staged else eng.energy_forces
     predict, finish = _two_call_step(apply)
     e, F = start
-    state = jax.jit(lambda R, F: init(R, F=F))(position, F)
+    state = replicated(eng, jax.jit(lambda R, F: init(R, F=F))(position, F))
     f_max = float(jnp.abs(F).max())
     logger.info(f"Starting minimization ({'CPU' if _cpu(s) else 'flash'} engine)...")
     logger.info("Step\tE [eV]\tF_max [eV/Å]")
@@ -951,7 +951,7 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
         if state is None:
             state = jax.jit(lambda R, F, m, p: init_fn(key, R, kT=kT, mass=m, momenta=p, F=F))(
                 position, F0, geo["masses"], geo.get("momenta"))
-    state = in_place(state)
+    state = replicated(eng, in_place(state))
     if pysages_set_dict is not None:
         # the CVs as perform_md builds them: coordinationnumber counts the edges of a
         # short-range list like perform_md's, the others read only its starting positions
@@ -997,6 +997,7 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
                 if attempt == MAX_OVERFLOW_RETRIES:
                     raise RuntimeError(f"Flash: non-finite forces after {MAX_OVERFLOW_RETRIES} repeats of "
                                        f"the cycle with wider tables: {diverged}")
+                recover = getattr(eng, "recover_unknown_overflow", eng.widen)
                 if bool(jnp.isfinite(last.positions).all()):
                     # finite positions with non-finite forces: the engine's own call there
                     # widens its tables if they overflowed (and drops PySAGES' loop); still
@@ -1004,9 +1005,9 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
                     if not bool(jnp.isfinite(ef(last.positions)[1]).all()):
                         raise RuntimeError(f"Flash: non-finite forces where the tables hold: {diverged}")
                     if "pysages" in eng.loops:      # the engine did not rebuild there
-                        eng.widen()
+                        recover()
                 else:
-                    eng.widen()                     # an earlier step overflowed (or diverged)
+                    recover()  # an earlier step overflowed (or diverged)
                 logger.info(f"Flash: tables widened (row {eng.K}, scratch {eng.maxh}); cycle repeated")
             pysages_result = result
             st = in_place(update_so3lr_after_pysages(result, init_fn, key, kT, md_dt, None, None,

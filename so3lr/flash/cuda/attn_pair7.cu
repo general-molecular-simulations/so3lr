@@ -630,7 +630,7 @@ struct MsgV3Params {
   const int *__restrict__ nbr, *__restrict__ cnt, *__restrict__ PIDX, *__restrict__ row0;
   const float *__restrict__ x_in, *__restrict__ ev_in;
   float *__restrict__ x_out, *__restrict__ ev_out;
-  int n, K, nl, KS;
+  int n, K, nl, KS, halo_H, local_out;
 };
 
 constexpr int MH_V3 = M / 2;
@@ -649,11 +649,12 @@ __global__ void __launch_bounds__(MW_V3 * 32, 3) att_msg_v3(MsgV3Params p) {
   const int h_loc = lane >> 3, f_loc = (lane & 7) * 4;
   const int e = lane & 15, half = lane >> 4;
   const int r0 = p.row0[0];
-  const int a = r0 + blockIdx.x * MW_V3 + warp;
-  if (a < p.row0[1] || a >= r0 + p.nl || a >= p.n) return;
+  const int al = blockIdx.x * MW_V3 + warp;
+  const int a = r0 + al;
+  if (a < p.row0[1] || al >= p.nl || a >= p.n) return;
   const int n_a = min(p.cnt[a], p.K);
-  const size_t srow = (size_t)(a - r0) * p.K;
-  const int* row = p.nbr + (size_t)a * p.K;
+  const size_t srow = (size_t)al * p.K;
+  const int* row = p.nbr + (size_t)(p.halo_H ? al : a) * p.K;
   const int* prow = p.PIDX + srow;
 
   float4 acc[MSG_HG];
@@ -662,7 +663,7 @@ __global__ void __launch_bounds__(MW_V3 * 32, 3) att_msg_v3(MsgV3Params p) {
 
   for (int c0 = 0; c0 < n_a; c0 += 32) {
     const bool have = c0 + lane < n_a;
-    const int nbc = have ? edge_atom(__ldg(row + c0 + lane), p.KS) : 0;
+    const int nbc = have ? (p.halo_H ? __ldg(row + c0 + lane) : edge_atom(__ldg(row + c0 + lane), p.KS)) : 0;
     const int p_raw = have ? __ldg(prow + c0 + lane) : 0;
     const int rev = (p_raw < 0) ? 1 : 0;
     const int pq = rev ? ~p_raw : p_raw;
@@ -732,12 +733,14 @@ __global__ void __launch_bounds__(MW_V3 * 32, 3) att_msg_v3(MsgV3Params p) {
       }
     }
   }
+  const int in_row = p.halo_H ? (p.halo_H + al) : a;
+  const int out_row = p.local_out ? al : a;
 #pragma unroll
   for (int g = 0; g < MSG_HG; ++g) {
-    const size_t o = (size_t)a * F + (g * 4 + h_loc) * 32 + f_loc;
-    const float4 xi = *reinterpret_cast<const float4*>(p.x_in + o);
-    *reinterpret_cast<float4*>(p.x_out + o) = make_float4(xi.x + acc[g].x, xi.y + acc[g].y,
-                                                          xi.z + acc[g].z, xi.w + acc[g].w);
+    const size_t col = (size_t)(g * 4 + h_loc) * 32 + f_loc;
+    const float4 xi = *reinterpret_cast<const float4*>(p.x_in + (size_t)in_row * F + col);
+    *reinterpret_cast<float4*>(p.x_out + (size_t)out_row * F + col) = make_float4(xi.x + acc[g].x, xi.y + acc[g].y,
+                                                                                   xi.z + acc[g].z, xi.w + acc[g].w);
   }
 
   float dev[MH_V3];
@@ -771,8 +774,8 @@ __global__ void __launch_bounds__(MW_V3 * 32, 3) att_msg_v3(MsgV3Params p) {
   if (e == 0) {
 #pragma unroll
     for (int i = 0; i < MH_V3; ++i) {
-      const size_t o = (size_t)a * M + half * MH_V3 + i;
-      p.ev_out[o] = p.ev_in[o] + dev[i];
+      const int col = half * MH_V3 + i;
+      p.ev_out[(size_t)out_row * M + col] = p.ev_in[(size_t)in_row * M + col] + dev[i];
     }
   }
 }
@@ -826,7 +829,7 @@ static ffi::Error PairV3Impl(cudaStream_t stream,
 
 static ffi::Error MsgV3Impl(cudaStream_t stream, ffi::Buffer<QKV_FFI_T> v1, F32 S_pair, F32 PG,
                             S32 nbr, S32 cnt, S32 PIDX, S32 row0, F32 x_in, F32 ev_in,
-                            RF32 x_out, RF32 ev_out, int64_t NL, int64_t KS) {
+                            RF32 x_out, RF32 ev_out, int64_t NL, int64_t KS, int64_t halo_H, int64_t local_out) {
   MsgV3Params p;
   p.v1 = reinterpret_cast<const qkv_t*>(v1.typed_data());
   p.S_pair = S_pair.typed_data(); p.PG = reinterpret_cast<const float4*>(PG.typed_data());
@@ -834,7 +837,8 @@ static ffi::Error MsgV3Impl(cudaStream_t stream, ffi::Buffer<QKV_FFI_T> v1, F32 
   p.x_in = x_in.typed_data(); p.ev_in = ev_in.typed_data();
   p.x_out = x_out->typed_data(); p.ev_out = ev_out->typed_data();
   auto d = nbr.dimensions();
-  p.n = (int)d[0]; p.K = (int)d[1]; p.nl = (int)NL; p.KS = (int)KS;
+  p.n = (int)cnt.dimensions()[0]; p.K = (int)d[1]; p.nl = (int)NL; p.KS = (int)KS;
+  p.halo_H = (int)halo_H; p.local_out = (int)local_out;
   att_msg_v3<<<((int)NL + MW_V3 - 1) / MW_V3, MW_V3 * 32, 0, stream>>>(p);
   return launch_status();
 }
@@ -853,4 +857,5 @@ SO3LR_FFI_HANDLER(AttMsg, MsgV3Impl,
     ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>()
         .Arg<ffi::Buffer<QKV_FFI_T>>().Arg<F32>().Arg<F32>()
         .Arg<S32>().Arg<S32>().Arg<S32>().Arg<S32>().Arg<F32>().Arg<F32>()
-        .Ret<F32>().Ret<F32>().Attr<int64_t>("NL").Attr<int64_t>("KS"));
+        .Ret<F32>().Ret<F32>().Attr<int64_t>("NL").Attr<int64_t>("KS")
+        .Attr<int64_t>("halo_H").Attr<int64_t>("local_out"));

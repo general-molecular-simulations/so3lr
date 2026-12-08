@@ -3652,3 +3652,676 @@ def test_cuda_p3m_matches_jax_p3m():
     _check("cuda p3m mesh dE/dq", g_ck, g_ref, 5e-4)
     _check("cuda p3m mesh forces", jnp.stack(f_ck, -1), jnp.stack(f_ref, -1), 5e-4)
     _check("cuda p3m mesh virial", w_ck, w_ref, 5e-4)
+
+
+@CUDA
+@pytest.mark.parametrize("model", ["so3lr-tauri-m-2606", "so3lr-tauri-l-2606"])
+def test_cuda_fused_heads_post256_and_fp32_proj(model):
+    """FP32 FusedProject activates in both strict and fast modes, while 22-bit FP16x3
+    FusedPost (F=128/256) and FusedHeads (F=128/256) activate only in fast mode when
+    opt-in shared memory is >= 225 KB and match Python highest-precision heads across odd
+    atom counts, binary w_e masks, and extreme gradient scales."""
+    _skip_without_tiles(model)
+    from so3lr.flash.cuda import build
+    atoms = _water((2, 2, 2))[:-1]  # N=1535 (odd atom count)
+    if build.smem()[0] < 225000:
+        pytest.skip("FusedHeads/FusedPost256 require >= 225 KB opt-in shared memory")
+
+    eng_s = _engine(model, atoms, "float32", keep_attention=True, kernels="cuda", kernel_precision="strict")
+    ck_s = eng_s.cuda_kernels
+    assert ck_s is not None and not ck_s.is_fp16
+    assert ck_s._use_fused_proj
+    assert ck_s._fused_post_kind is None
+    assert ck_s._fused_heads_kind is None
+
+    eng = _engine(model, atoms, "float32", keep_attention=True, kernels="cuda", kernel_precision="fast")
+    ck = eng.cuda_kernels
+    assert ck is not None and ck.is_fp16
+    assert ck._use_fused_proj
+    assert ck._fused_post_kind == eng.F
+    assert ck._fused_heads_kind == eng.F
+
+    rng = np.random.default_rng(17)
+    n = eng.n
+    x = jnp.asarray(rng.normal(0.0, 1.5, (n, eng.F)), jnp.float32)
+    z = eng.z
+    gq = jnp.asarray(rng.normal(0.0, 4.0, (n,)), jnp.float32)
+    ga = jnp.asarray(rng.normal(0.0, 0.5, (n,)), jnp.float32)
+    gc = jnp.asarray(rng.normal(0.0, 0.5, (n,)), jnp.float32)
+    we = jnp.asarray(rng.integers(0, 2, (n,)), jnp.float32)
+
+    out_f = jax.jit(lambda xx, zz: ck.heads(xx, zz))(x, z)
+    gx_f = jax.jit(lambda xx, gr, g_a, g_c, w: ck.head_backward(xx, gr, g_a, g_c, w_e=w))(x, gq, ga, gc, we)
+    gx_tiny = jax.jit(lambda xx, gr, g_a, g_c, w: ck.head_backward(xx, gr, g_a, g_c, w_e=w))(
+        x, gq * 1e-10, ga * 1e-10, gc * 1e-10, we * 1e-10)
+    gx_big = jax.jit(lambda xx, gr, g_a, g_c, w: ck.head_backward(xx, gr, g_a, g_c, w_e=w))(
+        x, gq * 1e6, ga * 1e6, gc * 1e6, we * 1e6)
+
+    saved = ck._fused_heads_kind
+    ck._fused_heads_kind = None
+    ck._heads_prec = "highest"
+    try:
+        out_r = jax.jit(lambda xx, zz: ck.heads(xx, zz))(x, z)
+        ck._heads_vjp = None
+        gx_r = jax.jit(lambda xx, gr, g_a, g_c, w: ck.head_backward(xx, gr, g_a, g_c, w_e=w))(x, gq, ga, gc, we)
+    finally:
+        ck._fused_heads_kind = saved
+
+    for name, a, b in zip(("e_loc", "raw_q", "a0", "c6"), out_f, out_r):
+        _check(f"heads {name}", a, b, 1e-5)
+    _check("heads bwd", gx_f, gx_r, 1e-5)
+    _check("heads bwd 1e-10", gx_tiny, gx_r * 1e-10, 1e-5)
+    _check("heads bwd 1e+6", gx_big, gx_r * 1e6, 1e-5)
+
+    # Direct numeric verification of FusedPost (both F=128 saved and F=256) fwd + bwd vs Python highest.
+    ev = jnp.asarray(rng.normal(0.0, 0.8, (n, eng.M)), jnp.float32)
+    gx_in = jnp.asarray(rng.normal(0.0, 1.0, (n, eng.F)), jnp.float32)
+    gev_in = jnp.asarray(rng.normal(0.0, 1.0, (n, eng.M)), jnp.float32)
+
+    def _post_f(xx, ee, gxx, gee):
+        yx, yev, ps = ck._fused_post_fwd(0, xx, ee)
+        dx, dev = ck._fused_post_bwd(0, xx, ee, gxx, gee, saved=ps)
+        return yx, yev, dx, dev
+
+    def _post_r(xx, ee, gxx, gee):
+        with jax.default_matmul_precision("highest"):
+            (yx, yev), vjp = jax.vjp(lambda a, b: ck._orig_post(0, a, b), xx, ee)
+            dx, dev = vjp((gxx, gee))
+        return yx, yev, dx, dev
+
+    pf = jax.jit(_post_f)(x, ev, gx_in, gev_in)
+    pr = jax.jit(_post_r)(x, ev, gx_in, gev_in)
+    for name, a, b in zip(("post y_x", "post y_ev", "post gx", "post gev"), pf, pr):
+        _check(name, a, b, 5e-5)
+
+
+@CUDA
+def test_cuda_build_grid_over_65536_cells():
+    """BuildGridFast handles > 65,536 cells (multi-tile bg_scan_top prefix scan) identically
+    to the JAX reference build_grid."""
+    atoms = _water((2, 2, 2))
+    eng = _engine("so3lr-tauri-m-2606", atoms, "float32", keep_attention=True, kernels="cuda",
+                  kernel_precision="strict")
+    pos3 = eng._pos3(jnp.asarray(atoms.get_positions(), jnp.float64))
+    eng.nc = [42, 42, 42]  # 74,088 > 65,536 cells -> 290 scan blocks > 256
+    order_c, start_c, cell_c = jax.jit(eng.cuda_kernels.build_grid)(pos3)
+    order_r, start_r, cell_r = jax.jit(eng.cuda_kernels._orig_build_grid)(pos3)
+    np.testing.assert_array_equal(np.asarray(cell_c), np.asarray(cell_r))
+    np.testing.assert_array_equal(np.asarray(start_c), np.asarray(start_r))
+    sc, oc = np.asarray(start_c), np.asarray(order_c)
+    sr, or_ = np.asarray(start_r), np.asarray(order_r)
+    for c in np.flatnonzero(np.diff(sc) > 0):
+        np.testing.assert_array_equal(np.sort(oc[sc[c]:sc[c + 1]]), np.sort(or_[sr[c]:sr[c + 1]]))
+
+
+@GPUS
+@CUDA
+@pytest.mark.parametrize("devices", [2, 4, 8])
+def test_cuda_mgpu_slab_halo_odd_and_overflow_recovery(devices):
+    """Multi-GPU CUDA 1D-slab halo (P=2 coalesced ppermute, P=4 all_to_all, P=8 two-ppermute
+    ring) + rank-split PME + pencil-direct LongRangeFast3M match single-GPU energy, forces,
+    and per-axis strain for odd N (N % P != 0) in both strict and fast modes, and automatically
+    widen and recover when a deliberately small halo overflows."""
+    if len(jax.local_devices()) < devices:
+        pytest.skip(f"requires >= {devices} GPUs")
+    pme_kw = dict(pme_electrostatics=(2.0, 1.55), pme_dispersion=(4.0, 1.55), remove_net_force=True)
+    nx = max(4, devices)  # keeps L_lo[0] / devices >= rc + 2.0 even at P=8
+    atoms = _water((nx, 3, 3))[:-1]  # odd N, rectangular box -> halo_axis=0
+    R = jnp.asarray(atoms.get_positions(), jnp.float64)
+    for prec, tol_e, tol_f in (("strict", 2e-6, 5e-5), ("fast", 5e-5, 2e-3)):
+        ref = _engine("so3lr-tauri-m-2606", atoms, "float32", keep_attention=True, kernels="cuda",
+                      kernel_precision=prec, **pme_kw)
+        e_ref, f_ref, w_ref = ref.energy_forces_strain(R, diag=True)
+        eng = _engine("so3lr-tauri-m-2606", atoms, "float32", devices=devices, keep_attention=True, kernels="cuda",
+                      kernel_precision=prec, **pme_kw)
+        assert eng.halo_axis == 0 and eng.halo_H > 0
+        if prec == "strict":
+            # Force a deliberately tiny halo_H to exercise halo-overflow detection & auto-recovery
+            eng.halo_H = 64
+            eng._build_jit()
+            e, f, w = eng.energy_forces_strain(R, diag=True)
+            assert eng.halo_H > 64 or eng._no_halo
+        else:
+            e, f, w = eng.energy_forces_strain(R, diag=True)
+        _check(f"P={devices} {prec} energy", e, e_ref, tol_e)
+        _check(f"P={devices} {prec} forces", f, f_ref, tol_f)
+        _check(f"P={devices} {prec} strain", w, w_ref, tol_f)
+
+
+@GPUS
+@CUDA
+def test_cuda_mgpu_pme_slab_sharded(monkeypatch):
+    """Slab-sharded 3D PME on P >= 4 (both halo-aligned local-window PmeGather2Win and
+    all_gather fallback, plus fused PmeKspaceVirial) matches unsharded rank-split PME on
+    energy, charges/c6 gradients, forces, and virials."""
+    if len(jax.local_devices()) < 4:
+        pytest.skip("slab-sharded 3D PME requires >= 4 GPUs")
+    from jax.sharding import NamedSharding, PartitionSpec
+    from so3lr.flash.engine import AXIS
+    atoms = _water((2, 2, 2))
+    L = np.array([200.0, 200.0, 200.0])
+    atoms.set_cell(np.diag(L))  # mesh=(256,256,256) with tiny N=1536 -> runs in <1s
+    pme_kw = dict(pme_electrostatics=(2.0, 1.6), pme_dispersion=(4.0, 1.6), remove_net_force=True)
+    rng = np.random.default_rng(31)
+    N = len(atoms)
+    q_np = rng.normal(0.0, 0.4, (N,)).astype(np.float32)
+    q_np -= q_np.mean()
+    c6_np = rng.uniform(0.5, 1.5, (N,)).astype(np.float32)
+    # Spread atoms uniformly across the box and sort along axis 2 (as SlabSort does)
+    R_np = rng.uniform(0.0, 200.0, (N, 3))
+    R_np = R_np[np.argsort(R_np[:, 2])]
+
+    results = {}
+    for label, slab_flag, win_flag in (("rank_split", "0", "0"), ("slab_ag", "1", "0"), ("slab_win", "1", "1")):
+        monkeypatch.setenv("SO3LR_PME_SLAB", slab_flag)
+        monkeypatch.setenv("SO3LR_PME_WIN", win_flag)
+        eng = _engine("so3lr-tauri-m-2606", atoms, "float32", devices=4, keep_attention=True,
+                      kernels="cuda", kernel_precision="strict", **pme_kw)
+        assert eng.mesh_el == eng.mesh_disp == (256, 256, 256)
+        sh = NamedSharding(eng.device_mesh, PartitionSpec())
+        R = jax.device_put(jnp.asarray(R_np, jnp.float64), sh)
+        q = jax.device_put(jnp.asarray(q_np, jnp.float32), sh)
+        c6 = jax.device_put(jnp.asarray(c6_np, jnp.float32), sh)
+
+        def _run(R_, q_, c6_):
+            pos3 = eng._pos3(R_)
+            e0 = jnp.zeros((N,), jnp.float32)
+            f0 = tuple(jnp.zeros((N,), jnp.float32) for _ in range(6))
+            e, gq, gc6, f3 = eng._pme_terms(pos3, q_, c6_, e0, e0, e0, f0)
+            over = eng.cuda_kernels._pme_over if eng.cuda_kernels._pme_over is not None else jnp.int32(0)
+            return (
+                jax.lax.psum(eng._mine(e).astype(jnp.float64).sum(), AXIS),
+                jax.lax.psum(gq, AXIS),
+                jax.lax.psum(gc6, AXIS),
+                jax.lax.psum(jnp.stack(f3[:3], -1), AXIS),
+                jax.lax.psum(jnp.stack([f3[3][0], f3[4][0], f3[5][0]]), AXIS),
+                jax.lax.psum(over, AXIS),
+            )
+
+        fn = jax.jit(jax.shard_map(_run, mesh=eng.device_mesh,
+                                   in_specs=(PartitionSpec(),) * 3, out_specs=(PartitionSpec(),) * 6,
+                                   check_vma=False))
+        out = fn(R, q, c6)
+        out2 = fn(R, q, c6)
+        results[label] = [np.asarray(o.addressable_shards[0].data) for o in out]
+        assert int(results[label][5]) == 0, f"{label} overflowed"
+        # Deterministic PmeKspaceVirial reduction: identical virial across repeated calls.
+        np.testing.assert_array_equal(results[label][4], np.asarray(out2[4].addressable_shards[0].data))
+
+    for label in ("slab_ag", "slab_win"):
+        for name, a, b in zip(("energy", "gq", "gc6", "forces", "virial"), results[label][:5], results["rank_split"][:5]):
+            _check(f"{label} {name}", a, b, 2e-5)
+
+
+@GPUS
+@CUDA
+def test_domains_shard_map_multistep():
+    """FlashDomains fused shard_map path handles both all_nbrs=True (splits=(2,1,1)) and
+    all_nbrs=False (splits=(4,1,1)) across consecutive displaced positions, matching FlashSO3LR."""
+    from so3lr.flash.domains import FlashDomains
+    atoms = _water((6, 3, 3))  # Lx=74.6 A (> 4*18.1), N=10368
+    from so3lr.flash.loader import load_params
+    params, statics = load_params("so3lr-tauri-m-2606", precision="float32", lr_cutoff=10.0)
+    args = (params, statics, atoms.get_atomic_numbers(), np.asarray(atoms.cell[:]))
+    R0 = atoms.get_positions()
+    rng = np.random.default_rng(5)
+    R1 = (R0 + rng.uniform(-0.12, 0.12, R0.shape)) % np.diag(atoms.cell[:])
+    ref = E.FlashSO3LR(*args, keep_attention=True, kernel_precision="strict")
+    ref._in_spmd = True  # match HIGHEST-only matmul precision used inside shard_map
+    ref._build_jit()
+    er0, fr0 = ref.energy_forces(jnp.asarray(R0, jnp.float64))
+    er1, fr1 = ref.energy_forces(jnp.asarray(R1, jnp.float64))
+
+    for splits, want_all in (((2, 1, 1), True), ((4, 1, 1), False)):
+        dom = FlashDomains(*args, splits=splits, devices=2, keep_attention=True, kernel_precision="strict")
+        assert dom._all_nbrs is want_all
+        e0, f0 = dom.energy_forces(jnp.asarray(R0, jnp.float64))
+        assert dom._sm is not None
+        e1, f1 = dom.energy_forces(jnp.asarray(R1, jnp.float64))
+        _check(f"{splits} step0 energy", e0, er0, 2e-6)
+        _check(f"{splits} step0 forces", f0, fr0, 5e-5)
+        _check(f"{splits} step1 energy", e1, er1, 2e-6)
+        _check(f"{splits} step1 forces", f1, fr1, 5e-5)
+        dom.close()
+
+
+@GPUS
+@CUDA
+def test_pme_win_overflow_recovery(monkeypatch):
+    """Overflow code 8 (PME window too narrow): real PmeGather2Win kernel overflow on P >= 4
+    with clustered atoms triggers over_out == 1, disables PmeGather2Win, rebuilds cleanly, and
+    matches 1-GPU energy/forces/strain (plus 2-GPU _recover unit check when fewer than 4 GPUs)."""
+    from so3lr.flash.loader import load_params
+    params, statics = load_params("so3lr-tauri-m-2606", precision="float32", lr_cutoff=12.0)
+    if len(jax.local_devices()) >= 4:
+        # Water slab occupying z in [0, 50) inside a 200 A box (mesh 256^3, halo_axis=2):
+        # ranks 2 & 3 own slab 1 (grid [112, 272)), so atoms at iz in [32, 64) overflow PmeGather2Win.
+        atoms = _water((2, 2, 4))
+        atoms.set_cell(np.diag([200.0, 200.0, 200.0]))
+        R = jnp.asarray(atoms.get_positions(), jnp.float64)
+        pme_kw = dict(pme_electrostatics=(2.0, 1.6), pme_dispersion=(4.0, 1.6), remove_net_force=True)
+        ref = E.FlashSO3LR(
+            params, statics, atoms.get_atomic_numbers(), np.asarray(atoms.cell[:]),
+            keep_attention=True, kernels="cuda", kernel_precision="strict", **pme_kw)
+        e_ref, f_ref, w_ref = ref.energy_forces_strain(R, diag=True)
+
+        monkeypatch.setenv("SO3LR_PME_SLAB", "1")
+        monkeypatch.setenv("SO3LR_PME_WIN", "1")
+        eng = E.FlashSO3LR(
+            params, statics, atoms.get_atomic_numbers(), np.asarray(atoms.cell[:]),
+            devices=4, keep_attention=True, kernels="cuda", kernel_precision="strict", **pme_kw)
+        assert eng.mesh_el == eng.mesh_disp == (256, 256, 256)
+        assert eng.halo_axis == 2 and eng.halo_H > 0 and not eng._no_pme_win
+        _, _, over0, _ = eng._jit(R, eng.box)
+        assert int(over0) & 8, f"expected PmeGather2Win overflow bit 8, got {int(over0)}"
+        builds0 = eng.builds
+        e, f, w = eng.energy_forces_strain(R, diag=True)
+        assert eng._no_pme_win is True
+        assert eng.builds > builds0
+        _check("pme_win recovered energy", e, e_ref, 2e-6)
+        _check("pme_win recovered forces", f, f_ref, 5e-5)
+        _check("pme_win recovered strain", w, w_ref, 5e-5)
+        return
+
+    atoms = _water((4, 4, 4))
+    R = jnp.asarray(atoms.get_positions(), jnp.float64)
+    eng = E.FlashSO3LR(
+        params, statics, atoms.get_atomic_numbers(), np.asarray(atoms.cell[:]),
+        devices=2, keep_attention=True, kernels="cuda", kernel_precision="fast",
+        pme_electrostatics=(2.0, 1.55), pme_dispersion=(4.0, 1.55))
+    assert not eng._no_pme_win
+    builds0 = eng.builds
+    assert eng._recover(R, 8) is True
+    assert eng._no_pme_win is True
+    assert eng.builds == builds0 + 1
+    e, f = eng.energy_forces(R)
+    assert np.isfinite(float(e)) and np.all(np.isfinite(np.asarray(f)))
+
+
+@GPUS
+@CUDA
+def test_mgpu_jitted_md_state_replicated(tmp_path, monkeypatch):
+    """Multi-GPU jitted MD replicates initial state so Cycle 2+ does not recompile."""
+    from ase.io import write
+    from so3lr.cli.so3lr_cli import YAML_DEFAULTS
+    from so3lr.flash import md as fmd
+    atoms = _water((4, 4, 4))
+    inp = tmp_path / "water.xyz"
+    out = tmp_path / "traj.hdf5"
+    log = tmp_path / "md.log"
+    write(inp, atoms)
+    captured = []
+    orig_build = fmd.build_engine
+
+    def _spy_build(*a, **kw):
+        res = orig_build(*a, **kw)
+        captured.append(res[0])
+        return res
+
+    monkeypatch.setattr(fmd, "build_engine", _spy_build)
+    settings = dict(
+        YAML_DEFAULTS,
+        input_file=str(inp), output_file=str(out), output_format="hdf5", log_file=str(log),
+        model_path="so3lr-tauri-m-2606", ensemble="nvt", precision="mixed",
+        md_dt=0.0005, md_T=300.0, md_cycles=3, md_steps=4, save_buffer=3,
+        relax_before_run=False, flash_devices=2, flash_kernels="cuda",
+        kspace_electrostatics="pme", kspace_dispersion="pme",
+        lr_cutoff=12.0, seed=0, overwrite=True,
+    )
+    fmd.perform_md_flash(settings)
+    assert out.exists() and len(captured) == 1
+    eng = captured[0]
+    assert eng.halo_H > 0 and eng._net_weights is not None
+    assert eng.builds == 1
+    assert len(eng.loops) == 1
+    loop_fn = next(iter(eng.loops.values()))
+    assert loop_fn._cache_size() == 1
+
+
+@GPUS
+@CUDA
+def test_domains_widen_during_sweep1_and_oom_fallback(monkeypatch):
+    """FlashDomains threaded Sweep-1 caching safely invalidates earlier saved states when a
+    later domain widens K mid-sweep (A1), and disables Sweep-1 caching when k_dom == 1 falls
+    back from shard_map due to tight memory (A2)."""
+    from so3lr.flash import domains as domains_mod
+    from so3lr.flash.domains import FlashDomains
+    from so3lr.flash.loader import load_params
+
+    atoms = _water((6, 3, 3))  # Lx=74.6 A, N=10368 (3456 rigid water molecules)
+    params, statics = load_params("so3lr-tauri-m-2606", precision="float32", lr_cutoff=10.0)
+    box = np.asarray(atoms.cell[:])
+    # Compress rigid water molecule centers inside domain 2 (x in [41, 52]) so domain 2 has
+    # >48 neighbours while domain 0 stays <=48, forcing K to widen mid-Sweep-1 after domain 0
+    # was cached on device 0.
+    R_np = atoms.get_positions().copy().reshape(-1, 3, 3)
+    cx = R_np[:, 0, 0]
+    mask = (cx > 41.0) & (cx < 52.0)
+    R_np[mask, :, 0] += (46.5 + 0.65 * (cx[mask] - 46.5) - cx[mask])[:, None]
+    R_np = R_np.reshape(-1, 3)
+    R = jnp.asarray(R_np, jnp.float64)
+    args = (params, statics, atoms.get_atomic_numbers(), box)
+
+    ref = E.FlashSO3LR(*args, keep_attention=True, kernel_precision="strict")
+    e_ref, f_ref = ref.energy_forces(R)
+
+    monkeypatch.setenv("SO3LR_DOMAINS_SHARD_MAP", "0")
+    dom = FlashDomains(*args, splits=(4, 1, 1), devices=2, keep_attention=True,
+                       kernel_precision="strict", max_neighbours=48)
+    seen_K = []
+    orig_lfk = dom._local_forward_keep
+
+    def _spy_lfk(eng, pos):
+        out = orig_lfk(eng, pos)
+        seen_K.append(eng.K)
+        return out
+
+    monkeypatch.setattr(dom, "_local_forward_keep", _spy_lfk)
+    try:
+        e_dom, f_dom = dom.energy_forces(R)
+        eng0 = dom._engines[(0, 1)][1]
+        assert 48 in seen_K and eng0.K > 48, f"expected mid-sweep widen from 48, seen_K={seen_K}, final={eng0.K}"
+        _check("domains A1 energy", e_dom, e_ref, 2e-6)
+        _check("domains A1 forces", f_dom, f_ref, 5e-5)
+    finally:
+        dom.close()
+
+    # A2: nd == P == 2 (k_dom == 1) with tight state memory budget -> shard_map rejected for OOM
+    # and threaded fallback skips Sweep-1 caching rather than holding activations across Sweep 2.
+    monkeypatch.setenv("SO3LR_DOMAINS_SHARD_MAP", "1")
+    monkeypatch.setattr(domains_mod, "_DOMAINS_STATE_MEM_FRAC", 1e-6)
+    dom2 = FlashDomains(*args, splits=(2, 1, 1), devices=2, keep_attention=True, kernel_precision="strict")
+    saved_calls = []
+    orig_saved = dom2._local_forces_from_saved
+
+    def _spy_saved(*a, **kw):
+        saved_calls.append(1)
+        return orig_saved(*a, **kw)
+
+    monkeypatch.setattr(dom2, "_local_forces_from_saved", _spy_saved)
+    try:
+        e2, f2 = dom2.energy_forces(R)
+        assert dom2._sm is None and dom2._sm_oom is True
+        assert not saved_calls, "k_dom == 1 OOM fallback must not cache Sweep-1 state"
+        _check("domains A2 energy", e2, e_ref, 2e-6)
+        _check("domains A2 forces", f2, f_ref, 5e-5)
+    finally:
+        dom2.close()
+
+
+@GPUS
+@CUDA
+def test_halo_replan_pmax_unknown_overflow_and_l0_fallback(monkeypatch):
+    """Covers A3 (halo disable triggers cuda_kernels.replan to chunks), A4 (unknown-overflow
+    recovery widens halo/pmax/K), A5 (halo disabled when layer-0 CUDA kernels fail to build),
+    and A11 (pair-capacity code 16 scales pmax without widening K)."""
+    from so3lr.flash import cuda as fcuda
+    from so3lr.flash.cuda import build as fbuild, kept_bytes
+
+    atoms = _water((4, 3, 3))[:-1]
+    R = jnp.asarray(atoms.get_positions(), jnp.float64)
+    ref = _engine("so3lr-tauri-m-2606", atoms, "float32", keep_attention=True, kernels="cuda",
+                  kernel_precision="strict")
+    e_ref, f_ref, w_ref = ref.energy_forces_strain(R, diag=True)
+
+    # A11 + A4: code 16 grows _pmax_scale without widening K; recover_unknown_overflow grows all.
+    eng = _engine("so3lr-tauri-m-2606", atoms, "float32", devices=2, keep_attention=True, kernels="cuda",
+                  kernel_precision="strict")
+    assert eng.halo_H > 0 and eng._pmax_scale == 1.0
+    K0, H0, b0 = eng.K, eng.halo_H, eng.builds
+    assert eng._recover(R, 16) is True
+    assert eng.K == K0 and eng._pmax_scale > 1.0 and eng.builds == b0 + 1
+    eng.recover_unknown_overflow()
+    assert eng.K > K0 and (eng.halo_H > H0 or eng._no_halo)
+    e, f, w = eng.energy_forces_strain(R, diag=True)
+    _check("A4/A11 energy", e, e_ref, 2e-6)
+    _check("A4/A11 forces", f, f_ref, 5e-5)
+    _check("A4/A11 strain", w, w_ref, 5e-5)
+
+    # A3: disabling halo under tight _free triggers replan() into chunked mode instead of OOM.
+    eng3 = _engine("so3lr-tauri-m-2606", atoms, "float32", devices=2, keep_attention=True, kernels="cuda",
+                   kernel_precision="strict")
+    ck3 = eng3.cuda_kernels
+    assert eng3.halo_H > 0 and ck3.chunk is None
+    b_halo = kept_bytes(eng3, ck3.precision)
+    saved_H = eng3.halo_H
+    eng3.halo_H = 0
+    b_full = kept_bytes(eng3, ck3.precision)
+    eng3.halo_H = saved_H
+    assert b_full > b_halo
+    ck3._free = 0.5 * (b_halo + b_full)
+    eng3._halo_H_min = eng3.n  # next _plan_halo() cannot satisfy nl + 2*H < 0.85*n -> _no_halo=True
+    assert eng3._recover(R, 4) is True
+    assert eng3._no_halo is True and eng3.halo_H == 0
+    assert ck3.chunk is not None
+    e3, f3 = eng3.energy_forces(R)
+    _check("A3 energy", e3, e_ref, 2e-6)
+    _check("A3 forces", f3, f_ref, 5e-5)
+
+    # A5: when layer-0 CUDA kernels fail to build, _plan_halo keeps halo off so fallback works.
+    monkeypatch.setattr(fcuda, "layer0_prefix", lambda *a, **kw: (_ for _ in ()).throw(fbuild.BuildError("no l0")))
+    eng5 = _engine("so3lr-tauri-m-2606", atoms, "float32", devices=2, keep_attention=True, kernels="cuda",
+                   kernel_precision="strict")
+    assert eng5._l0 is not None and eng5.cuda_kernels is not None
+    assert eng5.cuda_kernels.l0_prefix is None
+    assert eng5.halo_H == 0
+    e5, f5, w5 = eng5.energy_forces_strain(R, diag=True)
+    _check("A5 energy", e5, e_ref, 2e-6)
+    _check("A5 forces", f5, f_ref, 5e-5)
+    _check("A5 strain", w5, w_ref, 5e-5)
+
+
+@CUDA
+def test_cuda_mass_weighted_net_force_and_perm_parity():
+    """CUDA UnsortF3 + dual-mesh PME preserve exact mass-weighted net-force removal
+    (non-uniform masses, unsorted atom order) and caller-supplied 3D Morton perm across
+    single- and multi-GPU runs."""
+    from so3lr.flash.loader import load_params
+    from so3lr.mlff.utils.kspace_utils import net_force_weights, remove_net_force_array
+
+    atoms = _water((4, 3, 3))[:-1]
+    R = jnp.asarray(atoms.get_positions(), jnp.float64)
+    masses = atoms.get_masses()
+    params, statics = load_params("so3lr-tauri-m-2606", precision="float32", lr_cutoff=12.0)
+    pme_kw = dict(pme_electrostatics=(2.0, 1.55), pme_dispersion=(4.0, 1.55))
+
+    eng_raw = E.FlashSO3LR(
+        params, statics, atoms.get_atomic_numbers(), np.asarray(atoms.cell[:]),
+        keep_attention=True, kernels="cuda", kernel_precision="strict",
+        remove_net_force=False, **pme_kw)
+    e_raw, f_raw, w_raw = eng_raw.energy_forces_strain(R, diag=True)
+    f_ref_mw = remove_net_force_array(f_raw, net_force_weights(len(atoms), masses))
+
+    eng_mw = E.FlashSO3LR(
+        params, statics, atoms.get_atomic_numbers(), np.asarray(atoms.cell[:]),
+        keep_attention=True, kernels="cuda", kernel_precision="strict",
+        remove_net_force=True, masses=masses, **pme_kw)
+    e1, f1, w1 = eng_mw.energy_forces_strain(R, diag=True)
+    assert np.abs(np.asarray(f1, np.float64).sum(axis=0)).max() < 1e-4
+    _check("1GPU mass-weighted energy", e1, e_raw, 1e-6)
+    _check("1GPU mass-weighted forces", f1, f_ref_mw, 5e-5)
+    _check("1GPU mass-weighted strain", w1, w_raw, 5e-5)
+
+    # Precomputed 3D Morton perm passed into _energy_forces (as _run_jitted_pe does on 1 GPU).
+    perm = E.spatial_order(R, eng_mw.box.astype(R.dtype))
+    ep, fp, overp, wp = jax.jit(lambda pos, L, p: eng_mw._energy_forces(pos, L, perm=p))(R, eng_mw.box, perm)
+    assert int(overp) == 0
+    _check("perm energy", ep, e1, 1e-6)
+    _check("perm forces", fp, f1, 5e-5)
+    _check("perm strain", wp, w1, 5e-5)
+
+    if len(jax.local_devices()) >= 2:
+        eng_m = E.FlashSO3LR(
+            params, statics, atoms.get_atomic_numbers(), np.asarray(atoms.cell[:]),
+            devices=2, keep_attention=True, kernels="cuda", kernel_precision="strict",
+            remove_net_force=True, masses=masses, **pme_kw)
+        assert eng_m.halo_H > 0 and eng_m._net_weights is not None
+        em, fm, wm = eng_m.energy_forces_strain(R, diag=True)
+        assert np.abs(np.asarray(fm, np.float64).sum(axis=0)).max() < 1e-4
+        _check("2GPU mass-weighted energy", em, e1, 2e-6)
+        _check("2GPU mass-weighted forces", fm, f1, 5e-5)
+        _check("2GPU mass-weighted strain", wm, w1, 5e-5)
+
+
+@CUDA
+def test_cuda_dual_mesh_p3m_bspline_parity():
+    """All dual-mesh and slab CUDA PME kernels support 4-node cubic B-spline P3M
+    electrostatics (with Lagrange dispersion) matching a pure-JAX P3M reference."""
+    from so3lr.flash.loader import load_params
+
+    atoms = _water((4, 3, 3))
+    R = jnp.asarray(atoms.get_positions(), jnp.float64)
+    L = jnp.asarray(np.diag(np.asarray(atoms.cell[:])), jnp.float64)
+    params, statics = load_params("so3lr-tauri-m-2606", precision="float32", lr_cutoff=12.0)
+    pme_kw = dict(pme_electrostatics=(2.0, 1.55), pme_dispersion=(4.0, 1.55))
+
+    eng = E.FlashSO3LR(
+        params, statics, atoms.get_atomic_numbers(), np.asarray(atoms.cell[:]),
+        keep_attention=True, kernels="cuda", kernel_precision="strict", **pme_kw)
+    ck = eng.cuda_kernels
+    assert ck is not None and eng.mesh_el == eng.mesh_disp
+    shape = eng.mesh_el
+    n0, n1, n2 = shape
+    pos3 = (R[:, 0], R[:, 1], R[:, 2])
+    rng = np.random.default_rng(7)
+    q = jnp.asarray(rng.normal(0.0, 0.4, (eng.n,)), jnp.float32)
+    q = q - q.mean()
+    qd = jnp.asarray(np.abs(rng.normal(0.5, 0.2, (eng.n,))), jnp.float32)
+    bohr = E.ASE_UNITS["bohr"]
+    sm_el, sm_dp = eng.pme_el[0], eng.pme_disp[0] / bohr
+
+    # Pure-JAX 4-node cardinal cubic B-spline reference (matching jaxpme p3m).
+    def _bspline4_ref(u, nn):
+        m = jnp.floor(u + 0.5)
+        t = (u - m).astype(jnp.float32)
+        t2, t3 = t * t, t * t * t
+        w = jnp.stack([1.0 - 6.0 * t + 12.0 * t2 - 8.0 * t3,
+                       23.0 - 30.0 * t - 12.0 * t2 + 24.0 * t3,
+                       23.0 + 30.0 * t - 12.0 * t2 - 24.0 * t3,
+                       1.0 + 6.0 * t + 12.0 * t2 + 8.0 * t3]) / 48.0
+        dw = jnp.stack([-6.0 + 24.0 * t - 24.0 * t2,
+                        -30.0 - 24.0 * t + 72.0 * t2,
+                        30.0 - 24.0 * t - 72.0 * t2,
+                        6.0 + 24.0 * t + 24.0 * t2]) / 48.0
+        idx = jnp.remainder(m.astype(jnp.int32)[None, :] + jnp.arange(-2, 2, dtype=jnp.int32)[:, None], nn)
+        return idx, w, dw
+
+    def _p3m_ref_el():
+        (ix, wx, dx), (iy, wy, dy), (iz, wz, dz) = [_bspline4_ref(pos3[a] * (shape[a] / L[a]), shape[a])
+                                                    for a in range(3)]
+        flat = ((ix[:, None, None] * n1 + iy[None, :, None]) * n2 + iz[None, None, :]).reshape(-1)
+        vals = (q * wx[:, None, None] * wy[None, :, None] * wz[None, None, :]).reshape(-1)
+        rho = jnp.zeros((n0 * n1 * n2,), jnp.float32).at[flat].add(vals)
+        k2a = E._k2_axes(shape, L, jnp.float32)
+        k2 = k2a[0] + k2a[1] + k2a[2]
+        pot_fn, _ = E._pme_potential("coulomb")
+        K, dK = jax.jvp(functools.partial(pot_fn.lr, sm_el), (k2,), (jnp.ones_like(k2),))
+        def _sinc8(nn, half=False):
+            f = np.fft.rfftfreq(nn) if half else np.fft.fftfreq(nn)
+            return jnp.asarray(np.sinc(f) ** (-8), jnp.float32)
+        inf = _sinc8(n0)[:, None, None] * _sinc8(n1)[None, :, None] * _sinc8(n2, half=True)[None, None, :]
+        K, dK = K * inf, dK * inf
+        rh = jnp.fft.rfftn(rho.reshape(shape))
+        inv_v = (1.0 / (L[0] * L[1] * L[2])).astype(jnp.float32)
+        wz_k = jnp.asarray(np.where((np.arange(n2 // 2 + 1) == 0) | (np.arange(n2 // 2 + 1) * 2 == n2), 1.0, 2.0),
+                           jnp.float32)
+        s2 = wz_k * (rh.real ** 2 + rh.imag ** 2)
+        vir = (-2.0 * jnp.stack([(s2 * dK * ka2).sum() for ka2 in k2a]) - (s2 * K).sum()) * inv_v
+        pot = jnp.fft.irfftn(rh * K, s=shape, norm="forward").reshape(-1)
+        g = pot[(ix[:, None, None] * n1 + iy[None, :, None]) * n2 + iz[None, None, :]]
+        sc = [jnp.asarray((shape[a] / L[a]) * inv_v, jnp.float32) for a in range(3)]
+        phi = (wx[:, None, None] * wy[None, :, None] * wz[None, None, :] * g).sum((0, 1, 2)) * inv_v
+        gx = (dx[:, None, None] * wy[None, :, None] * wz[None, None, :] * g).sum((0, 1, 2)) * sc[0]
+        gy = (wx[:, None, None] * dy[None, :, None] * wz[None, None, :] * g).sum((0, 1, 2)) * sc[1]
+        gz = (wx[:, None, None] * wy[None, :, None] * dz[None, None, :] * g).sum((0, 1, 2)) * sc[2]
+        return rho, phi, gx, gy, gz, vir
+
+    rho_el_ref, phi_e_ref, gxe_ref, gye_ref, gze_ref, vir_e_ref = _p3m_ref_el()
+    pot_dp_fn, _ = E._pme_potential("c6")
+    phi_d_ref, gxd_ref, gyd_ref, gzd_ref, vir_d_ref, _ = E._pme_mesh(
+        pos3, qd, L, shape, [v / bohr for v in L], functools.partial(pot_dp_fn.lr, sm_dp),
+        jnp.float32, E.PME_CHUNK)
+
+    # 1) PmeSpread2 + PmeKspaceVirial + PmeGather2 with bspline=True
+    rho_el, rho_dp = ck.pme_spread2(pos3, q, qd, L, shape, bspline=True)
+    _check("pme_spread2 bspline rho_el", rho_el, rho_el_ref, 5e-5)
+
+    # 2) PmeSpreadSlab full-mesh and 2-slab split with runtime bspline=True / False
+    rho_full = ck.pme_spread_slab(pos3, q, L, shape, 0, n0, bspline=True)
+    _check("pme_spread_slab full bspline", rho_full, rho_el_ref, 5e-5)
+    ns = n0 // 2
+    s0 = ck.pme_spread_slab(pos3, q, L, shape, 0, ns, bspline=True)
+    s1 = ck.pme_spread_slab(pos3, q, L, shape, ns, ns, bspline=True)
+    _check("pme_spread_slab 2-slab bspline", jnp.concatenate([s0, s1]), rho_el_ref, 5e-5)
+    d0 = ck.pme_spread_slab(pos3, qd, L, shape, 0, ns, bspline=False)
+    d1 = ck.pme_spread_slab(pos3, qd, L, shape, ns, ns, bspline=False)
+    _check("pme_spread_slab 2-slab lagrange", jnp.concatenate([d0, d1]), rho_dp, 5e-5)
+
+    # 3) PmeKspaceVirial (el=P3M B-spline, disp=Lagrange unchanged)
+    inv_v_el = (1.0 / (L[0] * L[1] * L[2])).astype(jnp.float32)
+    inv_v_dp = (1.0 / ((L[0] / bohr) * (L[1] / bohr) * (L[2] / bohr))).astype(jnp.float32)
+    mscale = jnp.asarray(float(n0 * n1 * n2), jnp.float32)
+    rh_e, vir_e = ck.pme_kspace_virial(jnp.fft.rfftn(rho_el.reshape(shape)), L, sm_el, shape, 0, False, bspline=True)
+    rh_d, vir_d = ck.pme_kspace_virial(jnp.fft.rfftn(rho_dp.reshape(shape)), L / bohr, sm_dp, shape, 0, True, bspline=True)
+    _check("pme_kspace_virial bspline el", vir_e, vir_e_ref, 5e-5)
+    _check("pme_kspace_virial lagrange dp", vir_d, vir_d_ref, 5e-5)
+    rh_ex, vir_ex = ck.pme_kspace_virial(
+        jnp.transpose(jnp.fft.rfftn(rho_el.reshape(shape)), (1, 2, 0)),
+        L, sm_el, shape, 0, False, xlast=True, bspline=True)
+    _check("pme_kspace_virial xlast bspline el", vir_ex, vir_e, 1e-6)
+    _check("pme_kspace_virial xlast rh", jnp.transpose(rh_ex, (2, 0, 1)).real, rh_e.real, 1e-6)
+    pot_e = jnp.fft.irfftn(rh_e, s=shape, norm="backward").reshape(-1)
+    pot_d = jnp.fft.irfftn(rh_d, s=shape, norm="backward").reshape(-1)
+
+    # 4) PmeGather2 (swap=False and swap=True) + PmeGather2Win with bspline=True
+    pe, gxe, gye, gze, pd, gxd, gyd, gzd = ck.pme_gather2(
+        pos3, pot_e, pot_d, L, shape, inv_v_el * mscale, inv_v_dp * mscale, swap=False, bspline=True)
+    for name, got, want in [("phi_e", pe, phi_e_ref), ("gxe", gxe, gxe_ref), ("gye", gye, gye_ref),
+                            ("gze", gze, gze_ref), ("phi_d", pd, phi_d_ref), ("gxd", gxd, gxd_ref),
+                            ("gyd", gyd, gyd_ref), ("gzd", gzd, gzd_ref)]:
+        _check(f"pme_gather2 bspline {name}", got, want, 5e-5)
+    pe_s, gxe_s, _, _, pd_s, gxd_s, _, _ = ck.pme_gather2(
+        pos3, pot_d, pot_e, L, shape, inv_v_el * mscale, inv_v_dp * mscale, swap=True, bspline=True)
+    _check("pme_gather2 swap phi_e", pe_s, pe, 1e-6)
+    _check("pme_gather2 swap phi_d", pd_s, pd, 1e-6)
+    _check("pme_gather2 swap gxe", gxe_s, gxe, 1e-6)
+    _check("pme_gather2 swap gxd", gxd_s, gxd, 1e-6)
+
+    # PmeGather2Win on slab [0, ns) with B=8 ghost planes
+    B = min(8, ns // 2)
+    pe3, pd3 = pot_e.reshape(shape), pot_d.reshape(shape)
+    win_e = jnp.concatenate([pe3[n0 - B:], pe3[:ns], pe3[ns:ns + B]], axis=0).reshape(-1)
+    win_d = jnp.concatenate([pd3[n0 - B:], pd3[:ns], pd3[ns:ns + B]], axis=0).reshape(-1)
+    x_w = np.mod(np.asarray(pos3[0]), float(L[0]))
+    mask0 = (x_w >= 0.0) & (x_w < 0.45 * float(L[0]))
+    sub3 = tuple(p[mask0] for p in pos3)
+    pw_e, gwx_e, _, _, pw_d, gwx_d, _, _ = ck.pme_gather2_win(
+        sub3, win_e, win_d, L, shape, inv_v_el * mscale, inv_v_dp * mscale, False, 0, ns, B, bspline=True)
+    assert int(ck._pme_over) == 0
+    _check("pme_gather2_win bspline phi_e", pw_e, phi_e_ref[mask0], 5e-5)
+    _check("pme_gather2_win bspline gxe", gwx_e, gxe_ref[mask0], 5e-5)
+    _check("pme_gather2_win bspline phi_d", pw_d, phi_d_ref[mask0], 5e-5)
+    _check("pme_gather2_win bspline gxd", gwx_d, gxd_ref[mask0], 5e-5)
+
+    # 5) End-to-end pme_bspline=True 1-GPU & 2-GPU dual-mesh CUDA vs float64 JAX P3M + Lagrange dispersion
+    eng_p3m = E.FlashSO3LR(
+        params, statics, atoms.get_atomic_numbers(), np.asarray(atoms.cell[:]),
+        keep_attention=True, kernels="cuda", kernel_precision="strict", pme_bspline=True, **pme_kw)
+    e1, f1, w1 = eng_p3m.energy_forces_strain(R, diag=True)
+    params64, statics64 = load_params("so3lr-tauri-m-2606", precision="float64", lr_cutoff=12.0)
+    eng64 = E.FlashSO3LR(
+        params64, statics64, atoms.get_atomic_numbers(), np.asarray(atoms.cell[:]),
+        kernels="pallas", pme_bspline=True, **pme_kw)
+    e64, f64, w64 = eng64.energy_forces_strain(R, diag=True)
+    _check("1GPU dual-mesh p3m energy", e1, e64, 1e-5)
+    _check("1GPU dual-mesh p3m forces", f1, f64, 5e-4)
+    _check("1GPU dual-mesh p3m strain", w1, w64, 5e-4)
+    if len(jax.local_devices()) >= 2:
+        eng2 = E.FlashSO3LR(
+            params, statics, atoms.get_atomic_numbers(), np.asarray(atoms.cell[:]),
+            devices=2, keep_attention=True, kernels="cuda", kernel_precision="strict",
+            pme_bspline=True, **pme_kw)
+        e2, f2, w2 = eng2.energy_forces_strain(R, diag=True)
+        _check("2GPU dual-mesh p3m energy", e2, e1, 2e-6)
+        _check("2GPU dual-mesh p3m forces", f2, f1, 5e-5)
+        _check("2GPU dual-mesh p3m strain", w2, w1, 5e-5)

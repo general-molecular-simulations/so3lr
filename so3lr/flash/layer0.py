@@ -316,10 +316,15 @@ class Layer0Tables:
         ck = eng.cuda_kernels
         if ck is not None and ck.l0_prefix is not None and ck._pp is not None:
             PI, PG, PIDX, _ = ck._pp
-            out_fused = (jax.ShapeDtypeStruct((n, eng.F), dt), jax.ShapeDtypeStruct((n, eng.M), dt))
+            H = getattr(eng, "halo_H", 0) if ck.chunk is None else 0
+            loc_out = (eng.P > 1) and (ck.chunk is None)
+            n_out = eng.nl if loc_out else n
+            el_in = ck._elem_win if H else eng.elem
+            out_fused = (jax.ShapeDtypeStruct((n_out, eng.F), dt), jax.ShapeDtypeStruct((n_out, eng.M), dt))
             return jax.ffi.ffi_call(f"{ck.l0_prefix}_fwd_pg", out_fused)(
-                PI, PG, PIDX, cnt, eng.elem, ck.l0_tab, self.C, ck.scal, eng._row_arg(), self.x0, self.v1,
-                nodes=np.int64(ck.l0_nodes), K=np.int64(eng.K), NL=np.int64(eng.nl))
+                PI, PG, PIDX, cnt, el_in, ck.l0_tab, self.C, ck.scal, eng._row_arg(), self.x0, self.v1,
+                nodes=np.int64(ck.l0_nodes), K=np.int64(eng.K), NL=np.int64(eng.nl),
+                halo_H=np.int64(H), local_out=np.int64(int(loc_out)))
         if self._prefix() is not None:
             S, dev = self._cuda("fwd", out_shape, pos3, nbr, cnt)
         else:
@@ -332,22 +337,31 @@ class Layer0Tables:
         dx = jnp.einsum("nfh,fhg->nhg", S.reshape(n, T, NH), self.v1, precision=HI).reshape(n, -1)
         return eng._x_in(0, None, eng.elem) + dx, dev
 
-    def backward(self, gdx, gdev, fw, pos3, nbr, cnt):
+    def project_gdx(self, gdx):
+        """Project dE/dx1 [m, F] onto layer 0's per-element value vectors -> [m, T * NH]."""
+        nw, dt, NH, T = gdx.shape[0], self.eng.dtype, self.NH, self.T
+        use_x3 = (dt == jnp.float32 and not self.eng._in_spmd and jax.default_backend() == "gpu" and not E.is_rocm())
+        prec = lax.DotAlgorithmPreset.TF32_TF32_F32_X3 if use_x3 else HI
+        return jnp.einsum("nhg,fhg->nfh", gdx.reshape(nw, NH, -1).astype(dt), self.v1, precision=prec).reshape(nw, T * NH)
+
+    def backward(self, gdx, gdev, fw, pos3, nbr, cnt, pre_projected=False):
         """The NFW per-atom sums fw (force, per-axis virial) plus layer 0's, from dE/dx1 and
         dE/dev1 (every row: each atom reads its neighbours'); this device's rows."""
         eng = self.eng
-        n, dt, NH, T = eng.n, eng.dtype, self.NH, self.T
-        P = jnp.einsum("nhg,fhg->nfh", gdx.reshape(n, NH, -1).astype(dt), self.v1, precision=HI).reshape(n, T * NH)
+        n, dt = eng.n, eng.dtype
+        P = gdx.astype(dt) if pre_projected else self.project_gdx(gdx)
         gdev = gdev.astype(dt)
         ck = eng.cuda_kernels
         if ck is not None and ck.l0_prefix is not None and ck._pp is not None:
             PI, PG, _, off = ck._pp
-            pmax = min(n * eng.K // 2, eng.nl * eng.K)
+            H = getattr(eng, "halo_H", 0) if ck.chunk is None else 0
+            pmax = ck._sized()["pmax"]
+            el_in = ck._elem_win if H else eng.elem
             out = jax.ffi.ffi_call(
                 f"{ck.l0_prefix}_bwd_pair", jax.ShapeDtypeStruct((E.NFW, n), dt), input_output_aliases={10: 0})(
-                PI, PG, off, eng.elem, ck.l0_tab, self.C, ck.scal, eng._row_arg(), P, gdev,
+                PI, PG, off, el_in, ck.l0_tab, self.C, ck.scal, eng._row_arg(), P, gdev,
                 jnp.stack([f.astype(dt) for f in fw]),
-                nodes=np.int64(ck.l0_nodes), P=np.int64(pmax), NL=np.int64(eng.nl))
+                nodes=np.int64(ck.l0_nodes), P=np.int64(pmax), NL=np.int64(eng.nl), halo_H=np.int64(H))
             return tuple(out[k].astype(f.dtype) for k, f in enumerate(fw))
         if self._prefix() is not None:
             out = self._cuda("bwd", jax.ShapeDtypeStruct((E.NFW, n), dt), pos3, nbr, cnt, P, gdev,
