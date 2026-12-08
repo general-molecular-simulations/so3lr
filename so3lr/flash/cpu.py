@@ -1072,9 +1072,7 @@ class CpuSO3LR:
         return d, r, ok
 
     def _cut(self, r):
-        x = r / self.rc
-        y = 1.0 - x
-        return jnp.where(r < self.rc, (y * y * y) * (1.0 + x * (3.0 + 6.0 * x)), 0.0)
+        return E._cutoff(r, self.rc)[0]
 
     def _floor(self, r, nbr):
         """The distance the radial filters see (so3lr's descriptor floor)."""

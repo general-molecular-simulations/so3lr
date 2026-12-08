@@ -2458,3 +2458,50 @@ def test_pallas_fast_precision(model, monkeypatch):
     _check("dE/d(strain) per axis", w, w_ref, 1e-2)
     f_rms = float(np.sqrt(np.mean((np.asarray(f, np.float64) - np.asarray(f_ref, np.float64)) ** 2)))
     assert f_rms <= 5e-3, f"Pallas fast RMS force error {f_rms:.4e} eV/A > 5e-3"
+
+
+def test_flash_factored_cutoff_stays_positive_near_rc():
+    """The factored quintic cutoff in engine._cutoff stays strictly positive for every float32
+    distance r < rc (down to 1 ULP below rc), matches float64 in both value and derivative, and
+    vanishes identically for r >= rc."""
+    for rc_val in (4.5, 5.0, 6.0):
+        rc32 = np.float32(rc_val)
+        r_ulps = (rc32.view(np.uint32) - np.arange(1, 50001, dtype=np.uint32)).view(np.float32)
+        r32 = np.concatenate([r_ulps, np.array([rc32, rc32 + np.float32(0.1)], np.float32)])
+        cut32, dcut32 = E._cutoff(jnp.asarray(r32), jnp.asarray(rc32))
+        cut64, dcut64 = E._cutoff(jnp.asarray(r32, jnp.float64), jnp.asarray(float(rc32), jnp.float64))
+        c32, d32 = np.asarray(cut32), np.asarray(dcut32)
+        c64, d64 = np.asarray(cut64), np.asarray(dcut64)
+        inside = r32 < rc32
+        assert (c32[inside] > 0).all() and (d32[inside] < 0).all()
+        assert (c32[~inside] == 0).all() and (d32[~inside] == 0).all()
+        assert np.abs(c32 - c64).max() < 1e-6 and np.abs(d32 - d64).max() < 1e-5
+
+
+@functools.cache
+def _cutoff_boundary_ref():
+    from ase import Atoms
+    rc = check.model_cutoff(None)
+    grid = np.array([(20.0 * ix, 20.0 * iy, 20.0 * iz)
+                     for ix in range(4) for iy in range(5) for iz in range(2)], np.float64)
+    gaps = np.geomspace(0.03, 1e-4, len(grid))
+    R = np.zeros((2 * len(gaps), 3), np.float64)
+    R[0::2] = grid + 5.0
+    R[1::2] = R[0::2]
+    R[1::2, 0] += rc - gaps
+    atoms = Atoms(numbers=np.tile([8, 1], len(gaps)), positions=R, cell=[80.0, 100.0, 40.0], pbc=True)
+    e64, f64 = _engine(None, atoms, "float64").energy_forces(jnp.asarray(R, jnp.float64))
+    return atoms, float(e64), np.asarray(f64, np.float64)
+
+
+@GPU
+@pytest.mark.parametrize("kernels", ["pallas", pytest.param("cuda", marks=CUDA)])
+def test_flash_cutoff_boundary_forces_match_float64(kernels):
+    """Pairs 0.03 A to 1e-4 A inside the short-range cutoff keep non-dropped radial force
+    derivatives in float32 on both Pallas and CUDA kernels, matching float64 forces (the force
+    tolerance <= 5e-5 eV/A carries the regression check against the old expanded polynomial)."""
+    atoms, e64, f64 = _cutoff_boundary_ref()
+    e32, f32 = _engine(None, atoms, "float32", kernels=kernels).energy_forces(
+        jnp.asarray(atoms.positions, jnp.float32))
+    assert abs(float(e32) - e64) / len(atoms) < 5e-6
+    assert float(np.abs(np.asarray(f32, np.float64) - f64).max()) <= 5e-5

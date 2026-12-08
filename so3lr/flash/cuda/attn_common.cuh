@@ -48,6 +48,16 @@ __host__ __device__ constexpr int ev_start(int e) {
 }
 __host__ __device__ constexpr int y_off(int e) { return deg_of(e) * deg_of(e) - 1; }
 
+// Quintic polynomial cutoff y^3 (1 + 3x + 6x^2) and its derivative -30 x^2 y^2 / rc with
+// x = r / rc, y = (rc - r) / rc (Sterbenz-exact near rc, so y > 0 and cut > 0 for every float32
+// distance r < rc even under approximate divides, and downstream cut != 0 / ce != 0 checks never drop pairs).
+__device__ __forceinline__ void cutoff_poly(float r, float rc, float& cut, float& dcut) {
+  const bool inside = r < rc;
+  const float x = r / rc, y = (rc - r) / rc, y2 = y * y;
+  cut = inside ? (y2 * y) * (1.f + x * (3.f + 6.f * x)) : 0.f;
+  dcut = inside ? (-30.f * x * x * y2) / rc : 0.f;
+}
+
 // TF32 operand bits: the float rounded to its top 19 bits (IADD + LOP3; cvt.rna.tf32
 // lowers to a rounding sequence). Split as hi = tf32(x), lo = tf32(x - hi): x - hi is exact, so
 // x is represented to ~2^-20, as the 3xTF32 products need.

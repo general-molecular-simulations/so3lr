@@ -55,10 +55,8 @@ __device__ __forceinline__ Edge edge(const Params& p, int a, int za, int c, int 
   e.uy = ok ? dy * inv : 0.f;
   e.uz = ok ? dz * inv : 0.f;
   e.dx = e.r * e.ux; e.dy = e.r * e.uy; e.dz = e.r * e.uz;
-  const float x = e.r / rc;
-  const bool inside = e.r < rc;
-  const float cut = inside ? 1.f - 6.f * x * x * x * x * x + 15.f * x * x * x * x - 10.f * x * x * x : 0.f;
-  const float dcut = inside ? (-30.f * x * x * x * x + 60.f * x * x * x - 30.f * x * x) / rc : 0.f;
+  float cut, dcut;
+  cutoff_poly(e.r, rc, cut, dcut);
   // the descriptor floor (engine._floor)
   const int zb = e.valid ? p.z[e.b] : 1;
   const int lo = min(za, zb) - 1, hi = max(za, zb) - 1;
