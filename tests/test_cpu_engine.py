@@ -376,6 +376,7 @@ def test_cpu_engine_cpp_attention_paths_agree(monkeypatch):
 
 
 @NEED_CPP
+@CPU_ARCH
 def test_cpu_engine_cpp_team_tuning(monkeypatch):
     """When two candidate teams are timed (_tune), the engine settles on one and keeps exact forces."""
     from so3lr.flash import cpu
@@ -542,6 +543,7 @@ def test_cpu_engine_cpp_cutoff_weight_inside_the_cutoff():
     assert np.abs(f32 - f64).max() <= 1e-3, np.abs(f32 - f64).max()
 
 
+@CPU_ARCH
 def test_cpu_engine_process_setup(tmp_path):
     """Imported before JAX starts its CPU client, so3lr.flash.cpu caps glibc's malloc arenas at
     one (each call's scratch then stays in the main arena, not mmapped and munmapped every
@@ -965,6 +967,7 @@ int main(int argc, char** argv) {{
 
 
 @NEED_CPP
+@CPU_ARCH
 def test_cpp_per_source_object_cache_shares_objects(tmp_path):
     """Derived per-source defines cover every width macro referenced in each source and its
     transitive local headers, sharing width-independent objects (rows, pme, serial) across all
@@ -1334,6 +1337,7 @@ def test_cpu_engine_pme_mesh_side_two_matches_jax(prec):
 
 
 @NEED_CPP
+@CPU_ARCH
 @pytest.mark.parametrize("periodic,pme", [(True, True), (False, False)])
 def test_cpu_engine_nonfinite_positions_return_nan(periodic, pme):
     """Non-finite positions (NaN, +/-Inf) return NaN energy, forces and strain cleanly, and

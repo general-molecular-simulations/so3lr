@@ -414,6 +414,7 @@ def _water_oxygens(arguments, nbrs, species, box):
     return o_idx[~bonded[o_idx]]
 
 
+# Cached to avoid repeated JIT recompilation when tests invoke _neutral_h_counts multiple times.
 @functools.lru_cache(maxsize=1)
 def _charge_separation_jit():
     from pysages.colvars.coordinates import charge_separation
