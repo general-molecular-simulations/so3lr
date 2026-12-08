@@ -6,6 +6,7 @@ and collective variables. All PySAGES imports are guarded so that SO3LR can be u
 without PySAGES installed.
 """
 
+import functools
 import logging
 import os
 from typing import Dict, Optional, Tuple
@@ -413,13 +414,20 @@ def _water_oxygens(arguments, nbrs, species, box):
     return o_idx[~bonded[o_idx]]
 
 
+# Cached to avoid repeated JIT recompilation when tests invoke _neutral_h_counts multiple times.
+@functools.lru_cache(maxsize=1)
+def _charge_separation_jit():
+    from pysages.colvars.coordinates import charge_separation
+    return jax.jit(lambda h, o, r, box, water_sites, sigma: charge_separation(
+        h, o, r, box, water_sites, sigma, 2.0))
+
+
 def _neutral_h_counts(arguments, input_atoms, species, h_idx, owner_idx, ref_idx,
                       ow_idx, site_idx, sigma):
     """Neutral H counts of the chargeseparation charge sites: the CV's own Gaussian
     sharing, rounded, in the undissociated structure ('neutral_reference' if given,
     otherwise the input structure). Waters must hold 2 H and every count must be an
     integer there, otherwise the structure is not a valid reference."""
-    from pysages.colvars.coordinates import charge_separation
     path = arguments.get('neutral_reference')
     if path is not None:
         from ase.io import read
@@ -441,9 +449,9 @@ def _neutral_h_counts(arguments, input_atoms, species, h_idx, owner_idx, ref_idx
     water_sites = np.searchsorted(owner_idx, ow_idx)
     # jitted, so XLA fuses the (n_H, n_owner, 3) temporaries instead of materialising
     # each one on the device
-    _, n_owned = jax.jit(lambda h, o, r: charge_separation(
-        h, o, r, jnp.asarray(L), water_sites, sigma, 2.0))(
-        jnp.asarray(pos[h_idx]), jnp.asarray(pos[owner_idx]), jnp.asarray(pos[ref_idx]))
+    _, n_owned = _charge_separation_jit()(
+        jnp.asarray(pos[h_idx]), jnp.asarray(pos[owner_idx]), jnp.asarray(pos[ref_idx]),
+        jnp.asarray(L), jnp.asarray(water_sites), jnp.asarray(sigma))
     n = np.asarray(n_owned, dtype=float)[np.searchsorted(owner_idx, site_idx)]
     n0 = np.round(n)
     off = np.abs(n - n0) > 0.1

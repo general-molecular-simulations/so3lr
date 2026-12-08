@@ -798,6 +798,7 @@ def _same_run(out, ref, tol):
             _check(f"method state {k}", getattr(method_state, k), getattr(method_ref, k), 10 * tol)
 
 
+@pytest.mark.pysages
 def test_flash_runs_pysages_as_perform_md(tmp_path, monkeypatch):
     """perform_md_flash's PySAGES path (here around the neighbour-list potential) gives
     perform_md's ABF run: per-step CVs, trajectory, final state, the ABF accumulators, and
@@ -829,6 +830,7 @@ def test_flash_runs_pysages_as_perform_md(tmp_path, monkeypatch):
             _check(f"ABF {k}", getattr(abf, k), getattr(abf_ref, k), 1e-8)
 
 
+@pytest.mark.pysages
 def test_perform_md_repeats_an_overflowed_pysages_cycle(tmp_path, monkeypatch):
     """A neighbour-list overflow in perform_md's first PySAGES cycle repeats it from the last
     accepted state and PySAGES result: the same run as without one. The discarded attempt's
@@ -853,6 +855,7 @@ def test_perform_md_repeats_an_overflowed_pysages_cycle(tmp_path, monkeypatch):
     _check("discarded CVs", np.loadtxt(discarded), ref[3][:5], 1e-9)
 
 
+@pytest.mark.pysages
 def test_flash_continues_a_perform_md_pysages_run(tmp_path, monkeypatch):
     """A PySAGES restart of perform_md continued by perform_md_flash, and by perform_md:
     the same run (the ABF state and the MD state carry over between the engines)."""
@@ -870,6 +873,7 @@ def test_flash_continues_a_perform_md_pysages_run(tmp_path, monkeypatch):
     _check("ABF Fsum", abf.Fsum, abf_ref.Fsum, 1e-8)
 
 
+@pytest.mark.pysages
 def test_flash_runs_pysages_in_nve(tmp_path, monkeypatch):
     """A harmonic bias in NVE on flash (the NVE state rebuilt after each cycle) gives
     perform_md's run."""
@@ -880,6 +884,7 @@ def test_flash_runs_pysages_in_nve(tmp_path, monkeypatch):
     _same_run(out, ref, 1e-9)
 
 
+@pytest.mark.pysages
 def test_flash_runs_pysages_in_float32_and_mixed(tmp_path, monkeypatch):
     """float32: flash gives perform_md's run. mixed (a float64 MD state around a float32 model,
     the default precision): both engines continue a float32 PySAGES restart of perform_md
@@ -906,6 +911,7 @@ def test_flash_runs_pysages_in_float32_and_mixed(tmp_path, monkeypatch):
     assert len(cv) == 10 and int(np.asarray(method_state.hist).sum()) == 25
 
 
+@pytest.mark.pysages
 def test_flash_runs_pysages_without_a_coordination_number(tmp_path, monkeypatch):
     """CVs that need no neighbour list (ionsitedistance finds the waters in the starting
     positions; distance_pbc) on 512 waters: flash gives perform_md's run."""
@@ -928,6 +934,7 @@ def test_flash_runs_pysages_without_a_coordination_number(tmp_path, monkeypatch)
     _same_run(out, ref, 1e-4)
 
 
+@pytest.mark.pysages
 def test_flash_pysages_falls_back_from_a_staged_mode(tmp_path, monkeypatch):
     """A system that only a staged memory mode fits: auto runs the PySAGES run on the
     neighbour-list potential, having written nothing on flash."""
@@ -940,26 +947,39 @@ def test_flash_pysages_falls_back_from_a_staged_mode(tmp_path, monkeypatch):
     assert len(cv) == 10 and int(np.asarray(method_state.hist).sum()) == 10
 
 
+@pytest.mark.pysages
 def test_flash_runs_chargeseparation_charge_sites_as_perform_md(tmp_path, monkeypatch):
     """chargeseparation with charge_sites: both engines take the neutral H counts from the
     input structure (same CVs); a PySAGES restart whose pysages_input differs from the
     restart file's method (here charge_sites) warns in both engines."""
     pytest.importorskip("pysages")
+    from ase import Atoms
+    from ase.io import read, write
+    # benzoic_acid_aq_1.xyz has only the solute; add an H-bonded neutral water next to the
+    # carboxyl group so chargeseparation has a solvent water oxygen and a non-tiny CV signal.
+    solute = read(DATA / "benzoic_acid_aq_1.xyz")
+    water = Atoms("OH2", positions=[[13.80, 17.55, 12.30], [14.56, 18.14, 12.30], [13.04, 18.14, 12.30]])
+    solvated = solute + water
+    solvated.set_cell(solute.cell)
+    solvated.set_pbc(True)
+    xyz = tmp_path / "benzoic_acid_wat.xyz"
+    write(xyz, solvated)
     cv = {"type": "chargeseparation", "reference": [4, 7], "charge_sites": "all",
           "grid_min": -1.0, "grid_max": 1.0, "grid_stride": 20, "periodic": False}
-    kw = dict(pysages={"method": "unbiased", "cv": [cv]})
+    kw = dict(pysages={"method": "unbiased", "cv": [cv]}, input_file=xyz)
     ref = _pysages_run(tmp_path, "standard", "standard", monkeypatch, **kw)
     out = _pysages_run(tmp_path, "flash", "flash", monkeypatch, **kw)
     for d in (ref, out):
         assert "neutral H counts from the input structure" in (d / "out.log").read_text()
-    _check("CVs", _pysages_outputs(out)[3], _pysages_outputs(ref)[3], 1e-9)
+    np.testing.assert_allclose(_pysages_outputs(out)[3], _pysages_outputs(ref)[3], rtol=1e-9, atol=1e-12)
     restart = dict(restart_load_path=str(ref / "r.npz"), restart_pysages_load_path=str(ref / "r.pkl"),
-                   pysages={"method": "unbiased", "cv": [dict(cv, charge_sites="water")]})
+                   pysages={"method": "unbiased", "cv": [dict(cv, charge_sites="water")]}, input_file=xyz)
     for engine in ("standard", "flash"):
         log = (_pysages_run(tmp_path, f"restart_{engine}", engine, monkeypatch, **restart) / "out.log").read_text()
         assert "PySAGES restart: cv[0].charge_sites in pysages_input is None" in log
 
 
+@pytest.mark.pysages
 def test_flash_saves_pysages_state_without_an_md_checkpoint(tmp_path, monkeypatch):
     """restart_pysages_save_path without restart_save_path: flash saves the PySAGES state
     alone, as perform_md does."""
@@ -1422,6 +1442,7 @@ def test_auto_falls_back_when_flash_fails_to_start(tmp_path, monkeypatch):
 
 
 @GPU
+@pytest.mark.pysages
 def test_flash_runs_pysages(tmp_path):
     """ABF (a coordination number and a distance) on 5,184 waters, continued from one
     checkpoint, both engines in the default precision (mixed: a float64 MD state around a

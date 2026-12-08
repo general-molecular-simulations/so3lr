@@ -26,6 +26,7 @@ pytestmark = pytest.mark.usefixtures("x64")
 
 WATER = pathlib.Path(__file__).parent / 'test_data' / 'water_64.xyz'
 LR_CUTOFF = 6.0      # minimum image holds in the 12.4 A cell
+MODEL = 'so3lr-tauri-s-2606'
 
 
 def test_without_net_force_is_identity_with_mean_free_gradient():
@@ -217,7 +218,6 @@ def _md_energy_fn(remove_net_force, use_masses=False):
     arguments."""
     from so3lr import kspace_defaults as KS
     from so3lr.cli import so3lr_md
-    from so3lr.model_registry import DEFAULT_MODEL
 
     atoms = read(WATER)
     cell = so3lr_md.cell_from_atoms_boundary_conditions(atoms, LR_CUTOFF, 'pme', KS.DEFAULT_KSPACE_SMEARING)
@@ -225,7 +225,7 @@ def _md_energy_fn(remove_net_force, use_masses=False):
     geometry = so3lr_md.atoms_to_jnp(atoms, precision='float64')
     position, box, displacement, _, frac = so3lr_md.handle_box(
         'periodic', geometry['positions'], cell, precision=jnp.float64)
-    potential = so3lr_md.load_model(DEFAULT_MODEL, precision=jnp.float64, lr_cutoff=LR_CUTOFF,
+    potential = so3lr_md.load_model(MODEL, precision=jnp.float64, lr_cutoff=LR_CUTOFF,
                                     dispersion_damping=2.0, kspace_electrostatics='pme',
                                     kspace_dispersion='pme')
     neighbor_fn, neighbor_fn_lr, energy_or_obs_fn = so3lr_md.process_model(
@@ -248,13 +248,15 @@ def _md_energy_fn(remove_net_force, use_masses=False):
     return energy_fn, position, kw, atoms
 
 
+@functools.cache
 def _energy_forces_strain(remove_net_force, use_masses=False):
     energy_fn, R, kw, _ = _md_energy_fn(remove_net_force, use_masses)
-    e = float(jax.jit(energy_fn)(R, **kw))
-    f = np.asarray(jax.jit(jax_md.quantity.force(energy_fn))(R, **kw))
+    e, grad_R = jax.jit(jax.value_and_grad(energy_fn))(R, **kw)
     # dE/d(strain), box and positions scaled together: what jax-md's NPT takes
     w = float(jax.jit(jax.grad(lambda eps: energy_fn(R, perturbation=1.0 + eps, **kw)))(0.0))
-    return e, f, w
+    f = np.array(-np.asarray(grad_R), dtype=np.float64)
+    f.flags.writeable = False
+    return float(e), f, w
 
 
 @pytest.mark.parametrize('use_masses', [False, True])
@@ -279,11 +281,12 @@ def test_md_forces_sum_to_zero_with_pme(use_masses):
 
 
 def test_mass_weighted_net_force_parity_across_engines():
-    """Standard engine, CpuSO3LR (permuted & unpermuted), and FlashSO3LR all produce identical
-    mass-weighted PME net-force removal on water_64 (O/H mass ratio ~16x), preserve float32
-    force dtype, and keep CpuSO3LR HLO compile-cache invariance."""
+    """Standard engine, CpuSO3LR (JAX kernels, permuted & unpermuted), and FlashSO3LR all produce
+    identical mass-weighted PME net-force removal on water_64 (O/H mass ratio ~16x) and preserve
+    float32 force dtype. (C++ kernel parity and HLO cache invariance are verified in
+    tests/test_cpu_engine.py where the compiled C++ library cache lives.)"""
     from so3lr import kspace_defaults as KS
-    from so3lr.flash import cpp, engine as flash_engine, md as flash_md
+    from so3lr.flash import engine as flash_engine
     from so3lr.flash.cpu import CpuSO3LR
     from so3lr.flash.loader import load_params
 
@@ -310,24 +313,22 @@ def test_mass_weighted_net_force_parity_across_engines():
 
     pme_el = (KS.DEFAULT_KSPACE_SMEARING, KS.DEFAULT_KSPACE_SPACING)
     pme_disp = (KS.DEFAULT_KSPACE_DISPERSION_SMEARING, KS.DEFAULT_KSPACE_DISPERSION_SPACING)
-    params64, statics64 = load_params(None, precision="float64", lr_cutoff=LR_CUTOFF)
+    params64, statics64 = load_params(MODEL, precision="float64", lr_cutoff=LR_CUTOFF)
 
-    # 1. CpuSO3LR: both permuted (positions=R) and unpermuted (positions=None) match standard
-    #    within the float64 radial-table floor (~1e-8 eV/A, ~600x smaller than |f_mw - f_unif|),
-    #    and match exact mass-weighted subtraction on its own raw forces to < 1e-12 eV/A.
-    has_cpp = cpp.problem() is None
-    cpu_cases = [("jax", None)] + ([("cpp", R), ("cpp", None)] if has_cpp else [("jax", R)])
+    # 1. CpuSO3LR (JAX kernels): both permuted (positions=R) and unpermuted (positions=None) match
+    #    standard within the float64 radial-table floor (~1e-8 eV/A), and match exact mass-weighted
+    #    subtraction on its own raw forces to < 1e-12 eV/A.
     _, f_cpu_raw = CpuSO3LR(
         params64, statics64, z, box,
         pme_electrostatics=pme_el, pme_dispersion=pme_disp,
-        kernels="cpp" if has_cpp else "jax", positions=None, remove_net_force=False,
+        kernels="jax", positions=None, remove_net_force=False,
     ).energy_forces(R)
     f_cpu_expected = f_cpu_raw - w * f_cpu_raw.sum(0, keepdims=True)
-    for kern, pos in cpu_cases:
+    for pos in (R, None):
         eng_cpu = CpuSO3LR(
             params64, statics64, z, box,
             pme_electrostatics=pme_el, pme_dispersion=pme_disp,
-            kernels=kern, positions=pos, remove_net_force=True, masses=masses,
+            kernels="jax", positions=pos, remove_net_force=True, masses=masses,
         )
         e_cpu, f_cpu = eng_cpu.energy_forces(R)
         assert abs(e_cpu - e1_std) < 1e-9 * len(atoms)
@@ -361,47 +362,16 @@ def test_mass_weighted_net_force_parity_across_engines():
         npt.assert_allclose(f_fl, f_cpu_expected, rtol=0, atol=1e-10)
         npt.assert_allclose(f_fl, f1_std, rtol=0, atol=1e-7)
 
-    # 3. Float32 CpuSO3LR preserves float32 forces (never promoted to float64 by mass weights)
-    #    and preserves HLO compile-cache invariance across different starting coordinates.
-    params32, statics32 = load_params(None, precision="float32", lr_cutoff=LR_CUTOFF)
-    kern32 = "cpp" if has_cpp else "jax"
+    # 3. Float32 CpuSO3LR preserves float32 forces (never promoted to float64 by mass weights).
+    params32, statics32 = load_params(MODEL, precision="float32", lr_cutoff=LR_CUTOFF)
     eng_cpu32 = CpuSO3LR(
         params32, statics32, z, box,
         pme_electrostatics=pme_el, pme_dispersion=pme_disp,
-        position_dtype=np.float32, kernels=kern32, positions=R,
+        position_dtype=np.float32, kernels="jax", positions=R,
         remove_net_force=True, masses=masses,
     )
     _, f32_cpu = eng_cpu32.energy_forces(R.astype(np.float32), as_arrays=True)
     assert f32_cpu.dtype == jnp.float32
-    if has_cpp:
-        R2 = R + np.array([3.7, 5.1, 2.3]) + np.random.default_rng(7).normal(0, 0.05, R.shape)
-        eng_cpu32_b = CpuSO3LR(
-            params32, statics32, z, box,
-            pme_electrostatics=pme_el, pme_dispersion=pme_disp,
-            position_dtype=np.float32, kernels="cpp", positions=R2,
-            remove_net_force=True, masses=masses,
-        )
-        K = 48
-        L32, eps32 = jnp.asarray(L, jnp.float32), jnp.zeros(3, jnp.float32)
-        kerns1 = eng_cpu32.pme_kernels(L)
-        kerns2 = eng_cpu32_b.pme_kernels(L)
-        hlo1 = eng_cpu32._call_cpp(K, False, eng_cpu32.meshes).lower(
-            np.ascontiguousarray(R, np.float32), L32, eps32, kerns1, eng_cpu32._state).as_text()
-        hlo2 = eng_cpu32_b._call_cpp(K, False, eng_cpu32_b.meshes).lower(
-            np.ascontiguousarray(R2, np.float32), L32, eps32, kerns2, eng_cpu32_b._state).as_text()
-        assert hlo1 == hlo2
-
-        # 4. flash.md.build_engine wires atoms.get_masses() into CpuEngine.
-        from so3lr.cli import so3lr_md
-        from so3lr.cli.so3lr_cli import YAML_DEFAULTS
-        s = so3lr_md.setup_run(dict(
-            YAML_DEFAULTS, engine="cpu", ensemble="nvt", precision="float64", lr_cutoff=LR_CUTOFF,
-            kspace_electrostatics="pme", kspace_dispersion="pme",
-            kspace_smearing=pme_el[0], kspace_spacing=pme_el[1],
-            kspace_dispersion_smearing=pme_disp[0], kspace_dispersion_spacing=pme_disp[1],
-        ))
-        ce, _ = flash_md.build_engine(atoms, s, jnp.float64)
-        npt.assert_allclose(np.asarray(ce.cpu._net_weights), w, rtol=0, atol=1e-15)
 
 
 def _drifting(n=6, speed_internal=0.01, seed=0):

@@ -222,7 +222,8 @@ def test_jax_md_potential_computes_in_its_dtype(x64):
         neighbor_fn, neighbor_fn_lr, energy_fn = to_jax_md(
             So3lrPotential(model=MODEL, dtype=dtype), displacement, None, species=jnp.asarray(atoms.numbers),
             disable_cell_list=True, fractional_coordinates=False)
-        return jax.grad(energy_fn)(R, neighbor=neighbor_fn.allocate(R).idx, neighbor_lr=neighbor_fn_lr.allocate(R).idx)
+        return jax.jit(jax.grad(energy_fn))(
+            R, neighbor=neighbor_fn.allocate(R).idx, neighbor_lr=neighbor_fn_lr.allocate(R).idx)
 
     f32, f64 = forces(jnp.float32), forces(jnp.float64)
     assert f32.dtype == jnp.float64
