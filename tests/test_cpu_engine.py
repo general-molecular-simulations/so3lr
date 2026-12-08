@@ -1674,3 +1674,226 @@ def test_cpu_engine_cpp_p3m_matches_jax(precision):
                        pme_electrostatics=(1.5, 1.0), pme_dispersion=(1.5, 1.0), pme_bspline=False)
     e_pme, _ = eng_pme.energy_forces(R)
     assert abs(ec - e_pme) > 1e-5
+
+
+@NEED_CPP
+@CPU_ARCH
+@pytest.mark.parametrize("pme_bspline", [False, True], ids=["pme", "p3m"])
+def test_cpu_engine_cpp_multithreaded_pme(pme_bspline, monkeypatch):
+    """Multi-threaded C++ PME/P3M (32^3 >= PME_FFT_SERIAL on 4 threads: bucketed spread,
+    work-stealing Team FFT passes with plane fusion, and blocked gather) matches kernels='jax'
+    on energy, forces, and per-axis strain."""
+    import math
+    from so3lr.flash.cpu import CpuSO3LR
+
+    monkeypatch.setenv("SO3LR_CPU_THREADS", "4")
+    monkeypatch.setenv("SO3LR_CPU_ATOMS_PER_THREAD", "1")
+    monkeypatch.setenv("SO3LR_CPU_SOCKETS", "all")
+
+    atoms = _water()
+    R, box, z = atoms.get_positions(), np.asarray(atoms.cell[:]), atoms.get_atomic_numbers()
+    params, statics = _params("so3lr-tauri-s-2606", "float64", LR)
+    # 12.4 A / 0.4 A = 31 -> 32^3 = 32768 == PME_FFT_SERIAL -> multi-threaded FFT path (nt=4, fk=4)
+    kw = dict(pme_electrostatics=(1.0, 0.4), pme_bspline=pme_bspline)
+    eng_c = CpuSO3LR(params, statics, z, box, kernels="cpp", **kw)
+    eng_j = CpuSO3LR(params, statics, z, box, kernels="jax", **kw)
+    assert eng_c.team == 4 and math.prod(eng_c.meshes[0]) >= 32768
+
+    ec, fc, wc = eng_c.energy_forces_strain(R)
+    ej, fj, wj = eng_j.energy_forces_strain(R)
+    assert abs(ec - ej) / len(atoms) < 1e-12, (ec, ej)
+    np.testing.assert_allclose(fc, fj, rtol=0, atol=1e-10)
+    np.testing.assert_allclose(wc, wj, rtol=0, atol=1e-10)
+
+    ec_ns, fc_ns = eng_c.energy_forces(R)
+    assert abs(ec_ns - ec) / len(atoms) < 1e-12
+    np.testing.assert_allclose(fc_ns, fc, rtol=0, atol=1e-12)
+
+
+@NEED_CPP
+@CPU_ARCH
+def test_cpu_engine_cpp_mixed_d32(monkeypatch):
+    """Mixed-precision D32 C++ kernels (float32 model + float64 positions: GeoL0FwdD32,
+    GeoXBwdD32, LrD32, PmeMeshD32, RowsF64) match float64 C++ references across PME, hybrid
+    attention, and free-space far-field (FAR=true), match JAX on P3M mesh VJP, and satisfy
+    strain finite differences."""
+    import jax
+    import jax.numpy as jnp
+    from ase.io import read
+    from so3lr.flash.cpu import CpuSO3LR
+
+    atoms = _water()
+    R, box, z = atoms.get_positions(), np.asarray(atoms.cell[:]), atoms.get_atomic_numbers()
+    params32, statics32 = _params("so3lr-tauri-s-2606", "float32", LR)
+    params64, statics64 = _params("so3lr-tauri-s-2606", "float64", LR)
+
+    # 1. PME (Lagrange-4) in D32 vs float64 C++ reference + strain finite difference along axis 0
+    monkeypatch.setenv("SO3LR_CPU_ATTN", "gather")
+    pme_kw = dict(pme_electrostatics=(1.0, 1.0), pme_dispersion=(1.0, 1.0), position_dtype=np.float64)
+    eng_c = CpuSO3LR(params32, statics32, z, box, kernels="cpp", **pme_kw)
+    eng_64 = CpuSO3LR(params64, statics64, z, box, kernels="cpp", **pme_kw)
+    assert eng_c.dtype == np.float32 and eng_c.position_dtype == np.float64
+
+    ec, fc, wc = eng_c.energy_forces_strain(R)
+    e64, f64, w64 = eng_64.energy_forces_strain(R)
+    assert abs(ec - e64) / len(atoms) < 1e-4, (ec, e64)
+    np.testing.assert_allclose(fc, f64, rtol=1e-3, atol=2e-3)
+    np.testing.assert_allclose(wc, w64, rtol=2e-3, atol=2e-2)
+
+    ec_ns, fc_ns = eng_c.energy_forces(R)
+    assert abs(ec_ns - ec) / len(atoms) < 1e-6
+    np.testing.assert_allclose(fc_ns, fc, rtol=1e-5, atol=1e-5)
+
+    h = 1e-3
+    sp, sm = np.array([1.0 + h, 1.0, 1.0]), np.array([1.0 - h, 1.0, 1.0])
+    ep = eng_c.energy_forces(R * sp, box * sp[:, None])[0]
+    em = eng_c.energy_forces(R * sm, box * sm[:, None])[0]
+    fd0 = (ep - em) / (2.0 * h)
+    assert abs(wc[0] - fd0) < 2e-2 * max(1.0, abs(fd0)), (wc[0], fd0)
+
+    # 2. P3M (B-spline4) in D32: direct mesh + VJP parity against JAX (avoids redundant full-model JAX compile)
+    p3m_kw = dict(pme_kw, pme_bspline=True)
+    eng_p3m_c = CpuSO3LR(params32, statics32, z, box, kernels="cpp", **p3m_kw)
+    eng_p3m_j = CpuSO3LR(params32, statics32, z, box, kernels="jax", **p3m_kw)
+    L = np.diag(box).copy()
+    Rj, Lj, epsj = jnp.asarray(R, jnp.float64), jnp.asarray(L, jnp.float64), jnp.zeros(3, jnp.float64)
+    rng = np.random.default_rng(2)
+    q = jnp.asarray(rng.normal(0.0, 0.3, len(atoms)), jnp.float32)
+    wd = jnp.asarray(rng.uniform(0.5, 1.5, len(atoms)), jnp.float32)
+    kerns = eng_p3m_c.pme_kernels(L)
+    e3_c, g3_c = jax.jit(jax.value_and_grad(
+        lambda r_, e_, q_, w_: eng_p3m_c._mesh_cpp(r_, Lj, e_, q_, w_, kerns, True, eng_p3m_c.meshes, eng_p3m_c._state["pme"]),
+        argnums=(0, 1, 2, 3),
+    ))(Rj, epsj, q, wd)
+    e3_j, g3_j = jax.jit(jax.value_and_grad(
+        lambda r_, e_, q_, w_: eng_p3m_j._mesh(r_, Lj, e_, q_, None, w_disp=w_, meshes=eng_p3m_j.meshes),
+        argnums=(0, 1, 2, 3),
+    ))(Rj, epsj, q, wd)
+    assert abs(float(e3_c) - float(e3_j)) < 5e-5
+    for name, a, b in zip(("R", "strain", "q", "w_disp"), g3_c, g3_j):
+        np.testing.assert_allclose(np.asarray(a), np.asarray(b), rtol=5e-4, atol=5e-4, err_msg=name)
+
+    # 3. Hybrid attention in D32 matches gather
+    monkeypatch.setenv("SO3LR_CPU_ATTN", "hybrid")
+    monkeypatch.setenv("SO3LR_ATTN_RANGES", "5")
+    eng_h = CpuSO3LR(params32, statics32, z, box, kernels="cpp", **pme_kw)
+    assert eng_h.hybrid is True
+    eh, fh, wh = eng_h.energy_forces_strain(R)
+    assert abs(eh - ec) / len(atoms) < 1e-5
+    np.testing.assert_allclose(fh, fc, rtol=1e-4, atol=2e-4)
+    np.testing.assert_allclose(wh, wc, rtol=5e-4, atol=2e-3)
+
+    # 4. Free-space far-field (FAR=true, box=None, lr=1000.0) in D32 vs float64 C++ on 10-atom acetone
+    monkeypatch.setenv("SO3LR_CPU_ATTN", "gather")
+    acetone = read(DATA / "acetone.xyz")
+    Ra, za = acetone.get_positions(), acetone.get_atomic_numbers()
+    pf32, sf32 = _params("so3lr-tauri-s-2606", "float32", 1000.0)
+    pf64, sf64 = _params("so3lr-tauri-s-2606", "float64", 1000.0)
+    eng_fc = CpuSO3LR(pf32, sf32, za, None, position_dtype=np.float64, kernels="cpp")
+    eng_f64 = CpuSO3LR(pf64, sf64, za, None, position_dtype=np.float64, kernels="cpp")
+    assert eng_fc.far is True
+    efc, ffc = eng_fc.energy_forces(Ra)
+    ef64, ff64 = eng_f64.energy_forces(Ra)
+    assert abs(efc - ef64) / len(acetone) < 1e-4
+    np.testing.assert_allclose(ffc, ff64, rtol=1e-3, atol=2e-3)
+
+
+def test_cpu_engine_spin_and_decoupled_equilibration_charge():
+    """CpuSO3LR handles total_spin != 0 and decoupled equilibration_charge != total_charge,
+    matching So3lrCalculator in float64."""
+    from ase.io import read
+    from so3lr import So3lrCalculator
+    from so3lr.flash import cpp
+    from so3lr.flash.cpu import CpuSO3LR
+
+    atoms = read(DATA / "acetone.xyz")
+    R, z = atoms.get_positions(), atoms.get_atomic_numbers()
+    params, statics = _params("so3lr-tauri-s-2606", "float64", 12.0)
+
+    # Single So3lrCalculator reference combining spin (multiplicity=2 -> total_spin=1)
+    # and decoupled charge embedding (0.0) vs equilibration target (+1.0).
+    ref = atoms.copy()
+    ref.info = {"charge": 0, "multiplicity": 2}
+    ref.calc = So3lrCalculator(
+        model="so3lr-tauri-s-2606", lr_cutoff=12.0, dtype=np.float64,
+        charge_embed_total_charge=0.0, charge_equilibration_total_charge=1.0,
+    )
+    e_ref, f_ref = ref.get_potential_energy(), ref.get_forces()
+
+    fast_k = "cpp" if cpp.problem() is None else "jax"
+    eng_both = CpuSO3LR(params, statics, z, None, total_charge=0.0, total_spin=1.0,
+                        equilibration_charge=1.0, kernels=fast_k)
+    _close(atoms, eng_both.energy_forces(R), (e_ref, f_ref))
+
+    # Confirm both spin and equilibration_charge independently affect the result.
+    e_no_spin, _ = CpuSO3LR(params, statics, z, None, total_charge=0.0, total_spin=0.0,
+                            equilibration_charge=1.0, kernels=fast_k).energy_forces(R)
+    e_no_eq, _ = CpuSO3LR(params, statics, z, None, total_charge=0.0, total_spin=1.0,
+                          equilibration_charge=0.0, kernels=fast_k).energy_forces(R)
+    assert abs(e_ref - e_no_spin) > 1e-4
+    assert abs(e_ref - e_no_eq) > 1e-4
+
+
+@NEED_CPP
+def test_cpu_engine_cpp_non_pow2_pme_fallback(monkeypatch):
+    """Non-power-of-two PME meshes on kernels='cpp' fall back cleanly to XLA FFTs and
+    match kernels='jax' on energy, forces, and per-axis strain."""
+    from so3lr.flash.cpu import CpuSO3LR
+
+    atoms = _water()[:6].copy()
+    R, box, z = atoms.get_positions(), np.asarray(atoms.cell[:]), atoms.get_atomic_numbers()
+    params, statics = _params("so3lr-tauri-s-2606", "float64", LR)
+    kw = dict(pme_electrostatics=(1.0, 1.0), pme_dispersion=(1.0, 1.0))
+    eng_c = CpuSO3LR(params, statics, z, box, kernels="cpp", **kw)
+    eng_j = CpuSO3LR(params, statics, z, box, kernels="jax", **kw)
+
+    fallback_calls = []
+    orig_mesh = eng_c._mesh
+
+    def spy_mesh(*args, **kwargs):
+        fallback_calls.append(kwargs.get("meshes"))
+        return orig_mesh(*args, **kwargs)
+
+    monkeypatch.setattr(eng_c, "_mesh", spy_mesh)
+    eng_c.set_meshes(((6, 6, 6), (6, 6, 6)))
+    eng_j.set_meshes(((6, 6, 6), (6, 6, 6)))
+
+    ec, fc, wc = eng_c.energy_forces_strain(R)
+    assert len(fallback_calls) >= 1, "expected XLA _mesh fallback for non-power-of-two mesh"
+    ej, fj, wj = eng_j.energy_forces_strain(R)
+    assert abs(ec - ej) / len(atoms) < 1e-12
+    np.testing.assert_allclose(fc, fj, rtol=0, atol=1e-10)
+    np.testing.assert_allclose(wc, wj, rtol=0, atol=1e-10)
+
+
+def test_cpu_engine_validation_guards(monkeypatch):
+    """CpuSO3LR validates position_dtype=float64 without x64, bad kernels, bad SO3LR_CPU_ATTN,
+    and passing a box to a free-space engine."""
+    import jax
+    from so3lr.flash import cpp
+    from so3lr.flash.cpu import CpuSO3LR
+
+    atoms = _water()[:6].copy()
+    R, box, z = atoms.get_positions(), np.asarray(atoms.cell[:]), atoms.get_atomic_numbers()
+    params, statics = _params("so3lr-tauri-s-2606", "float32", LR)
+
+    # position_dtype=float64 without JAX x64
+    with jax.enable_x64(False):
+        with pytest.raises(ValueError, match="requires JAX x64"):
+            CpuSO3LR(params, statics, z, box, position_dtype=np.float64, kernels="jax")
+
+    # bad kernels string
+    with pytest.raises(ValueError, match="kernels must be auto, cpp or jax"):
+        CpuSO3LR(params, statics, z, box, kernels="invalid")
+
+    # bad SO3LR_CPU_ATTN (only checked on C++ path)
+    if cpp.problem() is None:
+        monkeypatch.setenv("SO3LR_CPU_ATTN", "bogus")
+        with pytest.raises(ValueError, match="SO3LR_CPU_ATTN"):
+            CpuSO3LR(params, statics, z, box, kernels="cpp")
+        monkeypatch.delenv("SO3LR_CPU_ATTN")
+
+    # box passed to a free-space engine
+    free_eng = CpuSO3LR(params, statics, z, None, kernels="jax")
+    with pytest.raises(ValueError, match="free space"):
+        free_eng.energy_forces(R, box=box)

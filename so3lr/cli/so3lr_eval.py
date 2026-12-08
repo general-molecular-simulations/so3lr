@@ -504,28 +504,12 @@ def evaluate_so3lr_on(
             energies=[float(atoms.info['energy_so3lr']) for atoms in frames] if references else None)
     del frames
 
-    reporter.phase('Loading', 'Loading the force field')
     # the model's and the geometry's dtypes for `precision`, as on flash and in MD
     model_dtype, state_dtype = run_dtypes(flash_settings)
-    model_fn = make_so3lr(
-        precision=model_dtype,
-        workdir=workdir_path,
-        kspace_electrostatics=kspace_electrostatics,
-        kspace_interp_nodes=kspace_interp_nodes,
-        kspace_dispersion=kspace_dispersion,
-        kspace_dispersion_interp_nodes=kspace_dispersion_interp_nodes,
-        lr_cutoff=lr_cutoff,
-        dispersion_energy_cutoff_lr_damping=dispersion_damping,
-        calculate_forces=True,
-        output_intermediate_quantities=output_intermediate_quantities,
-        charge_embed_total_charge=charge_embed_total_charge,
-        charge_equilibration_total_charge=charge_equilibration_total_charge
-    )
 
-    def so3lr_calc(inputs):
-        return model_fn(cast_float_params(inputs, state_dtype))
-
-    # Read the short-range cutoff from the resolved model's hyperparameters.
+    # Read the short-range cutoff from the resolved model's hyperparameters
+    # before loading the ML weights so dataset, element, and k-space PBC
+    # validation fail fast without paying for model initialization.
     from ..model_config import load_model_config
     cfg = load_model_config(workdir_path)
     cutoff = cfg['model']['cutoff']
@@ -661,6 +645,25 @@ def evaluate_so3lr_on(
     else:
         groups = [(data, None)]
         order = None
+
+    reporter.phase('Loading', 'Loading the force field')
+    model_fn = make_so3lr(
+        precision=model_dtype,
+        workdir=workdir_path,
+        kspace_electrostatics=kspace_electrostatics,
+        kspace_interp_nodes=kspace_interp_nodes,
+        kspace_dispersion=kspace_dispersion,
+        kspace_dispersion_interp_nodes=kspace_dispersion_interp_nodes,
+        lr_cutoff=lr_cutoff,
+        dispersion_energy_cutoff_lr_damping=dispersion_damping,
+        calculate_forces=True,
+        output_intermediate_quantities=output_intermediate_quantities,
+        charge_embed_total_charge=charge_embed_total_charge,
+        charge_equilibration_total_charge=charge_equilibration_total_charge
+    )
+
+    def so3lr_calc(inputs):
+        return model_fn(cast_float_params(inputs, state_dtype))
 
     # Batch the graphs using MLFF's custom batch function that supports n_pairs.
     # Without k-space this is a single group with no constants.
@@ -994,17 +997,9 @@ def assign_mask(x: str, inputs: Dict[str, Any]) -> np.ndarray:
     node_mask = inputs['node_mask']
     graph_mask = inputs['graph_mask']
 
-    if x == 'energy':
+    if x in ('energy', 'dipole_vec'):
         return graph_mask
-    elif x == 'forces':
-        return node_mask
-    elif x == 'dipole_vec':
-        return graph_mask
-    elif x == 'hirshfeld_ratios':
-        return node_mask
-    elif x == 'c6_ratios':
-        return node_mask
-    elif x in OBSERVABLES:
+    elif x in ('forces', 'hirshfeld_ratios', 'a0_ratios', 'c6_ratios') or x in OBSERVABLES:
         return node_mask
     else:
         raise ValueError(f"Evaluation not implemented for target='{x}'.")
