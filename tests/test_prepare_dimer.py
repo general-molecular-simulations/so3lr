@@ -84,14 +84,11 @@ def test_get_monomer_info_valid_and_numeric():
         {"selection_a": "   ", "selection_b": "   ", "charge_a": 1, "charge_b": -1},
     ],
 )
-def test_get_monomer_info_missing_or_empty_selections_returns_empty_lists(info):
+def test_get_monomer_info_missing_or_empty_selections_raises_value_error(info):
     atoms = Atoms("H4", positions=np.zeros((4, 3)))
     atoms.info.update(info)
-    idx_a, idx_b, charge_a, charge_b = get_monomer_info(atoms)
-    assert idx_a == []
-    assert idx_b == []
-    assert charge_a == info.get("charge_a")
-    assert charge_b == info.get("charge_b")
+    with pytest.raises(ValueError, match="selection_a/selection_b"):
+        get_monomer_info(atoms)
 
 
 def test_create_translated_dimer_shifts_only_monomer_b():
@@ -168,6 +165,31 @@ def test_process_dimer_file_two_frames_and_unsupported_split(tmp_path):
 
     with pytest.raises(FileNotFoundError, match="Input file not found"):
         process_dimer_file(tmp_path / "missing.xyz")
+
+
+def test_process_dimer_file_skips_missing_selections(tmp_path):
+    """Molecules missing selection_a/selection_b (with or without charges) are
+    skipped cleanly instead of writing untranslated zero-binding dimers or
+    crashing on int(None)."""
+    pos = np.array([[0.0, 0.0, 0.0], [0.74, 0.0, 0.0], [3.0, 0.0, 0.0], [3.74, 0.0, 0.0]])
+    valid = Atoms("H4", positions=pos)
+    valid.info.update(
+        charge=0, charge_a=0, charge_b=0, selection_a="1-2", selection_b="3-4", benchmark_Eint=-0.5
+    )
+    missing_sel_with_charges = Atoms("H4", positions=pos)
+    missing_sel_with_charges.info.update(charge=0, charge_a=0, charge_b=0, selection_a="1-2")
+    missing_sel_no_charges = Atoms("H4", positions=pos)
+
+    src = tmp_path / "with_bad.extxyz"
+    dst = tmp_path / "with_bad_out.extxyz"
+    write(src, [missing_sel_with_charges, valid, missing_sel_no_charges], format="extxyz")
+
+    process_dimer_file(src, dst)
+    frames = read(dst, index=":")
+    assert len(frames) == 2
+    assert [f.info["structure_type"] for f in frames] == ["dimer_original", "dimer_translated"]
+    assert frames[0].info["num_a"] == 2 and frames[0].info["num_b"] == 2
+    np.testing.assert_allclose(frames[1].get_positions()[2:], pos[2:] + np.array([10000.0, 0.0, 0.0]))
 
 
 # --- binding_energies unit tests -------------------------------------------
@@ -331,13 +353,17 @@ def test_jraph_to_ase_atoms_c6_ratios_none_regression_and_extra_so3lr_arrays():
     np.testing.assert_allclose(atoms.info["dipole_vec"], [0.1, 0.2, 0.3])
     np.testing.assert_allclose(atoms.info["dipole_vec_so3lr"], [0.4, 0.5, 0.6])
 
-    # Non-None c6_ratios and c6_ratios_so3lr are preserved
+    # Non-None c6_ratios and c6_ratios_so3lr are preserved, and any other *_so3lr=None is skipped
     graph_with_c6 = _make_graph(
         extra_nodes={
             "c6_ratios": np.array([1.1, 1.2]),
             "c6_ratios_so3lr": np.array([1.05, 1.15]),
+            "a0_ratios_so3lr": None,
+            "partial_charges_so3lr": None,
         }
     )
     atoms_c6 = jraph_to_ase_atoms(graph_with_c6)
     np.testing.assert_allclose(atoms_c6.arrays["c6_ratios"], [1.1, 1.2])
     np.testing.assert_allclose(atoms_c6.arrays["c6_ratios_so3lr"], [1.05, 1.15])
+    assert "a0_ratios_so3lr" not in atoms_c6.arrays
+    assert "partial_charges_so3lr" not in atoms_c6.arrays

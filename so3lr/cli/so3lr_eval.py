@@ -997,17 +997,9 @@ def assign_mask(x: str, inputs: Dict[str, Any]) -> np.ndarray:
     node_mask = inputs['node_mask']
     graph_mask = inputs['graph_mask']
 
-    if x == 'energy':
+    if x in ('energy', 'dipole_vec'):
         return graph_mask
-    elif x == 'forces':
-        return node_mask
-    elif x == 'dipole_vec':
-        return graph_mask
-    elif x in ('hirshfeld_ratios', 'a0_ratios'):
-        return node_mask
-    elif x == 'c6_ratios':
-        return node_mask
-    elif x in OBSERVABLES:
+    elif x in ('forces', 'hirshfeld_ratios', 'a0_ratios', 'c6_ratios') or x in OBSERVABLES:
         return node_mask
     else:
         raise ValueError(f"Evaluation not implemented for target='{x}'.")
