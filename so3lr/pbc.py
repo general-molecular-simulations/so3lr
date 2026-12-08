@@ -29,13 +29,15 @@ def is_fully_periodic(pbc, *, context: str) -> bool:
 
 def cell_heights(cell) -> np.ndarray:
     """Perpendicular distance between opposite faces, per lattice direction (rows)."""
-    return 1.0 / np.linalg.norm(np.linalg.pinv(np.asarray(cell, float)).T, axis=1)
+    cell = np.asarray(cell, float)
+    if not np.all(np.isfinite(cell)) or np.linalg.matrix_rank(cell) < 3:
+        return np.zeros(3, dtype=float)
+    return 1.0 / np.linalg.norm(np.linalg.pinv(cell).T, axis=1)
 
 
 def minimum_cell_height(cell) -> float:
     """The smallest cell height in A; 0.0 for a cell that spans less than three dimensions."""
-    cell = np.asarray(cell, float)
-    return float(np.min(cell_heights(cell))) if np.linalg.matrix_rank(cell) == 3 else 0.0
+    return float(np.min(cell_heights(cell)))
 
 
 def minimum_image_problem(cell, cutoff):

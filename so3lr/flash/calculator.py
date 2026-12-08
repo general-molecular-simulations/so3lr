@@ -15,10 +15,15 @@ charge and spin come from ``atoms.info`` as for ``So3lrCalculator`` (``charge``,
 0; ``multiplicity`` - 1, default 0). No stress: the engine's strain derivative is the
 isotropic one or its diagonal (``diag=True``), and an ASE stress needs the shear as well.
 """
+import logging
+
 from ase.calculators.calculator import Calculator, all_changes
 
 from ..md_settings_validation import available_precision
+from ..structure_info import info_changes, recorded_charge_and_unpaired, spin_key_note
 from .check import validate_options
+
+logger = logging.getLogger("SO3LR")
 
 
 class FlashCalculator(Calculator):
@@ -55,11 +60,23 @@ class FlashCalculator(Calculator):
         from .md import SinglePoints
         # no grid margin: a cell that changes is laid out again (and compiles)
         self.points = SinglePoints(settings, task="ase", matmul_precision=matmul_precision)
+        self._spin_key_note = ""
+
+    def check_state(self, atoms, tol=1e-15):
+        return list(super().check_state(atoms, tol=tol)) + info_changes(
+            self.atoms, atoms, ("charge", "multiplicity", "spin")
+        )
 
     def calculate(self, atoms=None, properties=("energy",), system_changes=all_changes):
         super().calculate(atoms, properties, system_changes)
-        info = self.atoms.info
-        multiplicity = info.get("multiplicity")
-        e, F, _ = self.points(self.atoms, float(info.get("charge", 0)),
-                              0.0 if multiplicity is None else float(multiplicity) - 1.0)
+        charge, unpaired = recorded_charge_and_unpaired(self.atoms)
+        note = spin_key_note(self.atoms)
+        if note and self._spin_key_note != note:
+            logger.info(note)
+            self._spin_key_note = note
+        e, F, _ = self.points(
+            self.atoms,
+            0.0 if charge is None else float(charge),
+            0.0 if unpaired is None else float(unpaired),
+        )
         self.results = {"energy": e, "free_energy": e, "forces": F}

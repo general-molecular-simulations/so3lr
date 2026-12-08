@@ -48,7 +48,11 @@ ASE_JAXMD_ENERGY_ATOL = 1e-8
 ASE_JAXMD_FORCES_ATOL = 1e-8
 
 
-DummySystem = namedtuple('DummySystem', ['R', 'k_grid', 'k_smearing'])
+DummySystem = namedtuple(
+    'DummySystem',
+    ['R', 'k_grid', 'k_smearing', 'cell', 'total_charge', 'num_unpaired_electrons'],
+    defaults=(None, None, None),
+)
 
 
 def make_stub_ase_calculator():

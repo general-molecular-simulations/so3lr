@@ -117,6 +117,19 @@ def process_predictions(
     return [x for x, cond in zip(unbatched_graphs, graph_mask) if (cond == True).all()]
 
 
+def finite_label_errors(y_pred, y_true, mask=None) -> np.ndarray:
+    """Prediction errors ``y_pred - y_true`` over masked entries with finite ground-truth labels."""
+    y_pred_arr, y_true_arr = np.broadcast_arrays(
+        np.asarray(y_pred, dtype=np.float64),
+        np.asarray(y_true, dtype=np.float64),
+    )
+    if mask is not None:
+        y_pred_arr = y_pred_arr[mask]
+        y_true_arr = y_true_arr[mask]
+    finite = np.isfinite(y_true_arr)
+    return y_pred_arr[finite] - y_true_arr[finite]
+
+
 def calculate_metrics(
     output_prediction: Dict[str, Any],
     inputs: Dict[str, Any],
@@ -158,12 +171,7 @@ def calculate_metrics(
             continue
 
         mask = assign_mask(label_target, inputs=inputs)
-        y_true = inputs[label_target]
-        y_pred = output_prediction[target]
-
-        diff = np.asarray(y_pred) - np.asarray(y_true)
-
-        diff_masked = diff[mask]
+        diff_masked = finite_label_errors(output_prediction[target], inputs[label_target], mask=mask)
         abs_sum = np.abs(diff_masked).sum()
         sq_sum  = (diff_masked ** 2).sum()
         count = diff_masked.size

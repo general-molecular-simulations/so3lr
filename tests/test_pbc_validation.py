@@ -96,3 +96,25 @@ def test_batch_conversion_preserves_pbc_metadata():
     batch = graph_to_batch_fn(graph, lr_batch)
 
     np.testing.assert_array_equal(batch["pbc"][0], [True, True, True])
+
+
+@pytest.mark.parametrize(
+    "cell",
+    [
+        np.zeros((3, 3)),
+        np.diag([30.0, 30.0, 0.0]),
+        np.array([[30.0, 0.0, 0.0], [0.0, 30.0, 0.0], [30.0, 30.0, 0.0]]),
+        np.diag([np.nan, 30.0, 30.0]),
+        np.diag([np.inf, 30.0, 30.0]),
+    ],
+)
+def test_degenerate_and_nonfinite_cells_report_zero_heights(cell):
+    """Rank-deficient and non-finite cells report zero heights, fail minimum_image_problem,
+    and route to exact neighbors."""
+    from so3lr.mlff.calculators.exact_neighbors import needs_exact
+    from so3lr.pbc import cell_heights, minimum_cell_height, minimum_image_problem
+
+    np.testing.assert_array_equal(cell_heights(cell), np.zeros(3))
+    assert minimum_cell_height(cell) == 0.0
+    assert minimum_image_problem(cell, cutoff=4.5) is not None
+    assert needs_exact(cell, cutoff=4.5, lr_cutoff=12.0) is True

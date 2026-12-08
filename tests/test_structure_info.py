@@ -5,7 +5,9 @@ import numpy as np
 import pytest
 from ase import Atoms
 
-from so3lr.structure_info import charge_and_multiplicity, electron_count_problem, recorded_charge_and_unpaired
+from so3lr.structure_info import (
+    charge_and_multiplicity, electron_count_problem, info_changes, recorded_charge_and_unpaired,
+)
 
 
 def test_eval_rule_prefers_multiplicity_and_reads_omol_spin():
@@ -63,3 +65,17 @@ def test_recorded_values_must_be_whole_numbers(info, expected):
 def test_electron_count_problem_explains_impossible_states(electrons, charge, unpaired, fragment):
     problem = electron_count_problem(electrons, charge, unpaired)
     assert (fragment in problem) if fragment else problem == ''
+
+
+def test_info_changes_handles_scalars_none_and_arrays():
+    a = Atoms('H2', positions=np.zeros((2, 3)), info={
+        'charge': 0, 'spin': 1, 'k_grid': np.zeros((2, 2, 2)), 'k_smearing': np.array([2.0]),
+    })
+    b = a.copy()
+    b.info = {
+        'charge': 1, 'spin': 1, 'k_grid': np.ones((2, 2, 2)), 'k_smearing': np.array([2.0]),
+    }
+    assert info_changes(None, a, ('charge', 'spin')) == []
+    assert info_changes(a, b, ('charge', 'multiplicity', 'spin', 'k_grid', 'k_smearing')) == [
+        'charge', 'k_grid',
+    ]

@@ -1,3 +1,4 @@
+import math
 import flax.linen as nn
 import jax
 import jax.numpy as jnp
@@ -419,7 +420,7 @@ class EnergySparse(BaseSubModule):
             del inputs['no_sigma']
             inputs.update(**self.dispersion_energy(inputs))
             atomic_energy += inputs['dispersion_energy']
-            if inputs.get('k_smearing_disp', None) is not None:
+            if self.dispersion_energy.do_dispersion_kspace and inputs.get('k_smearing_disp', None) is not None:
                 cell = inputs['cell']
                 if cell.ndim == 3:
                     # Batched training: cell is (num_graphs, 3, 3). Process kspace per-graph.
@@ -725,7 +726,11 @@ class PartialChargesSparse(BaseSubModule):
         if self.total_charge_override is not None:
             # Applied before the residue rebinding below, so residue_charge
             # still wins when it is provided.
-            total_charge = jnp.full_like(total_charge, self.total_charge_override)
+            total_charge = jnp.where(
+                jnp.asarray(graph_mask, dtype=jnp.bool_),
+                jnp.full_like(total_charge, self.total_charge_override),
+                jnp.zeros_like(total_charge),
+            )
 
         num_graphs = len(graph_mask)
 
@@ -767,11 +772,20 @@ class PartialChargesSparse(BaseSubModule):
             total_charge = residue_charge.reshape(-1)
             num_segments = num_graphs * num_residues
 
-        predicted_charge = segment_sum(x_q, segment_ids=batch_segments, num_segments=num_segments) # (num_segments)
-        atom_counts = jnp.bincount(batch_segments, length=num_segments).astype(x_q.dtype)
+        node_mask_bool = jnp.asarray(node_mask, dtype=jnp.bool_)
+        predicted_charge = segment_sum(x_q, segment_ids=batch_segments, num_segments=num_segments)  # (num_segments)
+        atom_counts = segment_sum(
+            node_mask_bool.astype(x_q.dtype),
+            segment_ids=batch_segments,
+            num_segments=num_segments,
+        )
         safe_atom_counts = jnp.where(atom_counts > 0, atom_counts, jnp.ones_like(atom_counts))
         charge_conservation = (total_charge - predicted_charge) / safe_atom_counts
-        partial_charges = x_q + charge_conservation[batch_segments] # (num_nodes)
+        partial_charges = jnp.where(
+            node_mask_bool,
+            x_q + charge_conservation[batch_segments],
+            jnp.zeros_like(x_q),
+        )  # (num_nodes)
 
         return dict(partial_charges=partial_charges)
 
@@ -1082,14 +1096,39 @@ def dispersion_tail_correction_energy(
     return E_tail
 
 
+def _c6_lr_r(smearing, distances):
+    """Long-range real-space part of 1/r^6 Ewald splitting:
+    ``[1 - exp(-x) * (1 + x + x^2 / 2)] / r^6``, where ``x = r^2 / (2 * smearing^2)``.
+
+    Uses a Horner-evaluated Taylor series for ``x < 0.5`` (where ``r^6`` cancels
+    analytically) to avoid catastrophic float32 cancellation and 0/0 at ``r = 0``.
+    """
+    distances = jnp.asarray(distances)
+    sigma = jnp.asarray(smearing, dtype=distances.dtype)
+    two_sigma2 = 2.0 * sigma ** 2
+    x = distances ** 2 / two_sigma2
+    exp_neg_x = jnp.exp(-x)
+
+    # e^{-x} / (2*sigma^2)^3 * sum_{k=3}^{18} x^{k-3} / k!
+    # At x = 0.5, the first omitted term is x^16 / 19! ~ 1.3e-22 (< float64 eps).
+    poly = 1.0 / math.factorial(18)
+    for k in range(17, 2, -1):
+        poly = poly * x + 1.0 / math.factorial(k)
+    taylor = exp_neg_x * poly / (two_sigma2 ** 3)
+
+    small = x < 0.5
+    d_safe = jnp.where(small, 1.0, distances)
+    direct = (1.0 - exp_neg_x * (1.0 + x + 0.5 * x ** 2)) / jnp.power(d_safe, 6)
+    return jnp.where(small, taylor, direct)
+
+
 def c6_raw_potential():
     """Return a jaxpme RawPotential for the C6/r^6 dispersion interaction.
 
     Uses numerically stable formulas for the Ewald splitting of 1/r^6:
     - Short-range: exp(-x)*(1 + x + x^2/2) / r^6  where x = r^2/(2*sigma^2)
     - Long-range real-space: [1 - exp(-x)*(1 + x + x^2/2)] / r^6
-    - Long-range k-space: via upper incomplete gamma Gamma(-3/2, x) computed
-      through recursion from Gamma(1/2, x) = sqrt(pi)*erfc(sqrt(x))
+    - Long-range k-space: (pi^(3/2)/3) * (2*sigma^2)^(-3/2) * [exp(-x)*(1 - 2x) + 2*sqrt(pi)*x^(3/2)*erfc(sqrt(x))]
     - Self correction: 1 / (6*(2*sigma^2)^3)
     - Background: pi^(3/2) * (2*sigma^2)^(-3/2) / (-6)
     """
@@ -1102,33 +1141,25 @@ def c6_raw_potential():
         exp_neg_x = jnp.exp(-x)
         return exp_neg_x * (1.0 + x + 0.5 * x ** 2) / distances ** 6
 
-    def lr_r(smearing, distances):
-        sigma = smearing
-        two_sigma2 = 2.0 * sigma ** 2
-        x = distances ** 2 / two_sigma2
-        exp_neg_x = jnp.exp(-x)
-        return (1.0 - exp_neg_x * (1.0 + x + 0.5 * x ** 2)) / distances ** 6
-
     def lr_k2(smearing, k2):
-        sigma = smearing
+        k2 = jnp.asarray(k2)
+        sigma = jnp.asarray(smearing, dtype=k2.dtype)
         two_sigma2 = 2.0 * sigma ** 2
         x = sigma ** 2 * k2 / 2.0  # = two_sigma2 * k2 / 4
 
-        sqrt_x = jnp.sqrt(jnp.maximum(x, 1e-30))
-        # Gamma(1/2, x) = sqrt(pi) * erfc(sqrt(x))
-        G12 = jnp.sqrt(jnp.pi) * jax.lax.erfc(sqrt_x)
-        # Recursion: Gamma(a-1, x) = (Gamma(a, x) - x^(a-1)*exp(-x)) / (a - 1)
-        # Gamma(-1/2, x) = (Gamma(1/2, x) - x^(-1/2)*exp(-x)) / (-1/2)
-        #                 = -2 * (G12 - exp(-x) / sqrt(x))
-        exp_neg_x = jnp.exp(-x)
-        G_neg12 = -2.0 * (G12 - exp_neg_x / sqrt_x)
-        # Gamma(-3/2, x) = (Gamma(-1/2, x) - x^(-3/2)*exp(-x)) / (-3/2)
-        #                 = -2/3 * (G_neg12 - exp(-x) / x^(3/2))
-        G_neg32 = -2.0 / 3.0 * (G_neg12 - exp_neg_x / (x * sqrt_x))
-
-        # lr_k2 = (pi^(3/2) / 2) * (2*sigma^2)^(-3/2) * G_neg32 * x^(3/2)
-        factor = jnp.pi ** 1.5 / 2.0 * two_sigma2 ** (-1.5)
-        return factor * G_neg32 * x ** 1.5
+        # Algebraically simplified from Gamma(-3/2, x) * x^(3/2) to avoid division by x^(3/2):
+        # Gamma(-3/2, x) * x^(3/2) = (2/3) * [exp(-x) * (1 - 2x) + 2 * sqrt(pi) * x^(3/2) * erfc(sqrt(x))]
+        pos = x > 0
+        x_safe = jnp.where(pos, x, 1.0)
+        sqrt_x = jnp.sqrt(x_safe)
+        erfc_term = jnp.where(
+            pos,
+            (2.0 * math.sqrt(math.pi)) * (x_safe * sqrt_x) * jax.lax.erfc(sqrt_x),
+            0.0,
+        )
+        bracket = jnp.exp(-x) * (1.0 - 2.0 * x) + erfc_term
+        factor = (math.pi ** 1.5 / 3.0) * two_sigma2 ** (-1.5)
+        return factor * bracket
 
     def correction_self(smearing):
         sigma = smearing
@@ -1147,7 +1178,7 @@ def c6_raw_potential():
         return jnp.zeros(positions.shape[0], dtype=positions.dtype)
 
     return RawPotential(
-        sr_r, lr_r, lr_k2, real,
+        sr_r, _c6_lr_r, lr_k2, real,
         correction_background, correction_self, correction_pbc,
     )
 
@@ -1246,6 +1277,26 @@ def gamma_cubic_fit(alpha):
     return gamma
 
 
+def _safe_r(rij: jnp.ndarray):
+    """Double-where guard for pairwise distances so ``rij == 0`` gives finite zero gradients."""
+    valid = rij > 0
+    return valid, jnp.where(valid, rij, 1.0)
+
+
+def _smooth_shifted_force(q, rij, idx_i, idx_j, scale, cuton, cutoff, potential, force):
+    pos, r_safe = _safe_r(rij)
+    f = switching_fn(r_safe, cuton, cutoff)
+    pairwise = potential(r_safe)
+    shift = potential(cutoff)
+    force_shift = force(cutoff)
+    shifted_potential = pairwise - shift - force_shift * (r_safe - cutoff)
+    return jnp.where(
+        pos & (rij < cutoff),
+        scale * q[idx_i] * q[idx_j] * (f * (pairwise - shift) + (1.0 - f) * shifted_potential),
+        0.0,
+    )
+
+
 @partial(jax.jit, static_argnames=('neighborlist_format',))
 def coulomb_bare(
         q: jnp.ndarray,
@@ -1269,7 +1320,8 @@ def coulomb_bare(
         )
 
     _ke = jnp.asarray(ke, dtype=input_dtype)
-    return c * _ke * q[idx_i] * q[idx_j] / rij
+    valid, r_safe = _safe_r(rij)
+    return jnp.where(valid, c * _ke * q[idx_i] * q[idx_j] / r_safe, 0.0)
 
 
 @partial(jax.jit, static_argnames=('neighborlist_format',))
@@ -1300,12 +1352,14 @@ def coulomb_erf(
     _ke = jnp.asarray(ke, dtype=input_dtype)
     _sigma = jnp.asarray(sigma, dtype=input_dtype)
 
-    pairwise = c * _ke * q[idx_i] * q[idx_j] / rij
+    valid, r_safe = _safe_r(rij)
+    pairwise = c * _ke * q[idx_i] * q[idx_j] / r_safe
     if cutoff is None:
-        return pairwise * jax.lax.erf(rij / _sigma)
+        val = pairwise * jax.lax.erf(r_safe / _sigma)
     else:
         _cutoff = jnp.asarray(cutoff, dtype=input_dtype)
-        return pairwise * (jax.lax.erf(rij / _sigma) - jax.lax.erf(rij / (_cutoff * jnp.sqrt(2.0))))
+        val = pairwise * (jax.lax.erf(r_safe / _sigma) - jax.lax.erf(r_safe / (_cutoff * jnp.sqrt(2.0))))
+    return jnp.where(valid, val, 0.0)
 
 @partial(jax.jit, static_argnames=('neighborlist_format',))
 def coulomb_erf_shifted_force_smooth_pme(
@@ -1369,18 +1423,7 @@ def coulomb_erf_shifted_force_smooth_pme(
         return force1(r, _sigma) - force1(r, _smearing)
 
     _cutoff = jnp.asarray(cutoff, dtype=input_dtype)
-    f = switching_fn(rij, _cuton, _cutoff)
-    pairwise = potential(rij)
-    shift = potential(_cutoff)
-    force_shift = force(_cutoff)
-
-    shifted_potential = pairwise - shift - force_shift * (rij - _cutoff)
-
-    return jnp.where(
-        rij < _cutoff,
-        c * _ke * q[idx_i] * q[idx_j] * (f * (pairwise - shift) + (1 - f) * shifted_potential),
-        0.0
-    )
+    return _smooth_shifted_force(q, rij, idx_i, idx_j, c * _ke, _cuton, _cutoff, potential, force)
 
 @partial(jax.jit, static_argnames=('neighborlist_format',))
 def coulomb_erf_shifted_force_smooth_pme_nosigma(
@@ -1444,18 +1487,7 @@ def coulomb_erf_shifted_force_smooth_pme_nosigma(
         return - 1.0 / r ** 2 - force1(r, _smearing)
 
     _cutoff = jnp.asarray(cutoff, dtype=input_dtype)
-    f = switching_fn(rij, _cuton, _cutoff)
-    pairwise = potential(rij)
-    shift = potential(_cutoff)
-    force_shift = force(_cutoff)
-
-    shifted_potential = pairwise - shift - force_shift * (rij - _cutoff)
-
-    return jnp.where(
-        rij < _cutoff,
-        c * _ke * q[idx_i] * q[idx_j] * (f * (pairwise - shift) + (1 - f) * shifted_potential),
-        0.0
-    )
+    return _smooth_shifted_force(q, rij, idx_i, idx_j, c * _ke, _cuton, _cutoff, potential, force)
 
 @partial(jax.jit, static_argnames=('neighborlist_format',))
 def coulomb_erf_shifted_force_smooth(
@@ -1514,18 +1546,7 @@ def coulomb_erf_shifted_force_smooth(
     def force(r):
         return (2 * r * jnp.exp(-(r / _sigma) ** 2) / (jnp.sqrt(jnp.pi) * _sigma) - jax.lax.erf(r / _sigma)) / r ** 2
 
-    f = switching_fn(rij, _cuton, _cutoff)
-    pairwise = potential(rij)
-    shift = potential(_cutoff)
-    force_shift = force(_cutoff)
-
-    shifted_potential = pairwise - shift - force_shift * (rij - _cutoff)
-
-    return jnp.where(
-        rij < _cutoff,
-        c * _ke * q[idx_i] * q[idx_j] * (f * (pairwise - shift) + (1 - f) * shifted_potential),
-        0.0
-    )
+    return _smooth_shifted_force(q, rij, idx_i, idx_j, c * _ke, _cuton, _cutoff, potential, force)
 
 @partial(jax.jit, static_argnames=('neighborlist_format',))
 def coulomb_erf_shifted_force_smooth_nosigma(
@@ -1583,18 +1604,7 @@ def coulomb_erf_shifted_force_smooth_nosigma(
     def force(r):
         return - 1.0 / r ** 2
 
-    f = switching_fn(rij, _cuton, _cutoff)
-    pairwise = potential(rij)
-    shift = potential(_cutoff)
-    force_shift = force(_cutoff)
-
-    shifted_potential = pairwise - shift - force_shift * (rij - _cutoff)
-
-    return jnp.where(
-        rij < _cutoff,
-        c * _ke * q[idx_i] * q[idx_j] * (f * (pairwise - shift) + (1 - f) * shifted_potential),
-        0.0
-    )
+    return _smooth_shifted_force(q, rij, idx_i, idx_j, c * _ke, _cuton, _cutoff, potential, force)
 
 def softplus_inverse(x):
     return x + jnp.log(-jnp.expm1(-x))
@@ -1937,8 +1947,12 @@ class ElectrostaticEnergyKspace(BaseSubModule):
         )
         pbc = jnp.array([True, True, True])
 
-        #if node_mask is not None:
-        #    partial_charges *= node_mask
+        if node_mask is not None:
+            partial_charges = jnp.where(
+                jnp.asarray(node_mask, dtype=jnp.bool_),
+                partial_charges,
+                jnp.zeros_like(partial_charges),
+            )
 
         if self.kspace_method == 'ewald':
             potentials = self.solver.kspace(k_smearing, partial_charges, kvectors, positions, volume, cell, pbc)
@@ -2202,12 +2216,8 @@ class DispersionEnergySparse(nn.Module):
             C6_geom_ij = jnp.sqrt(C6_i * C6_j)
 
             # lr_r(sigma, R) from the c6_raw_potential: the long-range part that PME handles
-            smearing_bohr = k_smearing_disp / _Bohr
-            two_sigma2 = 2.0 * smearing_bohr ** 2
-            x = R_bohr ** 2 / two_sigma2
-            exp_neg_x = jnp.exp(-x)
-            R_bohr_safe = jnp.where(R_bohr > 0, R_bohr, 1.0)
-            lr_r_val = (1.0 - exp_neg_x * (1.0 + x + 0.5 * x ** 2)) / jnp.power(R_bohr_safe, 6)
+            smearing_bohr = jnp.asarray(k_smearing_disp, dtype=input_dtype) / _Bohr
+            lr_r_val = _c6_lr_r(smearing_bohr, R_bohr)
 
             # C6 residual = full damped C6 + geometric-mean * lr_r (subtract LR part that PME adds)
             V_C6_residual = V_C6_full + C6_geom_ij * lr_r_val
