@@ -953,16 +953,33 @@ def test_flash_runs_chargeseparation_charge_sites_as_perform_md(tmp_path, monkey
     input structure (same CVs); a PySAGES restart whose pysages_input differs from the
     restart file's method (here charge_sites) warns in both engines."""
     pytest.importorskip("pysages")
+    from ase import Atoms
+    from ase.io import read, write
+    # benzoic_acid_aq_1.xyz has only the solute; append two neutral waters in the 25 A box
+    # so chargeseparation has water oxygens alongside the carboxyl reference sites [4, 7].
+    solute = read(DATA / "benzoic_acid_aq_1.xyz")
+    waters = Atoms(
+        "OH2OH2",
+        positions=[
+            [5.0, 5.0, 5.0], [5.96, 5.0, 5.0], [4.76, 5.93, 5.0],
+            [18.0, 5.0, 5.0], [18.96, 5.0, 5.0], [17.76, 5.93, 5.0],
+        ],
+    )
+    solvated = solute + waters
+    solvated.set_cell(solute.cell)
+    solvated.set_pbc(True)
+    xyz = tmp_path / "benzoic_acid_wat.xyz"
+    write(xyz, solvated)
     cv = {"type": "chargeseparation", "reference": [4, 7], "charge_sites": "all",
           "grid_min": -1.0, "grid_max": 1.0, "grid_stride": 20, "periodic": False}
-    kw = dict(pysages={"method": "unbiased", "cv": [cv]})
+    kw = dict(pysages={"method": "unbiased", "cv": [cv]}, input_file=xyz)
     ref = _pysages_run(tmp_path, "standard", "standard", monkeypatch, **kw)
     out = _pysages_run(tmp_path, "flash", "flash", monkeypatch, **kw)
     for d in (ref, out):
         assert "neutral H counts from the input structure" in (d / "out.log").read_text()
     _check("CVs", _pysages_outputs(out)[3], _pysages_outputs(ref)[3], 1e-9)
     restart = dict(restart_load_path=str(ref / "r.npz"), restart_pysages_load_path=str(ref / "r.pkl"),
-                   pysages={"method": "unbiased", "cv": [dict(cv, charge_sites="water")]})
+                   pysages={"method": "unbiased", "cv": [dict(cv, charge_sites="water")]}, input_file=xyz)
     for engine in ("standard", "flash"):
         log = (_pysages_run(tmp_path, f"restart_{engine}", engine, monkeypatch, **restart) / "out.log").read_text()
         assert "PySAGES restart: cv[0].charge_sites in pysages_input is None" in log
