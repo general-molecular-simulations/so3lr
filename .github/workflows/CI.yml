@@ -100,14 +100,8 @@ jobs:
             os: "ubuntu-24.04-arm"
             sync_extra: ""
             # Only architecture-specific C++ SIMD / threading / compiler tests
-            # run on ARM64 and macOS; pure-Python/JAX glue and CLI tests run on
-            # the Linux x86_64 cpu-engine lane above.
-            run_short: "uv run --no-sync pytest tests/test_cpu_engine.py -m cpu_arch -v --tb=short"
-            run_full: "uv run --no-sync pytest tests/test_cpu_engine.py -m cpu_arch -v --tb=short --full"
-          - group: 9
-            name: "cpu-engine-macos"
-            os: "macos-15"
-            sync_extra: ""
+            # run on ARM64 (and macOS below); pure-Python/JAX glue and CLI
+            # tests run on the Linux x86_64 cpu-engine lane above.
             run_short: "uv run --no-sync pytest tests/test_cpu_engine.py -m cpu_arch -v --tb=short"
             run_full: "uv run --no-sync pytest tests/test_cpu_engine.py -m cpu_arch -v --tb=short --full"
     runs-on: ${{ matrix.os || 'ubuntu-latest' }}
@@ -164,6 +158,92 @@ jobs:
           else
             echo "Running SHORT test suite"
             ${{ matrix.run_short }}
+          fi
+
+  # On pull_request, only queue the scarce macos-15 runner when the PR touches
+  # Flash/CPU-engine sources, its tests, dependencies, or this workflow.
+  # push to main and workflow_dispatch always run cpu-engine-macos.
+  macos-gate:
+    name: "macos-gate"
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read
+    outputs:
+      run_macos: ${{ steps.filter.outputs.run_macos }}
+    steps:
+      - name: Check if PR touches macOS-relevant paths
+        id: filter
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          files=$(gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/files?per_page=100" --jq '.[].filename')
+          count=$(printf '%s\n' "$files" | grep -c . || true)
+          run_macos=false
+          reason="no macOS-relevant paths changed"
+          if [ "$count" -eq 0 ] || [ "$count" -ge 3000 ]; then
+            run_macos=true
+            reason="changed-file list empty or truncated ($count files)"
+          else
+            while IFS= read -r path; do
+              case "$path" in
+                so3lr/flash/*|tests/test_cpu_engine.py|tests/conftest.py|pyproject.toml|uv.lock|.github/workflows/CI.yml)
+                  run_macos=true
+                  reason="matched $path"
+                  break
+                  ;;
+              esac
+            done <<< "$files"
+          fi
+          echo "run_macos=$run_macos ($reason)"
+          echo "run_macos=$run_macos" >> "$GITHUB_OUTPUT"
+
+  cpu-engine-macos:
+    name: "cpu-engine-macos"
+    needs: macos-gate
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.macos-gate.result != 'success' || needs.macos-gate.outputs.run_macos == 'true') }}
+    runs-on: macos-15
+    timeout-minutes: ${{ (github.event.inputs.test_mode == 'full' || contains(github.event.head_commit.message, '[full tests]')) && 90 || 60 }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff # v6
+        with:
+          version: "0.11.26"
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+
+      - name: Install the locked test environment
+        run: uv sync --locked --group dev
+
+      - name: Cache compiled CPU kernels
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/so3lr/flash_cpu
+          key: flash-cpu-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('so3lr/flash/cpp/**', 'uv.lock') }}
+
+      - name: Runner facts (for stalls that only reproduce here)
+        run: |
+          sysctl -n machdep.cpu.brand_string hw.ncpu hw.perflevel0.physicalcpu 2>/dev/null || true
+          sysctl -n hw.optional.arm.FEAT_SME2 hw.optional.arm.FEAT_SME_F64F64 2>/dev/null || true
+
+      - name: Test with pytest
+        env:
+          TEST_MODE: ${{ github.event.inputs.test_mode }}
+          PYTEST_ADDOPTS: "-o faulthandler_timeout=900"
+          HEAD_COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
+        run: |
+          if [ "$TEST_MODE" = "full" ] || [[ "$HEAD_COMMIT_MESSAGE" == *"[full tests]"* ]]; then
+            echo "Running FULL test suite"
+            uv run --no-sync pytest tests/test_cpu_engine.py -m cpu_arch -v --tb=short --full
+          else
+            echo "Running SHORT test suite"
+            uv run --no-sync pytest tests/test_cpu_engine.py -m cpu_arch -v --tb=short
           fi
 
   package:
