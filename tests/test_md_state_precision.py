@@ -257,3 +257,15 @@ def test_ase_calculator_forms_displacements_before_the_cast(x64):
         So3lrCalculator(model=MODEL, precision='mixed', dtype=np.float64)
     moved, moved_float32 = np.abs(f_near - f_far).max(), np.abs(g_near - g_far).max()
     assert moved < 1e-5 < moved_float32, (moved, moved_float32)
+
+
+def test_handle_box_periodic_cart_respects_float32_precision(x64):
+    """handle_box('periodic_cart', ..., precision=jnp.float32) returns a float32 box
+    even when jax_enable_x64=True."""
+    from so3lr.cli.so3lr_md import handle_box
+
+    pos = jnp.zeros((3, 3), dtype=jnp.float32)
+    cell = np.diag([20.0, 20.0, 20.0])
+    _, box, _, _, frac = handle_box('periodic_cart', pos, cell, precision=jnp.float32)
+    assert frac is False
+    assert box.dtype == jnp.float32

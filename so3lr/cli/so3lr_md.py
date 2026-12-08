@@ -11,6 +11,7 @@ It includes functionality for:
 - Restart capabilities
 
 """
+import dataclasses
 import gc
 import os
 import sys
@@ -460,7 +461,7 @@ def handle_box(
         if cell is None:
             raise ValueError('Cell must be defined for periodic boundary conditions.')
 
-        box = jnp.array(np.diag(np.array(cell)))
+        box = jnp.array(np.diag(np.array(cell)), dtype=precision)
         if box.shape == (3,3):
             box = jnp.diag(box)
         fractional_coordinates = False
@@ -1146,8 +1147,9 @@ def restart_removes_com_motion(all_settings: Dict, restart_pysages: bool = False
     """Whether a restart zeroes the centre-of-mass motion (with or without k-space: a box that
     drifted before is stopped): not when the run keeps the old behaviour
     (``kspace_remove_net_force: false`` also keeps the restart's motion), not for Langevin
-    (its noise keeps the centre of mass thermal: jax-md ignores langevin_removecmmotion), not
-    with atoms held in place (their momenta stay zero), and not for a restarted PySAGES state
+    (which handles COM momentum removal itself via ``fix_center_of_mass`` when
+    ``langevin_removecmmotion`` is enabled, and otherwise keeps the centre of mass thermal),
+    not with atoms held in place (their momenta stay zero), and not for a restarted PySAGES state
     (it keeps its snapshot's momenta)."""
     if restart_pysages or held_atoms:
         return False
@@ -1421,6 +1423,60 @@ def check_overflow(
     return nbrs, nbrs_lr, sr_overflow, lr_overflow
 
 
+def _nose_hoover_chain_energy(chain, kT):
+    """Extended-system energy of a Nose-Hoover thermostat chain using ``chain.degrees_of_freedom``."""
+    dof = jnp.asarray(chain.degrees_of_freedom, dtype=chain.position.dtype)
+    e = chain.momentum[0] ** 2 / (2 * chain.mass[0]) + dof * kT * chain.position[0]
+    for r, p, m in zip(chain.position[1:], chain.momentum[1:], chain.mass[1:]):
+        e = e + p ** 2 / (2 * m) + kT * r
+    return e
+
+
+def nose_hoover_invariant(invariant_fn, energy_fn, state, kT, *, pressure=None, **kwargs):
+    """Evaluate a jax-md Nose-Hoover invariant using the thermostat chain's actual
+    ``degrees_of_freedom`` (needed because ``npt_nose_hoover_flex_invariant`` and older
+    ``jax-md`` invariants hardcode ``count_dof(state.position)``)."""
+    chain_attr = 'chain' if hasattr(state, 'chain') else 'thermostat'
+    chain = getattr(state, chain_attr)
+    zero_chain = dataclasses.replace(
+        chain,
+        position=jnp.zeros_like(chain.position),
+        momentum=jnp.zeros_like(chain.momentum),
+    )
+    state_zero = dataclasses.replace(state, **{chain_attr: zero_chain})
+    if pressure is not None:
+        base = invariant_fn(energy_fn, state_zero, pressure=pressure, kT=kT, **kwargs)
+    else:
+        base = invariant_fn(energy_fn, state_zero, kT=kT, **kwargs)
+    return base + _nose_hoover_chain_energy(chain, kT)
+
+
+def active_temperature_dof(
+    state,
+    ensemble: str,
+    mobile_dof: Optional[int] = None,
+    fix_center_of_mass: Optional[bool] = None,
+) -> int:
+    """Active kinetic degrees of freedom for instantaneous temperature reporting.
+
+    Uses ``mobile_dof`` (``3 * n_mobile``) when atoms are frozen, else
+    ``state.position.size`` (``3 * N``). For ``nvt-langevin`` with center-of-mass
+    momentum removal active (``fix_center_of_mass=True``), subtracts the
+    translational degrees of freedom when more than one active atom is present.
+    """
+    dim = int(state.position.shape[-1])
+    base_dof = int(mobile_dof) if (mobile_dof is not None and mobile_dof > 0) else int(state.position.size)
+    com_fixed = (
+        bool(getattr(state, 'fix_center_of_mass', False))
+        if fix_center_of_mass is None
+        else bool(fix_center_of_mass)
+    )
+    norm_ensemble = str(ensemble).strip().lower().replace('_', '-')
+    if norm_ensemble == 'nvt-langevin' and com_fixed and (base_dof // dim) > 1:
+        return max(base_dof - dim, 1)
+    return base_dof
+
+
 def compute_quantities(
     energy_fn: callable,
     state,
@@ -1433,6 +1489,7 @@ def compute_quantities(
     T: float,
     P: float = None,
     k_grid_disp: jnp.ndarray = None,
+    mobile_dof: Optional[int] = None,
 ) -> Tuple[float, float, float, float]:
     """
     Compute the kinetic energy, potential energy, conserved quantity H and
@@ -1448,6 +1505,8 @@ def compute_quantities(
         unit (dict): Dictionary containing the units.
         T (float, optional): Target temperature. Defaults to None.
         P (float, optional): Target pressure. Defaults to None.
+        mobile_dof (int, optional): Active degrees of freedom (3 * n_mobile) when
+            atoms are frozen. Defaults to None (all atoms active).
 
     Returns:
         Tuple[float, float, float, float]: Kinetic energy, potential energy,
@@ -1458,18 +1517,21 @@ def compute_quantities(
     PE = energy_fn(state.position, box=box, **kwargs)
 
     if ensemble == 'nvt':
-        H = jax_md.simulate.nvt_nose_hoover_invariant(energy_fn, state, kT=T, box=box, **kwargs) / unit['energy']
+        H = nose_hoover_invariant(
+            jax_md.simulate.nvt_nose_hoover_invariant, energy_fn, state, kT=T, box=box, **kwargs
+        ) / unit['energy']
     elif ensemble == 'npt':
         invariant = (jax_md.simulate.npt_nose_hoover_flex_invariant
                      if isinstance(state, jax_md.simulate.NPTNoseHooverFlexState)
                      else jax_md.simulate.npt_nose_hoover_invariant)
-        H = invariant(energy_fn, state, pressure=P, kT=T, **kwargs)
+        H = nose_hoover_invariant(invariant, energy_fn, state, kT=T, pressure=P, **kwargs)
     elif ensemble in ('nve', 'nvt-langevin'):
         H = KE + PE
     else:
         H = None
 
-    current_T = jax_md.quantity.temperature(momentum=state.momentum, mass=state.mass) / unit['temperature']
+    dof = active_temperature_dof(state, ensemble, mobile_dof=mobile_dof)
+    current_T = (2.0 * KE / dof) / unit['temperature']
     return KE, PE, H, current_T
 
 def npt_nose_hoover_for(npt_coupling):
@@ -1760,6 +1822,55 @@ def cartesian_to_positions(cartesian_position, box, fractional_coordinates: bool
     raise ValueError(f'Box must be scalar, vector, or matrix. Found {box}.')
 
 
+def sync_thermostat_to_mobile(
+    state,
+    mobile_dof: Optional[int],
+    chain_names: Tuple[str, ...] = ('chain', 'thermostat'),
+):
+    """Sync Nose-Hoover thermostat kinetic energy, degrees of freedom, and Q_0 mass
+    to the active mobile atoms (``mobile_dof = 3 * n_mobile``)."""
+    chains = [(name, getattr(state, name)) for name in chain_names if getattr(state, name, None) is not None]
+    if not chains:
+        return state
+    kinetic = jax_md.quantity.kinetic_energy(momentum=state.momentum, mass=state.mass)
+    for name, chain in chains:
+        updates = {'kinetic_energy': kinetic.astype(chain.kinetic_energy.dtype)}
+        if mobile_dof is not None and mobile_dof > 0:
+            old_dof = int(chain.degrees_of_freedom)
+            new_dof = int(mobile_dof)
+            if old_dof != new_dof:
+                updates['degrees_of_freedom'] = new_dof
+                if old_dof > 0:
+                    scale = jnp.asarray(new_dof / old_dof, dtype=chain.mass.dtype)
+                    updates['mass'] = chain.mass.at[0].multiply(scale)
+        state = state.set(**{name: chain.set(**updates)})
+    return state
+
+
+def wrap_energy_fn_with_frozen_atoms(
+    energy_fn: Callable,
+    mobile_mask: jnp.ndarray,
+    reference_position: jnp.ndarray,
+    box,
+    fractional_coordinates: bool,
+    reference_is_cartesian: bool,
+) -> Callable:
+    """Wrap ``energy_fn`` so frozen atoms stay pinned at ``reference_position`` with
+    exact zero gradient (force) inside every integrator sub-step."""
+    mobile_bool = (mobile_mask == 1)
+
+    def energy_fn_with_frozen_atoms(R, **kwargs):
+        if reference_is_cartesian:
+            _box = kwargs.get('box', box)
+            _ref = cartesian_to_positions(reference_position, _box, fractional_coordinates)
+        else:
+            _ref = reference_position
+        R_eff = jnp.where(mobile_bool, R, jax.lax.stop_gradient(_ref.astype(R.dtype)))
+        return energy_fn(R_eff, **kwargs)
+
+    return jax.jit(energy_fn_with_frozen_atoms)
+
+
 def apply_atom_constraints_to_state(
     state,
     mobile_mask: Optional[jnp.ndarray],
@@ -1767,6 +1878,7 @@ def apply_atom_constraints_to_state(
     box=None,
     fractional_coordinates: bool = False,
     reference_is_cartesian: bool = False,
+    mobile_dof: Optional[int] = None,
 ):
     if mobile_mask is None:
         return state
@@ -1774,11 +1886,16 @@ def apply_atom_constraints_to_state(
         reference_position = cartesian_to_positions(reference_position, box, fractional_coordinates)
     # The flexible-cell NPT state stores velocity; its momentum is a read-only property.
     moving = 'velocity' if isinstance(state, jax_md.simulate.NPTNoseHooverFlexState) else 'momentum'
-    return state.set(
+    state = state.set(
         position=jnp.where(mobile_mask == 1, state.position, reference_position),
         force=jnp.where(mobile_mask == 1, state.force, 0.),
         **{moving: jnp.where(mobile_mask == 1, getattr(state, moving), 0.)},
     )
+    if mobile_dof is None and not isinstance(mobile_mask, jax.core.Tracer):
+        n_mobile = int(np.sum(np.asarray(mobile_mask) == 1))
+        if n_mobile > 0:
+            mobile_dof = int(state.position.shape[-1]) * n_mobile
+    return sync_thermostat_to_mobile(state, mobile_dof)
 
 
 COM_DRIFT_WARN_A_PER_PS = 1e-4  # 0.1 A per ns
@@ -1830,6 +1947,7 @@ def constrain_md_carry(
     reference_position,
     fractional_coordinates: bool,
     reference_is_cartesian: bool,
+    mobile_dof: Optional[int] = None,
 ):
     if mobile_mask is None:
         return carry
@@ -1841,6 +1959,7 @@ def constrain_md_carry(
         box=box,
         fractional_coordinates=fractional_coordinates,
         reference_is_cartesian=reference_is_cartesian,
+        mobile_dof=mobile_dof,
     )
     nbrs, nbrs_lr = update_neighbor_lists(nbrs, nbrs_lr, state.position, box)
     return state, nbrs, nbrs_lr, box, k_grid, k_grid_disp
@@ -1852,6 +1971,7 @@ def wrap_step_with_constraints(
     reference_position,
     fractional_coordinates: bool,
     reference_is_cartesian: bool,
+    mobile_dof: Optional[int] = None,
 ):
     if mobile_mask is None:
         return step_md_fn
@@ -1864,6 +1984,7 @@ def wrap_step_with_constraints(
             reference_position,
             fractional_coordinates,
             reference_is_cartesian,
+            mobile_dof=mobile_dof,
         )
 
     return constrained_step
@@ -2144,6 +2265,7 @@ def perform_md(
     initial_geometry_dict = atoms_to_jnp(initial_geometry, precision=dtype)
     (position, box, displacement, shift, fractional_coordinates) = handle_box(
         shift_displacement, initial_geometry_dict['positions'], cell, precision=dtype)
+    initial_box = box
 
     mobile_atom_indices, fixed_atom_indices = load_atom_masks(
         atom_mask_path,
@@ -2152,16 +2274,16 @@ def perform_md(
         fixed_atom_indices=fixed_atom_indices_setting,
     )
     mobile_mask = make_mobile_mask(mobile_atom_indices, position.shape[0], dtype)
+    mobile_dof = (
+        int(position.shape[-1]) * int(len(mobile_atom_indices))
+        if (mobile_mask is not None and len(mobile_atom_indices) > 0)
+        else None
+    )
     if fixed_atom_indices is not None and len(fixed_atom_indices) > 0:
         logger.info(
             f'Fixed atoms: {len(fixed_atom_indices)}; mobile atoms: {len(mobile_atom_indices)}; '
             f'constraint={fixed_atom_constraint}'
         )
-
-    # Baked constants for the cylindrical / funnel restraint, now that the box,
-    # coordinate system, and atom count are known.
-    cyl_restraint = (None if cyl_settings is None else build_cylinder_restraint(
-        cyl_settings, initial_geometry_dict['masses'], box, dtype))
 
     save_buffer = min(md_cycles, save_buffer)
     hdf5_store = None
@@ -2180,7 +2302,10 @@ def perform_md(
                 ensemble=ensemble,
                 restart_reset=all_settings.get('restart_reset', False),
                 fractional_coordinates=fractional_coordinates,
-                precision=dtype
+                precision=dtype,
+                fix_center_of_mass=(
+                    bool(langevin_removecmmotion) if ensemble == 'nvt-langevin' else None
+                ),
             )
             if str(ensemble).lower() == 'npt':
                 validate_npt_restart_coupling(state, box, npt_coupling)
@@ -2222,6 +2347,23 @@ def perform_md(
 
         if restart_pysages:
             restart_data_pysages = load_pysages_restart(restart_pysages_load_path, dtype)
+
+    # Baked constants for the cylindrical / funnel restraint, after restart loading so
+    # mass weights come from the live checkpoint while a default axis origin stays
+    # anchored to the input geometry's initial box (preventing an NPT restart jump).
+    if cyl_settings is not None:
+        _cyl_settings = dict(cyl_settings)
+        if _cyl_settings['origin'] is None:
+            _b0 = np.asarray(initial_box)
+            if _b0.shape in ((3,), (3, 3)):
+                _cyl_settings['origin'] = 0.5 * (_b0.sum(axis=0) if _b0.ndim == 2 else _b0)
+        _cyl_masses = (
+            np.asarray(state.mass).reshape(-1)
+            if restart else np.asarray(initial_geometry_dict['masses']).reshape(-1)
+        )
+        cyl_restraint = build_cylinder_restraint(_cyl_settings, _cyl_masses, box, dtype)
+    else:
+        cyl_restraint = None
 
     patched_potential_kwargs = intermediate_quantity_kwargs(observables)
 
@@ -2395,6 +2537,23 @@ def perform_md(
         energy_fn = jax.jit(energy_fn_with_cylinder)
         logger.info('Cylindrical / funnel restraint enabled.')
 
+    reference_is_cartesian = False
+    reference_position = None
+    if mobile_mask is not None:
+        reference_is_cartesian = fixed_atom_constraint == 'cartesian_anchor'
+        reference_position = (
+            positions_to_cartesian(position, box, fractional_coordinates)
+            if reference_is_cartesian else position
+        )
+        energy_fn = wrap_energy_fn_with_frozen_atoms(
+            energy_fn,
+            mobile_mask,
+            reference_position,
+            box,
+            fractional_coordinates,
+            reference_is_cartesian,
+        )
+
     # Apply units
     # Unit boundary: handle_units takes (dt in ps, T in K, P in bar) and returns
     # the same quantities in jax-md natural units. After this block md_dt is
@@ -2438,7 +2597,7 @@ def perform_md(
     if ensemble == 'nvt-langevin':
         langevin_kwargs = {
             'gamma': 1.0 / (md_dt * langevin_thermo),
-            'center_velocity': langevin_removecmmotion
+            'fix_center_of_mass': bool(langevin_removecmmotion),
         }
 
     # Setting up the thermostat and/or barostat jax functions
@@ -2484,6 +2643,28 @@ def perform_md(
             **motion
         )
 
+    # Apply atom constraints (frozen/mobile atoms) to the initial state and wrap the
+    # integrator step BEFORE step-0 logging so frozen momenta, thermostat DOF/mass,
+    # and logged temperature all reflect the active mobile atoms from step 0.
+    if mobile_mask is not None:
+        state = apply_atom_constraints_to_state(
+            state,
+            mobile_mask,
+            reference_position,
+            box=box,
+            fractional_coordinates=fractional_coordinates,
+            reference_is_cartesian=reference_is_cartesian,
+            mobile_dof=mobile_dof,
+        )
+        step_md_fn = wrap_step_with_constraints(
+            step_md_fn,
+            mobile_mask,
+            reference_position,
+            fractional_coordinates,
+            reference_is_cartesian,
+            mobile_dof=mobile_dof,
+        )
+
     # Setup additional observables
     obs_dict={}
     if len(observables)>0:
@@ -2516,7 +2697,8 @@ def perform_md(
         ensemble,
         md_T,
         md_P,
-        k_grid_disp=k_grid_disp
+        k_grid_disp=k_grid_disp,
+        mobile_dof=mobile_dof,
     )
     reporter.start_md(current_cycle * md_steps, md_cycles * md_steps, md_dt_ps * 1000.0)
     report_md_row(reporter, current_cycle * md_steps, KE, PE, H, current_T, 0.0,
@@ -2641,30 +2823,6 @@ def perform_md(
     lr_overflow_extra = 0
     overflow_retries = 0
 
-    # Apply atom constraints (frozen/mobile atoms) to the initial state and wrap the
-    # integrator step so fixed atoms stay pinned each step. No-op when mobile_mask is None.
-    if mobile_mask is not None:
-        reference_is_cartesian = fixed_atom_constraint == 'cartesian_anchor'
-        reference_position = (
-            positions_to_cartesian(position, box, fractional_coordinates)
-            if reference_is_cartesian else position
-        )
-        state = apply_atom_constraints_to_state(
-            state,
-            mobile_mask,
-            reference_position,
-            box=box,
-            fractional_coordinates=fractional_coordinates,
-            reference_is_cartesian=reference_is_cartesian,
-        )
-        step_md_fn = wrap_step_with_constraints(
-            step_md_fn,
-            mobile_mask,
-            reference_position,
-            fractional_coordinates,
-            reference_is_cartesian,
-        )
-
     reporter.phase('Compiling', 'Warming up the first MD cycle')
     while cycle_md < md_cycles:
         old_time = time.time()
@@ -2785,7 +2943,8 @@ def perform_md(
                 ensemble,
                 md_T,
                 md_P,
-                k_grid_disp=k_grid_disp
+                k_grid_disp=k_grid_disp,
+                mobile_dof=mobile_dof,
             )
 
             # Abort if the dynamics diverged (NaN/Inf). Cheap host-side check on
@@ -3490,10 +3649,14 @@ def save_state(
             state_dict['dUdV'] = state.dUdV
 
     if ensemble.lower() == 'nvt-langevin':
-        # The BAOAB Langevin state (NVTLangevinState) carries only an RNG key
-        # beyond the core position/momentum/force/mass fields. Persist it so the
-        # stochastic trajectory continues deterministically across a restart.
-        state_dict.update(rng=state.rng)
+        # The BAOAB Langevin state (NVTLangevinState) carries an RNG key (and,
+        # in newer jax-md, the static fix_center_of_mass flag) beyond the core
+        # position/momentum/force/mass fields. Persist them so the stochastic
+        # trajectory and COM-removal mode continue faithfully across a restart.
+        state_dict.update(
+            rng=state.rng,
+            fix_center_of_mass=bool(getattr(state, 'fix_center_of_mass', False)),
+        )
     state_dict.update(ensemble=ensemble)
     # Preserve NumPy's historical suffix behavior while writing through a file
     # handle, so a serialization failure cannot truncate the last checkpoint.
@@ -3513,12 +3676,22 @@ def save_state(
     return str(destination)
 
 
+def _langevin_state_supports_fix_com() -> bool:
+    """Whether the installed ``jax_md.simulate.NVTLangevinState`` has a
+    ``fix_center_of_mass`` field."""
+    return any(
+        f.name == 'fix_center_of_mass'
+        for f in dataclasses.fields(jax_md.simulate.NVTLangevinState)
+    )
+
+
 def load_state(
     path_to_load: str,
     ensemble: str = 'nvt',
     restart_reset: bool = False,
     fractional_coordinates: bool = True,
     precision: jnp.dtype = jnp.float32,
+    fix_center_of_mass: Optional[bool] = None,
 ) -> Tuple:
     """
 
@@ -3612,7 +3785,7 @@ def load_state(
                     mass=loaded_state['thermostat_mass'],
                     tau=loaded_state['thermostat_tau'],
                     kinetic_energy=loaded_state['thermostat_kinetic_energy'],
-                    degrees_of_freedom=loaded_state['thermostat_degrees_of_freedom']
+                    degrees_of_freedom=int(np.asarray(loaded_state['thermostat_degrees_of_freedom'])),
                 )
             )
         except KeyError as _ke:
@@ -3632,7 +3805,7 @@ def load_state(
                 mass=loaded_state['barostat_mass'],
                 tau=loaded_state['barostat_tau'],
                 kinetic_energy=loaded_state['barostat_kinetic_energy'],
-                degrees_of_freedom=loaded_state['barostat_degrees_of_freedom']
+                degrees_of_freedom=int(np.asarray(loaded_state['barostat_degrees_of_freedom'])),
             )
             nhc_thermostat = jax_md.simulate.NoseHooverChain(
                 position=loaded_state['thermostat_position'],
@@ -3640,7 +3813,7 @@ def load_state(
                 mass=loaded_state['thermostat_mass'],
                 tau=loaded_state['thermostat_tau'],
                 kinetic_energy=loaded_state['thermostat_kinetic_energy'],
-                degrees_of_freedom=loaded_state['thermostat_degrees_of_freedom']
+                degrees_of_freedom=int(np.asarray(loaded_state['thermostat_degrees_of_freedom'])),
             )
         except KeyError as _ke:
             raise RestartSchemaMismatchError(
@@ -3694,6 +3867,14 @@ def load_state(
         # plus the RNG key (see save_state). A restart file written before
         # Langevin restarts were supported lacks 'rng' and surfaces as a clear
         # schema mismatch rather than an opaque crash.
+        langevin_extra = {}
+        if _langevin_state_supports_fix_com():
+            if fix_center_of_mass is not None:
+                langevin_extra['fix_center_of_mass'] = bool(fix_center_of_mass)
+            elif 'fix_center_of_mass' in loaded_state:
+                langevin_extra['fix_center_of_mass'] = bool(
+                    np.asarray(loaded_state['fix_center_of_mass'])
+                )
         try:
             state = jax_md.simulate.NVTLangevinState(
                 position=jnp.array(loaded_state['position']),
@@ -3701,6 +3882,7 @@ def load_state(
                 force=jnp.array(loaded_state['force']),
                 mass=jnp.array(loaded_state['mass']),
                 rng=jnp.array(loaded_state['rng']),
+                **langevin_extra,
             )
         except KeyError as _ke:
             raise RestartSchemaMismatchError(
@@ -3758,7 +3940,6 @@ def load_state(
     #     so the loop carry input (float32) != output (float64) and jax.lax.scan
     #     rejects it. Rebuilding dUdV weak (a Python float for the scalar case)
     #     restores the fresh-run behaviour; everything else -> run precision jnp.
-    import dataclasses
     _weak_fields = {'dUdV', 'stress_tensor'}
 
     def _to_precision(x):

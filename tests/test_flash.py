@@ -3237,3 +3237,281 @@ def test_cuda_perf_kernels_parity_and_shared_tables(prec):
                      kernel_precision=prec).energy_forces(jnp.asarray(Rs, jnp.float32))
     _check(f"cuda small-N {prec} energy", es, es_ref, etol)
     _check(f"cuda small-N {prec} forces", fs, fs_ref, ftol)
+
+
+def _harmonic_flash_engine(R_eq, force_offset=0.0):
+    """Minimal CPU fake Flash engine with a smooth harmonic potential for MD unit tests."""
+    R_eq = jnp.asarray(R_eq, dtype=jnp.float64)
+
+    class _FakeEngine:
+        device_mesh = None
+        vacuum = True
+        K = 8
+        maxh = 8
+        L = np.array([20.0, 20.0, 20.0])
+        reach = 12.0
+        kernel_precision = "strict"
+        cuda_kernels = None
+
+        def __init__(self):
+            self.loops = {}
+
+        def _energy_forces(self, R, L=None, perm=None):
+            d = R - R_eq
+            e = 0.5 * jnp.sum(d ** 2)
+            F = -(d + force_offset)
+            return e, F, jnp.int32(0), jnp.zeros(3, dtype=R.dtype)
+
+        def energy_forces(self, R):
+            e, F, _, _ = self._energy_forces(R)
+            return e, F
+
+        def energy_forces_strain(self, R, diag=False):
+            e, F, _, w = self._energy_forces(R)
+            return e, F, w if diag else w.sum()
+
+        energy_forces_staged = energy_forces
+        energy_forces_strain_staged = energy_forces_strain
+
+    return _FakeEngine()
+
+
+def test_flash_md_fixed_atoms_thermostat_dof_and_step0_temp(tmp_path, monkeypatch, x64):
+    """perform_md_flash with fixed_atom_indices sets thermostat DOF = 3*n_mobile,
+    zeros frozen forces inside the integrator, and reports mobile temperature from step 0."""
+    from ase import Atoms
+    from ase.io import write
+    from jax_md import units
+    import so3lr.flash.md as flash_md
+
+    atoms = Atoms(
+        numbers=[6] * 6,
+        positions=np.array([
+            [1.0, 1.0, 1.0],
+            [3.0, 1.0, 1.0],
+            [5.0, 1.0, 1.0],
+            [1.0, 3.0, 1.0],
+            [3.0, 3.0, 1.0],
+            [5.0, 3.0, 1.0],
+        ]),
+        pbc=False,
+    )
+    xyz = tmp_path / "atoms.xyz"
+    write(xyz, atoms)
+
+    fake_eng = _harmonic_flash_engine(atoms.positions, force_offset=0.25)
+    monkeypatch.setattr(flash_md, "_problem", lambda *a, **k: None)
+    monkeypatch.setattr(flash_md, "build_engine", lambda *a, **k: (fake_eng, False))
+
+    recorded = []
+    orig_report = flash_md.report_md_row
+
+    def spy_report(reporter, step, ke, pe, h, temp, per_step, **kw):
+        recorded.append((step, float(ke), float(temp)))
+        return orig_report(reporter, step, ke, pe, h, temp, per_step, **kw)
+
+    monkeypatch.setattr(flash_md, "report_md_row", spy_report)
+
+    restart_out = tmp_path / "restart.npz"
+    settings = dict(
+        input_file=str(xyz),
+        output_file=str(tmp_path / "traj.xyz"),
+        output_format="extxyz",
+        log_file=str(tmp_path / "run.log"),
+        ensemble="nvt",
+        engine="flash",
+        precision="float64",
+        md_cycles=2,
+        md_steps=5,
+        md_dt=0.0005,
+        md_T=300.0,
+        nhc_chain_length=3,
+        nhc_steps=2,
+        nhc_sy_steps=3,
+        nhc_thermo=50.0,
+        relax_before_run=False,
+        save_buffer=1,
+        seed=7,
+        fixed_atom_indices=[0, 1, 2, 3],
+        restart_save_path=str(restart_out),
+    )
+    flash_md.perform_md_flash(settings, restart=False, atoms=atoms)
+
+    data = np.load(restart_out)
+    assert int(data["thermostat_degrees_of_freedom"]) == 6  # 3 * (6 - 4)
+    np.testing.assert_allclose(data["position"][:4], atoms.positions[:4], atol=0.0)
+    np.testing.assert_array_equal(data["momentum"][:4], 0.0)
+    np.testing.assert_array_equal(data["force"][:4], 0.0)
+
+    kB = units.metal_unit_system()["temperature"]
+    assert len(recorded) == 3  # step 0, step 5, step 10
+    for _, ke, temp in recorded:
+        assert temp == pytest.approx((2.0 * ke / 6.0) / kB, rel=1e-6)
+
+
+def test_flash_md_langevin_fix_center_of_mass_and_temperature(tmp_path, monkeypatch, x64):
+    """perform_md_flash wires fix_center_of_mass (not center_velocity) to nvt_langevin
+    and load_state on restart, and reports temperature using 3*N - 3 active DOF when
+    COM removal is active."""
+    import dataclasses
+    from ase.build import molecule
+    from ase.io import write
+    import jax_md
+    from jax_md import units
+    import so3lr.cli.so3lr_md as so3lr_md
+    import so3lr.flash.md as flash_md
+
+    atoms = molecule("H2O")
+    xyz = tmp_path / "h2o.xyz"
+    write(xyz, atoms)
+    kB = units.metal_unit_system()["temperature"]
+    native_fix_com = so3lr_md._langevin_state_supports_fix_com()
+
+    seen_langevin = []
+    orig_nvt_langevin = jax_md.simulate.nvt_langevin
+
+    def spy_nvt_langevin(*a, **kw):
+        seen_langevin.append(dict(kw))
+        return orig_nvt_langevin(*a, **kw)
+
+    seen_load_state = []
+    orig_load_state = flash_md.load_state
+
+    def spy_load_state(*a, **kw):
+        seen_load_state.append(dict(kw))
+        return orig_load_state(*a, **kw)
+
+    recorded = []
+    orig_report = flash_md.report_md_row
+
+    def spy_report(reporter, step, ke, pe, h, temp, per_step, **kw):
+        recorded.append((step, float(ke), float(temp)))
+        return orig_report(reporter, step, ke, pe, h, temp, per_step, **kw)
+
+    monkeypatch.setattr(flash_md, "_problem", lambda *a, **k: None)
+    monkeypatch.setattr(flash_md, "build_engine", lambda *a, **k: (_harmonic_flash_engine(atoms.positions), False))
+    monkeypatch.setattr(jax_md.simulate, "nvt_langevin", spy_nvt_langevin)
+    monkeypatch.setattr(flash_md, "load_state", spy_load_state)
+    monkeypatch.setattr(flash_md, "report_md_row", spy_report)
+
+    for flag in (True, False):
+        seen_langevin.clear()
+        seen_load_state.clear()
+        recorded.clear()
+        ckpt1 = tmp_path / f"ckpt_{flag}_1.npz"
+        ckpt2 = tmp_path / f"ckpt_{flag}_2.npz"
+        base = dict(
+            input_file=str(xyz),
+            output_file=str(tmp_path / f"out_{flag}_1.xyz"),
+            output_format="extxyz",
+            log_file=str(tmp_path / f"run_{flag}_1.log"),
+            ensemble="nvt-langevin",
+            engine="flash",
+            precision="float64",
+            md_cycles=1,
+            md_steps=3,
+            md_dt=0.0005,
+            md_T=300.0,
+            langevin_thermo=10.0,
+            langevin_removecmmotion=flag,
+            relax_before_run=False,
+            save_buffer=1,
+            seed=1,
+            restart_save_path=str(ckpt1),
+        )
+        flash_md.perform_md_flash(base, restart=False, atoms=atoms)
+        assert seen_langevin
+        assert "center_velocity" not in seen_langevin[0]
+        assert seen_langevin[0]["fix_center_of_mass"] is flag
+
+        expected_dof = 6.0 if (flag and native_fix_com) else 9.0
+        assert len(recorded) == 2
+        for _, ke, temp in recorded:
+            assert temp == pytest.approx((2.0 * ke / expected_dof) / kB, rel=1e-6)
+
+        # Restart preserves fix_center_of_mass=flag via load_state and temperature DOF.
+        recorded.clear()
+        flash_md.perform_md_flash(
+            dict(
+                base,
+                output_file=str(tmp_path / f"out_{flag}_2.xyz"),
+                log_file=str(tmp_path / f"run_{flag}_2.log"),
+                restart_load_path=str(ckpt1),
+                restart_save_path=str(ckpt2),
+            ),
+            restart=True,
+            atoms=atoms,
+        )
+        assert seen_load_state and seen_load_state[-1]["fix_center_of_mass"] is flag
+        for _, ke, temp in recorded:
+            assert temp == pytest.approx((2.0 * ke / expected_dof) / kB, rel=1e-6)
+        if flag and native_fix_com:
+            post = np.load(ckpt2)
+            np.testing.assert_allclose(np.asarray(post["momentum"]).sum(axis=0), 0.0, atol=1e-10)
+
+    # On older jax-md without NVTLangevinState.fix_center_of_mass, also verify Flash's
+    # quantities() divides by 3*N - 3 when a state carries fix_center_of_mass=True.
+    if not native_fix_com:
+        @jax.tree_util.register_pytree_node_class
+        @dataclasses.dataclass
+        class _ComLangevinState:
+            position: object
+            momentum: object
+            force: object
+            mass: object
+            rng: object
+            fix_center_of_mass: bool = True
+
+            def set(self, **kw):
+                return dataclasses.replace(self, **kw)
+
+            def tree_flatten(self):
+                return (self.position, self.momentum, self.force, self.mass, self.rng), (self.fix_center_of_mass,)
+
+            @classmethod
+            def tree_unflatten(cls, aux, children):
+                return cls(*children, fix_center_of_mass=aux[0])
+
+        def _wrap_com_langevin(*a, **kw):
+            init_f, apply_f = orig_nvt_langevin(*a, **kw)
+            flag = bool(kw.get("fix_center_of_mass", False))
+
+            def init_w(*ia, **ikw):
+                s = init_f(*ia, **ikw)
+                return _ComLangevinState(s.position, s.momentum, s.force, s.mass, s.rng, flag)
+
+            def apply_w(s, **akw):
+                raw = jax_md.simulate.NVTLangevinState(s.position, s.momentum, s.force, s.mass, s.rng)
+                out = apply_f(raw, **akw)
+                return _ComLangevinState(out.position, out.momentum, out.force, out.mass, out.rng, s.fix_center_of_mass)
+
+            return init_w, apply_w
+
+        recorded.clear()
+        with monkeypatch.context() as mp:
+            mp.setattr(jax_md.simulate, "nvt_langevin", _wrap_com_langevin)
+            flash_md.perform_md_flash(
+                dict(
+                    input_file=str(xyz),
+                    output_file=str(tmp_path / "out_com_dof.xyz"),
+                    output_format="extxyz",
+                    log_file=str(tmp_path / "run_com_dof.log"),
+                    ensemble="nvt-langevin",
+                    engine="flash",
+                    precision="float64",
+                    md_cycles=1,
+                    md_steps=2,
+                    md_dt=0.0005,
+                    md_T=300.0,
+                    langevin_thermo=10.0,
+                    langevin_removecmmotion=True,
+                    relax_before_run=False,
+                    save_buffer=1,
+                    seed=1,
+                ),
+                restart=False,
+                atoms=atoms,
+            )
+        assert len(recorded) == 2
+        for _, ke, temp in recorded:
+            assert temp == pytest.approx((2.0 * ke / 6.0) / kB, rel=1e-6)

@@ -250,3 +250,151 @@ def test_fixed_atoms_on_the_flex_state():
     np.testing.assert_allclose(out.position[0], R[0] + 0.1)
     np.testing.assert_allclose(out.velocity[0], 0.)
     np.testing.assert_allclose(out.velocity[1:], state.velocity[1:])
+
+
+def test_apply_atom_constraints_updates_npt_and_flex_thermostat():
+    """apply_atom_constraints_to_state updates thermostat degrees_of_freedom,
+    mass[0], and kinetic_energy for both isotropic NPT and semi-isotropic flex NPT."""
+    from jax_md import quantity
+    from so3lr.cli.so3lr_md import apply_atom_constraints_to_state, make_mobile_mask
+
+    n_total = 6
+    mobile_mask = make_mobile_mask(np.array([4, 5]), n_total, jnp.float64)
+    mobile_dof = 6
+    R0 = jnp.linspace(0.05, 0.85, n_total * 3, dtype=jnp.float64).reshape(n_total, 3)
+    box = jnp.array([15.0, 15.0, 15.0], dtype=jnp.float64)
+    masses = jnp.full((n_total,), 12.0, dtype=jnp.float64)
+    _, shift_fn = space.periodic_general(box, fractional_coordinates=True)
+
+    def energy_fn(R, box=None, perturbation=1.0, **kwargs):
+        return 0.5 * jnp.sum((R - R0) ** 2)
+
+    dt, kT, P = 0.01, 0.025, 0.0001
+    nhc = dict(chain_length=3, chain_steps=2, sy_steps=3, tau=10.0 * dt)
+    baro = dict(nhc, tau=100.0 * dt)
+
+    # Isotropic NPT
+    init_iso, _ = simulate.npt_nose_hoover(
+        energy_fn, shift_fn, dt=dt, pressure=P, kT=kT,
+        thermostat_kwargs=nhc, barostat_kwargs=baro,
+    )
+    st_iso = init_iso(jax.random.PRNGKey(1), R0, box, mass=masses, kT=kT)
+    assert st_iso.thermostat.degrees_of_freedom == 3 * n_total
+    st_iso_c = apply_atom_constraints_to_state(
+        st_iso, mobile_mask, R0, box=box, fractional_coordinates=True
+    )
+    assert st_iso_c.thermostat.degrees_of_freedom == mobile_dof
+    assert isinstance(st_iso_c.thermostat.degrees_of_freedom, int)
+    assert float(st_iso_c.thermostat.mass[0]) == pytest.approx(
+        float(st_iso.thermostat.mass[0]) * (mobile_dof / (3 * n_total)), rel=1e-6
+    )
+    expected_ke_iso = float(quantity.kinetic_energy(momentum=st_iso_c.momentum, mass=st_iso_c.mass))
+    assert float(st_iso_c.thermostat.kinetic_energy) == pytest.approx(expected_ke_iso, rel=1e-12)
+    np.testing.assert_array_equal(np.asarray(st_iso_c.momentum[:4]), 0.0)
+
+    # Semi-isotropic flexible NPT
+    init_flex, _ = simulate.npt_nose_hoover_flex(
+        energy_fn, shift_fn, dt=dt, pressure=P, kT=kT,
+        thermostat_kwargs=nhc, barostat_kwargs=baro, coupling='semi-isotropic',
+    )
+    st_flex = init_flex(jax.random.PRNGKey(2), R0, jnp.diag(box), mass=masses, kT=kT)
+    assert st_flex.thermostat.degrees_of_freedom == 3 * n_total
+    st_flex_c = apply_atom_constraints_to_state(
+        st_flex, mobile_mask, R0, box=jnp.diag(box), fractional_coordinates=True
+    )
+    assert st_flex_c.thermostat.degrees_of_freedom == mobile_dof
+    assert isinstance(st_flex_c.thermostat.degrees_of_freedom, int)
+    assert float(st_flex_c.thermostat.mass[0]) == pytest.approx(
+        float(st_flex.thermostat.mass[0]) * (mobile_dof / (3 * n_total)), rel=1e-6
+    )
+    expected_ke_flex = float(quantity.kinetic_energy(momentum=st_flex_c.momentum, mass=st_flex_c.mass))
+    assert float(st_flex_c.thermostat.kinetic_energy) == pytest.approx(expected_ke_flex, rel=1e-12)
+    np.testing.assert_array_equal(np.asarray(st_flex_c.velocity[:4]), 0.0)
+
+
+def test_npt_flex_nose_hoover_invariant_conserved_with_frozen_atoms():
+    """On semi-isotropic flexible NPT with frozen atoms, nose_hoover_invariant
+    (using thermostat.degrees_of_freedom = 3*n_mobile) is conserved while raw
+    npt_nose_hoover_flex_invariant (which hardcodes 3*N) drifts."""
+    from types import SimpleNamespace
+    from so3lr.cli.so3lr_md import (
+        apply_atom_constraints_to_state,
+        compute_quantities,
+        make_mobile_mask,
+        nose_hoover_invariant,
+        wrap_energy_fn_with_frozen_atoms,
+    )
+
+    n_total = 6
+    mobile_mask = make_mobile_mask(np.array([4, 5]), n_total, jnp.float64)
+    mobile_dof = 6
+    box0 = jnp.diag(jnp.array([15.0, 15.0, 15.0], dtype=jnp.float64))
+    R0 = jnp.linspace(0.1, 0.8, n_total * 3, dtype=jnp.float64).reshape(n_total, 3)
+    masses = jnp.full((n_total,), 12.0, dtype=jnp.float64)
+    disp_fn, shift_fn = space.periodic_general(box0, fractional_coordinates=True)
+
+    # Smooth cell + harmonic potential using jax-md's periodic displacement so gradients
+    # with respect to fractional R stay in Cartesian units and strain derivatives are exact.
+    v0 = float(jnp.linalg.det(box0))
+
+    def raw_energy_fn(R, box=box0, perturbation=1.0, **kwargs):
+        d_cart = jax.vmap(lambda r, r0: disp_fn(r, r0, box=box, perturbation=perturbation))(R, R0)
+        eff_box = box @ perturbation if jnp.ndim(perturbation) == 2 else box * perturbation
+        vol = jnp.abs(jnp.linalg.det(eff_box))
+        return 0.5 * 0.2 * jnp.sum(d_cart ** 2) + 5.0 * (vol / v0 - 1.0) ** 2
+
+    energy_fn = wrap_energy_fn_with_frozen_atoms(
+        raw_energy_fn, mobile_mask, R0, box0, fractional_coordinates=True,
+        reference_is_cartesian=False,
+    )
+
+    unit_sys = units.metal_unit_system()
+    dt = float(0.0005 * unit_sys['time'])
+    kT = float(300.0 * unit_sys['temperature'])
+    P = float(1.0 * unit_sys['pressure'])
+    nhc = dict(chain_length=3, chain_steps=2, sy_steps=3, tau=20.0 * dt)
+    baro = dict(nhc, tau=100.0 * dt)
+
+    init_fn, apply_fn = simulate.npt_nose_hoover_flex(
+        energy_fn, shift_fn, dt=dt, pressure=P, kT=kT,
+        thermostat_kwargs=nhc, barostat_kwargs=baro, coupling='semi-isotropic',
+    )
+    state = init_fn(jax.random.PRNGKey(3), R0, box0, mass=masses, kT=kT)
+    state = apply_atom_constraints_to_state(
+        state, mobile_mask, R0, box=box0, fractional_coordinates=True, mobile_dof=mobile_dof,
+    )
+
+    dummy_nbrs = SimpleNamespace(idx=None)
+    _, _, H0, _ = compute_quantities(
+        energy_fn, state, dummy_nbrs, dummy_nbrs, state.box_position, None,
+        unit_sys, 'npt', kT, P, mobile_dof=mobile_dof,
+    )
+    H_raw0 = float(simulate.npt_nose_hoover_flex_invariant(energy_fn, state, pressure=P, kT=kT))
+
+    @jax.jit
+    def step(s):
+        s = apply_fn(s, kT=kT, pressure=P)
+        return apply_atom_constraints_to_state(
+            s, mobile_mask, R0, box=s.box_position, fractional_coordinates=True,
+            mobile_dof=mobile_dof,
+        )
+
+    state = jax.lax.fori_loop(0, 40, lambda i, s: step(s), state)
+
+    KE1, _, H1, T1 = compute_quantities(
+        energy_fn, state, dummy_nbrs, dummy_nbrs, state.box_position, None,
+        unit_sys, 'npt', kT, P, mobile_dof=mobile_dof,
+    )
+    H_direct = float(nose_hoover_invariant(
+        simulate.npt_nose_hoover_flex_invariant, energy_fn, state, kT=kT, pressure=P,
+    ))
+    H_raw1 = float(simulate.npt_nose_hoover_flex_invariant(energy_fn, state, pressure=P, kT=kT))
+
+    assert float(H1) == pytest.approx(H_direct, rel=1e-12, abs=1e-12)
+    assert float(T1) == pytest.approx((2.0 * float(KE1) / mobile_dof) / unit_sys['temperature'], rel=1e-12)
+    drift_fixed = abs(float(H1) - float(H0))
+    drift_raw = abs(H_raw1 - H_raw0)
+    assert drift_fixed < 1e-4, f'DOF-consistent flex NPT invariant drifted: {drift_fixed}'
+    assert drift_raw > 10.0 * drift_fixed, (
+        f'Expected raw flex invariant (3*N DOF) to drift more than fixed: {drift_raw} vs {drift_fixed}'
+    )
