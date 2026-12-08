@@ -1200,6 +1200,7 @@ def _execute_md(settings: Dict[str, Any], settings_source=None, long_range_note=
     prep_err = None
     try:
         prepare_cpu_engine(settings)
+        reserve_gpu(settings)       # before the display too: JAX reads the pool size when it starts
     except Exception as exc:
         prep_err = exc
     with _command_display(settings, failure='Simulation failed', log_file=settings.get('log_file'), record=True):
@@ -1208,7 +1209,6 @@ def _execute_md(settings: Dict[str, Any], settings_source=None, long_range_note=
         if settings_source is not None:
             logger.info(f'Loading settings from {settings_source}')
         log_simulation_settings(settings, long_range_note)
-        reserve_gpu(settings)       # before JAX starts
         get_hardware_info()
         time_start = time.time()
         run(settings)
@@ -1599,6 +1599,7 @@ def fire_optimization(
     prep_err = None
     try:
         prepare_cpu_engine(settings)    # engine cpu: before the display starts JAX (see _execute_md)
+        reserve_gpu(settings, task='opt')
     except Exception as exc:
         prep_err = exc
     with _command_display(settings, failure='Optimization failed', log_file=log_file, record=True,
@@ -1637,7 +1638,6 @@ def fire_optimization(
         logger.info(f"Short-range buffer:        {buffer_sr}")
         logger.info(f"Long-range buffer:         {buffer_lr}")
         logger.info("=" * 60)
-        reserve_gpu(settings, task='opt')   # before JAX starts
         get_hardware_info()
         # Run optimization
         time_start = time.time()
@@ -1887,8 +1887,15 @@ def eval_model(
     _kind = 'bundled' if _model in available_models() else 'custom path'
     # Evaluation shows the live display like MD, but keeps no run journal.
     display_settings = dict(settings, input_file=datafile, output_file=save_to)
+    prep_err = None
+    try:
+        reserve_gpu(settings, task='eval')  # before the display, whose logger starts JAX (see _execute_md)
+    except Exception as exc:
+        prep_err = exc
     with _command_display(display_settings, failure='Evaluation failed', log_file=log_file,
                           operation='evaluation', model=_model):
+        if prep_err is not None:
+            raise prep_err
         if save_to:
             Path(save_to).parent.mkdir(parents=True, exist_ok=True)
         # Log all settings
@@ -1916,8 +1923,6 @@ def eval_model(
         _log_long_range(settings, long_range_note)
         logger.info("=" * 60)
 
-        # before JAX starts: what flash may run (the structures are checked once read)
-        reserve_gpu(settings, task='eval')
         # Log hardware info
         get_hardware_info()
 
@@ -2233,9 +2238,16 @@ def tune_ewald(
     display_settings = dict(settings_dict, output_file=None)
     method = settings_dict.get('kspace_electrostatics') or settings_dict.get('kspace_dispersion')
     from so3lr.model_registry import DEFAULT_MODEL
+    prep_err = None
+    try:
+        reserve_gpu(settings_dict, task='tune')  # before the display, whose logger starts JAX (see _execute_md)
+    except Exception as exc:
+        prep_err = exc
     with _command_display(display_settings, failure='Tuning failed', log_file=settings_dict.get('log_file'),
                           operation='tuning', model=settings_dict.get('model_path') or DEFAULT_MODEL,
                           plan=f'tune {str(method).upper()} long-range settings'):
+        if prep_err is not None:
+            raise prep_err
         model_path = settings_dict.get('model_path')
         logger.info("=" * 60)
         logger.info(f"Tuner for k-space electrostatics for SO3LR (v{__version__})")
@@ -2251,7 +2263,6 @@ def tune_ewald(
         logger.info(f"Spin (unpaired e-):        {settings_dict.get('num_unpaired_electrons')}")
         logger.info(f"JIT compilation:           {'Enabled' if settings_dict.get('jit_compile') else 'Disabled'}")
 
-        reserve_gpu(settings_dict, task='tune')   # before JAX starts
         # Log hardware info
         get_hardware_info()
 

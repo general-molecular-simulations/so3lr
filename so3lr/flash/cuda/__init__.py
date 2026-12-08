@@ -430,20 +430,19 @@ class CudaKernels:
 
     def wire(self):
         """The engine's methods on these kernels: with the per-pair data kept, the layers (with
-        what the forward keeps for the backward), short-range repulsion and heads; in chunks
-        the attention alone, in the engine's layers and modes."""
+        what the forward keeps for the backward), projections, post, short-range repulsion and
+        heads; in chunks the attention alone, in the engine's layers and modes (with these
+        projections, post and heads, chunks of 16M atoms ran out of memory where the
+        engine's own fit)."""
         eng = self.eng
         eng.build = self.build
         eng._long_range = self.long_range
-        eng._project = self.project
-        eng._post = self.post
-        eng._heads = self.heads
-        eng._head_backward = self.head_backward
         if eng.statics["dtype"] == jnp.float32:
             eng._pme_spread = self.pme_spread
             eng._pme_gather = self.pme_gather
         kept = dict(_layer_forward=self.layer_forward, _layer_backward=self.layer_backward,
-                    _head_local=self.head_local)
+                    _project=self.project, _post=self.post, _heads=self.heads,
+                    _head_backward=self.head_backward, _head_local=self.head_local)
         chunked = dict(_attend=self.attend, _attention_backward_pass=self.attention_backward_pass)
         on, off = (kept, chunked) if self.chunk is None else (chunked, kept)
         for name in off:
