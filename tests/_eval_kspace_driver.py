@@ -16,6 +16,7 @@ from ase.io import read, write
 
 # Small on purpose: an agreement test, not a production setting. The cell must
 # still satisfy minimum image for the ASE calculator (heights > 2 * LR_CUTOFF).
+MODEL = 'so3lr-tauri-s'
 LR_CUTOFF, SMEARING, SPACING = 5.0, 2.0, 1.0
 A, REPS = 6.4, 2                       # 2x2x2 of a 6.4 A box: 12.8 A heights, 24 atoms
 
@@ -31,7 +32,7 @@ def box(a=A):
 
 def ase_energy(atoms, kspace):
     from so3lr import So3lrCalculator
-    kw = dict(lr_cutoff=LR_CUTOFF, calculate_stress=False, dtype=np.float64)
+    kw = dict(model=MODEL, lr_cutoff=LR_CUTOFF, calculate_stress=False, dtype=np.float64)
     if kspace:
         kw.update(kspace_electrostatics=kspace, kspace_smearing=SMEARING,
                   kspace_spacing=SPACING)
@@ -46,8 +47,8 @@ def eval_energies(atoms_list, kspace, tmp, tag):
     out = Path(tmp) / f'{tag}_pred.extxyz'
     write(str(src), atoms_list)
     evaluate_so3lr_on(datafile=str(src), batch_size=1, lr_cutoff=LR_CUTOFF,
-                      jit_compile=True, save_to=str(out), precision='float64',
-                      targets='energy', overwrite=True,
+                      model_path=MODEL, jit_compile=True, save_to=str(out),
+                      precision='float64', targets='energy', overwrite=True,
                       kspace_electrostatics=kspace, kspace_smearing=SMEARING,
                       kspace_spacing=SPACING)
     # eval writes its prediction to info['energy_so3lr']; info['energy'] is the

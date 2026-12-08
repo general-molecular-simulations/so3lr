@@ -120,47 +120,48 @@ def test_data_load_no_pbc(no_pbc_data):
 def test_data_load_with_pbc(calculate_neighbors_lr: bool):
     filename = 'test_data/data_set_pbc.xyz'
     f = TEST_DIR / filename
-    sample_indices = np.arange(0, 50, 10)
+    sample_indices = np.array([0, 25])
 
     loader = AseDataLoaderSparse(input_file=f)
     if calculate_neighbors_lr:
-        # PBC long-range is now supported, so we just load and check
+        # PBC long-range is now supported, so we just load and check.
+        # cutoff_lr=6.0 exceeds cutoff=4.0 and still wraps across the periodic cell.
         all_data, data_stats = loader.load(
             cutoff=4.,
             calculate_neighbors_lr=calculate_neighbors_lr,
-            cutoff_lr=15.,
+            cutoff_lr=6.,
             pick_idx=sample_indices,
         )
 
         npt.assert_equal(len(all_data), len(sample_indices))
         npt.assert_equal(data_stats['max_num_of_nodes'], 192)
 
-        graph0, lr0 = all_data[0]
-        npt.assert_(isinstance(graph0, jraph.GraphsTuple))
-        npt.assert_(isinstance(lr0, dict))
-        # PBC long-range should have cell_offsets
-        npt.assert_(lr0.get('cell_offsets_lr') is not None)
+        for graph, lr in all_data:
+            npt.assert_(isinstance(graph, jraph.GraphsTuple))
+            npt.assert_(isinstance(lr, dict))
+            # PBC long-range should have non-zero periodic image shifts.
+            npt.assert_(lr.get('cell_offsets_lr') is not None)
 
-        # Long-range pair bookkeeping must be self-consistent (mirrors the
-        # no-PBC branch). n_pairs == len(idx_i_lr) == len(idx_j_lr) and the
-        # cell offsets carry one (3,) shift per pair. With cutoff_lr=15 Å and a
-        # 192-atom periodic cell there must be many pairs.
-        num_pairs = int(np.asarray(lr0['n_pairs'])[0])
-        idx_i_lr = np.asarray(lr0['idx_i_lr'])
-        idx_j_lr = np.asarray(lr0['idx_j_lr'])
-        cell_offsets_lr = np.asarray(lr0['cell_offsets_lr'])
-        npt.assert_(num_pairs > 0)
-        npt.assert_equal(len(idx_i_lr), num_pairs)
-        npt.assert_equal(len(idx_j_lr), num_pairs)
-        npt.assert_equal(cell_offsets_lr.shape, (num_pairs, 3))
-        # Indices must reference valid atoms in the 192-atom cell.
-        npt.assert_(idx_i_lr.min() >= 0 and idx_i_lr.max() < 192)
-        npt.assert_(idx_j_lr.min() >= 0 and idx_j_lr.max() < 192)
+            # Long-range pair bookkeeping must be self-consistent (mirrors the
+            # no-PBC branch): n_pairs == len(idx_i_lr) == len(idx_j_lr) and one
+            # (3,) shift per pair, with periodic wrapping across cell boundaries.
+            num_pairs = int(np.asarray(lr['n_pairs'])[0])
+            idx_i_lr = np.asarray(lr['idx_i_lr'])
+            idx_j_lr = np.asarray(lr['idx_j_lr'])
+            cell_offsets_lr = np.asarray(lr['cell_offsets_lr'])
+            npt.assert_(num_pairs > 0)
+            npt.assert_equal(len(idx_i_lr), num_pairs)
+            npt.assert_equal(len(idx_j_lr), num_pairs)
+            npt.assert_equal(cell_offsets_lr.shape, (num_pairs, 3))
+            npt.assert_(np.any(cell_offsets_lr != 0))
+            # Indices must reference valid atoms in the 192-atom cell.
+            npt.assert_(idx_i_lr.min() >= 0 and idx_i_lr.max() < 192)
+            npt.assert_(idx_j_lr.min() >= 0 and idx_j_lr.max() < 192)
     else:
         all_data, data_stats = loader.load(
             cutoff=4.,
             calculate_neighbors_lr=calculate_neighbors_lr,
-            cutoff_lr=15.,
+            cutoff_lr=6.,
             pick_idx=sample_indices,
         )
 

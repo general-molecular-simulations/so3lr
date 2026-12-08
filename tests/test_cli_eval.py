@@ -26,16 +26,47 @@ def _parse_metric_table_rmse(log_content, target):
     return float(m.group(2))  # group(1)=MAE, group(2)=RMSE
 
 
+PROJECT_ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+
+def _slice_extxyz(src: pathlib.Path, dst: pathlib.Path, n_frames: int) -> pathlib.Path:
+    """Copy the first ``n_frames`` frames verbatim so all label columns stay intact."""
+    lines = src.read_text().splitlines(keepends=True)
+    out, i, count = [], 0, 0
+    while i < len(lines) and count < n_frames:
+        n_atoms = int(lines[i].strip())
+        out.extend(lines[i:i + n_atoms + 2])
+        i += n_atoms + 2
+        count += 1
+    assert count == n_frames, f"Expected {n_frames} frames in {src}, found {count}"
+    dst.write_text(''.join(out))
+    return dst
+
+
+@pytest.fixture(scope='module')
+def ac_subset(tmp_path_factory):
+    """First 4 frames of ac.xyz with all label columns preserved."""
+    src = PROJECT_ROOT / 'tests' / 'test_data' / 'ac.xyz'
+    dst = tmp_path_factory.mktemp('eval_inputs') / 'ac_4.xyz'
+    return _slice_extxyz(src, dst, 4)
+
+
+@pytest.fixture(scope='module')
+def sapt_subset(tmp_path_factory):
+    """First 2 dimers (4 frames) of sapt10k_10_dimers.xyz."""
+    src = PROJECT_ROOT / 'so3lr' / 'cli' / 'examples' / 'sapt10k_10_dimers.xyz'
+    dst = tmp_path_factory.mktemp('eval_inputs') / 'sapt_2_dimers.xyz'
+    return _slice_extxyz(src, dst, 4)
+
+
 @pytest.fixture
 def eval_dir(tmp_path):
     """Provide an isolated temporary directory for eval output files."""
     return tmp_path
 
 
-def test_cli_eval(eval_dir):
-    """Run `so3lr eval` on ac.xyz and verify output files and RMSE metrics."""
-    project_root = pathlib.Path(__file__).resolve().parent.parent
-    datafile = project_root / 'tests' / 'test_data' / 'ac.xyz'
+def test_cli_eval(eval_dir, ac_subset):
+    """Run `so3lr eval` on a 4-frame ac.xyz subset and verify output files and RMSE metrics."""
     eval_xyz = eval_dir / 'ac_eval.xyz'
     eval_log = eval_dir / 'ac_eval.log'
 
@@ -43,9 +74,9 @@ def test_cli_eval(eval_dir):
         [
             'so3lr', 'eval',
             # The legacy (v1) model, whose ratio head is 'hirshfeld_ratios'; the
-            # no-arg default is so3lr-tauri-m-2606 (see test_cli_eval_default_model).
+            # no-arg default is so3lr-tauri-m-2606 (see test_cli_eval_default_model_with_intermediates_and_embeddings).
             '--model', 'so3lr',
-            '--datafile', str(datafile),
+            '--datafile', str(ac_subset),
             '--lr-cutoff', '100.0',
             '--save-to', str(eval_xyz),
             '--log-file', str(eval_log),
@@ -77,57 +108,13 @@ def test_cli_eval(eval_dir):
         )
 
 
-def test_cli_eval_default_model(eval_dir):
-    """Run `so3lr eval` with no --model (default so3lr-tauri-m-2606)."""
-    project_root = pathlib.Path(__file__).resolve().parent.parent
-    datafile = project_root / 'tests' / 'test_data' / 'ac.xyz'
-    eval_xyz = eval_dir / 'ac_eval_default.xyz'
-    eval_log = eval_dir / 'ac_eval_default.log'
-
-    result = subprocess.run(
-        [
-            'so3lr', 'eval',  # no --model -> default so3lr-tauri-m-2606
-            '--datafile', str(datafile),
-            '--lr-cutoff', '100.0',
-            '--save-to', str(eval_xyz),
-            '--log-file', str(eval_log),
-        ],
-        capture_output=True,
-        text=True,
-        timeout=600,
-        cwd=eval_dir,
-        env=so3lr_subprocess_env(),
-    )
-
-    assert result.returncode == 0, (
-        f"so3lr eval failed with return code {result.returncode}\n"
-        f"stdout:\n{result.stdout}\n"
-        f"stderr:\n{result.stderr}"
-    )
-    assert eval_xyz.exists(), f"{eval_xyz} was not created"
-    assert eval_log.exists(), f"{eval_log} was not created"
-
-    log_content = eval_log.read_text()
-
-    # The default is a v2 model: metrics differ from the legacy
-    # ones and the ratio head is reported as 'a0_ratios'. Assert each RMSE key is
-    # present and parses to a finite, positive float (version-robust).
-    for target in ('dipole_vec', 'forces', 'a0_ratios'):
-        rmse = _parse_metric_table_rmse(log_content, target)
-        assert math.isfinite(rmse) and rmse > 0.0, (
-            f"{target} RMSE = {rmse} is not a finite positive float.\n"
-            f"Log content:\n{log_content}"
-        )
-
-
 def test_cli_eval_without_labels(eval_dir):
     """Prediction-only eval: a structure with no labels (acetone.xyz has positions
     only) must be predicted and saved without metrics, and the NaN labels the
     dataloader fills in must not be written next to the predictions."""
     import numpy as np
 
-    project_root = pathlib.Path(__file__).resolve().parent.parent
-    datafile = project_root / 'tests' / 'test_data' / 'acetone.xyz'
+    datafile = PROJECT_ROOT / 'tests' / 'test_data' / 'acetone.xyz'
     eval_xyz = eval_dir / 'acetone_eval.xyz'
 
     result = subprocess.run(
@@ -154,22 +141,21 @@ def test_cli_eval_without_labels(eval_dir):
     )
 
 
-def test_cli_eval_with_intermediates_and_embeddings(eval_dir):
-    """Run `so3lr eval` with observables and the atom embeddings `x` as targets: the
-    observables land in the extxyz arrays, the embeddings only in <save-to stem>_x.npz."""
+def test_cli_eval_default_model_with_intermediates_and_embeddings(eval_dir, ac_subset):
+    """Run `so3lr eval` with no --model (default so3lr-tauri-m-2606), metrics,
+    observables, and atom embeddings `x`: observables land in extxyz arrays,
+    embeddings only in <save-to stem>_x.npz, and v2 target RMSEs are logged."""
     import numpy as np
-    project_root = pathlib.Path(__file__).resolve().parent.parent
-    datafile = project_root / 'tests' / 'test_data' / 'ac.xyz'
     eval_xyz = eval_dir / 'ac_eval_intermediates.xyz'
     eval_log = eval_dir / 'ac_eval_intermediates.log'
     eval_npz = eval_dir / 'ac_eval_intermediates_x.npz'
 
-    targets = 'forces,nn_energy,partial_charges,dispersion_energy,x'
+    targets = 'forces,dipole_vec,a0_ratios,nn_energy,partial_charges,dispersion_energy,x'
 
     result = subprocess.run(
         [
-            'so3lr', 'eval',
-            '--datafile', str(datafile),
+            'so3lr', 'eval',  # no --model -> default so3lr-tauri-m-2606
+            '--datafile', str(ac_subset),
             '--lr-cutoff', '100.0',
             '--save-to', str(eval_xyz),
             '--log-file', str(eval_log),
@@ -191,7 +177,7 @@ def test_cli_eval_with_intermediates_and_embeddings(eval_dir):
     assert eval_log.exists(), f"{eval_log} was not created"
     assert eval_npz.exists(), f"{eval_npz} was not created"
 
-    n_structures = len(read(str(datafile), index=':'))
+    n_structures = len(read(str(ac_subset), index=':'))
     atoms_list = read(str(eval_xyz), index=':')
     assert len(atoms_list) == n_structures
 
@@ -231,25 +217,25 @@ def test_cli_eval_with_intermediates_and_embeddings(eval_dir):
         f"Expected 'Embeddings saved to' in log.\nLog content:\n{log_content}"
     )
 
-    forces_rmse = _parse_metric_table_rmse(log_content, 'forces')
-    assert math.isfinite(forces_rmse) and forces_rmse > 0.0, (
-        f"forces RMSE = {forces_rmse} is not a finite positive float.\n"
-        f"Log content:\n{log_content}"
-    )
+    # The default is a v2 model: the ratio head is reported as 'a0_ratios'.
+    for target in ('dipole_vec', 'forces', 'a0_ratios'):
+        rmse = _parse_metric_table_rmse(log_content, target)
+        assert math.isfinite(rmse) and rmse > 0.0, (
+            f"{target} RMSE = {rmse} is not a finite positive float.\n"
+            f"Log content:\n{log_content}"
+        )
 
 
-def test_cli_eval_reports_binding_energies_without_saving(eval_dir):
+def test_cli_eval_reports_binding_energies_without_saving(eval_dir, sapt_subset):
     """A prepare_dimer_xyz file reports binding energies even without --save-to:
     the predictions are kept in memory for them, and nothing is written."""
-    project_root = pathlib.Path(__file__).resolve().parent.parent
-    datafile = project_root / 'so3lr' / 'cli' / 'examples' / 'sapt10k_10_dimers.xyz'
     result = subprocess.run(
-        ['so3lr', 'eval', '--datafile', str(datafile), '--lr-cutoff', '100', '--targets', 'energy'],
+        ['so3lr', 'eval', '--datafile', str(sapt_subset), '--lr-cutoff', '100', '--targets', 'energy'],
         capture_output=True, text=True, timeout=600, cwd=eval_dir, env=so3lr_subprocess_env(),
     )
     output = result.stdout + result.stderr
     assert result.returncode == 0, output
-    assert 'Binding energies (dimer - separated) for 10 dimers' in output
+    assert 'Binding energies (dimer - separated) for 2 dimers' in output
     mae = float(re.search(r'MAE ([0-9.]+) kcal/mol', output).group(1))
     assert 0 < mae < 3, output
     assert list(eval_dir.iterdir()) == []

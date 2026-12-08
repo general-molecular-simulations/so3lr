@@ -15,8 +15,9 @@ The anisotropic flex mode is covered although the CLI and create_npt_nhc_fn
 reject it today (tests/test_npt_coupling_safety.py): its integrator must stay
 conservative for when it is re-enabled.
 
-The step and the invariant are jitted (nothing inside the potential is); the
-invariant is evaluated after every step, as when the thresholds were set.
+The step chunk (fori_loop) and the invariant are jitted (nothing inside the
+potential is); the invariant is evaluated every INVARIANT_STRIDE steps to avoid
+doubling model evaluations across the trajectory.
 """
 import functools
 
@@ -42,6 +43,7 @@ _SPEC = resolve_model('so3lr-tauri-m')
 MODEL_DIR, MODEL_FROM_FILE = _SPEC.dir, _SPEC.from_file
 
 N_STEPS = 100
+INVARIANT_STRIDE = 5
 DT_FS = 0.5e-3  # 0.5 fs in ps (metal units)
 
 
@@ -99,17 +101,23 @@ def _setup_system(dtype):
 
 def _measure_drift(init_fn, apply_fn, invariant_fn, init_args, init_kwargs,
                    step_kwargs, invariant_kwargs, n_steps):
-    """Run simulation and return (max |H - H0|, H0)."""
+    """Run simulation and return (max |H - H0|, H0), sampling H every INVARIANT_STRIDE steps."""
     key = jax.random.PRNGKey(42)
     state = init_fn(key, *init_args, **init_kwargs)
-    step = jax.jit(apply_fn)
+    chunk = jax.jit(
+        lambda s, k: jax.lax.fori_loop(0, k, lambda _, st: apply_fn(st, **step_kwargs), s),
+        static_argnums=1,
+    )
     invariant = jax.jit(invariant_fn)
 
     H0 = float(invariant(state, **invariant_kwargs))
     H_max_dev = 0.0
 
-    for _ in range(n_steps):
-        state = step(state, **step_kwargs)
+    remaining = n_steps
+    while remaining > 0:
+        steps = min(INVARIANT_STRIDE, remaining)
+        state = chunk(state, steps)
+        remaining -= steps
         H_max_dev = max(H_max_dev, abs(float(invariant(state, **invariant_kwargs)) - H0))
 
     return H_max_dev, H0

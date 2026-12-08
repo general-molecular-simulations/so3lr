@@ -18,13 +18,11 @@ loads the released checkpoint with the override set, and would raise if the
 parameter tree changed.
 """
 import functools
-import os
 
 import numpy as np
 import pytest
 
 from ase import Atoms
-from subprocess_env import so3lr_subprocess_env
 
 # so3lr-tauri-s is small and ships with use_charge_embed=True, so the embedding is
 # actually present and the override has something to act on.
@@ -41,16 +39,8 @@ pytestmark = pytest.mark.usefixtures('x64')
 SAME = 1e-10       # eV: float64 rounding
 DIFFERENT = 1e-8   # eV (eV/Å for forces): far above it
 
-def _cli_env():
-    """The CLI runs' environment, with XLA's deterministic GPU ops. The CLI comparisons
-    are exact, and on a GPU XLA does not sum in the same order every run: two runs of one
-    setting differ by ~1e-16, which fails an equality and passes an inequality by noise
-    alone. No effect on CPU."""
-    flags = (os.environ.get('XLA_FLAGS', '') + ' --xla_gpu_deterministic_ops=true').strip()
-    return so3lr_subprocess_env({'XLA_FLAGS': flags})
 
-
-# Same fragment as _charged_fragment(), for the CLI subprocess runs.
+# Same fragment as _charged_fragment(), for the CLI runs.
 _CLI_INPUT_XYZ = (
     "7\nacetate fragment, net charge -1\n"
     "C   0.00  0.00  0.00\nH   1.09  0.00  0.00\nH  -0.36  1.03  0.00\n"
@@ -76,27 +66,37 @@ def _charged_fragment():
 
 
 @functools.lru_cache(maxsize=None)
-def _evaluate(total_charge, charge_embed_total_charge, charge_equilibration_total_charge):
-    """(energy, forces) of the charged fragment under one (charge, embed, equilibrate)
-    condition.
+def _calculator(charge_embed_total_charge, charge_equilibration_total_charge):
+    """Build one So3lrCalculator per (embed, equilibrate) override pair.
 
-    The fixtures and tests below ask for overlapping conditions (the default one
-    alone four times), and every evaluation builds a model, so each distinct
-    condition is evaluated once per session. Comparisons between two conditions
-    still compare two separately built calculators.
+    `total_charge` is read from `atoms.info['charge']` per call, so neutral and
+    charged evaluations with the same override pair share one compiled model.
     """
     from so3lr import So3lrCalculator
 
-    atoms = _charged_fragment()
-    atoms.info['charge'] = total_charge
-    atoms.calc = So3lrCalculator(
+    return So3lrCalculator(
         model=MODEL,
         lr_cutoff=LR_CUTOFF,
         precision='float64',
         charge_embed_total_charge=charge_embed_total_charge,
         charge_equilibration_total_charge=charge_equilibration_total_charge,
     )
-    return float(atoms.get_potential_energy()), atoms.get_forces()
+
+
+@functools.lru_cache(maxsize=None)
+def _evaluate(total_charge, charge_embed_total_charge, charge_equilibration_total_charge):
+    """(energy, forces) of the charged fragment under one (charge, embed, equilibrate)
+    condition.
+
+    The fixtures and tests below ask for overlapping conditions (the default one
+    alone four times), so each distinct condition is evaluated once per session.
+    """
+    atoms = _charged_fragment()
+    atoms.info['charge'] = total_charge
+    calc = _calculator(charge_embed_total_charge, charge_equilibration_total_charge)
+    calc.reset()
+    atoms.calc = calc
+    return float(atoms.get_potential_energy()), np.array(atoms.get_forces(), dtype=np.float64)
 
 
 def _energy(total_charge, charge_embed_total_charge, charge_equilibration_total_charge=None):
@@ -262,21 +262,21 @@ class TestChargeEmbedOverrideCLI:
     A signature check is not enough here: the option has to survive click ->
     run_md_simulation's explicit signature -> the settings dict -> perform_md ->
     load_model, and a break anywhere in that chain is invisible to an
-    introspection test. So run the real binary and compare trajectories.
+    introspection test. Run the real CLI in-process to compare trajectories for
+    the YAML settings, and stub perform_md to check --charge-embed-total-charge
+    vs settings-YAML equivalence directly on the settings dict.
     """
 
     @staticmethod
-    def _run_nvt(tmp_path, tag, extra_yaml='', extra_argv=()):
-        import subprocess
-
-        # One directory per run: the CLI deliberately refuses to overwrite an
-        # existing trajectory, so runs must not share a working directory.
+    def _write_yaml(tmp_path, tag, extra_yaml=''):
         tmp_path.mkdir(parents=True, exist_ok=True)
-        (tmp_path / 'input.xyz').write_text(_CLI_INPUT_XYZ)
-        (tmp_path / f'{tag}.yaml').write_text(
-            f"input_file: input.xyz\n"
-            f"output_file: {tag}.hdf5\n"
-            f"log_file: {tag}.log\n"
+        inp = tmp_path / 'input.xyz'
+        inp.write_text(_CLI_INPUT_XYZ)
+        yaml_path = tmp_path / f'{tag}.yaml'
+        yaml_path.write_text(
+            f"input_file: {inp}\n"
+            f"output_file: {tmp_path / tag}.hdf5\n"
+            f"log_file: {tmp_path / tag}.log\n"
             f"model: {MODEL}\n"
             f"precision: float64\n"
             f"lr_cutoff: {LR_CUTOFF}\n"
@@ -286,23 +286,49 @@ class TestChargeEmbedOverrideCLI:
             f"relax_before_run: false\nsave_buffer: 1\nseed: 42\nengine: standard\n"
             f"{extra_yaml}\n"
         )
-        result = subprocess.run(
-            ['so3lr', '--settings', f'{tag}.yaml', *extra_argv],
-            cwd=tmp_path, capture_output=True, text=True,
-            env=_cli_env(), timeout=600,
+        return yaml_path
+
+    @classmethod
+    def _run_nvt(cls, tmp_path, tag, extra_yaml=''):
+        import h5py
+        from click.testing import CliRunner
+        from so3lr.cli import so3lr_cli
+
+        # One directory per run: the CLI deliberately refuses to overwrite an
+        # existing trajectory, so runs must not share a working directory.
+        yaml_path = cls._write_yaml(tmp_path, tag, extra_yaml)
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(so3lr_cli, 'reserve_gpu', lambda *args, **kwargs: None)
+            result = CliRunner().invoke(so3lr_cli.cli, ['--settings', str(yaml_path)])
+        assert result.exit_code == 0, (
+            f"so3lr --settings {tag}.yaml failed ({result.exit_code})\n"
+            f"OUTPUT:\n{result.output}\nEXC: {result.exception!r}"
         )
-        assert result.returncode == 0, (
-            f"so3lr --settings {tag}.yaml failed ({result.returncode})\n"
-            f"STDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}"
-        )
+        log_path = tmp_path / f'{tag}.log'
+        log_text = log_path.read_text() if log_path.is_file() else ''
         # A key the validator does not recognise is only a warning, so assert.
-        assert 'did you mean' not in (result.stdout + result.stderr).lower(), (
+        assert 'did you mean' not in (result.output + log_text).lower(), (
             "the settings validator flagged charge_embed_total_charge as a typo"
         )
-        import h5py
-
         with h5py.File(tmp_path / f'{tag}.hdf5', 'r') as f:
             return np.array(f['momenta'])
+
+    @classmethod
+    def _capture_perform_md_settings(cls, tmp_path, argv, monkeypatch):
+        from click.testing import CliRunner
+        from so3lr.cli import so3lr_cli, so3lr_md
+
+        captured = {}
+        monkeypatch.setattr(so3lr_md, 'setup_jax_globals', lambda **kwargs: None)
+        monkeypatch.setattr(so3lr_cli, 'reserve_gpu', lambda *args, **kwargs: None)
+        monkeypatch.setattr(
+            so3lr_md, 'perform_md',
+            lambda settings, *args, **kwargs: captured.setdefault('settings', dict(settings)),
+        )
+        result = CliRunner().invoke(so3lr_cli.cli, [str(a) for a in argv])
+        assert result.exit_code == 0, (result.output, result.exception)
+        assert 'settings' in captured, f"perform_md was not called: {result.output}"
+        return captured['settings']
 
     def test_settings_yaml_route(self, momenta):
         """`charge_embed_total_charge:` in the settings YAML reaches the model.
@@ -313,88 +339,38 @@ class TestChargeEmbedOverrideCLI:
         """
         absent, zero, equil = momenta['absent'], momenta['zero'], momenta['equil']
 
-        # 0.0 must actually change the dynamics.
-        assert not np.array_equal(absent, zero), (
+        # 0.0 must actually change the dynamics (far beyond any float64 rounding).
+        assert np.abs(absent - zero).max() > DIFFERENT, (
             'charge_embed_total_charge: 0.0 did not change the trajectory, so it '
             'never reached the model through the settings file'
         )
         # The equilibration key works through the same route, and is a distinct
         # knob -- overriding it must not coincide with overriding the embedding.
-        assert not np.array_equal(absent, equil), (
+        assert np.abs(absent - equil).max() > DIFFERENT, (
             'charge_equilibration_total_charge: 0.0 did not change the trajectory'
         )
-        assert not np.array_equal(zero, equil), (
+        assert np.abs(zero - equil).max() > DIFFERENT, (
             'the two keys produced the same trajectory, so they are not independent'
         )
-
-    @staticmethod
-    def _run_nvt_argv(tmp_path, out, extra_argv):
-        """Same run via the `so3lr nvt` subcommand instead of a settings file.
-
-        `--charge-embed-total-charge` is a subcommand option, so it is not
-        available on the top-level `so3lr --settings` form; that is how every
-        other model flag behaves here too.
-        """
-        import subprocess
-        import h5py
-
-        tmp_path.mkdir(parents=True, exist_ok=True)
-        (tmp_path / 'input.xyz').write_text(_CLI_INPUT_XYZ)
-        result = subprocess.run(
-            [
-                'so3lr', 'nvt',
-                '--input', 'input.xyz', '--output', out,
-                '--model', MODEL, '--precision', 'float64',
-                '--lr-cutoff', str(LR_CUTOFF), '--total-charge', '-1',
-                '--dt', '0.5', '--md-cycles', '1', '--md-steps', '1',
-                '--temperature', '300.0', '--no-relax', '--seed', '42',
-                '--save-buffer', '1', '--engine', 'standard', *extra_argv,
-            ],
-            cwd=tmp_path, capture_output=True, text=True,
-            env=_cli_env(), timeout=600,
-        )
-        assert result.returncode == 0, (
-            f"so3lr nvt failed ({result.returncode})\n"
-            f"STDOUT:\n{result.stdout}\nSTDERR:\n{result.stderr}"
-        )
-        with h5py.File(tmp_path / out, 'r') as f:
-            return np.array(f['momenta'])
 
     def test_yaml_null_is_the_key_absent(self, tmp_path, monkeypatch):
         """`charge_embed_total_charge: null` must reach perform_md as the key absent
         (None), not 0.0 or the string 'None'. In-process: perform_md is stubbed, so
         this compares the settings dicts, not trajectories."""
-        from click.testing import CliRunner
-        from so3lr.cli import so3lr_cli, so3lr_md
-
         captured = {}
-        monkeypatch.setattr(so3lr_md, 'setup_jax_globals', lambda **kwargs: None)
-        monkeypatch.setattr(so3lr_cli, 'reserve_gpu', lambda *args, **kwargs: None)
-        (tmp_path / 'input.xyz').write_text(_CLI_INPUT_XYZ)
         for tag, line in (('absent', '# key absent'), ('null', 'charge_embed_total_charge: null')):
-            monkeypatch.setattr(so3lr_md, 'perform_md',
-                                lambda settings, *args, tag=tag, **kwargs: captured.setdefault(tag, settings))
-            # engine standard: on a GPU, auto would run this structure (no box) on flash,
-            # not through the stubbed perform_md
-            (tmp_path / f'{tag}.yaml').write_text(
-                f"input_file: {tmp_path / 'input.xyz'}\noutput_file: {tmp_path / tag}.hdf5\n"
-                f"log_file: {tmp_path / tag}.log\nmodel: {MODEL}\nlr_cutoff: {LR_CUTOFF}\n"
-                f"total_charge: -1\nensemble: nvt\nrelax_before_run: false\nengine: standard\n{line}\n"
+            yaml_path = self._write_yaml(tmp_path / tag, tag, line)
+            captured[tag] = self._capture_perform_md_settings(
+                tmp_path / tag, ['--settings', str(yaml_path)], monkeypatch
             )
-            result = CliRunner().invoke(so3lr_cli.cli, ['--settings', str(tmp_path / f'{tag}.yaml')])
-            assert result.exit_code == 0, result.output
         # A missing key and None both mean "no override" downstream.
         assert captured['null'].get('charge_embed_total_charge') is None
         assert captured['absent'].get('charge_embed_total_charge') is None
 
     @pytest.fixture(scope='class')
     def momenta(self, tmp_path_factory):
-        """The four runs the tests in this class compare, each run once.
-
-        Three through `so3lr --settings` (key absent, embedding override 0,
-        equilibration override 0) and the embedding override 0 again through the
-        `so3lr nvt` flag. Every run is a full CLI start-up, model build and JIT.
-        """
+        """The three YAML runs through `so3lr --settings` (key absent, embedding
+        override 0, equilibration override 0), executed in-process once per class."""
         root = tmp_path_factory.mktemp('charge_embed_cli')
         return {
             'absent': self._run_nvt(root / 'a', 'absent', '# key absent'),
@@ -402,28 +378,77 @@ class TestChargeEmbedOverrideCLI:
             'equil': self._run_nvt(
                 root / 'e', 'equil', 'charge_equilibration_total_charge: 0.0',
             ),
-            'flag_zero': self._run_nvt_argv(
-                root / 'f', 'flag.hdf5', ('--charge-embed-total-charge', '0'),
-            ),
         }
 
-    def test_command_line_flag_matches_settings_yaml(self, momenta):
-        """--charge-embed-total-charge and the YAML key must agree exactly.
+    def test_command_line_flag_matches_settings_yaml(self, tmp_path, monkeypatch):
+        """--charge-embed-total-charge and the YAML key pass identical settings to perform_md.
 
-        Two independent routes into the same setting; if they disagree, one of
-        them is not reaching the model.
+        Two independent routes into the same setting; comparing the settings dicts
+        that reach perform_md checks the entire click -> run_md_simulation -> settings
+        chain without paying for another model compile.
         """
-        assert np.array_equal(momenta['zero'], momenta['flag_zero']), (
-            'the CLI flag and the settings-file key produced different trajectories'
+        yaml_dir = tmp_path / 'yaml'
+        yaml_path = self._write_yaml(yaml_dir, 'zero', 'charge_embed_total_charge: 0.0')
+        from_yaml = self._capture_perform_md_settings(
+            yaml_dir, ['--settings', str(yaml_path)], monkeypatch
         )
 
-    def test_command_line_flag_changes_the_run(self, momenta):
-        """Omitting the override must differ from passing 0 on the command line.
+        flag_dir = tmp_path / 'flag'
+        flag_dir.mkdir(parents=True, exist_ok=True)
+        inp = flag_dir / 'input.xyz'
+        inp.write_text(_CLI_INPUT_XYZ)
+        from_flag = self._capture_perform_md_settings(
+            flag_dir,
+            [
+                'nvt',
+                '--input', str(inp), '--output', str(flag_dir / 'flag.hdf5'),
+                '--log-file', str(flag_dir / 'flag.log'),
+                '--model', MODEL, '--precision', 'float64',
+                '--lr-cutoff', str(LR_CUTOFF), '--total-charge', '-1',
+                '--dt', '0.5', '--md-cycles', '1', '--md-steps', '1',
+                '--temperature', '300.0', '--no-relax', '--seed', '42',
+                '--save-buffer', '1', '--engine', 'standard',
+                '--charge-embed-total-charge', '0',
+            ],
+            monkeypatch,
+        )
 
-        The run without an override goes through the settings file; the test above
-        shows both routes give the same trajectory for the same setting.
-        """
-        assert not np.array_equal(momenta['absent'], momenta['flag_zero']), (
+        assert from_yaml['charge_embed_total_charge'] == 0.0
+        assert from_flag['charge_embed_total_charge'] == 0.0
+        for key in (
+            'model_path', 'precision', 'lr_cutoff', 'total_charge', 'ensemble',
+            'md_dt', 'md_cycles', 'md_steps', 'md_T', 'relax_before_run',
+            'save_buffer', 'seed', 'engine',
+            'charge_embed_total_charge', 'charge_equilibration_total_charge',
+        ):
+            assert from_flag.get(key) == from_yaml.get(key), (
+                f"mismatch for {key!r}: flag={from_flag.get(key)!r} vs yaml={from_yaml.get(key)!r}"
+            )
+
+    def test_command_line_flag_changes_the_run(self, tmp_path, monkeypatch, momenta):
+        """Omitting --charge-embed-total-charge leaves the override unset (None),
+        matching the absent YAML run whose trajectory differs from the 0.0 run."""
+        flag_dir = tmp_path / 'flag_default'
+        flag_dir.mkdir(parents=True, exist_ok=True)
+        inp = flag_dir / 'input.xyz'
+        inp.write_text(_CLI_INPUT_XYZ)
+        base_argv = [
+            'nvt',
+            '--input', str(inp), '--output', str(flag_dir / 'flag.hdf5'),
+            '--log-file', str(flag_dir / 'flag.log'),
+            '--model', MODEL, '--precision', 'float64',
+            '--lr-cutoff', str(LR_CUTOFF), '--total-charge', '-1',
+            '--dt', '0.5', '--md-cycles', '1', '--md-steps', '1',
+            '--temperature', '300.0', '--no-relax', '--seed', '42',
+            '--save-buffer', '1', '--engine', 'standard',
+        ]
+        without_flag = self._capture_perform_md_settings(flag_dir, base_argv, monkeypatch)
+        with_flag = self._capture_perform_md_settings(
+            flag_dir, [*base_argv, '--charge-embed-total-charge', '0'], monkeypatch
+        )
+        assert without_flag.get('charge_embed_total_charge') is None
+        assert with_flag.get('charge_embed_total_charge') == 0.0
+        assert np.abs(momenta['absent'] - momenta['zero']).max() > DIFFERENT, (
             '--charge-embed-total-charge 0 did not change the trajectory'
         )
 

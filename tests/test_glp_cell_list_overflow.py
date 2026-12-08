@@ -5,21 +5,32 @@ later crowd into one cell beyond that capacity (relaxations, MD near ions), glp 
 calculator must reallocate; otherwise pairs are silently dropped. No model is needed: the
 calculator's glp neighbour list is compared with ASE's after squeezing waters together.
 """
-from pathlib import Path
-
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from ase import Atoms
 from ase.calculators.calculator import Calculator
-from ase.io import read
 from ase.neighborlist import neighbor_list as ase_neighbor_list
 from glp import atoms_to_system
 
 from so3lr.mlff.calculators.ase_calculator import AseCalculatorSparse
 
-WATER = Path(__file__).parent / 'test_data' / 'water_64.xyz'
-CUTOFF, LR_CUTOFF = 2.5, 3.0     # short cutoffs give a 4x4x4 cell list on the 12.4 A box
+CUTOFF, LR_CUTOFF = 2.0, 2.5     # short cutoffs give a 4x4x4 cell list on the 10 A box
+
+
+def _water_box():
+    """Ten water molecules (30 atoms) spaced across a 10 A periodic box."""
+    mol = np.array([[0.0, 0.0, 0.0], [0.757, 0.586, 0.0], [-0.757, 0.586, 0.0]])
+    origins = np.array([
+        [1.0, 1.0, 1.0], [5.5, 1.0, 1.0], [1.0, 5.5, 1.0], [5.5, 5.5, 1.0],
+        [1.0, 1.0, 5.5], [5.5, 1.0, 5.5], [1.0, 5.5, 5.5], [5.5, 5.5, 5.5],
+        [3.2, 3.2, 3.2], [7.8, 7.8, 7.8],
+    ])
+    positions = np.concatenate([origin + mol for origin in origins])
+    atoms = Atoms('OH2' * len(origins), positions=positions, cell=np.eye(3) * 10.0, pbc=True)
+    atoms.wrap()
+    return atoms
 
 
 @pytest.fixture(autouse=True)
@@ -30,13 +41,13 @@ def _on_cpu():
         yield
 
 
-def squeeze(atoms, n_waters):
-    """Pull the n_waters molecules nearest to water 0 halfway towards it (molecules kept whole)."""
+def squeeze(atoms, n_waters, fraction=0.75):
+    """Pull the n_waters molecules nearest to water 0 towards it (molecules kept whole)."""
     b = atoms.copy()
     O = np.where(b.numbers == 8)[0]                # atoms are ordered O, H, H per water
     near = O[np.argsort(b.get_distances(O[0], O, mic=True))[1:n_waters + 1]]
     for o in near:
-        b.positions[o:o + 3] -= 0.5 * b.get_distance(O[0], o, mic=True, vector=True)
+        b.positions[o:o + 3] -= fraction * b.get_distance(O[0], o, mic=True, vector=True)
     return b
 
 
@@ -70,13 +81,12 @@ def exact_pairs(atoms, cutoff):
 
 
 def test_overfilled_cell_is_reallocated():
-    box = read(WATER)
-    box.wrap()
+    box = _water_box()
     calc = glp_calculator()
     glp_pairs(calc, box)                           # allocated on the original box
     allocated = calc.spatial_partitioning
 
-    squeezed = squeeze(box, 8)                     # one cell now exceeds its allocated capacity
+    squeezed = squeeze(box, 6)                     # one cell now exceeds its allocated capacity
     update = calc.spatial_partitioning.update_fn(atoms_to_system(squeezed).R, calc.neighbors,
                                                  new_cell=cell_of(squeezed))
     assert update.cell_list.reallocate, 'glp did not flag the over-full cell list'

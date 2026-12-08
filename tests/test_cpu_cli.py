@@ -15,11 +15,13 @@ import numpy as np
 import pytest
 
 DATA = pathlib.Path(__file__).parent / "test_data"
+# 2-layer S model shares the default M model's C++ kernel library with fewer layers.
+MODEL = "so3lr-tauri-s-2606"
 # water_64's 12.4 A box takes the CPU engine's minimum image up to 6.2 A (6.0 in NPT's 3% margin)
 KSPACE = dict(kspace_electrostatics="pme", kspace_smearing=1.0, kspace_spacing=1.0, kspace_dispersion="pme",
               kspace_dispersion_smearing=1.0, kspace_dispersion_spacing=1.0)
 PME = ["--lr-cutoff", "6"] + [a for k, v in KSPACE.items() for a in ("--" + k.replace("_", "-"), str(v))]
-RUN = ["--precision", "float64", "--no-relax", "--md-cycles", "2", "--md-steps", "3", "--dt", "0.5"]
+RUN = ["--model", MODEL, "--precision", "float64", "--no-relax", "--md-cycles", "2", "--md-steps", "3", "--dt", "0.5"]
 
 
 def _engine_runs():
@@ -77,7 +79,7 @@ def _verlet(atoms, steps, lr, kspace=None):
     from ase import units
     from so3lr import So3lrEngine
     kspace = kspace or {}
-    eng = So3lrEngine(atoms.numbers, precision="float64", lr_cutoff=lr, engine="standard", **kspace)
+    eng = So3lrEngine(atoms.numbers, model=MODEL, precision="float64", lr_cutoff=lr, engine="standard", **kspace)
     box = np.asarray(atoms.cell[:]) if atoms.pbc.any() else None
     m = atoms.get_masses()[:, None]
     w = m / m.sum()
@@ -173,8 +175,8 @@ def test_npt_on_the_cpu_engine_follows_neighbour_lists(tmp_path, monkeypatch, co
         d.mkdir()
         (d / "s.yaml").write_text(yaml.safe_dump(dict(
             input_file=str(DATA / "water_64.xyz"), output_file="a.hdf5", log_file="a.log", restart_save_path="a.npz",
-            ensemble="npt", npt_coupling=coupling, md_P=1.0, md_T=300.0, md_dt=0.5, md_cycles=2, md_steps=3,
-            precision="float64", relax_before_run=False, engine=engine, output_cartesian_positions=True,
+            model_path=MODEL, ensemble="npt", npt_coupling=coupling, md_P=1.0, md_T=300.0, md_dt=0.5, md_cycles=2,
+            md_steps=3, precision="float64", relax_before_run=False, engine=engine, output_cartesian_positions=True,
             lr_cutoff=6.0, **KSPACE)))
         _cli(["--settings", d / "s.yaml"], monkeypatch, d)
         with h5py.File(d / "a.hdf5") as f:
@@ -196,8 +198,8 @@ def test_opt_on_the_cpu_engine_follows_neighbour_lists(tmp_path, monkeypatch):
     for name, engine in (("cpu", "cpu"), ("ref", "standard")):
         d = tmp_path / name
         d.mkdir()
-        _cli(["opt", "--input", DATA / "water_64.xyz", "--precision", "float64", "--min-cycles", "2",
-              "--min-steps", "3", *PME, "--engine", engine, "--output", "a.xyz"], monkeypatch, d)
+        _cli(["opt", "--input", DATA / "water_64.xyz", "--model", MODEL, "--precision", "float64",
+              "--min-cycles", "2", "--min-steps", "3", *PME, "--engine", engine, "--output", "a.xyz"], monkeypatch, d)
     assert "Starting minimization (CPU engine)" in (tmp_path / "cpu" / "a.log").read_text()
     a, b = read(tmp_path / "cpu" / "a.xyz", ":"), read(tmp_path / "ref" / "a.xyz", ":")
     assert len(a) == len(b) == 3
@@ -211,8 +213,8 @@ def test_opt_on_the_cpu_engine_follows_neighbour_lists(tmp_path, monkeypatch):
 def test_cpu_engine_float32_run_and_restart(tmp_path, monkeypatch):
     """--precision float32 on the CPU engine (float32 MD state), its restart file, and a run
     continued from it: the continued run starts where the first ended."""
-    run = ["nvt", "--input", DATA / "water_64.xyz", "--precision", "float32", "--no-relax", "--md-cycles", "2",
-           "--md-steps", "2", *PME, "--engine", "cpu"]
+    run = ["nvt", "--input", DATA / "water_64.xyz", "--model", MODEL, "--precision", "float32", "--no-relax",
+           "--md-cycles", "2", "--md-steps", "2", *PME, "--engine", "cpu"]
     _cli([*run, "--output", "a.hdf5", "--restart-save", "a.npz"], monkeypatch, tmp_path)
     _cli([*run, "--output", "b.hdf5", "--restart-load", "a.npz"], monkeypatch, tmp_path)
     a, b = (tmp_path / "a.log").read_text(), (tmp_path / "b.log").read_text()
@@ -232,7 +234,7 @@ def test_cpu_engine_box_change_rebuilds_its_meshes():
     from so3lr.cli import so3lr_md
     from so3lr.flash import md as flash_md
     a = read(DATA / "water_64.xyz")
-    s = so3lr_md.setup_run(_settings(precision="float64"))
+    s = so3lr_md.setup_run(_settings(precision="float64", model_path=MODEL))
     eng = flash_md.build_engine(a, s, jnp.float64)[0]
     L0, R = np.diag(a.cell[:]).copy(), a.get_positions()
     builds, inner = eng.builds, eng.cpu

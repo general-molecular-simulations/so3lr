@@ -8,6 +8,7 @@ item, so a molecule first silently dropped the image offsets of every crystal af
 it, and a crystal first failed on the molecule's missing ones. Training with k-space
 also sized one mesh from the first periodic cell for every structure.
 """
+import functools
 import pathlib
 
 import jax
@@ -16,6 +17,7 @@ import jraph
 import numpy as np
 import numpy.testing as npt
 import pytest
+from ase import Atoms
 from ase.io import read, write
 from ml_collections import config_dict
 
@@ -31,7 +33,17 @@ MODEL, CUTOFF, LR = 'so3lr-tauri-s', 4.5, 6.0
 
 
 def _crystal():
-    return read(TEST_DATA / 'water_pbc_dummy.xyz', index=0)  # 192 atoms, 12.4 A cube
+    """24-atom periodic water box (7.0 A cube); both short- and long-range lists wrap images."""
+    a = 3.5
+    base = Atoms(
+        'OH2',
+        positions=[(0.0, 0.0, 0.0), (0.9572, 0.0, 0.0), (-0.2400, 0.9266, 0.0)],
+        cell=[a, a, a],
+        pbc=True,
+    )
+    cell = base.repeat((2, 2, 2))
+    cell.positions += np.random.default_rng(0).normal(0, 0.05, cell.positions.shape)
+    return cell
 
 
 def _molecule():
@@ -45,10 +57,26 @@ def _load(frames, tmp_path):
         cutoff=CUTOFF, cutoff_lr=LR, calculate_neighbors_lr=True, pick_idx=np.arange(len(frames)))
 
 
+@functools.lru_cache(maxsize=None)
+def _cached_calc(
+    kspace_electrostatics=None,
+    kspace_smearing=None,
+    kspace_spacing=None,
+    kspace_dispersion=None,
+    kspace_dispersion_smearing=None,
+    kspace_dispersion_spacing=None,
+):
+    """Build and JIT-compile make_so3lr once per k-space configuration."""
+    return jax.jit(make_so3lr(
+        model=MODEL, lr_cutoff=LR, calculate_forces=True,
+        kspace_electrostatics=kspace_electrostatics,
+        kspace_dispersion=kspace_dispersion,
+    ))
+
+
 def _predict(data, stats, batch_size, kspace=None, k_grid=None):
     """Energies and forces through the eval/training batching, as `so3lr eval` runs it."""
-    calc = jax.jit(make_so3lr(model=MODEL, lr_cutoff=LR, calculate_forces=True,
-                              kspace_electrostatics=kspace))
+    calc = _cached_calc(kspace_electrostatics=kspace)
     kconst = None
     if kspace is not None:
         kconst = {'k_grid': k_grid, 'k_smearing': jnp.array([2.0]),
@@ -67,25 +95,34 @@ def _predict(data, stats, batch_size, kspace=None, k_grid=None):
     return np.array(energies), forces
 
 
-@pytest.mark.parametrize('molecule_first', [True, False])
-def test_molecules_and_crystals_share_a_batch(tmp_path, molecule_first):
-    frames = [_molecule(), _crystal()] if molecule_first else [_crystal(), _molecule()]
-    data, stats = _load(frames, tmp_path)
+@pytest.fixture(scope='module')
+def mixed_mol_first(tmp_path_factory):
+    """Shared [_molecule(), _crystal()] dataset and batch_size=1 reference predictions."""
+    data, stats = _load([_molecule(), _crystal()], tmp_path_factory.mktemp('mixed_mol_first'))
     e_one, f_one = _predict(data, stats, batch_size=1)
+    return data, stats, e_one, f_one
+
+
+@pytest.mark.parametrize('molecule_first', [True, False])
+def test_molecules_and_crystals_share_a_batch(tmp_path, mixed_mol_first, molecule_first):
+    if molecule_first:
+        data, stats, e_one, f_one = mixed_mol_first
+    else:
+        data, stats = _load([_crystal(), _molecule()], tmp_path)
+        e_one, f_one = _predict(data, stats, batch_size=1)
     e_two, f_two = _predict(data, stats, batch_size=2)
     npt.assert_allclose(e_two, e_one, atol=2e-3)
     for a, b in zip(f_two, f_one):
         npt.assert_allclose(a, b, atol=2e-3)
 
 
-def test_molecule_keeps_its_energy_next_to_a_crystal(tmp_path):
+def test_molecule_keeps_its_energy_next_to_a_crystal(tmp_path, mixed_mol_first):
     """Zero cell offsets given to the molecule change none of its distances."""
     alone, stats_alone = _load([_molecule()], tmp_path)
-    mixed, stats_mixed = _load([_molecule(), _crystal()], tmp_path)
+    mixed, _, e_mixed, f_mixed = mixed_mol_first
     assert 'cell_offset' not in alone[0][0].edges
     assert 'cell_offset' in mixed[0][0].edges
     (e_alone,), (f_alone,) = _predict(alone, stats_alone, batch_size=1)
-    e_mixed, f_mixed = _predict(mixed, stats_mixed, batch_size=1)
     npt.assert_allclose(e_mixed[0], e_alone, atol=1e-4)
     npt.assert_allclose(f_mixed[0], f_alone, atol=1e-4)
 
@@ -137,6 +174,10 @@ def test_kspace_training_refuses_gas_phase_structures():
         _validate_kspace_graph_pbc(graph, padded=False)
     # in a padded batch, the padding graph is exempt
     crystal, _ = _graph(_crystal())
-    batch = jraph.pad_with_graphs(jraph.batch_np([crystal]),
-                                  n_node=200, n_edge=int(crystal.n_edge[0]) + 1, n_graph=2)
+    batch = jraph.pad_with_graphs(
+        jraph.batch_np([crystal]),
+        n_node=int(crystal.n_node[0]) + 1,
+        n_edge=int(crystal.n_edge[0]) + 1,
+        n_graph=2,
+    )
     _validate_kspace_graph_pbc(batch)
