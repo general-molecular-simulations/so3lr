@@ -344,12 +344,14 @@ def settings_problem(settings, task="md"):
             normalize_npt_coupling(s.get("npt_coupling") or "isotropic")    # isotropic or semi-isotropic
         except ValueError:
             return f"its NPT is isotropic or semi-isotropic, not {s.get('npt_coupling')}"
-    for key, nodes in (("kspace_electrostatics", "kspace_interp_nodes"),
-                       ("kspace_dispersion", "kspace_dispersion_interp_nodes")):
-        if s.get(key) not in (None, "pme"):
-            return f"it has PME but not {s.get(key)} ({key})"
-        if s.get(key) and int(s.get(nodes) or 4) != 4:
-            return f"its PME interpolates with 4 nodes, not {s.get(nodes)}"
+    for key, nodes, allowed in (("kspace_electrostatics", "kspace_interp_nodes", ("pme", "p3m")),
+                                ("kspace_dispersion", "kspace_dispersion_interp_nodes", ("pme",))):
+        method = s.get(key)
+        if method is not None and method not in allowed:
+            supported = " and ".join(m.upper() for m in allowed)
+            return f"it supports {supported}, not {method} ({key})"
+        if method and int(s.get(nodes) or 4) != 4:
+            return f"its {method.upper()} interpolates with 4 nodes, not {s.get(nodes)}"
     if ens == "npt" and not _jax_md_keeps_dudv():
         return "its NPT needs a jax-md whose NPT state carries dUdV from the previous step"
     return None

@@ -828,25 +828,41 @@ static ffi::Error LrFast3Impl(cudaStream_t stream, F64 px, F64 py, F64 pz, F64 b
 }
 
 // ===================================================================================== //
-// Fused 4-point Lagrange PME Spread & Gather (0 intermediate HBM arrays!)
+// Fused 4-point Lagrange PME & 4-node Cardinal B-spline P3M Spread & Gather (0 HBM temps!)
 // ===================================================================================== //
-__device__ __forceinline__ void pme_lag4(double u, int n, int idx[4], float w[4], float dw[4]) {
+template <bool BSPLINE>
+__device__ __forceinline__ void pme_interp4(double u, int n, int idx[4], float w[4], float* dw) {
   const double uw = wrap_box(u, (double)n);
-  const double i0d = floor(uw);
-  const int i0 = min(max((int)i0d, 0), n - 1);
-  const float x = (float)(uw - (i0d + 0.5));
+  const double id = BSPLINE ? floor(uw + 0.5) : floor(uw);
+  const int base = BSPLINE ? (min(max((int)id, 0), n) - 2) : (min(max((int)id, 0), n - 1) - 1);
+  const float x = (float)(BSPLINE ? (uw - id) : (uw - (id + 0.5)));
   const float x2 = x * x, x3 = x2 * x;
   constexpr float INV48 = 1.f / 48.f;
-  w[0]  = (-3.f  +  2.f * x + 12.f * x2 -  8.f * x3) * INV48;
-  w[1]  = (27.f  - 54.f * x - 12.f * x2 + 24.f * x3) * INV48;
-  w[2]  = (27.f  + 54.f * x - 12.f * x2 - 24.f * x3) * INV48;
-  w[3]  = (-3.f  -  2.f * x + 12.f * x2 +  8.f * x3) * INV48;
-  dw[0] = ( 2.f  + 24.f * x - 24.f * x2) * INV48;
-  dw[1] = (-54.f - 24.f * x + 72.f * x2) * INV48;
-  dw[2] = ( 54.f - 24.f * x - 72.f * x2) * INV48;
-  dw[3] = (-2.f  + 24.f * x + 24.f * x2) * INV48;
+  if constexpr (BSPLINE) {
+    w[0] = ( 1.f -  6.f * x + 12.f * x2 -  8.f * x3) * INV48;
+    w[1] = (23.f - 30.f * x - 12.f * x2 + 24.f * x3) * INV48;
+    w[2] = (23.f + 30.f * x - 12.f * x2 - 24.f * x3) * INV48;
+    w[3] = ( 1.f +  6.f * x + 12.f * x2 +  8.f * x3) * INV48;
+    if (dw) {
+      dw[0] = ( -6.f + 24.f * x - 24.f * x2) * INV48;
+      dw[1] = (-30.f - 24.f * x + 72.f * x2) * INV48;
+      dw[2] = ( 30.f - 24.f * x - 72.f * x2) * INV48;
+      dw[3] = (  6.f + 24.f * x + 24.f * x2) * INV48;
+    }
+  } else {
+    w[0] = (-3.f +  2.f * x + 12.f * x2 -  8.f * x3) * INV48;
+    w[1] = (27.f - 54.f * x - 12.f * x2 + 24.f * x3) * INV48;
+    w[2] = (27.f + 54.f * x - 12.f * x2 - 24.f * x3) * INV48;
+    w[3] = (-3.f -  2.f * x + 12.f * x2 +  8.f * x3) * INV48;
+    if (dw) {
+      dw[0] = (  2.f + 24.f * x - 24.f * x2) * INV48;
+      dw[1] = (-54.f - 24.f * x + 72.f * x2) * INV48;
+      dw[2] = ( 54.f - 24.f * x - 72.f * x2) * INV48;
+      dw[3] = ( -2.f + 24.f * x + 24.f * x2) * INV48;
+    }
+  }
   if (n >= 4) {
-    const int b = (i0 > 0) ? (i0 - 1) : (n - 1);
+    const int b = (base < 0) ? (base + n) : base;
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
       const int r = b + k;
@@ -854,10 +870,15 @@ __device__ __forceinline__ void pme_lag4(double u, int n, int idx[4], float w[4]
     }
   } else {
 #pragma unroll
-    for (int k = 0; k < 4; ++k) idx[k] = (i0 + k - 1 + n) % n;
+    for (int k = 0; k < 4; ++k) {
+      int r = (base + k) % n;
+      if (r < 0) r += n;
+      idx[k] = r;
+    }
   }
 }
 
+template <bool BSPLINE>
 __global__ void pme_spread_kernel(const double* __restrict__ px, const double* __restrict__ py,
                                   const double* __restrict__ pz, const float* __restrict__ w,
                                   const double* __restrict__ box, float* __restrict__ rho,
@@ -867,10 +888,10 @@ __global__ void pme_spread_kernel(const double* __restrict__ px, const double* _
   const float wi = w[i];
   if (wi == 0.f) return;
   int ix[4], iy[4], iz[4];
-  float wx[4], wy[4], wz[4], dmy[4];
-  pme_lag4(px[i] * ((double)n0 / box[0]), n0, ix, wx, dmy);
-  pme_lag4(py[i] * ((double)n1 / box[1]), n1, iy, wy, dmy);
-  pme_lag4(pz[i] * ((double)n2 / box[2]), n2, iz, wz, dmy);
+  float wx[4], wy[4], wz[4];
+  pme_interp4<BSPLINE>(px[i] * ((double)n0 / box[0]), n0, ix, wx, nullptr);
+  pme_interp4<BSPLINE>(py[i] * ((double)n1 / box[1]), n1, iy, wy, nullptr);
+  pme_interp4<BSPLINE>(pz[i] * ((double)n2 / box[2]), n2, iz, wz, nullptr);
 #pragma unroll
   for (int a = 0; a < 4; ++a) {
     const float wa = wi * wx[a];
@@ -885,6 +906,7 @@ __global__ void pme_spread_kernel(const double* __restrict__ px, const double* _
   }
 }
 
+template <bool BSPLINE>
 __global__ void pme_gather_kernel(const double* __restrict__ px, const double* __restrict__ py,
                                   const double* __restrict__ pz, const float* __restrict__ pot,
                                   const double* __restrict__ box, const float* __restrict__ inv_v_p,
@@ -896,9 +918,9 @@ __global__ void pme_gather_kernel(const double* __restrict__ px, const double* _
   const double sx = (double)n0 / box[0], sy = (double)n1 / box[1], sz = (double)n2 / box[2];
   int ix[4], iy[4], iz[4];
   float wx[4], wy[4], wz[4], dx[4], dy[4], dz[4];
-  pme_lag4(px[i] * sx, n0, ix, wx, dx);
-  pme_lag4(py[i] * sy, n1, iy, wy, dy);
-  pme_lag4(pz[i] * sz, n2, iz, wz, dz);
+  pme_interp4<BSPLINE>(px[i] * sx, n0, ix, wx, dx);
+  pme_interp4<BSPLINE>(py[i] * sy, n1, iy, wy, dy);
+  pme_interp4<BSPLINE>(pz[i] * sz, n2, iz, wz, dz);
   float s_phi = 0.f, s_gx = 0.f, s_gy = 0.f, s_gz = 0.f;
 #pragma unroll
   for (int a = 0; a < 4; ++a) {
@@ -927,28 +949,42 @@ __global__ void pme_gather_kernel(const double* __restrict__ px, const double* _
   gz[i]  = s_gz * (float)(sz * (double)inv_v);
 }
 
-static ffi::Error PmeSpreadImpl(cudaStream_t stream, F64 px, F64 py, F64 pz, F32 w, F64 box, RF32 rho,
-                                int64_t n0, int64_t n1, int64_t n2) {
+template <bool BSPLINE>
+static ffi::Error PmeSpreadRun(cudaStream_t stream, F64 px, F64 py, F64 pz, F32 w, F64 box, RF32 rho,
+                               int64_t n0, int64_t n1, int64_t n2) {
   const int n = (int)px.dimensions()[0];
   cudaMemsetAsync(rho->typed_data(), 0, (size_t)n0 * n1 * n2 * sizeof(float), stream);
   if (n > 0) {
-    pme_spread_kernel<<<(n + 255) / 256, 256, 0, stream>>>(
+    pme_spread_kernel<BSPLINE><<<(n + 255) / 256, 256, 0, stream>>>(
         px.typed_data(), py.typed_data(), pz.typed_data(), w.typed_data(), box.typed_data(),
         rho->typed_data(), n, (int)n0, (int)n1, (int)n2);
   }
   return launch_status();
 }
 
-static ffi::Error PmeGatherImpl(cudaStream_t stream, F64 px, F64 py, F64 pz, F32 pot, F64 box, F32 inv_v,
-                                RF32 phi, RF32 gx, RF32 gy, RF32 gz, int64_t n0, int64_t n1, int64_t n2) {
+static ffi::Error PmeSpreadImpl(cudaStream_t stream, F64 px, F64 py, F64 pz, F32 w, F64 box, RF32 rho,
+                                int64_t n0, int64_t n1, int64_t n2, int64_t bspline) {
+  return (bspline ? PmeSpreadRun<true> : PmeSpreadRun<false>)(stream, px, py, pz, w, box, rho, n0, n1, n2);
+}
+
+template <bool BSPLINE>
+static ffi::Error PmeGatherRun(cudaStream_t stream, F64 px, F64 py, F64 pz, F32 pot, F64 box, F32 inv_v,
+                               RF32 phi, RF32 gx, RF32 gy, RF32 gz, int64_t n0, int64_t n1, int64_t n2) {
   const int m = (int)px.dimensions()[0];
   if (m > 0) {
-    pme_gather_kernel<<<(m + 255) / 256, 256, 0, stream>>>(
+    pme_gather_kernel<BSPLINE><<<(m + 255) / 256, 256, 0, stream>>>(
         px.typed_data(), py.typed_data(), pz.typed_data(), pot.typed_data(), box.typed_data(),
         inv_v.typed_data(), phi->typed_data(), gx->typed_data(), gy->typed_data(), gz->typed_data(),
         m, (int)n0, (int)n1, (int)n2);
   }
   return launch_status();
+}
+
+static ffi::Error PmeGatherImpl(cudaStream_t stream, F64 px, F64 py, F64 pz, F32 pot, F64 box, F32 inv_v,
+                                RF32 phi, RF32 gx, RF32 gy, RF32 gz, int64_t n0, int64_t n1, int64_t n2,
+                                int64_t bspline) {
+  return (bspline ? PmeGatherRun<true> : PmeGatherRun<false>)(
+      stream, px, py, pz, pot, box, inv_v, phi, gx, gy, gz, n0, n1, n2);
 }
 
 }  // namespace lr_fast
@@ -978,10 +1014,10 @@ SO3LR_FFI_HANDLER(LongRangeFast3, lr_fast::LrFast3Impl,
 SO3LR_FFI_HANDLER(PmeSpread, lr_fast::PmeSpreadImpl,
     ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>()
         .Arg<F64>().Arg<F64>().Arg<F64>().Arg<F32>().Arg<F64>().Ret<F32>()
-        .Attr<int64_t>("n0").Attr<int64_t>("n1").Attr<int64_t>("n2"));
+        .Attr<int64_t>("n0").Attr<int64_t>("n1").Attr<int64_t>("n2").Attr<int64_t>("bspline"));
 
 SO3LR_FFI_HANDLER(PmeGather, lr_fast::PmeGatherImpl,
     ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>()
         .Arg<F64>().Arg<F64>().Arg<F64>().Arg<F32>().Arg<F64>().Arg<F32>()
         .Ret<F32>().Ret<F32>().Ret<F32>().Ret<F32>()
-        .Attr<int64_t>("n0").Attr<int64_t>("n1").Attr<int64_t>("n2"));
+        .Attr<int64_t>("n0").Attr<int64_t>("n1").Attr<int64_t>("n2").Attr<int64_t>("bspline"));
