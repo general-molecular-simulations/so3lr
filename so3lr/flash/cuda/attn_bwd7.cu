@@ -102,6 +102,7 @@ using qkv_t = float;
 constexpr int NSCP = 8 * NH;
 constexpr int NFW = 6;
 constexpr int GFVS = ((M + NFW + 31) / 32) * 32;
+constexpr int GFV_STR = GFVS + (16 / (int)sizeof(gfv_t));   // 16B-aligned stride avoiding 32-way bank conflicts
 constexpr int GMS = GFVS / 32;
 constexpr int MT = TP / 16;
 constexpr int NCW = NCH_B * HC;
@@ -147,6 +148,9 @@ __device__ __forceinline__ sm_t b_to_sm(float x) {
 
 __device__ __forceinline__ uint32_t b_pack16(float x, float y) {
 #if PREC == 3
+  // Clamp to FP16 finite max to prevent high-force GWR_SCALE=16 transients from producing Inf->NaN.
+  x = fminf(fmaxf(x, -65504.f), 65504.f);
+  y = fminf(fmaxf(y, -65504.f), 65504.f);
   __half2 v = __floats2half2_rn(x, y);
   return *reinterpret_cast<const uint32_t*>(&v);
 #else
@@ -330,7 +334,7 @@ struct B7V4Epi {
   float GCD[NCW][TP][NH];
   float GRR[TP][NCW], GCE[TP][NCW];
   float SCP[TP][NH][8];
-  gfv_t GFV_SM[TP][GFVS];
+  gfv_t GFV_SM[TP][GFV_STR];
 };
 
 static_assert(sizeof(B7V4Stage::DU) >= (size_t)4 * TP * NH * sizeof(float), "S.DU holds scr_cc");
@@ -762,10 +766,11 @@ __device__ __forceinline__ void b4_epilogue(const B7Params& p, const B7V4Stage& 
   constexpr int VEC_ELEMS = 16 / (int)sizeof(gfv_t);
   constexpr int VECS_PER_ROW = GFVS / VEC_ELEMS;
   const int total_vecs = max(0, n_valid) * VECS_PER_ROW;
-  const uint4* src_u4 = reinterpret_cast<const uint4*>(&E.GFV_SM[0][0]);
   uint4* dst_u4 = reinterpret_cast<uint4*>(p.GFV_pair + (size_t)(t * TP) * GFVS);
   for (int v = ctid; v < total_vecs; v += NCW * 32) {
-    __stcs(dst_u4 + v, src_u4[v]);
+    const int row = v / VECS_PER_ROW, col = v % VECS_PER_ROW;
+    const uint4* row_src = reinterpret_cast<const uint4*>(&E.GFV_SM[row][0]);
+    __stcs(dst_u4 + v, row_src[col]);
   }
 }
 
@@ -777,6 +782,10 @@ __global__ void __launch_bounds__(NTH, CTAS) bwd7_v4(B7Params p) {
   __shared__ B7V4StaticSmem sw;
   auto& WA = sw.WA;
   auto& WA_sm = sw.WA_sm;
+
+  const int P = min(p.off[p.n], p.pmax);
+  const int tiles = (P + TP - 1) / TP;
+  if (tile_of(0) >= tiles) return;
 
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
   for (int i = tid; i < NCH_B * KD * FC; i += NTH) {
@@ -796,8 +805,6 @@ __global__ void __launch_bounds__(NTH, CTAS) bwd7_v4(B7Params p) {
   }
   __syncthreads();
 
-  const int P = min(p.off[p.n], p.pmax);
-  const int tiles = (P + TP - 1) / TP;
   const float inv_nc = p.scal[0], spacing = p.scal[1], n_int = p.scal[2];
   const float inv_spacing = 1.f / spacing;
 
@@ -1268,7 +1275,7 @@ struct B7V3Epi {
   float GCD[NCW][TP][NH];
   float GRR[TP][NCW], GCE[TP][NCW];
   float SCP[TP][NH][8];        // Head-major [row, h, 8]: 128-bit uint4 stores!
-  gfv_t GFV_SM[TP][GFVS];
+  gfv_t GFV_SM[TP][GFV_STR];
 };
 
 static_assert(sizeof(B7V3Stage::DU) >= (size_t)4 * TP * NH * sizeof(float), "S.DU holds scr_cc");
@@ -1668,10 +1675,11 @@ __device__ __forceinline__ void b3_epilogue(const B7Params& p, const B7V3Stage& 
   constexpr int VECS_PER_ROW = GFVS / VEC_ELEMS;
   const int n_valid = min(TP, P_tot - t * TP);
   const int total_vecs = max(0, n_valid) * VECS_PER_ROW;
-  const uint4* src_u4 = reinterpret_cast<const uint4*>(&E.GFV_SM[0][0]);
   uint4* dst_u4 = reinterpret_cast<uint4*>(GFV + (size_t)(t * TP) * GFVS);
   for (int v = ctid; v < total_vecs; v += NCW * 32) {
-    __stcs(dst_u4 + v, src_u4[v]);
+    const int row = v / VECS_PER_ROW, col = v % VECS_PER_ROW;
+    const uint4* row_src = reinterpret_cast<const uint4*>(&E.GFV_SM[row][0]);
+    __stcs(dst_u4 + v, row_src[col]);
   }
 }
 
@@ -1690,6 +1698,10 @@ __global__ void __launch_bounds__(NTH, CTAS) bwd7_v3(B7Params p) {
 #if PREC >= 2
   auto& WA_sm = sw.WA_sm;
 #endif
+
+  const int P = min(p.off[p.n], p.pmax);
+  const int tiles = (P + TP - 1) / TP;
+  if (tile_of(0) >= tiles) return;
 
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
   const int ch0 = (NCH_B == 1) ? (int)blockIdx.y : 0;
@@ -1722,8 +1734,6 @@ __global__ void __launch_bounds__(NTH, CTAS) bwd7_v3(B7Params p) {
   }
   __syncthreads();
 
-  const int P = min(p.off[p.n], p.pmax);
-  const int tiles = (P + TP - 1) / TP;
   const float inv_nc = p.scal[0], spacing = p.scal[1], n_int = p.scal[2];
   const float inv_spacing = 1.f / spacing;
 

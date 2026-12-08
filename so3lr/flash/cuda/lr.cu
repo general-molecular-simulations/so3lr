@@ -521,12 +521,13 @@ __device__ __forceinline__ float lr3_sub_sum(float v, unsigned sub_mask) {
 __global__ void lr3_pack_atoms(Lr3Params p) {
   const int wi = blockIdx.x * blockDim.x + threadIdx.x;
   if (wi >= p.n) return;
-  float q = p.ELEC ? p.q[wi] : 0.f;
+  const int a = __ldg(p.order + wi);
+  float q = p.ELEC ? __ldg(p.q + a) : 0.f;
   float al = 0.f, c6 = 0.f, isq = 0.f;
   if (p.DISP) {
-    const int za = p.z[wi] - 1;
-    al = p.alphas[za] * p.a0r[wi];
-    c6 = p.c6tab[za] * p.c6r[wi];
+    const int za = __ldg(p.z + a) - 1;
+    al = __ldg(p.alphas + za) * __ldg(p.a0r + a);
+    c6 = __ldg(p.c6tab + za) * __ldg(p.c6r + a);
     if (p.DPME) isq = (c6 > 0.f) ? rsqrtf(c6) : 0.f;
   }
   p.packed[wi] = make_float4(q, al, c6, isq);
@@ -771,7 +772,7 @@ __global__ void lr3_scatter(Lr3Params p) {
   p.e_out[a] = p.e_in[a] + b[(size_t)0 * n + wi];
   p.gq[a] = p.ELEC ? b[(size_t)1 * n + wi] : 0.f;
   if (p.DISP) {
-    const int za = __ldg(p.z + wi) - 1;
+    const int za = __ldg(p.z + a) - 1;
     p.ga0[a] = b[(size_t)2 * n + wi] * __ldg(p.alphas + za);
     p.gc6[a] = b[(size_t)3 * n + wi] * __ldg(p.c6tab + za);
   } else {
@@ -844,11 +845,16 @@ __device__ __forceinline__ void pme_lag4(double u, int n, int idx[4], float w[4]
   dw[1] = (-54.f - 24.f * x + 72.f * x2) * INV48;
   dw[2] = ( 54.f - 24.f * x - 72.f * x2) * INV48;
   dw[3] = (-2.f  + 24.f * x + 24.f * x2) * INV48;
+  if (n >= 4) {
+    const int b = (i0 > 0) ? (i0 - 1) : (n - 1);
 #pragma unroll
-  for (int k = 0; k < 4; ++k) {
-    int r = (i0 + k - 1) % n;
-    if (r < 0) r += n;
-    idx[k] = r;
+    for (int k = 0; k < 4; ++k) {
+      const int r = b + k;
+      idx[k] = (r >= n) ? (r - n) : r;
+    }
+  } else {
+#pragma unroll
+    for (int k = 0; k < 4; ++k) idx[k] = (i0 + k - 1 + n) % n;
   }
 }
 

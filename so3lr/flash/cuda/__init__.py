@@ -74,7 +74,8 @@ def variant(eng):
     components, the spherical filters' hidden units, the entries' degrees as nibbles, the
     radial tables' rank), or None where the kernels are not written for it."""
     degrees = [int(d) for d in eng.statics["degrees"]]
-    if not (eng.G == 32 and eng.nh in (4, 8) and set(degrees) <= {1, 2, 3, 4} and eng.sh % 32 == 0):
+    if not (eng.G == 32 and eng.nh in (4, 8) and len(degrees) == eng.nh
+            and set(degrees) <= {1, 2, 3, 4} and eng.sh % 32 == 0):
         return None
     degs = sum(d << (4 * e) for e, d in enumerate(degrees))
     return (eng.F, eng.nh, eng.M, eng.sh, degs, 48 if eng.nh == 4 else 64)
@@ -343,15 +344,18 @@ class CudaKernels:
         self.l0_prefix = None
         if eng._l0 is not None:
             l0 = eng._l0
-            self.l0_tab = l0.tab.reshape(-1, l0.nodes, l0.tab.shape[1])[:, ::TABLE_SUB].reshape(-1, l0.tab.shape[1])
-            self.l0_nodes = -(-l0.nodes // TABLE_SUB)
+            if l0.sub == TABLE_SUB:
+                self.l0_tab, self.l0_nodes = l0.tab, l0.nodes
+            else:
+                self.l0_tab = l0.tab.reshape(-1, l0.nodes, l0.tab.shape[1])[:, ::TABLE_SUB].reshape(-1, l0.tab.shape[1])
+                self.l0_nodes = -(-l0.nodes // TABLE_SUB)
             try:
                 self.l0_prefix = layer0_prefix(self.variant, l0.TP)
             except (BuildError, OSError) as e:
                 logger.warning("Flash: layer 0's CUDA kernels not built (%s); Pallas ones", str(e).splitlines()[0][:160])
 
         self.layers = []
-        self._W_qkv = []
+        self._W_qkv = eng._W_qkv
         for li in range(eng.statics["num_layers"]):
             p = eng.params[f"layers_{li}"]["attention_block"]
             sf = lambda name, k: p[f"{name}_layer_{k}"]
@@ -364,7 +368,6 @@ class CudaKernels:
             u1v, u1d, v1 = low_rank(t[0], t[1], self.rank, joint)
             u2v, u2d, v2 = low_rank(t[2], t[3], self.rank, joint)
             self.layers.append(dict(W=W, tabs=[u1v, u1d, u2v, u2d], V=[v1, v2]))
-            self._W_qkv.append(jnp.concatenate([p["Wq1"], p["Wk1"], p["Wv1"], p["Wq2"], p["Wk2"]], axis=1))
 
         self.scal = eng.scal.at[1].multiply(TABLE_SUB).at[2].divide(TABLE_SUB)
         self.pair_tables = (eng.phi_v[::PAIR_SUB], eng.phi_d[::PAIR_SUB], eng.c6lr_v[::PAIR_SUB], eng.c6lr_d[::PAIR_SUB])
@@ -385,7 +388,7 @@ class CudaKernels:
         is_f32 = (st["dtype"] == jnp.float32)
         max_optin = build.smem()[0]
         self._use_fused_proj = is_f32 and (eng.nh in (4, 8)) and (max_optin >= 78000)
-        can_p128 = (eng.F == 128 and eng.nh == 4 and eng.M == 24 and max_optin >= 220000)
+        can_p128 = (eng.F == 128 and eng.nh == 4 and eng.M == 24 and max_optin >= 222000)
         self._fused_post_kind = 128 if (is_f32 and self.is_fp16 and can_p128) else None
         self._post_args = []
         if self._fused_post_kind is not None:
@@ -954,16 +957,19 @@ class CudaKernels:
         pos3 = _f64(pos3)
         box_d = eng._box(pos3[0])
         lrs = eng.lrs.at[1].multiply(PAIR_SUB).at[2].divide(PAIR_SUB)      # the tables at every PAIR_SUB-th node
+        q_f32 = q.astype(jnp.float32)
         use_fast = (not eng.images) and (eng.nl == eng.n)
         if use_fast:
             pord = pord_cached if pord_cached is not None else _wrap_order(pos3, order, box_d)
+            z_arg, q_arg, a0_arg, c6_arg = eng.z, q_f32, a0, c6
             fn = c["lr_fast"]
         else:
             pord = tuple(x[order] for x in pos3)
+            z_arg, q_arg, a0_arg, c6_arg = eng.z[order], q_f32[order], a0[order], c6[order]
             fn = c["lr"]
         res = fn(
-            *pord, box_d, eng.z[order], order, cell_start, cell_of,
-            q.astype(jnp.float32)[order], a0[order], c6[order], eng.alphas, eng.c6tab, phi_v, phi_d, lrs,
+            *pord, box_d, z_arg, order, cell_start, cell_of,
+            q_arg, a0_arg, c6_arg, eng.alphas, eng.c6tab, phi_v, phi_d, lrs,
             c6lr_v, c6lr_d, e_atom, jnp.stack(f3), eng._row_arg(),
             NX=np.int64(eng.nc[0]), NY=np.int64(eng.nc[1]), NZ=np.int64(eng.nc[2]), KC=np.int64(eng.kc),
             flags=np.int64(self._lr_flags()), NL=np.int64(eng.nl))

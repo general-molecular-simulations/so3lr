@@ -23,13 +23,14 @@ A step's new positions (and NPT box) depend only on the previous step's force (a
 strain derivative), so a step can run in two calls: the jax-md step with zero force
 gives the positions, the engine evaluates there, and the step runs again with the
 result. The staged memory modes (``engine.MODES``), whose force cannot be traced into a
-jax-md step, run every step this way; the jitted ones run ``md_steps - 1`` steps in one
-jitted loop and only the last in two calls, which also gives the energy for the log.
+jax-md step, run every step this way; the jitted ones run all ``md_steps`` steps in one
+jitted loop (``_run_jitted_pe``), carrying the last step's potential energy for the log
+and sorting atoms once per cycle.
 NPT evaluates in the box the step reaches (``set_box``) and passes force and dE/d(strain)
 through an energy whose gradients they are (``_surrogate``). In jitted modes NPT likewise
-runs ``md_steps - 1`` steps in one jitted loop (``_run_jitted``), falling back to two-call
-steps if a table overflows or the box moves outside the cell grid's margin, and runs only
-the last step (or every step when staged) in two calls. Semi-isotropic NPT
+runs all ``md_steps`` steps in one jitted loop, falling back to two-call steps if a table
+overflows or the box moves outside the cell grid's margin, and syncs ``set_box`` at the
+end of each cycle (every step runs in two calls when staged). Semi-isotropic NPT
 (``npt_coupling: semi-isotropic``, jax-md's flexible cell with x and y coupled, z on its
 own) takes the engine's per-axis dE/d(strain_aa) the same way.
 """
@@ -89,7 +90,7 @@ from so3lr.pbc import box_to_diag
 from .check import (CpuBoxLimitError, NPT_BOX_MARGIN, cpu_problem, cpu_structure_problem, flash_problem, in_vacuum,
                     model_cutoff, structure_problem, vacuum_box, vacuum_size)
 from .engine import (
-    MODES, FlashSO3LR, lr_scratch_bytes, mode_kib, pick_mode, pme_bytes, resolve_kernel_precision)
+    MODES, FlashSO3LR, lr_scratch_bytes, mode_kib, pick_mode, pme_bytes, resolve_kernel_precision, spatial_order)
 from .loader import load_params
 from so3lr.cli.presentation import get_reporter
 
@@ -415,6 +416,20 @@ def _finite(state):
     return bool(jnp.isfinite(state.force).all() & jnp.isfinite(state.position).all())
 
 
+def _fallback_steps(eng, state, k, step_fn):
+    """Replay k steps a step at a time via ``step_fn(state) -> (state', pe, ok)`` after a
+    jitted loop overflows, logging the widened table sizes."""
+    pe = None
+    for _ in range(k):
+        state, pe, ok = step_fn(state)
+        if not ok:
+            raise RuntimeError("Flash: non-finite positions or forces: the dynamics diverged. Check the "
+                               "timestep, temperature and structure.")
+    logger.info(f"Flash: a step overflowed; cycle repeated a step at a time (neighbour rows {eng.K}, "
+                f"scratch {eng.maxh}{'; ' + _free_space(eng) if eng.vacuum else ''})")
+    return state, pe
+
+
 def _run_jitted(eng, make, state, k, predict, finish=None):
     """k steps of make()'s integrator (jax-md's (init, apply) on the engine as it is, or a
     single-step callable ``s -> s'`` when ``finish`` is None) in one jitted loop. jax-md jits
@@ -432,21 +447,39 @@ def _run_jitted(eng, make, state, k, predict, finish=None):
     new = eng.loops[make, k](state)
     if _finite(new):
         return new
-    for _ in range(k):
+
+    def step_one(st):
         if finish is None:
-            state, ok = predict(state)
-        else:
-            R = predict(state)
-            F = eng.energy_forces(R)[1]
-            ok = bool(jnp.isfinite(R).all()) and bool(jnp.isfinite(F).all())
-            if ok:
-                state = finish(state, F)
-        if not ok:
-            raise RuntimeError("Flash: non-finite positions or forces: the dynamics diverged. Check the "
-                               "timestep, temperature and structure.")
-    logger.info(f"Flash: a step overflowed; cycle repeated a step at a time (neighbour rows {eng.K}, "
-                f"scratch {eng.maxh}{'; ' + _free_space(eng) if eng.vacuum else ''})")
-    return state
+            st_next, ok = predict(st)
+            return st_next, None, ok
+        R = predict(st)
+        F = eng.energy_forces(R)[1]
+        ok = bool(jnp.isfinite(R).all()) and bool(jnp.isfinite(F).all())
+        return (finish(st, F) if ok else st), None, ok
+
+    return _fallback_steps(eng, state, k, step_one)[0]
+
+
+def _run_jitted_pe(eng, make_pe, state, k, step_fallback, pos_box=None):
+    """Run all k MD steps in one jitted lax.fori_loop carrying (state, pe) — eliminating the
+    host-device round-trip on step k and re-sorting along a Morton curve only once per cycle
+    instead of every step. Falls back to ``step_fallback(state) -> (state', pe, ok)`` on overflow."""
+    if (make_pe, k) not in eng.loops:
+        step_pe = make_pe()
+
+        def loop_fn(s):
+            if getattr(eng, "sort_atoms", False):
+                R0, L0 = (s.position, eng.box) if pos_box is None else pos_box(s)
+                perm = spatial_order(R0, L0.astype(R0.dtype))
+            else:
+                perm = None
+            pe0 = jnp.zeros((), s.position.dtype)
+            return jax.lax.fori_loop(0, k, lambda i, carry: step_pe(carry[0], perm), (s, pe0))
+        eng.loops[make_pe, k] = jax.jit(loop_fn)
+    new, pe = eng.loops[make_pe, k](state)
+    if _finite(new) and bool(jnp.isfinite(pe)):
+        return new, pe
+    return _fallback_steps(eng, state, k, step_fallback)
 
 
 def _two_call_step(apply_fn):
@@ -822,36 +855,41 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
         predict = jax.jit(lambda st: cartesian(apply_fn(st, F=jnp.zeros_like(st.position), W=zero_w, E=zero)))
         finish = jax.jit(lambda st, F, W, E: apply_fn(st, F=F, W=W, E=E))
 
-        def make_npt_step():
+        def make_npt_step_pe():
             L_lo = jnp.asarray(eng.L_lo, sdt)
             L_hi = jnp.asarray([(1.0 + eng.box_margin) * b for b in eng.L], sdt)
 
-            def npt_step(st_cur):
+            def npt_step(st_cur, perm):
                 R1, L1 = cartesian(apply_fn(st_cur, F=jnp.zeros_like(st_cur.position), W=zero_w, E=zero))
-                e1, F1, over, w3 = eng._energy_forces(R1, L1)
+                e1, F1, over, w3 = eng._energy_forces(R1, L1, perm=perm)
                 ok = (over == 0) & jnp.all((L1 >= L_lo) & (L1 <= L_hi))
                 W1 = w3 if semi else w3.sum()
-                return apply_fn(
+                e_out = jnp.where(ok, e1, jnp.nan).astype(sdt)
+                st_next = apply_fn(
                     st_cur,
                     F=jnp.where(ok, F1, jnp.nan).astype(sdt),
                     W=jnp.where(ok, W1, jnp.nan).astype(sdt),
-                    E=jnp.where(ok, e1, jnp.nan).astype(sdt),
+                    E=e_out,
                 )
+                return st_next, e_out
             return npt_step
 
-        def npt_two_call(st_cur):
+        def npt_two_call_pe(st_cur):
             R1, L1 = predict(st_cur)
             if not (bool(jnp.isfinite(R1).all()) and bool(jnp.isfinite(L1).all())):
-                return st_cur, False
+                return st_cur, jnp.asarray(jnp.nan, sdt), False
             eng.set_box(L1)
             e, F, W = strain(R1)
             ok = bool(jnp.isfinite(F).all()) and bool(jnp.isfinite(W).all()) and bool(jnp.isfinite(e).all())
-            return (finish(st_cur, F, jnp.asarray(W, sdt), jnp.asarray(e, sdt)) if ok else st_cur), ok
+            e_s = jnp.asarray(e, sdt)
+            return (finish(st_cur, F, jnp.asarray(W, sdt), e_s) if ok else st_cur), e_s, ok
 
         def advance(st, k):
             """k steps; the energy at the last positions too."""
-            if not staged and k > 1:
-                st, k = _run_jitted(eng, make_npt_step, st, k - 1, npt_two_call), 1
+            if not staged:
+                st, e = _run_jitted_pe(eng, make_npt_step_pe, st, k, npt_two_call_pe, pos_box=cartesian)
+                eng.set_box(cartesian(st)[1])
+                return st, e
             for _ in range(k):
                 R1, L1 = predict(st)
                 eng.set_box(L1)
@@ -864,10 +902,27 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
     else:
         predict, finish = _two_call_step(apply_fn)
 
+        def make_step_pe():
+            _, step_apply = integrator()
+
+            def step_pe(st_cur, perm):
+                R1 = step_apply(st_cur, F=jnp.zeros_like(st_cur.position)).position
+                e1, F1, over, _ = eng._energy_forces(R1, perm=perm)
+                ok = (over == 0)
+                st_next = step_apply(st_cur, F=jnp.where(ok, F1, jnp.nan).astype(sdt))
+                return st_next, jnp.where(ok, e1, jnp.nan).astype(sdt)
+            return step_pe
+
+        def two_call_pe(st_cur):
+            R1 = predict(st_cur)
+            e, F = ef(R1)
+            ok = bool(jnp.isfinite(R1).all()) and bool(jnp.isfinite(F).all()) and bool(jnp.isfinite(e).all())
+            return (finish(st_cur, F) if ok else st_cur), jnp.asarray(e, sdt), ok
+
         def advance(st, k):
             """k steps; the energy at the last positions too."""
-            if not staged and k > 1:
-                st, k = _run_jitted(eng, integrator, st, k - 1, predict, finish), 1
+            if not staged:
+                return _run_jitted_pe(eng, make_step_pe, st, k, two_call_pe)
             for _ in range(k):
                 e, F = ef(predict(st))
                 st = finish(st, F)
@@ -940,17 +995,24 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
 
     unit_sys = units.metal_unit_system()
 
-    def quantities(st, pe):
-        pe = float(pe)
-        ke = float(jax_md.quantity.kinetic_energy(momentum=st.momentum, mass=st.mass))
-        temp = float(jax_md.quantity.temperature(momentum=st.momentum, mass=st.mass)) / unit_sys["temperature"]
+    @jax.jit
+    def _quantities_jit(st):
+        ke = jax_md.quantity.kinetic_energy(momentum=st.momentum, mass=st.mass)
+        temp_kT = jax_md.quantity.temperature(momentum=st.momentum, mass=st.mass)
         if ensemble == "nvt":
-            h = float(jax_md.simulate.nvt_nose_hoover_invariant(lambda R, **k: pe, st, kT))
-        elif npt:
-            h = float(npt_invariant(_surrogate, st, P, kT, E=pe))
-        else:
-            h = ke + pe
-        return ke, pe, h, temp
+            h_no_pe = jax_md.simulate.nvt_nose_hoover_invariant(lambda R, **k: jnp.zeros((), sdt), st, kT)
+            return jnp.stack([ke, temp_kT, h_no_pe])
+        if npt:
+            h_no_pe = npt_invariant(_surrogate, st, P, kT, E=jnp.zeros((), sdt))
+            return jnp.stack([ke, temp_kT, h_no_pe])
+        return jnp.stack([ke, temp_kT])
+
+    def quantities(st, pe):
+        pe_f = float(pe)
+        vals = np.asarray(_quantities_jit(st), np.float64)
+        ke_f, temp_f = float(vals[0]), float(vals[1]) / unit_sys["temperature"]
+        h_f = float(vals[2]) + pe_f if len(vals) == 3 else ke_f + pe_f
+        return ke_f, pe_f, h_f, temp_f
 
     def report(step, ke, pe, h, temp, per_step, *, timing_valid, sides=None):
         """Use the shared MD row and observer values, with this engine's physical cell."""

@@ -237,6 +237,9 @@ __global__ void __launch_bounds__(NTH, CTAS) att_pair_v3(PairV3Params p) {
   sm_t* Bs = reinterpret_cast<sm_t*>(sm_raw);
   StageV3* st = reinterpret_cast<StageV3*>(sm_raw + BS_BYTES);
   __shared__ FilterW1 WA;
+  const int P = min(p.off[p.n], p.pmax);
+  const int tiles = (P + TP - 1) / TP;
+  if (tile_of(0) >= tiles) return;
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
   const int ch0 = (NCH_P == 1) ? (int)blockIdx.y : 0;
 
@@ -253,8 +256,6 @@ __global__ void __launch_bounds__(NTH, CTAS) att_pair_v3(PairV3Params p) {
   }
   __syncthreads();
 
-  const int P = min(p.off[p.n], p.pmax);
-  const int tiles = (P + TP - 1) / TP;
   const float inv_nc = p.scal[0], spacing = p.scal[1], n_int = p.scal[2];
 
   if (warp < NPW) {

@@ -6,18 +6,19 @@ Eliminates the 2x pair duplication and small-tile GEMM overhead of atom-centric 
   2. ``att_pair_fwd`` + ``att_msg`` compute each unordered pair once in BP=64 tiles (4x larger
      Tensor/Matrix Core tiles, TABLE_SUB=8 L2-resident tables) and save unscaled scores
      ``S_pair`` and filter weights ``Wst1, Wst2`` for backward.
-  3. ``att_bwd_pair_both_zerospill`` + ``att_bwd_gather`` reuse saved ``S_pair`` and ``Wst``
-     (zero forward filter recompute, zero ``gq/gk/gv`` atomic contention).
-  4. ``lr_newton`` computes each long-range pair once (k > wi) in cell order with ``PAIR_SUB=8``
+  3. ``att_bwd_pair_both_zerospill`` + ``att_bwd_gfv_gather`` + ``att_bwd_gather`` reuse
+     saved ``S_pair`` and ``Wst`` (zero forward filter recompute, zero global atomics).
+  4. ``lr_newton`` computes each long-range pair once (k > wi) in cell order with ``PAIR_SUB=64``
      and symmetric ``0.5 * E_ij`` per-atom energy partitioning.
   5. ``pme_spread_pallas`` + ``pme_gather_pallas`` fuse 4-point Lagrange B-spline PME spread/gather.
 
 Precision is resolved centrally by ``engine.resolve_kernel_precision`` (``strict`` or ``fast``).
-Note: pair-backward forces/ev gradients, Newton LR, and PME spread use floating-point
-``plgpu.atomic_add``, so run-to-run sums agree to floating-point rounding rather than bit-identically.
+Note: Newton LR and PME spread use floating-point ``plgpu.atomic_add``, so run-to-run sums agree
+to floating-point rounding rather than bit-identically.
 """
 from __future__ import annotations
 
+import math
 from functools import partial
 
 import jax
@@ -29,7 +30,7 @@ from jax.experimental.pallas import triton as plgpu
 from so3lr.flash import engine as E
 
 TABLE_SUB = 8
-PAIR_SUB = 8
+PAIR_SUB = 64
 
 
 def pallas_precision(precision=None, default="strict"):
@@ -100,13 +101,14 @@ def _pair_rev_pidx_kernel(nbr, cnt, off, pb_in, rows, pidx_in, pidx_out, *, K, P
             rev = m & (j < a)
             s0 = plgpu.load(off.at[j], mask=rev, other=0)
             s1 = jnp.minimum(plgpu.load(off.at[j + 1], mask=rev, other=0), PMAX)
+            max_len = jnp.maximum(jnp.max(jnp.where(rev, s1 - s0, 0)), 0)
 
             def scan(k, found):
                 idx = s0 + k
                 ok = rev & (idx < s1)
                 val = plgpu.load(pb_in.at[idx], mask=ok, other=-1)
                 return jnp.where(ok & (val == a), idx, found)
-            slot = lax.fori_loop(0, K, scan, jnp.full((BE,), -1, jnp.int32))
+            slot = lax.fori_loop(0, max_len, scan, jnp.full((BE,), -1, jnp.int32))
             plgpu.store(pidx_out.at[a, oe], (slot * 2 + 1).astype(jnp.int32), mask=rev & (slot >= 0))
             return _
         lax.fori_loop(0, E._cdiv(n_a, BE), chunk, jnp.int32(0))
@@ -234,13 +236,12 @@ def _att_msg_kernel(v1, s_pair, ux_p, uy_p, uz_p, ce_p, nbr, cnt, pidx, mdeg, x_
 def _att_bwd_pair_both_zerospill(
     q1, k1, v1, q2, k2, ev, gdx, gdev, s_pair, pa, pb, ux_p, uy_p, uz_p, r_p, rt_p, drt_p, ce_p, dce_p,
     t1v, t1d, t2v, t2d, wa1, ba1, wb1, wa2, ba2, wb2, mdeg, cdeg, par, scal, npairs,
-    gev_in, fw_in,
-    gs_pair_out, gev_o, fw_o, *, G, ND, MP, NH, YS, BP, MODE="tf32x3"):
-    """Fused Heads+Degs pair backward (portable NVIDIA + AMD ROCm):
+    gs_pair_out, gfv_ev_out, gfv_f_out, *, G, ND, MP, NH, YS, BP, MODE="tf32x3"):
+    """Fused Heads+Degs pair backward (portable NVIDIA + AMD ROCm, ZERO global atomics):
     - Phase 1 (Heads): zero [BP, MP] arrays live -> minimal register pressure.
     - Phase 2 (Ylm + gdev pre-pass): computes gs2/gsr2/gc2 and _ylm_vjp BEFORE degree loop, then drops y/gdev/ag.
     - Phase 3 (Degs): zero [BP, MP] arrays live -> minimal register pressure.
-    - Phase 4 (Spherical grad + Force): loads ev_a/ev_b ONCE for both channels and writes single gev/fw atomics."""
+    - Phase 4 (Spherical grad + Force): writes coalesced per-pair gfv_ev & gfv_f (gathered atom-centrically)."""
     pid = E._i32(pl.program_id(0))
     P = npairs[0]
 
@@ -337,8 +338,7 @@ def _att_bwd_pair_both_zerospill(
         _, dz1 = E._silu_and_derivative(E._spherical_z(diff, md, wa1, ba1, cdeg, ND))
         _, dz2 = E._silu_and_derivative(E._spherical_z(diff, md, wa2, ba2, cdeg, ND))
         gd = E._spherical_grad(diff, gz1 * dz1, md, wa1, cdeg, ND) + E._spherical_grad(diff, gz2 * dz2, md, wa2, cdeg, ND)
-        plgpu.atomic_add(gev_o, (a[:, None], mo[None, :]), -gd, mask=m2)
-        plgpu.atomic_add(gev_o, (b[:, None], mo[None, :]), gd, mask=m2)
+        plgpu.store(gfv_ev_out.at[po[:, None], mo[None, :]], jnp.where(m2, gd, 0.0), mask=pmask[:, None])
 
         r = plgpu.load(r_p.at[po], mask=pmask, other=1.0)
         drt = plgpu.load(drt_p.at[po], mask=pmask, other=0.0)
@@ -350,15 +350,56 @@ def _att_bwd_pair_both_zerospill(
         ey = fr * uy + (gy_ - proj * uy) * inv_r
         ez = fr * uz + (gz_ - proj * uz) * inv_r
         dx, dy, dz_ = r * ux, r * uy, r * uz
-        plgpu.atomic_add(fw_o[0], (a,), ex, mask=pmask)
-        plgpu.atomic_add(fw_o[0], (b,), -ex, mask=pmask)
-        plgpu.atomic_add(fw_o[1], (a,), ey, mask=pmask)
-        plgpu.atomic_add(fw_o[1], (b,), -ey, mask=pmask)
-        plgpu.atomic_add(fw_o[2], (a,), ez, mask=pmask)
-        plgpu.atomic_add(fw_o[2], (b,), -ez, mask=pmask)
-        plgpu.atomic_add(fw_o[3], (a,), 2.0 * ex * dx, mask=pmask)
-        plgpu.atomic_add(fw_o[4], (a,), 2.0 * ey * dy, mask=pmask)
-        plgpu.atomic_add(fw_o[5], (a,), 2.0 * ez * dz_, mask=pmask)
+        plgpu.store(gfv_f_out[0].at[po], ex, mask=pmask)
+        plgpu.store(gfv_f_out[1].at[po], ey, mask=pmask)
+        plgpu.store(gfv_f_out[2].at[po], ez, mask=pmask)
+        plgpu.store(gfv_f_out[3].at[po], ex * dx, mask=pmask)
+        plgpu.store(gfv_f_out[4].at[po], ey * dy, mask=pmask)
+        plgpu.store(gfv_f_out[5].at[po], ez * dz_, mask=pmask)
+
+
+def _att_bwd_gfv_gather_kernel(gfv_ev, gfv_f, cnt, pidx, rows, gev_in, fw_in, gev_o, fw_o,
+                               *, K, M, MP, N, APP, BE=32):
+    """Deterministic atomic-free atom-centric gather of per-pair gev and force/virial gradients."""
+    ar = jnp.arange(BE, dtype=jnp.int32)
+    mo = jnp.arange(MP, dtype=jnp.int32)
+    m_col = mo < M
+
+    def atom(a):
+        n_a = jnp.minimum(cnt[a], K)
+        dt = gfv_ev.dtype
+
+        def chunk(c, carry):
+            agev, afx, afy, afz, awx, awy, awz = carry
+            oe = c * BE + ar
+            m0 = oe < n_a
+            pi = plgpu.load(pidx.at[a, oe], mask=m0, other=-1)
+            m = m0 & (pi >= 0)
+            pi_s = jnp.where(m, pi, 0)
+            p_id = E._div(pi_s, 2)
+            side = E._rem(pi_s, 2)
+            sgn = jnp.where(side == 0, 1.0, -1.0).astype(dt)
+            ev_p = plgpu.load(gfv_ev.at[p_id[:, None], mo[None, :]], mask=m[:, None] & m_col[None, :], other=0.0)
+            agev = agev + jnp.sum((-sgn)[:, None] * ev_p, axis=0)
+            fx = plgpu.load(gfv_f[0].at[p_id], mask=m, other=0.0)
+            fy = plgpu.load(gfv_f[1].at[p_id], mask=m, other=0.0)
+            fz = plgpu.load(gfv_f[2].at[p_id], mask=m, other=0.0)
+            wx = plgpu.load(gfv_f[3].at[p_id], mask=m, other=0.0)
+            wy = plgpu.load(gfv_f[4].at[p_id], mask=m, other=0.0)
+            wz = plgpu.load(gfv_f[5].at[p_id], mask=m, other=0.0)
+            return (agev,
+                    afx + jnp.sum(sgn * fx), afy + jnp.sum(sgn * fy), afz + jnp.sum(sgn * fz),
+                    awx + jnp.sum(wx), awy + jnp.sum(wy), awz + jnp.sum(wz))
+
+        z0 = jnp.zeros((), dt)
+        agev, afx, afy, afz, awx, awy, awz = lax.fori_loop(
+            0, E._cdiv(n_a, BE), chunk, (jnp.zeros((MP,), dt), z0, z0, z0, z0, z0, z0))
+        prev_ev = plgpu.load(gev_in.at[a, mo], mask=m_col, other=0.0)
+        plgpu.store(gev_o.at[a, mo], prev_ev + agev, mask=m_col)
+        for o, i_ref, v in zip(fw_o, fw_in, (afx, afy, afz, awx, awy, awz)):
+            o[a] = i_ref[a] + v
+
+    E._each_atom(rows, N, APP, atom)
 
 
 def _att_bwd_gather_kernel(q1, k1, gdx, q2, k2, s_pair, gs_pair, ce_p, wst1, wst2, nbr, cnt, pidx, rows,
@@ -678,7 +719,8 @@ def _lr_cell_newton_kernel(px_o, py_o, pz_o, q_o, al_o, c6_o, cell_start,
                            phi_v, phi_d, c6lr_v, c6lr_d, lrs, boxl,
                            e_in, gq_in, gal_in, gc6_in, fw_in,
                            energy, gq, gal, gc6, fw_o,
-                           *, NX, NY, NZ, KC, ELEC, DISP, DPME, FAR, EL_SWITCH, DISP_SWITCH, BT=8):
+                           *, NX, NY, NZ, KC, ELEC, DISP, DPME, FAR, EL_SWITCH, DISP_SWITCH,
+                           BT=16, BATCH_RECIP=True):
     """Wave 2 cell-aligned [BT, BT] Newton's 3rd law LR kernel (zero scratch, sphere-clipped,
     100% portable NVIDIA + AMD ROCm). 1 program per cell c; visits only j > i in sphere-clipped
     neighbor cells with row_end >= c."""
@@ -764,6 +806,7 @@ def _lr_cell_newton_kernel(px_o, py_o, pz_o, q_o, al_o, c6_o, cell_start,
                                 e_i, gq_i, gal_i, gc6_i, fx_i, fy_i, fz_i, vx_i, vy_i, vz_i = acc
                                 r = jnp.sqrt(jnp.where(hit, r2, reach2 * 0.25))
                                 de = jnp.zeros_like(r)
+                                e_j_acc = jnp.zeros((BT,), dt)
                                 ti_t, tu = E._table_coords(jnp.minimum(r, rtab) if FAR else r, phs, phn, column=False)
                                 if ELEC:
                                     qj = plgpu.load(q_o.at[jj], mask=mj, other=0.0)
@@ -785,7 +828,7 @@ def _lr_cell_newton_kernel(px_o, py_o, pz_o, q_o, al_o, c6_o, cell_start,
                                     qij = qi[:, None] * qj[None, :]
                                     e_el = 0.5 * ke_phi * qij
                                     e_i = e_i + jnp.sum(e_el, axis=1)
-                                    plgpu.atomic_add(energy, (jj,), jnp.sum(e_el, axis=0), mask=mj)
+                                    e_j_acc = e_j_acc + jnp.sum(e_el, axis=0)
                                     gq_i = gq_i + jnp.sum(ke_phi * qj[None, :], axis=1)
                                     plgpu.atomic_add(gq, (jj,), jnp.sum(ke_phi * qi[:, None], axis=0), mask=mj)
                                     de = de + ke * qij * dphi
@@ -797,35 +840,44 @@ def _lr_cell_newton_kernel(px_o, py_o, pz_o, q_o, al_o, c6_o, cell_start,
                                     al_b = alj[None, :]
                                     c6_b = c6j[None, :]
                                     den = al_a * al_a * c6_b + al_b * al_b * c6_a
-                                    c6p = 2.0 * c6_a * c6_b * al_a * al_b / den
-                                    dc6_dal_a = (2.0 * c6_a * c6_b * al_b - c6p * 2.0 * al_a * c6_b) / den
-                                    dc6_dal_b = (2.0 * c6_a * c6_b * al_a - c6p * 2.0 * al_b * c6_a) / den
-                                    dc6_dc6_a = (2.0 * c6_b * al_a * al_b - c6p * al_b * al_b) / den
-                                    dc6_dc6_b = (2.0 * c6_a * al_a * al_b - c6p * al_a * al_a) / den
+                                    inv_den = 1.0 / den
+                                    c6p = 2.0 * c6_a * c6_b * al_a * al_b * inv_den
+                                    dc6_dal_a = (2.0 * c6_a * c6_b * al_b - c6p * 2.0 * al_a * c6_b) * inv_den
+                                    dc6_dal_b = (2.0 * c6_a * c6_b * al_a - c6p * 2.0 * al_b * c6_a) * inv_den
+                                    dc6_dc6_a = (2.0 * c6_b * al_a * al_b - c6p * al_b * al_b) * inv_den
+                                    dc6_dc6_b = (2.0 * c6_a * al_a * al_b - c6p * al_a * al_a) * inv_den
                                     alp = 0.5 * (al_a + al_b)
+                                    inv_7alp = 1.0 / (7.0 * alp)
                                     a17 = jnp.exp(jnp.log(alp) / 7.0)
                                     rv = fs * a17
                                     sg = ((b3 * rv + b2) * rv + b1) * rv + b0
-                                    gam = 0.5 / (sg * sg)
-                                    dgam = -(3.0 * b3 * rv * rv + 2.0 * b2 * rv + b1) * rv / (7.0 * alp) / (sg * sg * sg)
+                                    ig = 2.0 * sg * sg
+                                    dsg_dr = ((3.0 * b3 * rv + 2.0 * b2) * rv + b1) * rv * inv_7alp
                                     p = gsc * p0 * a17
-                                    dp = p / (7.0 * alp)
+                                    dp = p * inv_7alp
                                     R = r / bohr
                                     R2 = R * R
                                     R6 = R2 * R2 * R2
                                     p2 = p * p
                                     p6 = p2 * p2 * p2
-                                    i6 = 1.0 / (R6 + p6)
-                                    i8 = 1.0 / (R6 * R2 + p6 * p2)
-                                    i10 = 1.0 / (R6 * R2 * R2 + p6 * p2 * p2)
-                                    ig = 1.0 / gam
+                                    d6 = R6 + p6
+                                    d8 = R6 * R2 + p6 * p2
+                                    d10 = R6 * R2 * R2 + p6 * p2 * p2
+                                    if BATCH_RECIP:
+                                        inv_68 = 1.0 / (d6 * d8)
+                                        i6 = d8 * inv_68
+                                        i8 = d6 * inv_68
+                                    else:
+                                        i6 = 1.0 / d6
+                                        i8 = 1.0 / d8
+                                    i10 = 1.0 / d10
                                     c8 = 5.0 * ig * c6p
                                     c10 = 245.0 / 8.0 * ig * ig * c6p
                                     v = -c6p * i6 - c8 * i8 - c10 * i10
                                     dvr = (6.0 * R2 * R2 * R * c6p * i6 * i6 + 8.0 * R6 * R * c8 * i8 * i8
                                            + 10.0 * R6 * R2 * R * c10 * i10 * i10) / bohr
                                     dv_c6 = -i6 - 5.0 * ig * i8 - 245.0 / 8.0 * ig * ig * i10
-                                    dv_gam = 5.0 * c6p * ig * ig * i8 + 2.0 * 245.0 / 8.0 * c6p * ig * ig * ig * i10
+                                    dv_gam_dgam = -sg * (20.0 * i8 + 490.0 * sg * sg * i10) * c6p * dsg_dr
                                     dv_p = (6.0 * p2 * p2 * p * c6p * i6 * i6 + 8.0 * p6 * p * c8 * i8 * i8
                                             + 10.0 * p6 * p2 * p * c10 * i10 * i10)
                                     w, dw = E._switch(r, dstart, rc) if DISP_SWITCH else (1.0, 0.0)
@@ -849,15 +901,16 @@ def _lr_cell_newton_kernel(px_o, py_o, pz_o, q_o, al_o, c6_o, cell_start,
                                         hl = hw * lr6 * c6g
                                         g6a = g6a + hl * jnp.where(c6_a > 0.0, 0.5 / jnp.where(c6_a > 0.0, c6_a, 1.0), 0.0)
                                         g6b = g6b + hl * jnp.where(c6_b > 0.0, 0.5 / jnp.where(c6_b > 0.0, c6_b, 1.0), 0.0)
-                                    shared_al = 0.5 * (dv_gam * dgam + dv_p * dp)
+                                    shared_al = 0.5 * (dv_gam_dgam + dv_p * dp)
                                     e_dp = 0.5 * hw * v
                                     e_i = e_i + jnp.sum(e_dp, axis=1)
-                                    plgpu.atomic_add(energy, (jj,), jnp.sum(e_dp, axis=0), mask=mj)
+                                    e_j_acc = e_j_acc + jnp.sum(e_dp, axis=0)
                                     gal_i = gal_i + jnp.sum(hw * (dv_c6 * dc6_dal_a + shared_al), axis=1)
                                     gc6_i = gc6_i + jnp.sum(g6a, axis=1)
                                     plgpu.atomic_add(gal, (jj,), jnp.sum(hw * (dv_c6 * dc6_dal_b + shared_al), axis=0), mask=mj)
                                     plgpu.atomic_add(gc6, (jj,), jnp.sum(g6b, axis=0), mask=mj)
                                     de = de + hartree * (w * dvr + dw * v)
+                                plgpu.atomic_add(energy, (jj,), e_j_acc, mask=mj)
                                 fr = jnp.where(hit, de / r, 0.0)
                                 fx = fr * dx
                                 fy = fr * dy
@@ -887,9 +940,9 @@ def _lr_cell_newton_kernel(px_o, py_o, pz_o, q_o, al_o, c6_o, cell_start,
             plgpu.atomic_add(fw_o[0], (ii,), fx_i, mask=mi)
             plgpu.atomic_add(fw_o[1], (ii,), fy_i, mask=mi)
             plgpu.atomic_add(fw_o[2], (ii,), fz_i, mask=mi)
-            plgpu.atomic_add(fw_o[3], (ii,), vx_i, mask=mi)
-            plgpu.atomic_add(fw_o[4], (ii,), vy_i, mask=mi)
-            plgpu.atomic_add(fw_o[5], (ii,), vz_i, mask=mi)
+            plgpu.store(fw_o[3].at[ii], vx_i, mask=mi)
+            plgpu.store(fw_o[4].at[ii], vy_i, mask=mi)
+            plgpu.store(fw_o[5].at[ii], vz_i, mask=mi)
             return carry_i
         lax.fori_loop(0, E._cdiv(c_end - c_start, BT), chunk_i, jnp.int32(0))
 
@@ -917,7 +970,7 @@ def should_use_pair(eng, avail=None):
     if n_att <= 0:
         return False
     pmax = max(1, eng.n * eng.K // 2)
-    need_bytes = pmax * (n_att * (2 * eng.F + 4 * eng.nh) + 10) * 4
+    need_bytes = pmax * (n_att * (2 * eng.F + 4 * eng.nh) + eng.MP + 16) * 4
     if avail is None:
         avail = _available_bytes()
     if avail > 0 and need_bytes > 0.35 * avail:
@@ -1015,21 +1068,25 @@ class PallasPair:
         bp_b = 32 if NH == 8 else 64
         ng_b = (pmax + bp_b - 1) // bp_b
         w_pair = E._warps(4)
-        gs_pair, g_ev, fw = pl.pallas_call(
+        gs_pair, gfv_ev, gfv_f = pl.pallas_call(
             partial(_att_bwd_pair_both_zerospill, G=G, ND=NH, MP=MP, NH=NH, YS=eng.ys, BP=bp_b, MODE=self.mode),
             grid=(ng_b,), compiler_params=E._cp(w_pair),
-            out_shape=(shp((pmax, 4 * NH), dt), shp((n, M), dt), (shp((n,), dt),) * E.NFW),
-            input_output_aliases={34: 1, **{35 + k: 2 + k for k in range(E.NFW)}},
+            out_shape=(shp((pmax, 4 * NH), dt), shp((pmax, MP), dt), (shp((pmax,), dt),) * E.NFW),
         )(q1, k1, v1, q2, k2, ev, gdx, gdev, s_pair, pa, pb, uxp, uyp, uzp, rp, rtp, drtp, cep, dcep,
           t1v, t1d, t2v, t2d,
           sf("spherical_filter1", 1)["kernel"], sf("spherical_filter1", 1)["bias"], sf("spherical_filter1", 2)["kernel"],
           sf("spherical_filter2", 1)["kernel"], sf("spherical_filter2", 1)["bias"], sf("spherical_filter2", 2)["kernel"],
-          eng.mdeg, eng.cdeg, eng.par, self.scal_sub, npairs,
-          g_ev, tuple(f3))
+          eng.mdeg, eng.cdeg, eng.par, self.scal_sub, npairs)
 
         be_g = 32
         w_g = E._warps(2)
         progs, app = eng._row_grid(w_g)
+        g_ev, fw = pl.pallas_call(
+            partial(_att_bwd_gfv_gather_kernel, K=eng.K, M=M, MP=MP, N=eng.nl, APP=app, BE=be_g),
+            grid=(progs,), compiler_params=E._cp(w_g),
+            out_shape=(shp((n, M), dt), (shp((n,), dt),) * E.NFW),
+            input_output_aliases={10: 0, **{11 + k: 1 + k for k in range(E.NFW)}},
+        )(gfv_ev, gfv_f, cnt, pidx, eng._row_arg(), g_ev, tuple(f3))
         if NH >= 8:
             gq1, gk1, gv1, gq2, gk2 = pl.pallas_call(
                 partial(_att_bwd_gather_head_kernel, G=G, NH=NH, N=eng.nl, APP=app, BE=be_g),
@@ -1054,8 +1111,8 @@ class PallasPair:
 
 
 def lr_newton(eng, pos3, grid, q, a0, c6, e_atom, f3):
-    """Run Newton's 3rd law portable Pallas LR kernel (PAIR_SUB=8, cell-ordered), or return None
-    when unsupported. Uses zero-scratch cell-aligned [8x8] tile Newton LR when
+    """Run Newton's 3rd law portable Pallas LR kernel (PAIR_SUB=64, cell-ordered), or return None
+    when unsupported. Uses zero-scratch cell-aligned [16x16] tile Newton LR when
     ``min(nc) >= 2*kc + 1`` and ``ncell <= 262144``; the fallback ``_lr_newton_kernel`` takes no
     ``c6lr`` tables and therefore cannot handle PME dispersion."""
     ncell = eng.nc[0] * eng.nc[1] * eng.nc[2]
@@ -1071,10 +1128,11 @@ def lr_newton(eng, pos3, grid, q, a0, c6, e_atom, f3):
     al_o = al_t_o * a0[order]
     c6_o = c6_t_o * c6[order]
     q_o = q[order]
-    lrs_sub = eng.lrs.at[1].multiply(PAIR_SUB).at[2].divide(PAIR_SUB)
-    phi_vs, phi_ds = eng.phi_v[::PAIR_SUB], eng.phi_d[::PAIR_SUB]
-    c6lr_vs = eng.c6lr_v[::PAIR_SUB] if eng.pme_disp is not None else eng.c6lr_v
-    c6lr_ds = eng.c6lr_d[::PAIR_SUB] if eng.pme_disp is not None else eng.c6lr_d
+    pair_sub = math.gcd(PAIR_SUB, max(1, len(eng.phi_v) - 1))
+    lrs_sub = eng.lrs.at[1].multiply(pair_sub).at[2].divide(pair_sub)
+    phi_vs, phi_ds = eng.phi_v[::pair_sub], eng.phi_d[::pair_sub]
+    c6lr_vs = eng.c6lr_v[::pair_sub] if eng.pme_disp is not None else eng.c6lr_v
+    c6lr_ds = eng.c6lr_d[::pair_sub] if eng.pme_disp is not None else eng.c6lr_d
     z1 = jnp.zeros((n,), dt)
     fwz = tuple(jnp.zeros((n,), dt) for _ in range(E.NFW))
     shp = jax.ShapeDtypeStruct
@@ -1084,8 +1142,8 @@ def lr_newton(eng, pos3, grid, q, a0, c6, e_atom, f3):
                     ELEC=eng.elec, DISP=eng.disp, DPME=eng.pme_disp is not None,
                     FAR=eng.r_tab < eng.reach, EL_SWITCH=eng.reach > 0.45 * eng.rc_lr,
                     DISP_SWITCH=eng.reach > eng.rc_lr - eng.statics["dispersion_energy_cutoff_lr_damping"],
-                    BT=8),
-            grid=(ncell,), compiler_params=E._cp(E._warps(1)),
+                    BT=16, BATCH_RECIP=eng.reach < 250.0),
+            grid=(ncell,), compiler_params=E._cp(E._warps(4)),
             out_shape=(shp((n,), dt),) * 4 + ((shp((n,), dt),) * E.NFW,),
             input_output_aliases={13: 0, 14: 1, 15: 2, 16: 3, **{17 + k: 4 + k for k in range(E.NFW)}},
         )(px_o, py_o, pz_o, q_o, al_o, c6_o, cell_start, phi_vs, phi_ds, c6lr_vs, c6lr_ds, lrs_sub, eng._box(pos3[0]),
@@ -1119,6 +1177,14 @@ def lr_newton(eng, pos3, grid, q, a0, c6, e_atom, f3):
 # =========================================================================== #
 # Portable Pallas-Triton Fused 4-Point Lagrange PME Spread & Gather (NVIDIA + AMD ROCm)
 # =========================================================================== #
+def _wrap_stencil4(b, n):
+    """4 consecutive periodic indices (b, b+1, b+2, b+3) mod n without integer division when n >= 4."""
+    if n >= 4:
+        b = jnp.where(b < 0, b + n, jnp.where(b >= n, b - n, b))
+        return tuple(jnp.where(b + k < n, b + k, b + k - n) for k in range(4))
+    return tuple(E._rem(b + k + 2 * n, n) for k in range(4))
+
+
 def _pme_lag4_triton(u, n):
     dn = jnp.asarray(n, u.dtype)
     uw = E._wrap(u, dn)
@@ -1139,9 +1205,8 @@ def _pme_lag4_triton(u, n):
         (54.0 - 24.0 * x - 72.0 * x2) * inv48,
         (-2.0 + 24.0 * x + 24.0 * x2) * inv48,
     )
-    i0i = E._rem(i0.astype(jnp.int32), n)
-    idx = tuple(E._rem(i0i + k - 1 + n, n) for k in range(4))
-    return idx, w, dw
+    i0i = jnp.clip(i0.astype(jnp.int32), 0, n - 1)
+    return _wrap_stencil4(i0i - 1, n), w, dw
 
 
 def _pme_spread_kernel(px, py, pz, w_in, box, rho_in, rho_out, *, N, N0, N1, N2, BA=128):

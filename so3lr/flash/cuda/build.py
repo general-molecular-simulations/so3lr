@@ -138,10 +138,10 @@ def bwd_smem(variant, pairs, stages, split):
     _, NH, M, SH, _, R = variant
     FC, nch = 32 * NH, 1 if split else 2
     ncw = nch * NH                                       # consumer warps
-    gfvs = ((M + 6 + 31) // 32) * 32
+    gfv_str = ((M + 6 + 31) // 32) * 32 + 4
     w_bytes = 4 * nch * (FC * (R + 4) + SH * (FC + 4))
     stage = pairs * (4 * nch * (SH + R + 12) + 32 * NH + 48)
-    epi = 4 * pairs * (ncw * NH + 2 * ncw + 8 * NH + gfvs)
+    epi = 4 * pairs * (ncw * NH + 2 * ncw + 8 * NH + gfv_str)
     static = 4 * nch * (NH + 1) * SH
     return w_bytes + stages * stage + epi + static
 
@@ -168,7 +168,7 @@ def bwd_fast_smem(variant, pairs, stages, split, v4=False):
     FC, nch = 32 * NH, 1 if split else 2
     ncw = nch * NH
     kd_str = SH + R + 8
-    gfvs = ((M + 6 + 31) // 32) * 32
+    gfv_str = ((M + 6 + 31) // 32) * 32 + 4
     w_bytes = ((2 * nch * FC * kd_str + 15) // 16) * 16
     dz_elem = 2 if (v4 or nch == 2) else 4
     stage_row = dz_elem * nch * (SH + 8) + 4 * nch * (R + 4) + 32 * NH + 48
@@ -177,7 +177,7 @@ def bwd_fast_smem(variant, pairs, stages, split, v4=False):
         gang_str = M + 4 if mq % 4 == 0 else M + 2
         stage_row += 2 * (M + 4) + 4 * gang_str
     stage = ((pairs * stage_row + 15) // 16) * 16
-    epi = 4 * pairs * (ncw * NH + 2 * ncw + 8 * NH + gfvs)
+    epi = 4 * pairs * (ncw * NH + 2 * ncw + 8 * NH + gfv_str)
     wa_nch = 2 if v4 else nch
     static = 4 * wa_nch * (NH + 1) * SH + 2 * wa_nch * 8 * (SH + 8)
     return w_bytes + stages * stage + epi + static
