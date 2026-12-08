@@ -762,7 +762,14 @@ def _kspace_low_eval(method, atoms, smearing, lr_cutoff):
     aux outputs, cached so TestPMEDirectComparison and TestKspaceHighLevelPathEnergies
     share the exact same evaluation."""
     cell_np = np.array(atoms.get_cell().array, dtype=np.float64)
-    key = (method, float(lr_cutoff), float(smearing), len(atoms), tuple(cell_np.ravel()))
+    key = (
+        method,
+        float(lr_cutoff),
+        float(smearing),
+        atoms.numbers.tobytes(),
+        np.asarray(atoms.get_positions(), dtype=np.float64).tobytes(),
+        tuple(cell_np.ravel()),
+    )
     if key in _KSPACE_LOW_CACHE:
         return _KSPACE_LOW_CACHE[key]
 

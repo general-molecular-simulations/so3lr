@@ -114,9 +114,6 @@ def run(tmp_path_factory):
     old_x64 = jax.config.jax_enable_x64
 
     def _run_in_process(name, run_dir):
-        logger = logging.getLogger('SO3LR')
-        saved_handlers = list(logger.handlers)
-        saved_level, saved_propagate = logger.level, logger.propagate
         try:
             reset_pysages_runner()
             with contextlib.chdir(run_dir):
@@ -130,13 +127,8 @@ def run(tmp_path_factory):
             pytest.fail(failures[name])
         finally:
             reset_pysages_runner()
-            for handler in list(logger.handlers):
-                if handler not in saved_handlers:
-                    handler.flush()
-                    handler.close()
-            logger.handlers[:] = saved_handlers
-            logger.setLevel(saved_level)
-            logger.propagate = saved_propagate
+            for handler in logging.getLogger('SO3LR').handlers:
+                handler.flush()
 
     def get(name):
         if name in failures:

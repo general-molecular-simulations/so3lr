@@ -16,7 +16,7 @@ from ase.io import read, write
 
 # Small on purpose: an agreement test, not a production setting. The cell must
 # still satisfy minimum image for the ASE calculator (heights > 2 * LR_CUTOFF).
-MODEL = 'so3lr-tauri-s'
+MODEL = 'so3lr-tauri-s-2606'
 LR_CUTOFF, SMEARING, SPACING = 5.0, 2.0, 1.0
 A, REPS = 6.4, 2                       # 2x2x2 of a 6.4 A box: 12.8 A heights, 24 atoms
 

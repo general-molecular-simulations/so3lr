@@ -71,6 +71,13 @@ _BATCH_LIMITS = dict(batch_max_num_nodes=9 + 9 + 1, batch_max_num_edges=72 + 72 
                      batch_max_num_graphs=3, batch_max_num_pairs=100)
 
 
+def _ckpt_steps(ckpt_dir):
+    manager = checkpoint_utils.make_checkpoint_manager(ckpt_dir)
+    steps = sorted(manager.all_steps())
+    manager.close()
+    return steps
+
+
 def test_fit_so3krates_smoke(tmp_path, ethanol_frames):
     """Real SO3kratesSparse + get_energy_and_force_fn_sparse smoke test through fit()."""
     model = _so3krates()
@@ -90,10 +97,7 @@ def test_fit_so3krates_smoke(tmp_path, ethanol_frames):
         allow_restart=False,
         use_wandb=False,
     )
-    manager = checkpoint_utils.make_checkpoint_manager(ckpt_dir)
-    steps = sorted(manager.all_steps())
-    manager.close()
-    assert steps == [2]
+    assert _ckpt_steps(ckpt_dir) == [2]
     params = checkpoint_utils.load_params_from_checkpoint(ckpt_dir)
     assert all(np.all(np.isfinite(np.asarray(x))) for x in jax.tree_util.tree_leaves(params))
 
@@ -187,13 +191,6 @@ def _fit_toy(ckpt_dir, model, loss_fn, num_train=10, num_valid=2, **kwargs):
 
 def _saved_w(ckpt_dir, step=None):
     return float(checkpoint_utils.load_params_from_checkpoint(ckpt_dir, step=step)['params']['w'])
-
-
-def _ckpt_steps(ckpt_dir):
-    manager = checkpoint_utils.make_checkpoint_manager(ckpt_dir)
-    steps = sorted(manager.all_steps())
-    manager.close()
-    return steps
 
 
 def test_fit_with_ema(tmp_path):

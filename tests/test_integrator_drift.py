@@ -43,7 +43,6 @@ _SPEC = resolve_model('so3lr-tauri-m')
 MODEL_DIR, MODEL_FROM_FILE = _SPEC.dir, _SPEC.from_file
 
 N_STEPS = 100
-INVARIANT_STRIDE = 5
 DT_FS = 0.5e-3  # 0.5 fs in ps (metal units)
 
 
@@ -101,26 +100,25 @@ def _setup_system(dtype):
 
 def _measure_drift(init_fn, apply_fn, invariant_fn, init_args, init_kwargs,
                    step_kwargs, invariant_kwargs, n_steps):
-    """Run simulation and return (max |H - H0|, H0), sampling H every INVARIANT_STRIDE steps."""
+    """Run simulation and return (max |H - H0|, H0), checking H after every step."""
     key = jax.random.PRNGKey(42)
     state = init_fn(key, *init_args, **init_kwargs)
-    chunk = jax.jit(
-        lambda s, k: jax.lax.fori_loop(0, k, lambda _, st: apply_fn(st, **step_kwargs), s),
-        static_argnums=1,
-    )
-    invariant = jax.jit(invariant_fn)
 
-    H0 = float(invariant(state, **invariant_kwargs))
-    H_max_dev = 0.0
+    @jax.jit
+    def run(s0):
+        h0 = invariant_fn(s0, **invariant_kwargs)
 
-    remaining = n_steps
-    while remaining > 0:
-        steps = min(INVARIANT_STRIDE, remaining)
-        state = chunk(state, steps)
-        remaining -= steps
-        H_max_dev = max(H_max_dev, abs(float(invariant(state, **invariant_kwargs)) - H0))
+        def body(_, carry):
+            s, max_dev = carry
+            s = apply_fn(s, **step_kwargs)
+            dev = jnp.abs(invariant_fn(s, **invariant_kwargs) - h0)
+            return s, jnp.maximum(max_dev, dev)
 
-    return H_max_dev, H0
+        _, max_dev = jax.lax.fori_loop(0, n_steps, body, (s0, jnp.zeros_like(h0)))
+        return max_dev, h0
+
+    max_dev, h0 = run(state)
+    return float(max_dev), float(h0)
 
 
 def _run_ensemble(ensemble, dtype):

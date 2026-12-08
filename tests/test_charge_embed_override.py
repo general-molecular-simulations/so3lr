@@ -66,12 +66,9 @@ def _charged_fragment():
 
 
 @functools.lru_cache(maxsize=None)
-def _calculator(charge_embed_total_charge, charge_equilibration_total_charge):
-    """Build one So3lrCalculator per (embed, equilibrate) override pair.
-
-    `total_charge` is read from `atoms.info['charge']` per call, so neutral and
-    charged evaluations with the same override pair share one compiled model.
-    """
+def _calculator(total_charge, charge_embed_total_charge, charge_equilibration_total_charge):
+    """Build one So3lrCalculator per (total_charge, embed, equilibrate) triple so
+    different total charges never share calculator state across resets."""
     from so3lr import So3lrCalculator
 
     return So3lrCalculator(
@@ -93,7 +90,7 @@ def _evaluate(total_charge, charge_embed_total_charge, charge_equilibration_tota
     """
     atoms = _charged_fragment()
     atoms.info['charge'] = total_charge
-    calc = _calculator(charge_embed_total_charge, charge_equilibration_total_charge)
+    calc = _calculator(total_charge, charge_embed_total_charge, charge_equilibration_total_charge)
     calc.reset()
     atoms.calc = calc
     return float(atoms.get_potential_energy()), np.array(atoms.get_forces(), dtype=np.float64)

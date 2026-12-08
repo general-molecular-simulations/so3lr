@@ -133,7 +133,7 @@ def test_cli_finetune(workdir, test_config, strategy):
             '--num-train', '4',
             '--num-valid', '2',
             '--config', str(test_config),
-            '--model', 'so3lr-tauri-s',
+            '--model', 'so3lr-tauri-s-2606',
             '--strategy', strategy,
         ],
         capture_output=True,
@@ -157,7 +157,7 @@ def test_cli_finetune(workdir, test_config, strategy):
     )
 
     # Verify frozen layers stay bit-identical and the selected last layer changed.
-    before = checkpoint_utils.load_params_from_workdir(resolve_model('so3lr-tauri-s').dir)['params']
+    before = checkpoint_utils.load_params_from_workdir(resolve_model('so3lr-tauri-s-2606').dir)['params']
     after = checkpoint_utils.load_params_from_workdir(workdir)['params']
     for x, y in zip(jax.tree_util.tree_leaves(before['layers_0']),
                     jax.tree_util.tree_leaves(after['layers_0'])):
@@ -243,7 +243,7 @@ def test_cli_finetune_refuses_periodic_data_cut_short_of_cutoff_lr(workdir, test
         finetune_model,
         ['--datafile', str(DATAFILE_WATER), '--workdir', str(workdir),
          '--num-train', '2', '--num-valid', '1', '--config', str(config),
-         '--model', 'so3lr-tauri-s', '--strategy', 'full'],
+         '--model', 'so3lr-tauri-s-2606', '--strategy', 'full'],
     )
     detail = f"{result.output}\n{result.exception!r}"
     assert result.exit_code != 0, detail
@@ -323,7 +323,7 @@ def test_cli_finetune_readout_only_keeps_the_long_range_heads(workdir, test_conf
     _assert_finetuning_succeeded(result, workdir, max_loss=0.1)
     assert 'Residual energy readout: initialised' in (result.stdout + result.stderr)
 
-    before = checkpoint_utils.load_params_from_workdir(resolve_model('so3lr-tauri-s').dir)['params']
+    before = checkpoint_utils.load_params_from_workdir(resolve_model('so3lr-tauri-s-2606').dir)['params']
     after = checkpoint_utils.load_params_from_workdir(workdir)['params']
     for path in (('observables_0', 'electrostatic_energy'), ('observables_2',),
                  ('observables_3',), ('layers_0',)):

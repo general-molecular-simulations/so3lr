@@ -58,14 +58,7 @@ def _load(frames, tmp_path):
 
 
 @functools.lru_cache(maxsize=None)
-def _cached_calc(
-    kspace_electrostatics=None,
-    kspace_smearing=None,
-    kspace_spacing=None,
-    kspace_dispersion=None,
-    kspace_dispersion_smearing=None,
-    kspace_dispersion_spacing=None,
-):
+def _cached_calc(kspace_electrostatics=None, kspace_dispersion=None):
     """Build and JIT-compile make_so3lr once per k-space configuration."""
     return jax.jit(make_so3lr(
         model=MODEL, lr_cutoff=LR, calculate_forces=True,
