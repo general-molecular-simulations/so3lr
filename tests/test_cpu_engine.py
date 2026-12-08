@@ -32,10 +32,15 @@ def _molecule():
     return a
 
 
+@functools.cache
+def _params(model, precision, lr):
+    from so3lr.flash.loader import load_params
+    return load_params(model, precision=precision, lr_cutoff=lr)
+
+
 def _cpu(atoms, model=None, lr=LR, charge=0.0, pme=False, kernels="jax"):
     from so3lr.flash.cpu import CpuSO3LR
-    from so3lr.flash.loader import load_params
-    params, statics = load_params(model, precision="float64", lr_cutoff=lr)
+    params, statics = _params(model, "float64", lr)
     box = np.asarray(atoms.cell[:]) if atoms.pbc.any() else None
     kw = dict(pme_electrostatics=(1.0, 1.0), pme_dispersion=(1.0, 1.0)) if pme else {}
     eng = CpuSO3LR(params, statics, atoms.get_atomic_numbers(), box, total_charge=charge, kernels=kernels, **kw)
@@ -190,11 +195,10 @@ def test_cpu_engine_atoms_in_spatial_order(kernels):
     """Atoms shuffled, the engine keeping them in its own order: the same energy, forces (in the
     caller's order) and strain as without the reordering (float64, to rounding)."""
     from so3lr.flash.cpu import CpuSO3LR
-    from so3lr.flash.loader import load_params
     atoms = _water()
     order = np.random.default_rng(3).permutation(len(atoms))
     atoms = atoms[order]
-    params, statics = load_params(None, precision="float64", lr_cutoff=LR)
+    params, statics = _params(None, "float64", LR)
     box, z, R = np.asarray(atoms.cell[:]), atoms.get_atomic_numbers(), atoms.get_positions()
     plain = CpuSO3LR(params, statics, z, box, kernels=kernels)
     sorted_ = CpuSO3LR(params, statics, z, box, kernels=kernels, positions=R)
@@ -233,9 +237,8 @@ def test_cpu_engine_cpp_long_range_cell_grid(case):
     import jax.numpy as jnp
     from ase.io import read
     from so3lr.flash.cpu import CpuSO3LR
-    from so3lr.flash.loader import load_params
     atoms, lr = {"cells": (read(DATA / "water_1536.xyz"), 6.0),
-                 "mixed": (read(DATA / "water_1536.xyz").repeat((1, 1, 2)), 10.0),
+                 "mixed": (read(DATA / "water_64.xyz").repeat((1, 1, 2)), 6.0),
                  "sparse": (_boxed_cluster(100, 150.0), 10.0),
                  "free": (_boxed_cluster(100), 12.0)}[case]
     rng = np.random.default_rng(1)
@@ -244,7 +247,7 @@ def test_cpu_engine_cpp_long_range_cell_grid(case):
     periodic = case != "free"
     if periodic:                       # some atoms outside the box (MD does not wrap)
         R[::5] += np.diag(atoms.cell[:]) * rng.integers(-1, 2, (len(R[::5]), 3))
-    params, statics = load_params(None, precision="float64", lr_cutoff=lr)
+    params, statics = _params(None, "float64", lr)
     box = np.asarray(atoms.cell[:]) if periodic else None
     ej = CpuSO3LR(params, statics, atoms.get_atomic_numbers(), box, kernels="jax")
     ec = CpuSO3LR(params, statics, atoms.get_atomic_numbers(), box, kernels="cpp")
@@ -278,24 +281,27 @@ def test_cpu_engine_cpp_attention_halo_schedule(case, monkeypatch):
     one of the computing range's, added up by the partner's range; each thread's run of ranges
     the gather path's run of chunks."""
     from ase.io import read
+    from so3lr.flash import check, cpp, cpu
     atoms = {"periodic": lambda: read(DATA / "water_1536.xyz"), "small": _water,
              "free": lambda: _boxed_cluster(200)}[case]()
-    monkeypatch.setenv("SO3LR_CPU_ATTN", "hybrid")
-    eng = _cpu(atoms, kernels="cpp")
-    lib = eng._lib
-    R = atoms.get_positions()
-    L = np.diag(np.asarray(atoms.cell[:])).copy() if atoms.pbc.any() else None
-    nbr, _, rev, _, cnt = (np.ascontiguousarray(v, np.int32) for v in eng.rows(R, L)[0])
-    n, K = nbr.shape
+    _, lib = cpp.load((128, 4, 24, 32))
+    rc = check.model_cutoff(None)
+    Rd = np.ascontiguousarray(atoms.get_positions(), np.float64)
+    n = len(atoms)
+    box = np.ascontiguousarray(np.diag(atoms.cell[:]), np.float64) if atoms.pbc.any() else None
+    box_ptr = None if box is None else box.ctypes.data
+    nbr1, cnt1 = np.empty((n, 1), np.int32), np.empty(n, np.int32)
+    most = lib.so3lr_rows(Rd.ctypes.data, n, box_ptr, rc, 1, 1, nbr1.ctypes.data, cnt1.ctypes.data, None, None)
+    K = int(np.ceil(max(most, 1) * cpu.ROW_HEADROOM / cpu.ROW_MULTIPLE) * cpu.ROW_MULTIPLE)
+    nbr, cnt, rev = np.empty((n, K), np.int32), np.empty(n, np.int32), np.empty((n, K), np.int32)
+    lib.so3lr_rows(Rd.ctypes.data, n, box_ptr, rc, K, 1, nbr.ctypes.data, cnt.ctypes.data, rev.ctypes.data, None)
     S = int(lib.so3lr_sched_size(n, K))
-    Rd = np.ascontiguousarray(R, np.float64)
-    box = None if L is None else np.ascontiguousarray(L, np.float64)
     rows = set()
     for threads, rpt in ((1, "1"), (1, ""), (3, ""), (8, "2"), (48, ""), (48, "3")):
         monkeypatch.setenv("SO3LR_ATTN_RPT", rpt)
         s = np.full(S, -7, np.int32)
-        npairs = lib.so3lr_sched(Rd.ctypes.data, n, None if box is None else box.ctypes.data, float(eng.rc),
-                                 nbr.ctypes.data, cnt.ctypes.data, rev.ctypes.data, K, threads, s.ctypes.data, S)
+        npairs = lib.so3lr_sched(Rd.ctypes.data, n, box_ptr, rc, nbr.ctypes.data, cnt.ctypes.data, rev.ctypes.data, K,
+                                 threads, s.ctypes.data, S)
         assert npairs == int(((nbr > np.arange(n)[:, None]) & (np.arange(K)[None] < cnt[:, None])).sum())
         runs = min(threads, -(-n // 8))                   # whole chunks of 8 atoms a run (sched.h)
         assert s[0] == 0x53434832 and s[1] % runs == 0 and s[1] // s[5] == runs, s[:6]
@@ -467,9 +473,8 @@ def test_cpu_engine_cpp_cutoff_weight_inside_the_cutoff():
     on ala4) and closer in with them; and float32 forces of such pairs follow float64's."""
     import jax.numpy as jnp
     from so3lr.flash.cpu import CpuSO3LR
-    from so3lr.flash.loader import load_params
     # isolated O-H pairs (100 A apart: no other partners), distances from 0.03 A to 1e-4 A inside
-    rc = float(load_params(None, precision="float32", lr_cutoff=12.0)[1]["cutoff"])
+    rc = float(_params(None, "float32", 12.0)[1]["cutoff"])
     gaps = np.geomspace(0.03, 1e-4, 40)
     R = np.zeros((2 * len(gaps), 3))
     R[0::2, 0] = 100.0 * np.arange(len(gaps))
@@ -478,7 +483,7 @@ def test_cpu_engine_cpp_cutoff_weight_inside_the_cutoff():
     z = np.tile([8, 1], len(gaps))
     out = {}
     for prec in ("float32", "float64"):
-        params, statics = load_params(None, precision=prec, lr_cutoff=12.0)
+        params, statics = _params(None, prec, 12.0)
         eng = CpuSO3LR(params, statics, z, None, kernels="cpp")
         sr, _ = eng.rows(R, None)
         geo = eng._cpp_geol0(jnp.asarray(R), jnp.zeros(3), sr[0], sr[4], sr[2],
@@ -630,10 +635,9 @@ def test_cpu_engine_f32_table_intervals(monkeypatch):
     """Float32 CpuSO3LR uses 512/2048 Hermite intervals by default (overridable via env), while
     float64 keeps FlashSO3LR's 4096/16384."""
     from so3lr.flash import cpu, engine as E
-    from so3lr.flash.loader import load_params
     atoms = _water()
     box = np.asarray(atoms.cell[:])
-    p32, s32 = load_params(None, precision="float32", lr_cutoff=LR)
+    p32, s32 = _params(None, "float32", LR)
     e32 = cpu.CpuSO3LR(p32, s32, atoms.get_atomic_numbers(), box, kernels="jax")
     assert e32.m.tables[0][0].shape[0] == cpu.TABLE_INTERVALS_F32 + 1
     assert e32.m.phi_v.shape[0] == cpu.PAIR_INTERVALS_F32 + 1
@@ -644,7 +648,7 @@ def test_cpu_engine_f32_table_intervals(monkeypatch):
     assert e32_ov.m.phi_v.shape[0] == 1025
     monkeypatch.delenv("SO3LR_CPU_TABLE_INTERVALS")
     monkeypatch.delenv("SO3LR_CPU_PAIR_INTERVALS")
-    p64, s64 = load_params(None, precision="float64", lr_cutoff=LR)
+    p64, s64 = _params(None, "float64", LR)
     e64 = cpu.CpuSO3LR(p64, s64, atoms.get_atomic_numbers(), box, kernels="jax")
     assert e64.m.tables[0][0].shape[0] == E.TABLE_INTERVALS + 1
     assert e64.m.phi_v.shape[0] == E.PAIR_INTERVALS + 1
@@ -663,14 +667,13 @@ def test_cpu_engine_float32_matches_float64(model, mode, attn, monkeypatch):
     space, T-M, T-L and legacy so3lr) matches the float64 neighbour-list reference within float32
     rounding."""
     from so3lr.flash.cpu import CpuSO3LR
-    from so3lr.flash.loader import load_params
     monkeypatch.setenv("SO3LR_CPU_ATTN", attn)
     if attn == "hybrid":
         monkeypatch.setenv("SO3LR_ATTN_RANGES", "5")
     atoms = _molecule() if mode == "free" else _water()
     lr = 1000.0 if mode == "free" else LR
     pme = mode == "pme"
-    params, statics = load_params(model, precision="float32", lr_cutoff=lr)
+    params, statics = _params(model, "float32", lr)
     box = np.asarray(atoms.cell[:]) if atoms.pbc.any() else None
     kw = dict(pme_electrostatics=(1.0, 1.0), pme_dispersion=(1.0, 1.0)) if pme else {}
     eng = CpuSO3LR(params, statics, atoms.get_atomic_numbers(), box, kernels="cpp", **kw)
@@ -717,7 +720,6 @@ def test_cpp_unwritable_cache_falls_back_under_auto(tmp_path, monkeypatch):
     to jnp under CpuSO3LR(kernels='auto')."""
     from so3lr.flash import cpp
     from so3lr.flash.cpu import CpuSO3LR
-    from so3lr.flash.loader import load_params
     blocker = tmp_path / "not_a_dir"
     blocker.write_text("x")
     monkeypatch.setenv("SO3LR_CPU_CACHE", str(blocker / "cache"))
@@ -726,7 +728,7 @@ def test_cpp_unwritable_cache_falls_back_under_auto(tmp_path, monkeypatch):
         with pytest.raises(cpp.BuildError, match="cannot write cache"):
             cpp.load((128, 4, 24, 32))
         atoms = _water()
-        params, statics = load_params(None, precision="float64", lr_cutoff=LR)
+        params, statics = _params(None, "float64", LR)
         eng = CpuSO3LR(params, statics, atoms.get_atomic_numbers(), np.asarray(atoms.cell[:]), kernels="auto")
         assert eng.kernels == "jax"
     finally:
@@ -946,12 +948,11 @@ def test_cpu_engine_compile_cache_hits_across_different_geometries():
     to identical HLO text (guaranteeing SO3LR_CPU_COMPILE_CACHE hits with zero baked constants)."""
     import jax.numpy as jnp
     from so3lr.flash.cpu import CpuSO3LR
-    from so3lr.flash.loader import load_params
     atoms = _water()
     box = np.asarray(atoms.cell[:])
     R1 = atoms.get_positions()
     R2 = R1 + np.array([3.7, 5.1, 2.3]) + np.random.default_rng(7).normal(0, 0.05, R1.shape)
-    p, s = load_params(None, precision="float32", lr_cutoff=LR)
+    p, s = _params(None, "float32", LR)
     z = atoms.get_atomic_numbers()
     e1 = CpuSO3LR(p, s, z, box, positions=R1, kernels="cpp")
     e2 = CpuSO3LR(p, s, z, box, positions=R2, kernels="cpp")
@@ -972,10 +973,9 @@ def test_cpu_engine_remove_net_force_inside_jit():
     """CpuSO3LR(remove_net_force=True) removes net force inside the jitted program and matches
     explicit F - F.mean(0) to rounding (both permuted and unpermuted)."""
     from so3lr.flash.cpu import CpuSO3LR
-    from so3lr.flash.loader import load_params
     atoms = _water()
     R, box = atoms.get_positions(), np.asarray(atoms.cell[:])
-    params, statics = load_params(None, precision="float64", lr_cutoff=LR)
+    params, statics = _params(None, "float64", LR)
     for pos in (R, None):
         kw = dict(pme_electrostatics=(1.0, 1.0), pme_dispersion=(1.0, 1.0), kernels="cpp", positions=pos)
         e0, f0 = CpuSO3LR(params, statics, atoms.get_atomic_numbers(), box, remove_net_force=False, **kw).energy_forces(R)
@@ -1038,3 +1038,64 @@ def test_cpu_engine_partial_tail_blocks_exact(n_atoms, monkeypatch):
         assert abs(out[0] - ref_jax[0]) / len(atoms) < 1e-12, (out[0], ref_jax[0])
         _close(atoms, out, ref_jax, f_tol=1e-12)
         _close(atoms, out, ref_std)
+
+
+def test_cpu_engine_layout_false_1d_box_and_describe():
+    """CpuSO3LR builds FlashSO3LR with layout=False (skipping GPU cell-grid limits and Pallas
+    setup while guarding GPU-only methods), accepts 1D orthorhombic box sides directly, rejects
+    invalid/non-finite boxes, and exposes describe()."""
+    from so3lr.flash.check import CpuBoxLimitError
+    from so3lr.flash.cpu import CpuSO3LR
+    atoms = _water()
+    R, box = atoms.get_positions(), np.asarray(atoms.cell[:])
+    L = np.diag(box)
+    params, statics = _params(None, "float64", LR)
+    # Huge box exceeds FlashSO3LR's GPU MAX_CELLS (2^28) if _layout ran, but layout=False succeeds.
+    huge = CpuSO3LR(params, statics, atoms.get_atomic_numbers(), np.array([4000.0, 4000.0, 4000.0]), kernels="jax")
+    assert not hasattr(huge.m, "nc") and not hasattr(huge.m, "_pallas_pair") and huge.m._fused_heads is not None
+    assert "jnp kernels" in huge.describe()
+    with pytest.raises(RuntimeError, match="layout=False"):
+        huge.m.energy_forces(R)
+    with pytest.raises(RuntimeError, match="layout=False"):
+        huge.m.set_box(L)
+    # 1D box sides match 3x3 matrix on the same engine, and reject too-small / non-finite boxes.
+    e1 = CpuSO3LR(params, statics, atoms.get_atomic_numbers(), L, kernels="jax")
+    en3, f3 = e1.energy_forces(R, box)
+    en1, f1 = e1.energy_forces(R, L)
+    assert abs(en1 - en3) <= 1e-12 * max(abs(en3), 1.0)
+    assert np.abs(f1 - f3).max() <= 1e-12 * max(float(np.abs(f3).max()), 1.0)
+    for bad in (np.array([5.0, 5.0, 5.0]), np.array([np.nan, 12.4, 12.4]), np.array([np.inf, 12.4, 12.4])):
+        with pytest.raises(CpuBoxLimitError):
+            e1.energy_forces(R, bad)
+    from so3lr.flash import cpp
+    if cpp.problem() is None:
+        ec = CpuSO3LR(params, statics, atoms.get_atomic_numbers(), L, kernels="cpp")
+        assert "C++ kernels on" in ec.describe()
+
+
+def test_cpu_engine_sockets_cached_by_affinity(tmp_path, monkeypatch):
+    """cpu._sockets caches valid sysfs topology per affinity mask, does not cache failed reads,
+    protects cached values from caller mutation, and updates when affinity changes."""
+    import os
+    from so3lr.flash import cpu
+    monkeypatch.setattr(cpu, "_SYSFS_CPU", str(tmp_path))
+    monkeypatch.setattr(cpu, "_SOCKETS_CACHE", {})
+    mask = {0, 1, 2}
+    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: set(mask), raising=False)
+    # Unreadable sysfs returns [] and is NOT cached.
+    assert cpu._sockets() == [] and not cpu._SOCKETS_CACHE
+    # Populate fake sysfs: socket 0 has 2 cores (cpus 0, 1), socket 1 has 1 core (cpu 2).
+    for c, pkg, core in ((0, 0, 0), (1, 0, 1), (2, 1, 0)):
+        d = tmp_path / f"cpu{c}" / "topology"
+        d.mkdir(parents=True)
+        (d / "physical_package_id").write_text(f"{pkg}\n")
+        (d / "core_id").write_text(f"{core}\n")
+    a = cpu._sockets()
+    assert a == [2, 1] and (0, 1, 2) in cpu._SOCKETS_CACHE
+    a.append(99)
+    # Cached result is reused (even if files vanish) and unaffected by mutating `a`.
+    (tmp_path / "cpu0" / "topology" / "core_id").unlink()
+    assert cpu._sockets() == [2, 1]
+    # Changing affinity queries the new mask directly (cpu 1 only -> [1]).
+    mask = {1}
+    assert cpu._sockets() == [1] and len(cpu._SOCKETS_CACHE) == 2

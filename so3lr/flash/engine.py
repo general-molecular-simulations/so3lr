@@ -1249,6 +1249,17 @@ def _lagrange4(u, n, dt):
     return idx, w, dw
 
 
+def _k2_axes(shape, Lk, dt):
+    """Squared wavevector axes (kx^2, ky^2, kz^2) on the half spectrum of a PME mesh."""
+    n0, n1, n2 = shape
+
+    def freq(nn, lk, half=False):
+        m = (np.fft.rfftfreq(nn) if half else np.fft.fftfreq(nn)) * nn
+        return jnp.asarray(2.0 * np.pi * m, dt) / jnp.asarray(lk, dt)
+    kx, ky, kz = freq(n0, Lk[0]), freq(n1, Lk[1]), freq(n2, Lk[2], half=True)
+    return kx[:, None, None] ** 2, ky[None, :, None] ** 2, kz[None, None, :] ** 2
+
+
 def _pme_mesh(pos3, w, L, shape, Lk, kernel, dt, chunk, at=None, spread_fn=None, gather_fn=None):
     """At every atom i, phi_i = sum_m W_i(m) (K * rho)(m) / V and d phi_i / d r_i (three
     arrays; W_j alone moves with r_j): rho = sum_j w_j W_j on the mesh, K = kernel(k2)
@@ -1286,11 +1297,7 @@ def _pme_mesh(pos3, w, L, shape, Lk, kernel, dt, chunk, at=None, spread_fn=None,
             return rho.at[flat.reshape(-1)].add(vals.reshape(-1))
         rho = lax.fori_loop(0, nch, spread, jnp.zeros((n0 * n1 * n2,), dt))
 
-    def freq(nn, lk, half=False):
-        m = (np.fft.rfftfreq(nn) if half else np.fft.fftfreq(nn)) * nn
-        return jnp.asarray(2.0 * np.pi * m, dt) / jnp.asarray(lk, dt)
-    kx, ky, kz = freq(n0, Lk[0]), freq(n1, Lk[1]), freq(n2, Lk[2], half=True)
-    k2a = (kx[:, None, None] ** 2, ky[None, :, None] ** 2, kz[None, None, :] ** 2)
+    k2a = _k2_axes(shape, Lk, dt)
     k2 = k2a[0] + k2a[1] + k2a[2]
     rho_hat = jnp.fft.rfftn(rho.reshape(shape))
     del rho
@@ -1473,7 +1480,9 @@ class FlashSO3LR:
     (``layer0.py``: the same energy and forces, a third to a half less attention work);
     None: on NVIDIA GPUs (not yet measured on ROCm) where the system's elements allow.
     elements: (atomic numbers, counts) the embedding is made for, sorted, a superset of z's
-    (domains.py: each domain's engine embeds the whole system's); default z's own."""
+    (domains.py: each domain's engine embeds the whole system's); default z's own.
+    layout: build the GPU cell-grid layout, GPU kernels and jitted programs (False: keep only
+    the model tables, per-atom functions and PME mesh shapes, used by CpuSO3LR)."""
 
     def __init__(self, params, statics, z, box, *, total_charge=0.0, total_spin=0.0,
                  equilibration_charge=None, tile=1 << 17, max_neighbours=None, lr_scratch=1024,
@@ -1482,7 +1491,7 @@ class FlashSO3LR:
                  devices=1, atoms_per_program=None, size=None, kernels=None, kernel_precision=None,
                  _default_precision="strict", sort_atoms=True, staged=False, remove_net_force=False,
                  layer0_tables=None, elements=None,
-                 table_intervals=TABLE_INTERVALS, pair_intervals=PAIR_INTERVALS):
+                 table_intervals=TABLE_INTERVALS, pair_intervals=PAIR_INTERVALS, layout=True):
         degrees = [int(d) for d in statics["degrees"]]
         self.nh = int(statics["num_heads"])
         # one head per degree entry, each on its own block of G features (so3lr-tauri-s/m: 4 x 32,
@@ -1497,7 +1506,7 @@ class FlashSO3LR:
         # free space: a periodic box with room for the atoms and the cutoffs, laid out again
         # if they outgrow it (_fit)
         self.vacuum = box is None
-        if self.vacuum and size is None:
+        if self.vacuum and layout and size is None:
             raise ValueError("free space (box None) needs the atoms' size")
         if not self.vacuum:
             box = np.asarray(box, np.float64).reshape(3, 3)
@@ -1646,6 +1655,13 @@ class FlashSO3LR:
         self.maxh = min(self.lr_scratch, n)        # long-range scratch per atom; the layout adjusts it
         self.builds = 0
         self.atoms_per_program = atoms_per_program
+        self._fused_heads = self._build_fused_heads()
+        self._layout_built = bool(layout)
+        if not layout:
+            self.cuda_kernels = None
+            self.mesh_el, self.mesh_disp = (None, None) if self.vacuum else check_pme_meshes(
+                self._meshes([float(v) for v in np.diag(box)]))
+            return
         if self.vacuum:
             self._fit(size)
         else:
@@ -1691,23 +1707,26 @@ class FlashSO3LR:
             if self.dtype == jnp.float32:
                 self._pme_spread = pallas_pair.pme_spread_pallas
                 self._pme_gather = pallas_pair.pme_gather_pallas
-        # Pre-fuse the 4 first-layer head GEMMs (energy, charge, a0, c6) for non-legacy models
-        self._fused_heads = None
-        if not self.statics["legacy"]:
-            ep = self.params["observables_0"]
-            pc = ep["electrostatic_energy"]["partial_charges"]
-            h_layers = [
-                ep["energy_dense_regression"],
-                pc["charge_dense_regression_vec"],
-                self.params["observables_2"]["hirshfeld_ratios_dense_regression"],
-                self.params["observables_3"]["c6_ratios_dense_regression"],
-            ]
-            if all("kernel" in l and "bias" in l and l["bias"] is not None for l in h_layers):
-                ws = [l["kernel"] for l in h_layers]
-                bs = [l["bias"] for l in h_layers]
-                splits = np.cumsum([w.shape[1] for w in ws[:-1]]).tolist()
-                self._fused_heads = (jnp.concatenate(ws, axis=1), jnp.concatenate(bs, axis=0), tuple(splits))
         self._build_jit()
+
+    def _build_fused_heads(self):
+        """Pre-fuse the 4 first-layer head GEMMs (energy, charge, a0, c6) for non-legacy models."""
+        if self.statics["legacy"]:
+            return None
+        ep = self.params["observables_0"]
+        pc = ep["electrostatic_energy"]["partial_charges"]
+        h_layers = [
+            ep["energy_dense_regression"],
+            pc["charge_dense_regression_vec"],
+            self.params["observables_2"]["hirshfeld_ratios_dense_regression"],
+            self.params["observables_3"]["c6_ratios_dense_regression"],
+        ]
+        if all("kernel" in l and "bias" in l and l["bias"] is not None for l in h_layers):
+            ws = [l["kernel"] for l in h_layers]
+            bs = [l["bias"] for l in h_layers]
+            splits = np.cumsum([w.shape[1] for w in ws[:-1]]).tolist()
+            return (jnp.concatenate(ws, axis=1), jnp.concatenate(bs, axis=0), tuple(splits))
+        return None
 
     def _layout(self, L):
         """What depends on the box beyond its value: the cell grid's cells per side and
@@ -2590,9 +2609,15 @@ class FlashSO3LR:
             del g_xin
         return energy, f3, most
 
+    def _require_layout(self):
+        if not self._layout_built:
+            raise RuntimeError(
+                "FlashSO3LR was initialized with layout=False; GPU layout and evaluation methods are unavailable")
+
     def energy_forces_strain_staged(self, R, diag=False):
         """energy_forces_staged and dE/d(strain) (box and positions scaled together; diag:
         per axis, shape [3], whose sum that is)."""
+        self._require_layout()
         def step(Rs):
             st = self._forward_staged(Rs)
             cnt = st["nb"][4]
@@ -2626,6 +2651,7 @@ class FlashSO3LR:
         """(charges, a0 ratios, c6 ratios) per atom, in R's order: the heads after the layers'
         forward, with no long range and no backward (so3lr tune-ewald's charges). The charges
         add up to the total charge, as the force call's do. One device (the staged forward)."""
+        self._require_layout()
         def step(Rs):
             st = self._forward_staged(Rs)
             overflowed = int(jnp.max(st["nb"][4])) > self.K
@@ -2637,6 +2663,7 @@ class FlashSO3LR:
 
     def widen(self):
         """Wider neighbour rows and long-range scratch after an overflow; recompiles."""
+        self._require_layout()
         self.K = int(math.ceil(self.K * 1.25 / 16) * 16)
         self.maxh = int(self.maxh * 1.5) if self.images else min(int(self.maxh * 1.5), self.n)
         if self.cuda_kernels is not None:
@@ -2660,6 +2687,7 @@ class FlashSO3LR:
         scaled together, or with diag per axis (dE/d(strain_aa), shape [3], for
         semi-isotropic NPT; their sum is the isotropic one). Rebuilds with wider tables if a
         row or scratch overflowed, in free space laid out again if the atoms outgrew it."""
+        self._require_layout()
         for _ in range(MAX_REBUILDS + 1):
             e, f, over, w = self._jit(R, self.box)
             if not self._recover(R, int(over)):
@@ -2676,6 +2704,7 @@ class FlashSO3LR:
         grid (and the PME mesh, as so3lr's re-tuning would) is laid out again for L.
         exact_mesh: also lay out again where L's PME mesh differs from the current one,
         so each box gets the mesh a single point of it builds (so3lr eval, ASE)."""
+        self._require_layout()
         L = [float(v) for v in np.asarray(L, np.float64).reshape(-1)[:3]]
         hi = 1.0 + self.box_margin
         same_mesh = not exact_mesh or self._meshes(L) == (self.mesh_el, self.mesh_disp)
