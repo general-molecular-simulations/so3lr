@@ -148,6 +148,9 @@ def test_strategy_selects_real_parameters(strategy, model_name):
         assert unmatched == ['observables_3']
     elif strategy == 'readout_only':
         assert unmatched == ['observables_0/energy_residual*']
+    elif strategy == 'lora':
+        # The factors are created by run_fine_tuning (tests/test_lora.py).
+        assert unmatched == ['lora_a', 'lora_b', 'observables_0/energy_residual*']
     else:
         assert unmatched == [], f'{strategy} on {model_name}: {unmatched} match nothing'
 
