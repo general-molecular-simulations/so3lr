@@ -85,11 +85,13 @@ from so3lr.cli.so3lr_pysages_interface import (
     check_enhanced_sampling, check_pysages_restart_ensemble, create_pysages_interface_fns, cv_log_size,
     discard_cv_rows, get_pysages_method, load_pysages_restart, reset_pysages_runner, run_pysages_cycle,
     update_so3lr_after_pysages, warn_restart_method_mismatch)
-from so3lr.md_settings_validation import normalize_npt_coupling, validate_md_counts
+from so3lr.md_settings_validation import (
+    normalize_npt_coupling, normalize_respa_lr, normalize_verlet_skin, validate_md_counts)
 from so3lr.mlff.nn.observable.dispersion_ref_data import (
     check_atomic_numbers_supported, supported_atomic_numbers_for_model)
 from so3lr.pbc import box_to_diag
 
+from . import respa as R_int
 from .check import (CpuBoxLimitError, NPT_BOX_MARGIN, cpu_problem, cpu_structure_problem, flash_problem, in_vacuum,
                     model_cutoff, structure_problem, vacuum_box, vacuum_size)
 from .engine import (
@@ -470,26 +472,42 @@ def _run_jitted(eng, make, state, k, predict, finish=None):
     return _fallback_steps(eng, state, k, step_one)[0]
 
 
+def _run_jitted_carry(eng, key, make_step, carry, k, fallback, pos_box=None):
+    """Run ``k`` iterations of ``make_step()`` over ``(state, pe, aux, over)`` in one jitted
+    ``lax.fori_loop``. When ``aux`` is ``None`` and ``eng.sort_atoms`` is enabled without slab
+    halos, ``aux`` is initialized once per cycle to ``spatial_order(R0, L0)``. If ``over != 0``
+    or state/energy is non-finite, calls ``fallback(carry, over_code)``."""
+    if (key, k) not in eng.loops:
+        step = make_step()
+        use_perm = (carry[2] is None) and getattr(eng, "sort_atoms", False) and not getattr(eng, "halo_H", 0)
+
+        def loop_fn(c):
+            if use_perm:
+                R0, L0 = (c[0].position, eng.box) if pos_box is None else pos_box(c[0])
+                c = (c[0], c[1], spatial_order(R0, L0.astype(R0.dtype)), c[3])
+            return jax.lax.fori_loop(0, k, lambda _, x: step(x), c)
+        eng.loops[key, k] = jax.jit(loop_fn)
+    new_carry = eng.loops[key, k](carry)
+    over_code = int(new_carry[3])
+    if over_code == 0 and _finite(new_carry[0]) and bool(jnp.isfinite(new_carry[1])):
+        return new_carry
+    return fallback(carry, over_code)
+
+
 def _run_jitted_pe(eng, make_pe, state, k, step_fallback, pos_box=None):
     """Run all k MD steps in one jitted lax.fori_loop carrying (state, pe) — eliminating the
     host-device round-trip on step k and re-sorting along a Morton curve only once per cycle
     instead of every step. Falls back to ``step_fallback(state) -> (state', pe, ok)`` on overflow."""
-    if (make_pe, k) not in eng.loops:
+    def make_step():
         step_pe = make_pe()
-
-        def loop_fn(s):
-            if getattr(eng, "sort_atoms", False) and not getattr(eng, "halo_H", 0):
-                R0, L0 = (s.position, eng.box) if pos_box is None else pos_box(s)
-                perm = spatial_order(R0, L0.astype(R0.dtype))
-            else:
-                perm = None
-            pe0 = jnp.zeros((), s.position.dtype)
-            return jax.lax.fori_loop(0, k, lambda i, carry: step_pe(carry[0], perm), (s, pe0))
-        eng.loops[make_pe, k] = jax.jit(loop_fn)
-    new, pe = eng.loops[make_pe, k](state)
-    if _finite(new) and bool(jnp.isfinite(pe)):
-        return new, pe
-    return _fallback_steps(eng, state, k, step_fallback)
+        return lambda c: (*step_pe(c[0], c[2]), c[2], c[3])
+    zero = jnp.zeros((), state.position.dtype)
+    zero_ov = jnp.zeros((), jnp.int32)
+    st, pe, _, _ = _run_jitted_carry(
+        eng, make_pe, make_step, (state, zero, None, zero_ov), k,
+        lambda c, _: (*_fallback_steps(eng, c[0], k, step_fallback), None, zero_ov),
+        pos_box=pos_box)
+    return st, pe
 
 
 def _two_call_step(apply_fn):
@@ -664,6 +682,10 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
     npt = ensemble == "npt"
     coupling = s.get("npt_coupling") or "isotropic"
     semi = npt and normalize_npt_coupling(coupling) == "semi-isotropic"
+    verlet_skin = normalize_verlet_skin(s.get("verlet_skin"))
+    respa_lr = normalize_respa_lr(s.get("respa_lr"))
+    if respa_lr > 1 and npt:
+        raise ValueError("flash: respa_lr does not run with MTK NPT (MTK needs the full virial every step)")
     # PySAGES: perform_md's checks, and its interface around the jitted step (check.py
     # admits nvt and nve in the fast mode)
     pysages_set_dict, restart_pysages = check_enhanced_sampling(s, ensemble, restart)
@@ -688,7 +710,7 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
     geo = atoms_to_jnp(atoms, precision=sdt)
     position = geo["positions"]
 
-    current_cycle, state = 0, None
+    current_cycle, state, saved_respa_mf = 0, None, None
     # a restarted PySAGES state keeps its snapshot's momenta; held atoms keep zero momenta
     # range-checked as perform_md does (check.py declines the mask file and mobile_atom_indices)
     held = load_atom_masks(None, len(atoms), fixed_atom_indices=s.get("fixed_atom_indices"))[1]
@@ -706,6 +728,10 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
                     bool(s.get("langevin_removecmmotion")) if ensemble == "nvt-langevin" else None
                 ),
             )
+            if respa_lr > 1 and not s.get("restart_reset", False):
+                with np.load(restart_load_path, allow_pickle=False) as _ckpt:
+                    if "respa_mf" in _ckpt.files:
+                        saved_respa_mf = np.asarray(_ckpt["respa_mf"])
             if npt:
                 validate_npt_restart_coupling(state, rbox, coupling)
             if com_free_restart:
@@ -756,12 +782,34 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
     except Exception as exc:
         raise FlashUnavailable(f"{type(exc).__name__}: {exc}") from exc
     del start
+    active_skin = [verlet_skin]
+    if respa_lr > 1:
+        if staged:
+            raise ValueError("flash: respa_lr requires jitted fast mode (this run needed a staged mode)")
+        if hasattr(eng, "_check_respa_supported"):
+            eng._check_respa_supported()
+    if active_skin[0] is not None:
+        if staged:
+            raise ValueError("flash: verlet_skin requires jitted fast mode (this run needed a staged mode)")
+        try:
+            eng._skin_layout(active_skin[0])
+        except ValueError as exc:
+            ck = getattr(eng, "cuda_kernels", None)
+            if (s.get("flash_kernels") or "auto") == "auto" and (ck is None or ck.chunk is not None):
+                logger.warning(f"Flash: disabling verlet_skin ({exc}); continuing without skin")
+                active_skin[0] = None
+            else:
+                raise
     kprec = getattr(eng, "kernel_precision", None)
     kprec_str = f", kernels {kprec}" if kprec is not None else ""
     logger.info(
         f"{_label(s)} precision: {s['precision']} (model {jnp.dtype(dtype).name}, "
         f"MD state {jnp.dtype(sdt).name}{kprec_str})"
     )
+    if active_skin[0] is not None:
+        logger.info(f"Flash: exact Verlet neighbor-list skin {active_skin[0]:g} A")
+    if respa_lr > 1:
+        logger.info(f"Flash: single-VJP symplectic r-RESPA (long-range + PME every {respa_lr} steps)")
     active_env = "SO3LR_CUDA_PRECISION" if getattr(eng, "cuda_kernels", None) is not None else "SO3LR_PALLAS_PRECISION"
     if (not _cpu(s) and ensemble == "nve" and dtype == jnp.float32 and kprec == "strict"
             and not (os.environ.get(active_env) or os.environ.get("SO3LR_FLASH_PRECISION"))):
@@ -870,30 +918,103 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
         return st.position, box
 
     key = jax.random.PRNGKey(s.get("seed", 0))
+    bx = None if vacuum else box
+    zero_ov = jnp.zeros((), jnp.int32)
+    vl_cache = [None, -1]       # [vl_state, eng.builds] for exact Verlet neighbor-list skin
+    respa_mf = [None]           # [mean_field_tuple] for single-VJP symplectic r-RESPA
+
+    def recover_overflow(R_cur, over_code):
+        """Recover from an exact overflow bitmask returned by a jitted loop or single call."""
+        if over_code:
+            if hasattr(eng, "_recover"):
+                eng._recover(R_cur, over_code)
+            elif hasattr(eng, "widen"):
+                eng.widen()
+            vl_cache[0] = None
+
+    def ensure_vl(R_cur, L_cur):
+        skin = active_skin[0]
+        if skin is None:
+            return None
+        if vl_cache[0] is None or vl_cache[1] != eng.builds:
+            try:
+                vl_cache[0] = eng.verlet_init(R_cur, None if vacuum else L_cur, skin=skin)
+                vl_cache[1] = eng.builds
+            except ValueError as exc:
+                logger.warning(f"Flash: disabling verlet_skin mid-run ({exc}); continuing without skin")
+                active_skin[0] = None
+                vl_cache[0], vl_cache[1] = None, -1
+                eng.loops.pop(("respa_fns", skin), None)
+                return None
+        return vl_cache[0]
+
+    def get_respa_fns():
+        skin = active_skin[0]
+        key_r = ("respa_fns", skin)
+        if key_r not in eng.loops:
+            if skin is not None:
+                eng.loops[key_r] = eng.respa_verlet_fns(n_respa=respa_lr, skin=skin, move_self_bg=True)
+            else:
+                eng.loops[key_r] = eng.respa_fns(n_respa=respa_lr, move_self_bg=True)
+        return eng.loops[key_r]
+
+    def eval_comb_now(R_cur, L_cur, update_vl=True):
+        """Evaluate exact (E_total, F_comb, vl_out) at (R_cur, L_cur) with exact overflow recovery."""
+        L_arg = eng.box if vacuum else jnp.asarray(L_cur, eng.box.dtype)
+        for _ in range(MAX_OVERFLOW_RETRIES + 1):
+            vl_in = ensure_vl(R_cur, L_cur)
+            _, ec = get_respa_fns()
+            if active_skin[0] is not None:
+                e_c, F_c, over_c, _, vl_out = ec(R_cur, L_arg, respa_mf[0], vl_in)
+            else:
+                e_c, F_c, over_c, _ = ec(R_cur, L_arg, respa_mf[0])
+                vl_out = None
+            if int(over_c) == 0:
+                if update_vl and active_skin[0] is not None:
+                    vl_cache[0], vl_cache[1] = vl_out, eng.builds
+                return e_c, F_c, vl_out
+            recover_overflow(R_cur, int(over_c))
+        raise RuntimeError(f"Flash: overflowed again after {MAX_OVERFLOW_RETRIES} rebuilds in r-RESPA")
+
+    def physical_state(st):
+        """State with true physical total forces (for checkpoints; inside r-RESPA st.force holds F_comb)."""
+        if respa_lr == 1:
+            return st
+        R_s, _ = cartesian(st)
+        F_phys = ef(R_s)[1]
+        return st.set(force=jnp.asarray(F_phys, sdt))
+
     if npt:
         zero = jnp.zeros((), sdt)
         zero_w = jnp.zeros(jnp.shape(W0), sdt)          # one number, or per axis (semi-isotropic)
         predict = jax.jit(lambda st: cartesian(apply_fn(st, F=jnp.zeros_like(st.position), W=zero_w, E=zero)))
         finish = jax.jit(lambda st, F, W, E: apply_fn(st, F=F, W=W, E=E))
 
-        def make_npt_step_pe():
+        def _make_npt_step(use_vl):
             L_lo = jnp.asarray(eng.L_lo, sdt)
             L_hi = jnp.asarray([(1.0 + eng.box_margin) * b for b in eng.L], sdt)
+            eval_vl = eng.verlet_fn(skin=active_skin[0]) if use_vl else None
 
-            def npt_step(st_cur, perm):
+            def step(carry):
+                st_cur, _pe, aux, over_acc = carry
                 R1, L1 = cartesian(apply_fn(st_cur, F=jnp.zeros_like(st_cur.position), W=zero_w, E=zero))
-                e1, F1, over, w3 = eng._energy_forces(R1, L1, perm=perm)
+                if use_vl:
+                    e1, F1, over, w3, aux_next = eval_vl(R1, L1, aux)
+                else:
+                    e1, F1, over, w3 = eng._energy_forces(R1, L1, perm=aux)
+                    aux_next = aux
+                over_acc = over_acc | jnp.asarray(over, jnp.int32)
                 ok = (over == 0) & jnp.all((L1 >= L_lo) & (L1 <= L_hi))
                 W1 = w3 if semi else w3.sum()
-                e_out = jnp.where(ok, e1, jnp.nan).astype(sdt)
+                e_ok = jnp.where(ok, e1, jnp.nan).astype(sdt)
                 st_next = apply_fn(
                     st_cur,
                     F=jnp.where(ok, F1, jnp.nan).astype(sdt),
                     W=jnp.where(ok, W1, jnp.nan).astype(sdt),
-                    E=e_out,
+                    E=e_ok,
                 )
-                return st_next, e_out
-            return npt_step
+                return st_next, e_ok, aux_next, over_acc
+            return step
 
         def npt_two_call_pe(st_cur):
             R1, L1 = predict(st_cur)
@@ -908,7 +1029,22 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
         def advance(st, k):
             """k steps; the energy at the last positions too."""
             if not staged:
-                st, e = _run_jitted_pe(eng, make_npt_step_pe, st, k, npt_two_call_pe, pos_box=cartesian)
+                use_vl = active_skin[0] is not None
+                vl0 = ensure_vl(*cartesian(st)) if use_vl else None
+                use_vl = vl0 is not None
+
+                def npt_fb(carry, over_code):
+                    recover_overflow(cartesian(carry[0])[0], over_code)
+                    st_fb, e_fb = _fallback_steps(eng, carry[0], k, npt_two_call_pe)
+                    vl_cache[0] = None
+                    vl_new = ensure_vl(*cartesian(st_fb)) if active_skin[0] is not None else None
+                    return st_fb, jnp.asarray(e_fb, sdt), vl_new, zero_ov
+
+                st, e, vl1, _ = _run_jitted_carry(
+                    eng, ("npt", use_vl), lambda: _make_npt_step(use_vl), (st, zero, vl0, zero_ov), k,
+                    npt_fb, pos_box=cartesian)
+                if active_skin[0] is not None and vl1 is not None:
+                    vl_cache[0], vl_cache[1] = vl1, eng.builds
                 eng.set_box(cartesian(st)[1])
                 return st, e
             for _ in range(k):
@@ -922,17 +1058,69 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
                             E=jnp.asarray(e0, sdt), **npt_start_motion(geo.get("momenta"), geo["masses"], coupling))
     else:
         predict, finish = _two_call_step(apply_fn)
+        zero_pe = jnp.zeros((), sdt)
 
-        def make_step_pe():
+        def _make_nv_step(use_vl):
             _, step_apply = integrator()
+            eval_vl = eng.verlet_fn(skin=active_skin[0]) if use_vl else None
+            L_box = (eng.box if vacuum else box) if use_vl else None
 
-            def step_pe(st_cur, perm):
+            def step(carry):
+                st_cur, _pe, aux, over_acc = carry
                 R1 = step_apply(st_cur, F=jnp.zeros_like(st_cur.position)).position
-                e1, F1, over, _ = eng._energy_forces(R1, perm=perm)
-                ok = (over == 0)
-                st_next = step_apply(st_cur, F=jnp.where(ok, F1, jnp.nan).astype(sdt))
-                return st_next, jnp.where(ok, e1, jnp.nan).astype(sdt)
-            return step_pe
+                if use_vl:
+                    e1, F1, over, _, aux_next = eval_vl(R1, L_box, aux)
+                else:
+                    e1, F1, over, _ = eng._energy_forces(R1, perm=aux)
+                    aux_next = aux
+                over_acc = over_acc | jnp.asarray(over, jnp.int32)
+                ok = over == 0
+                F1 = jnp.where(ok, F1, jnp.nan).astype(sdt)
+                e1 = jnp.where(ok, e1, jnp.nan).astype(sdt)
+                return step_apply(st_cur, F=F1), e1, aux_next, over_acc
+            return step
+
+        def make_respa_step(use_vl):
+            ef_r, ec_r = get_respa_fns()
+            mf = respa_mf[0]
+            L_box = eng.box if vacuum else box
+
+            def eval_fast(R_in, car):
+                aux, over_acc = car
+                if use_vl:
+                    _, F_f, over, _, aux = ef_r(R_in, L_box, mf, aux)
+                else:
+                    _, F_f, over, _ = ef_r(R_in, L_box, mf, aux)
+                over_acc = over_acc | jnp.asarray(over, jnp.int32)
+                return jnp.where(over == 0, F_f, jnp.nan).astype(sdt), (aux, over_acc)
+
+            def eval_comb(R_in, car):
+                aux, over_acc = car
+                if use_vl:
+                    e_c, F_c, over, _, aux = ec_r(R_in, L_box, mf, aux)
+                else:
+                    e_c, F_c, over, _ = ec_r(R_in, L_box, mf, aux)
+                over_acc = over_acc | jnp.asarray(over, jnp.int32)
+                ok = over == 0
+                return (jnp.where(ok, e_c, jnp.nan).astype(sdt),
+                        jnp.where(ok, F_c, jnp.nan).astype(sdt), (aux, over_acc))
+
+            if ensemble == "nve":
+                macro = R_int.respa_nve(eval_fast, eval_comb, md_dt, respa_lr, bx)
+            elif ensemble == "nvt":
+                macro = R_int.respa_nvt_nose_hoover(
+                    eval_fast, eval_comb, md_dt, respa_lr, kT, bx,
+                    chain_length=s.get("nhc_chain_length"), chain_steps=s.get("nhc_steps"),
+                    sy_steps=s.get("nhc_sy_steps"), tau=md_dt * s.get("nhc_thermo"))
+            else:
+                macro = R_int.respa_nvt_langevin(
+                    eval_fast, eval_comb, md_dt, respa_lr, kT, bx,
+                    gamma=1.0 / (md_dt * thermo), remove_com=bool(s.get("langevin_removecmmotion")))
+
+            def step(carry):
+                st1, e1, (aux1, ov1) = macro(carry[0], (carry[2], carry[3]))
+                return st1, e1, aux1, ov1
+            return step
 
         def two_call_pe(st_cur):
             R1 = predict(st_cur)
@@ -942,8 +1130,40 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
 
         def advance(st, k):
             """k steps; the energy at the last positions too."""
+            if not staged and respa_lr > 1:
+                vl0 = ensure_vl(st.position, box)
+                use_vl = vl0 is not None
+
+                def respa_fb(carry, over_code):
+                    recover_overflow(carry[0].position, over_code)
+                    st_in = carry[0].set(force=jnp.asarray(ef(carry[0].position)[1], sdt))
+                    st_fb, _ = _fallback_steps(eng, st_in, k, two_call_pe)
+                    vl_cache[0] = None
+                    e_c, F_c, vl_new = eval_comb_now(st_fb.position, box, update_vl=True)
+                    return st_fb.set(force=jnp.asarray(F_c, sdt)), jnp.asarray(e_c, sdt), vl_new, zero_ov
+
+                st, e, vl1, _ = _run_jitted_carry(
+                    eng, ("respa", use_vl), lambda: make_respa_step(use_vl), (st, zero_pe, vl0, zero_ov),
+                    k // respa_lr, respa_fb)
+                if active_skin[0] is not None and vl1 is not None:
+                    vl_cache[0], vl_cache[1] = vl1, eng.builds
+                return st, e
             if not staged:
-                return _run_jitted_pe(eng, make_step_pe, st, k, two_call_pe)
+                vl0 = ensure_vl(st.position, box)
+                use_vl = vl0 is not None
+
+                def nv_fb(carry, over_code):
+                    recover_overflow(carry[0].position, over_code)
+                    st_fb, e_fb = _fallback_steps(eng, carry[0], k, two_call_pe)
+                    vl_cache[0] = None
+                    vl_new = ensure_vl(st_fb.position, box) if active_skin[0] is not None else None
+                    return st_fb, jnp.asarray(e_fb, sdt), vl_new, zero_ov
+
+                st, e, vl1, _ = _run_jitted_carry(
+                    eng, ("nv", use_vl), lambda: _make_nv_step(use_vl), (st, zero_pe, vl0, zero_ov), k, nv_fb)
+                if active_skin[0] is not None and vl1 is not None:
+                    vl_cache[0], vl_cache[1] = vl1, eng.builds
+                return st, e
             for _ in range(k):
                 e, F = ef(predict(st))
                 st = finish(st, F)
@@ -952,6 +1172,17 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
             state = jax.jit(lambda R, F, m, p: init_fn(key, R, kT=kT, mass=m, momenta=p, F=F))(
                 position, F0, geo["masses"], geo.get("momenta"))
     state = replicated(eng, in_place(state))
+    if respa_lr > 1:
+        R_init, L_init = cartesian(state)
+        if saved_respa_mf is not None:
+            respa_mf[0] = tuple(jnp.asarray(row) for row in saved_respa_mf)
+        else:
+            respa_mf[0] = eng.respa_mean_field(R_init, None if vacuum else L_init, move_self_bg=True)
+        _, F_comb0, _ = eval_comb_now(R_init, L_init, update_vl=True)
+        state = state.set(force=jnp.asarray(F_comb0, sdt))
+    elif active_skin[0] is not None:
+        R_init, L_init = cartesian(state)
+        ensure_vl(R_init, L_init)
     if pysages_set_dict is not None:
         # the CVs as perform_md builds them: coordinationnumber counts the edges of a
         # short-range list like perform_md's, the others read only its starting positions
@@ -1105,9 +1336,10 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
                     append_extxyz = True
             if checkpointing and last_checkpoint != current_cycle:
                 checkpoint_path = save_restart_checkpoints(
-                    state, cartesian(state)[1], current_cycle, ensemble=ensemble,
+                    physical_state(state), cartesian(state)[1], current_cycle, ensemble=ensemble,
                     fractional_coordinates=npt, restart_save_path=restart_save_path,
-                    pysages_result=pysages_result, restart_pysages_save_path=pysages_save_path)
+                    pysages_result=pysages_result, restart_pysages_save_path=pysages_save_path,
+                    respa_mf=respa_mf[0])
                 last_checkpoint = current_cycle
                 reporter.checkpoint(current_cycle * md_steps, checkpoint_path)
                 logger.error(f"NPT stopped cleanly at step {current_cycle * md_steps} (restart saved to "
@@ -1158,18 +1390,20 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
                 append_extxyz = True
             if checkpointing:
                 checkpoint_path = save_restart_checkpoints(
-                    state, L1, current_cycle, ensemble=ensemble,
+                    physical_state(state), L1, current_cycle, ensemble=ensemble,
                     fractional_coordinates=npt, restart_save_path=restart_save_path,
-                    pysages_result=pysages_result, restart_pysages_save_path=pysages_save_path)
+                    pysages_result=pysages_result, restart_pysages_save_path=pysages_save_path,
+                    respa_mf=respa_mf[0])
                 last_checkpoint = current_cycle
                 reporter.checkpoint(current_cycle * md_steps, checkpoint_path)
             reporter.phase('Running')
     if checkpointing and last_checkpoint != current_cycle:
         reporter.phase('Saving', 'Writing the final checkpoint')
         checkpoint_path = save_restart_checkpoints(
-            state, cartesian(state)[1], current_cycle, ensemble=ensemble,
+            physical_state(state), cartesian(state)[1], current_cycle, ensemble=ensemble,
             fractional_coordinates=npt, restart_save_path=restart_save_path,
-            pysages_result=pysages_result, restart_pysages_save_path=pysages_save_path)
+            pysages_result=pysages_result, restart_pysages_save_path=pysages_save_path,
+            respa_mf=respa_mf[0])
         reporter.checkpoint(current_cycle * md_steps, checkpoint_path)
     logger.info("Results saved to: " + str(Path(output_file)))
     if timed:

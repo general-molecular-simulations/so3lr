@@ -1421,6 +1421,14 @@ def _pme_mesh(pos3, w, L, shape, Lk, kernel, dt, chunk, at=None, spread_fn=None,
     return lax.fori_loop(0, -(-m // Cm), gather, (zero, zero + 0.0, zero + 0.0, zero + 0.0)) + (vir, w_tot)
 
 
+def _pme_self_bg_terms(w, W, inv_v, c_self, c_bg, sign, phi=0.0, vir=0.0):
+    """Apply Ewald self + background corrections to mesh potential ``phi`` (0 for local-only
+    r-RESPA splitting): returns ``(pot2, e_atom, g_w, dstrain)``."""
+    pot2 = phi - c_self * w - 2.0 * c_bg * W * inv_v
+    dstrain = 0.5 * sign * vir + sign * c_bg * W * W * inv_v
+    return pot2, 0.5 * sign * w * pot2, sign * pot2, dstrain
+
+
 def _pme_part(pos3, w, L, mesh, Lk, smearing, kind, sign, dt, chunk, at=None, w_at=None,
               spread_fn=None, gather_fn=None, bspline=False, reduce_rho=None, rho_pre=None,
               kspace_fn=None):
@@ -1436,12 +1444,11 @@ def _pme_part(pos3, w, L, mesh, Lk, smearing, kind, sign, dt, chunk, at=None, w_
                                         spread_fn=spread_fn, gather_fn=gather_fn, bspline=bspline,
                                         reduce_rho=reduce_rho, rho_pre=rho_pre,
                                         kspace_fn=kspace_fn, smearing=smearing, is_disp=(kind == "c6"))
-    bg = raw.correction_background(smearing)
     inv_v = (1.0 / (jnp.asarray(Lk[0]) * Lk[1] * Lk[2])).astype(dt)
     w = w if w_at is None else w_at
-    pot2 = phi - raw.correction_self(smearing) * w - 2.0 * bg * W * inv_v
-    dstrain = 0.5 * sign * vir + sign * bg * W * W * inv_v       # per axis (three)
-    return 0.5 * sign * w * pot2, sign * pot2, tuple(-sign * w * g for g in (gx, gy, gz)), dstrain
+    _, e_atom, g_w, dstrain = _pme_self_bg_terms(
+        w, W, inv_v, raw.correction_self(smearing), raw.correction_background(smearing), sign, phi, vir)
+    return e_atom, g_w, tuple(-sign * w * g for g in (gx, gy, gz)), dstrain
 
 
 def pme_electrostatics(pos3, q, L, mesh, smearing, ke, dt, chunk=1 << 20, **kw):
@@ -1722,6 +1729,17 @@ class FlashSO3LR:
         self.pme_el = tuple(float(v) for v in pme_electrostatics) if pme_electrostatics and self.elec else None
         self.pme_disp = tuple(float(v) for v in pme_dispersion) if pme_dispersion and self.disp else None
         self.pme_bspline = bool(pme_bspline) and bool(self.pme_el)
+        self._pme_el_sb = None
+        if self.pme_el:
+            _, _raw_el = _pme_potential("coulomb")
+            self._pme_el_sb = (float(_raw_el.correction_self(self.pme_el[0])),
+                               float(_raw_el.correction_background(self.pme_el[0])))
+        self._pme_dp_sb = None
+        if self.pme_disp:
+            _, _raw_dp = _pme_potential("c6")
+            _s_bohr = self.pme_disp[0] / ASE_UNITS["bohr"]
+            self._pme_dp_sb = (float(_raw_dp.correction_self(_s_bohr)),
+                               float(_raw_dp.correction_background(_s_bohr)))
         if self.vacuum and (self.pme_el or self.pme_disp):
             raise ValueError("PME needs a box")
         # the mesh's net force taken out of the forces (the rest of the model has none)
@@ -2496,6 +2514,20 @@ class FlashSO3LR:
             x2, ev2 = self._gather(x2, ev2)          # the next layer reads the neighbours' rows
         return (x2, ev2) + kept
 
+    def _head_tail(self, x, e_atom, gq, ga0, gc6, pos3):
+        """Reduce total energy and mean charge gradient (in float64 when positions are float64)
+        and run the heads' backward."""
+        px = pos3[0]
+        acc = jnp.promote_types(e_atom.dtype, px.dtype)
+        e_loc_s = self._counted(self._mine(e_atom)).astype(acc).sum()
+        gq_loc_s = self._counted(self._mine(gq)).astype(acc).sum()
+        if self.P > 1:
+            totals = self._sum(jnp.stack([e_loc_s, gq_loc_s]))
+            energy, g_mean = totals[0], (totals[1] / self.n).astype(gq.dtype)
+        else:
+            energy, g_mean = e_loc_s, (gq_loc_s / self.n).astype(gq.dtype)
+        return energy, self._head_backward(x, gq - g_mean, ga0, gc6)
+
     def _head(self, x, pos3, nb):
         """Repulsion, heads, long range and the heads' backward: (energy, dE/dx, forces so
         far, most long-range partners of any atom)."""
@@ -2504,18 +2536,248 @@ class FlashSO3LR:
         e_atom, gq, ga0, gc6, f3, most = self._long_range(pos3, nb[:3], q, a0, c6, e_atom, f3)
         if self.pme_el or self.pme_disp:
             e_atom, gq, gc6, f3 = self._pme_terms(pos3, q, c6, e_atom, gq, gc6, f3)
-        px = pos3[0]
-        acc = jnp.promote_types(e_atom.dtype, px.dtype)
-        # summed in float64 with float64 positions (a float32 total of 10^7 atoms rounds to eV)
-        e_loc_s = self._counted(self._mine(e_atom)).astype(acc).sum()
-        gq_loc_s = self._counted(self._mine(gq)).astype(acc).sum()
-        if self.P > 1:
-            totals = self._sum(jnp.stack([e_loc_s, gq_loc_s]))
-            energy, g_mean = totals[0], (totals[1] / self.n).astype(gq.dtype)
-        else:
-            energy, g_mean = e_loc_s, (gq_loc_s / self.n).astype(gq.dtype)
-        g_x = self._head_backward(x, gq - g_mean, ga0, gc6)
+        energy, g_x = self._head_tail(x, e_atom, gq, ga0, gc6, pos3)
         return energy, g_x, f3, most
+
+    def _pme_self_bg(self, q, c6, L):
+        """Purely local Ewald self + background energy and (dE/dq, dE/dc6) from PME.
+        Shares ``_pme_self_bg_terms`` with ``_pme_part`` and ``_pme_terms`` (zero mesh/FFT cost)."""
+        dt = self.dtype
+        z0 = jnp.zeros_like(q)
+        e_sb, gq_sb, gc6_sb = z0, z0, z0
+        vol = jnp.asarray(L[0]) * L[1] * L[2]
+        if self._pme_el_sb is not None:
+            c_self, c_bg = self._pme_el_sb
+            _, e_el, gq_sb, _ = _pme_self_bg_terms(
+                q, q.sum(), (1.0 / vol).astype(dt), c_self, c_bg, ASE_UNITS["ke"])
+            e_sb = e_sb + e_el
+        if self._pme_dp_sb is not None:
+            c_self, c_bg = self._pme_dp_sb
+            bohr, hartree = ASE_UNITS["bohr"], ASE_UNITS["hartree"]
+            c6f = self.c6tab[self.z - 1]
+            qd = jnp.sqrt(jnp.maximum(c6f * c6, 0.0))
+            _, e_dp, gqd_sb, _ = _pme_self_bg_terms(
+                qd, qd.sum(), ((bohr ** 3) / vol).astype(dt), c_self, c_bg, -hartree)
+            e_sb = e_sb + e_dp
+            dq = jnp.where(qd > 0.0, c6f / (2.0 * jnp.where(qd > 0.0, qd, 1.0)), 0.0)
+            gc6_sb = gqd_sb * dq
+        return e_sb, gq_sb, gc6_sb
+
+    def _check_respa_supported(self):
+        if self.P > 1:
+            raise ValueError("r-RESPA runs on a single device (flash_devices=1)")
+        if self.cuda_kernels is not None and self.cuda_kernels.chunk is not None:
+            raise ValueError("r-RESPA requires non-chunked mode (per-pair data kept in memory)")
+
+    def _head_respa(self, x, pos3, nb, mf, slow_weight, move_self_bg=True):
+        """Symplectic single-VJP r-RESPA head:
+        - slow_weight == 0: E_fast = E_SR + E_self_bg + sum_i mf(Z_i).(q, a0, c6)_i (NO LR, NO PME).
+        - slow_weight == n: returns exact physical E_total and exact F_fast + n * F_slow in ONE GNN backward."""
+        e_sr, raw_q, a0, c6, f3_sr = self._head_local(x, pos3, nb)
+        q = self._equilibrated(raw_q)
+        L = self._box(pos3[0])
+        if move_self_bg:
+            e_sb, gq_sb, gc6_sb = self._pme_self_bg(q, c6, L)
+        else:
+            z0 = jnp.zeros_like(q)
+            e_sb, gq_sb, gc6_sb = z0, z0, z0
+        zi = self.z - 1
+        pq, pa0, pc6 = mf[0][zi], mf[1][zi], mf[2][zi]
+        gq_fast = gq_sb + pq
+        ga0_fast = pa0
+        gc6_fast = gc6_sb + pc6
+        if slow_weight == 0:
+            e_out = e_sr + e_sb + pq * q + pa0 * a0 + pc6 * c6
+            gq, ga0, gc6, f3 = gq_fast, ga0_fast, gc6_fast, f3_sr
+            most = jnp.zeros((), jnp.int32)
+        else:
+            w = float(slow_weight)
+            z0 = jnp.zeros((self.n,), self.dtype)
+            f3_zero = self._fw_zeros() if isinstance(f3_sr, tuple) else jnp.zeros_like(f3_sr)
+            e_lr, gq_lr, ga0_lr, gc6_lr, f3_lr, most = self._long_range(
+                pos3, nb[:3], q, a0, c6, z0, f3_zero)
+            if self.pme_el or self.pme_disp:
+                e_lr, gq_lr, gc6_lr, f3_lr = self._pme_terms(pos3, q, c6, e_lr, gq_lr, gc6_lr, f3_lr)
+            e_out = e_sr + e_lr
+            gq = gq_fast + w * (gq_lr - gq_fast)
+            ga0 = ga0_fast + w * (ga0_lr - ga0_fast)
+            gc6 = gc6_fast + w * (gc6_lr - gc6_fast)
+            f3 = (tuple(a + w * b for a, b in zip(f3_sr, f3_lr))
+                  if isinstance(f3_sr, tuple) else (f3_sr + w * f3_lr))
+        energy, g_x = self._head_tail(x, e_out, gq, ga0, gc6, pos3)
+        return energy, g_x, f3, most
+
+    def _run_layers(self, pos3, nbr, cnt, pair_pp, upto, saved=None, n_ev0=None):
+        """Run layers 0..upto-1 forward, optionally recording saved intermediates for backward."""
+        x, ev = None, jnp.zeros((self.n if n_ev0 is None else n_ev0, self.M), self.dtype)
+        for li in range(upto):
+            out = (self._layer_forward(li, x, ev, pos3, nbr, cnt, pair_pp=pair_pp)
+                   if self._pallas_pair is not None else self._layer_forward(li, x, ev, pos3, nbr, cnt))
+            if saved is not None:
+                saved.append((x, ev) + tuple(out[2:]))
+            x, ev = out[:2]
+        return x, ev
+
+    def respa_mean_field(self, R, L=None, move_self_bg=True):
+        """Compute fixed per-species mean-field potentials (phi_q, phi_a0, phi_c6) [zmax]
+        from a single forward evaluation at R for exact symplectic r-RESPA splitting."""
+        self._check_respa_supported()
+        R_arr = jnp.asarray(R)
+        L_arr = self.box if L is None else jnp.asarray(L, self.box.dtype)
+
+        def _make_eval():
+            @jax.jit
+            def _eval_slow_pot(R_in, L_in):
+                perm, Rs, z, elem = None, R_in, self.z, self.elem
+                if self.sort_atoms:
+                    perm, Rs, z, elem = _sorted(R_in, L_in.astype(R_in.dtype), z, elem)
+                with self._atoms(z, elem, L_in):
+                    try:
+                        pos3 = self._pos3(Rs)
+                        nb = self.build(pos3)
+                        nbr, cnt = nb[3], nb[4]
+                        pair_pp = self._pallas_pair.prep(pos3, nbr, cnt) if self._pallas_pair is not None else None
+                        x, _ = self._run_layers(pos3, nbr, cnt, pair_pp, self.statics["num_layers"])
+                        _, raw_q, a0, c6, _ = self._head_local(x, pos3, nb)
+                        q = self._equilibrated(raw_q)
+                        z0 = jnp.zeros((self.n,), self.dtype)
+                        e_lr, gq_lr, ga0_lr, gc6_lr, f3_lr, most = self._long_range(
+                            pos3, nb[:3], q, a0, c6, z0, self._fw_zeros())
+                        if self.pme_el or self.pme_disp:
+                            _, gq_lr, gc6_lr, _ = self._pme_terms(pos3, q, c6, e_lr, gq_lr, gc6_lr, f3_lr)
+                        if move_self_bg:
+                            _, gq_sb, gc6_sb = self._pme_self_bg(q, c6, self._box(pos3[0]))
+                        else:
+                            gq_sb = gc6_sb = z0
+                        tables = (jnp.max(cnt) > self.K) | (most > self.maxh)
+                        pair_ov = (self.cuda_kernels._pair_over
+                                   if (self.cuda_kernels is not None and self.cuda_kernels._pair_over is not None)
+                                   else jnp.zeros((), bool))
+                        over = (tables.astype(jnp.int32) + 2 * self._outgrown(Rs).astype(jnp.int32)
+                                + 16 * pair_ov.astype(jnp.int32))
+                        return z, gq_lr - gq_sb, ga0_lr, gc6_lr - gc6_sb, over
+                    finally:
+                        if self.cuda_kernels is not None:
+                            self.cuda_kernels.clear()
+            return _eval_slow_pot
+
+        for _ in range(MAX_REBUILDS + 1):
+            z_s, gq_s, ga0_s, gc6_s, over = _make_eval()(R_arr, L_arr)
+            if not self._recover(R_arr, int(over)):
+                break
+        z_np = np.asarray(z_s, np.int64) - 1
+        counts = np.bincount(z_np, minlength=self.zmax)
+        denom = np.maximum(counts, 1)
+        return tuple(
+            jnp.asarray(np.bincount(z_np, weights=np.asarray(arr, np.float64), minlength=self.zmax) / denom, self.dtype)
+            for arr in (gq_s, ga0_s, gc6_s)
+        )
+
+    def _skin_layout(self, skin):
+        if self.cuda_kernels is None or self.P > 1 or self.cuda_kernels.chunk is not None:
+            raise ValueError("Verlet neighbor-list skin requires single-GPU non-chunked CUDA kernels")
+        if self.ks > 0:
+            raise ValueError("Verlet neighbor-list skin requires minimum-image boxes (ks == 0)")
+        rc_skin = float(self.rc) + float(skin)
+        box_lo = self.L_lo
+        if min(box_lo) < 3.0 * rc_skin:
+            raise ValueError(f"box min side {min(box_lo):.2f} A < 3 * (rc + skin) = {3.0 * rc_skin:.2f} A")
+        nc_skin = tuple(max(3, int(math.floor(v / rc_skin))) for v in box_lo)
+        K_skin = max(self.K, ((int(math.ceil(self.K * ((rc_skin / self.rc) ** 3) * 1.15)) + 31) // 32) * 32)
+        if K_skin > 512:
+            raise ValueError(f"K_skin={K_skin} exceeds EllSort 512 SMEM limit; reduce skin")
+        return rc_skin, K_skin, nc_skin
+
+    def verlet_init(self, R, L=None, skin=0.8):
+        """Build initial exact Verlet skin cache state for jitted MD loops."""
+        L = self.box if L is None else jnp.asarray(L, self.box.dtype)
+        rc_skin, K_skin, nc_skin = self._skin_layout(skin)
+        ck = self.cuda_kernels
+
+        @jax.jit
+        def _init(R_in, L_in):
+            if self.sort_atoms:
+                perm, Rs, z_s, elem_s = ck.slab_sort(R_in, L_in, self.z, self.elem)
+            else:
+                perm, Rs, z_s, elem_s = jnp.arange(self.n, dtype=jnp.int32), R_in, self.z, self.elem
+            nbr_skin, cnt_skin = ck.build_skin(self._pos3(Rs), rc_skin, K_skin, nc_skin, L_in)
+            return (Rs, perm, z_s, elem_s, nbr_skin, cnt_skin, L_in.astype(jnp.float64))
+
+        return _init(jnp.asarray(R), L)
+
+    def _eval_verlet(self, R, L, vl_state, *, skin=0.8, head_fn=None, need_lr=True):
+        """Exact Verlet-skin energy/forces/strain evaluation inside jax.jit:
+        rebuilds spatial sort + skin list only when 2*max||dR|| + box_drift >= skin,
+        otherwise filters cached sorted skin list to exact r < rc in ~0.025 ms (0 sort)."""
+        L = self.box if L is None else L
+        rc_skin, K_skin, nc_skin = self._skin_layout(skin)
+        ck = self.cuda_kernels
+        R_ref_s, perm0, z_s0, elem_s0, nbr_s0, cnt_s0, L_ref = vl_state
+        L64 = L.astype(jnp.float64)
+        Rs_cached = R[perm0] if self.sort_atoms else R
+        ds = Rs_cached.astype(jnp.float64) / L64 - R_ref_s.astype(jnp.float64) / L_ref
+        ds = ds - jnp.floor(ds + 0.5)
+        dR = ds * L64
+        max_dr = jnp.sqrt(jnp.max(jnp.sum(dR * dR, axis=-1)))
+        box_drift = rc_skin * jnp.max(jnp.abs(L64 / L_ref - 1.0))
+        need_rebuild = (2.0 * max_dr + box_drift) >= float(skin)
+
+        def rebuild(_):
+            if self.sort_atoms:
+                perm, Rs, z_s, elem_s = ck.slab_sort(R, L, self.z, self.elem)
+            else:
+                perm, Rs, z_s, elem_s = jnp.arange(self.n, dtype=jnp.int32), R, self.z, self.elem
+            nbr_s, cnt_s = ck.build_skin(self._pos3(Rs), rc_skin, K_skin, nc_skin, L64)
+            return Rs, (Rs, perm, z_s, elem_s, nbr_s, cnt_s, L64)
+
+        def reuse(_):
+            return Rs_cached, vl_state
+
+        Rs, vl_new = lax.cond(need_rebuild, rebuild, reuse, None)
+        _, perm, z_s, elem_s, nbr_skin, cnt_skin, _ = vl_new
+        with self._atoms(z_s, elem_s, L):
+            e, f_out, over, w = self._energy_forces_rows(
+                Rs, perm=(perm if self.sort_atoms else None), head_fn=head_fn,
+                nb_fn=lambda pos3: ck.build_from_skin(pos3, nbr_skin, cnt_skin, need_lr=need_lr))
+        skin_over = jnp.max(cnt_skin) > K_skin
+        over = jnp.where(skin_over & (over == 0), jnp.int32(1), over)
+        return e, f_out, over, w, vl_new
+
+    def verlet_fn(self, skin=0.8):
+        """Return jitted eval_vl(R, L, vl_state) -> (energy, forces, overflow, strain, vl_state)."""
+        self._skin_layout(skin)
+        return jax.jit(lambda R, L, vl: self._eval_verlet(R, L, vl, skin=skin, need_lr=True))
+
+    def respa_fns(self, n_respa=4, move_self_bg=True, skin=None):
+        """Return jitted (eval_fast, eval_combined) for single-VJP symplectic r-RESPA-n.
+        With ``skin=None`` both take ``(R, L, mf, perm=None)`` and return
+        ``(energy, forces, overflow, strain)``. With ``skin`` (Å) both take ``(R, L, mf, vl)``
+        and return ``(energy, forces, overflow, strain, vl)`` (fast steps also skip LR grid)."""
+        self._check_respa_supported()
+        if skin is not None:
+            self._skin_layout(skin)
+            eval_fast = jax.jit(
+                lambda R, L, mf, vl: self._eval_verlet(
+                    R, L, vl, skin=skin, need_lr=False,
+                    head_fn=lambda x, pos3, nb: self._head_respa(x, pos3, nb, mf, 0, move_self_bg=move_self_bg)))
+            eval_comb = jax.jit(
+                lambda R, L, mf, vl: self._eval_verlet(
+                    R, L, vl, skin=skin, need_lr=True,
+                    head_fn=lambda x, pos3, nb: self._head_respa(x, pos3, nb, mf, n_respa, move_self_bg=move_self_bg)))
+            return eval_fast, eval_comb
+        eval_fast = jax.jit(
+            lambda R, L, mf, perm=None: self._energy_forces(
+                R, L, perm=perm,
+                head_fn=lambda x, pos3, nb: self._head_respa(x, pos3, nb, mf, 0, move_self_bg=move_self_bg)))
+        eval_comb = jax.jit(
+            lambda R, L, mf, perm=None: self._energy_forces(
+                R, L, perm=perm,
+                head_fn=lambda x, pos3, nb: self._head_respa(x, pos3, nb, mf, n_respa, move_self_bg=move_self_bg)))
+        return eval_fast, eval_comb
+
+    def respa_verlet_fns(self, n_respa=4, skin=0.8, move_self_bg=True):
+        """Alias for ``respa_fns(n_respa=n_respa, move_self_bg=move_self_bg, skin=skin)``."""
+        return self.respa_fns(n_respa=n_respa, move_self_bg=move_self_bg, skin=skin)
 
     def _equilibrated(self, raw_q):
         """The charges from the heads' raw ones: their sum moved to the total charge."""
@@ -2794,21 +3056,21 @@ class FlashSO3LR:
 
             ql, c6f_l, qd_l = mine(q), mine(c6f), mine(qd)
             phi_e, gxe, gye, gze, phi_d, gxd, gyd, gzd = g_out
-            bg_el, bg_dp = raw_el.correction_background(sm_el), raw_dp.correction_background(sm_dp)
-            pot2_el = phi_e - raw_el.correction_self(sm_el) * ql - 2.0 * bg_el * W_el * inv_v_el
-            dstrain_el = 0.5 * ke * vir_el + ke * bg_el * W_el * W_el * inv_v_el
-            pot2_dp = phi_d - raw_dp.correction_self(sm_dp) * qd_l - 2.0 * bg_dp * W_dp * inv_v_dp
-            dstrain_dp = -0.5 * hartree * vir_dp - hartree * bg_dp * W_dp * W_dp * inv_v_dp
-            e_both = 0.5 * ke * ql * pot2_el - 0.5 * hartree * qd_l * pot2_dp
+            _, e_el, gq_el, dstrain_el = _pme_self_bg_terms(
+                ql, W_el, inv_v_el, raw_el.correction_self(sm_el), raw_el.correction_background(sm_el),
+                ke, phi_e, vir_el)
+            _, e_dp, gqd_dp, dstrain_dp = _pme_self_bg_terms(
+                qd_l, W_dp, inv_v_dp, raw_dp.correction_self(sm_dp), raw_dp.correction_background(sm_dp),
+                -hartree, phi_d, vir_dp)
             dq_l = jnp.where(qd_l > 0.0, c6f_l / (2.0 * jnp.where(qd_l > 0.0, qd_l, 1.0)), 0.0)
             f_both = (
                 -ke * ql * gxe + hartree * qd_l * gxd,
                 -ke * ql * gye + hartree * qd_l * gyd,
                 -ke * ql * gze + hartree * qd_l * gzd,
             )
-            e_atom = add_mine(e_atom, e_both)
-            gq = add_mine(gq, ke * pot2_el)
-            gc6 = add_mine(gc6, (-hartree * pot2_dp) * dq_l)
+            e_atom = add_mine(e_atom, e_el + e_dp)
+            gq = add_mine(gq, gq_el)
+            gc6 = add_mine(gc6, gqd_dp * dq_l)
             f3 = add(f3, f_both, dstrain_el + dstrain_dp)
             return e_atom, gq, gc6, (tuple(f3) if is_tup else f3)
 
@@ -2919,7 +3181,7 @@ class FlashSO3LR:
         return g_xin * self.params["resid_lambdas"][li] if li > 0 else None
 
     # ---- one jitted program (usable inside jax-md's jitted steps) --------------------
-    def _energy_forces(self, R, L=None, perm=None):
+    def _energy_forces(self, R, L=None, perm=None, head_fn=None):
         """(energy, forces, overflow, dE/d(strain)) in the box L (default the engine's; an
         argument of the jitted program), the atoms in a spatial order inside (sort_atoms, or
         a caller-supplied permutation ``perm`` reused across a cycle of MD steps) and
@@ -2938,7 +3200,7 @@ class FlashSO3LR:
                 else:
                     p, Rs, zs, els = _sorted(R, L.astype(R.dtype), z, elem)
             with self._atoms(zs, els, L):
-                return self._energy_forces_rows(Rs, perm=p)
+                return self._energy_forces_rows(Rs, perm=p, head_fn=head_fn)
         if self.P > 1:
             from jax.sharding import PartitionSpec
             rep = PartitionSpec()
@@ -2967,32 +3229,20 @@ class FlashSO3LR:
         """The forces with PME's net force removed (``remove_net_force``; mass-weighted when ``masses`` given)."""
         return remove_net_force_array(forces, self._net_weights) if self.net_free else forces
 
-    def _energy_forces_rows(self, R, perm=None):
+    def _energy_forces_rows(self, R, perm=None, head_fn=None, nb_fn=None):
         n, dt, M = self.n, self.dtype, self.M
         ck = self.cuda_kernels
         kept_mgpu = (self.P > 1) and (ck is not None) and (ck.chunk is None)
         pos3 = self._pos3(R)
-        nb = self.build(pos3)
+        nb = self.build(pos3) if nb_fn is None else nb_fn(pos3)
         nbr, cnt = nb[3], nb[4]
         pair_pp = self._pallas_pair.prep(pos3, nbr, cnt) if self._pallas_pair is not None else None
         bar = lax.optimization_barrier
         n_ev0 = (self.nl + 2 * self.halo_H) if (kept_mgpu and self.halo_H) else n
-
-        def run_layers(upto, saved, pos3=pos3):
-            x, ev = None, jnp.zeros((n_ev0, M), dt)
-            for li in range(upto):
-                if self._pallas_pair is not None:
-                    out = self._layer_forward(li, x, ev, pos3, nbr, cnt, pair_pp=pair_pp)
-                else:
-                    out = self._layer_forward(li, x, ev, pos3, nbr, cnt)
-                if saved is not None:
-                    saved.append((x, ev) + tuple(out[2:]))
-                x, ev = out[:2]
-            return x, ev
         try:
             saved = [] if self.keep else None
-            x, _ = run_layers(self.statics["num_layers"], saved)
-            energy, g_x, f3, most = self._head(x, pos3, nb)
+            x, _ = self._run_layers(pos3, nbr, cnt, pair_pp, self.statics["num_layers"], saved, n_ev0)
+            energy, g_x, f3, most = (self._head if head_fn is None else head_fn)(x, pos3, nb)
 
             # Everything a layer's backward computes from saved or recomputed inputs (the
             # recompute, the attention forward, the projections) goes through an
@@ -3005,7 +3255,7 @@ class FlashSO3LR:
                     (x_l, ev_l, *kept), (g_x, g_ev) = bar((saved[li], (g_x, g_ev)))
                 else:
                     pos3_l, (g_x, g_ev) = bar((pos3, (g_x, g_ev)))
-                    (x_l, ev_l), kept = run_layers(li, None, pos3_l), None
+                    (x_l, ev_l), kept = self._run_layers(pos3_l, nbr, cnt, pair_pp, li, None, n_ev0), None
                 if self._pallas_pair is not None:
                     g_x, g_ev, f3 = self._layer_backward(
                         li, x_l, ev_l, tuple(kept or ()), g_x, g_ev, f3, pos3, nbr, cnt, pair_pp=pair_pp)

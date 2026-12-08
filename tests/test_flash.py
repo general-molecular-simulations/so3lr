@@ -4896,3 +4896,131 @@ def test_cuda_wave4_large_n_8warp_tail():
     _check("large-n strain", w, w_ref, 2e-2)
     f_rms = float(np.sqrt(np.mean((np.asarray(f, np.float64) - np.asarray(f_ref, np.float64)) ** 2)))
     assert f_rms <= 2.0e-3, f"Large-n CUDA fast RMS {f_rms:.4e} > 2.0e-3"
+
+
+@CUDA
+@pytest.mark.parametrize("kprec,pme_bspline", [("strict", False), ("fast", False), ("strict", True)])
+def test_respa_single_vjp_identities(kprec, pme_bspline):
+    """Single-VJP symplectic r-RESPA-n matches exact energy/forces at n=1, satisfies
+    F_comb == F_fast + n * (F_exact - F_fast) at n=4 in one backward pass (for both PME and
+    P3M electrostatics), and cuts slow force RMS by >5x via Ewald self/bg + mean-field splitting."""
+    atoms = _water((2, 2, 2))
+    R = jnp.asarray(atoms.get_positions(), jnp.float64)
+    pme = dict(pme_electrostatics=(2.0, 1.55), pme_dispersion=(2.0, 1.55), pme_bspline=pme_bspline)
+    eng = _engine("so3lr-tauri-m-2606", atoms, "float32", keep_attention=True,
+                  kernels="cuda", kernel_precision=kprec, **pme)
+    e_ex, f_ex, o_ex, _ = eng._jit(R, eng.box)
+    assert int(o_ex) == 0
+    mf = eng.respa_mean_field(R)
+    z0_mf = tuple(jnp.zeros_like(a) for a in mf)
+
+    _, ec1 = eng.respa_fns(n_respa=1, move_self_bg=True)
+    e1, f1, o1, _ = ec1(R, eng.box, mf)
+    assert int(o1) == 0
+    _check("respa n=1 energy", e1, e_ex, 1e-6)
+    f1_rms = float(np.sqrt(np.mean((np.asarray(f1, np.float64) - np.asarray(f_ex, np.float64)) ** 2)))
+    assert f1_rms < 1e-4, f"RESPA n=1 dF_rms {f1_rms:.3e} eV/A"
+
+    ef4, ec4 = eng.respa_fns(n_respa=4, move_self_bg=True)
+    _, ff4, of4, _ = ef4(R, eng.box, mf)
+    e4, fc4, oc4, _ = ec4(R, eng.box, mf)
+    assert int(of4) == 0 and int(oc4) == 0
+    _check("respa n=4 energy", e4, e_ex, 1e-6)
+    f_ref4 = np.asarray(ff4, np.float64) + 4.0 * (np.asarray(f_ex, np.float64) - np.asarray(ff4, np.float64))
+    f4_rms = float(np.sqrt(np.mean((np.asarray(fc4, np.float64) - f_ref4) ** 2)))
+    tol_f4 = 2e-4 if kprec == "strict" else 1e-3
+    assert f4_rms < tol_f4, f"RESPA n=4 single-VJP identity dF_rms {f4_rms:.3e} eV/A"
+
+    ef_naive, _ = eng.respa_fns(n_respa=4, move_self_bg=False)
+    _, f_naive, _, _ = ef_naive(R, eng.box, z0_mf)
+    slow_naive = float(np.sqrt(np.mean((np.asarray(f_ex, np.float64) - np.asarray(f_naive, np.float64)) ** 2)))
+    slow_mf = float(np.sqrt(np.mean((np.asarray(f_ex, np.float64) - np.asarray(ff4, np.float64)) ** 2)))
+    assert slow_naive / slow_mf > 5.0, f"slow force reduction {slow_naive / slow_mf:.2f}x <= 5x"
+
+
+@CUDA
+def test_cuda_verlet_skin_exact_nvt_npt():
+    """Exact Verlet neighbor-list skin (verlet_fn and respa_verlet_fns) reproduces exact
+    fresh-grid energy/forces across automatic cache hits and rebuilds under both NVT motion
+    and NPT (affine and non-affine) box scaling, and rejects unsupported small boxes."""
+    atoms = _water((2, 2, 2))
+    R0 = jnp.asarray(atoms.get_positions(), jnp.float64)
+    pme = dict(pme_electrostatics=(2.0, 1.55), pme_dispersion=(2.0, 1.55))
+    eng = _engine("so3lr-tauri-m-2606", atoms, "float32", keep_attention=True,
+                  kernels="cuda", kernel_precision="strict", **pme)
+    L0 = eng.box.astype(jnp.float64)
+    skin = 0.8
+    eval_vl = eng.verlet_fn(skin=skin)
+    ef_std, ec_std = eng.respa_fns(4)
+    ef_vl, ec_vl = eng.respa_verlet_fns(4, skin=skin)
+    mf = eng.respa_mean_field(R0, L0)
+
+    def _check_exact_neighbor_set(R_cur, L_cur, vl_cur):
+        _, perm_v, z_v, el_v, nbr_s, cnt_s, _ = vl_cur
+        Rs_v = R_cur[perm_v] if eng.sort_atoms else R_cur
+        with eng._atoms(z_v, el_v, L_cur):
+            nb_v = jax.jit(lambda x: eng.cuda_kernels.build_from_skin(
+                eng._pos3(x), nbr_s, cnt_s, need_lr=False))(Rs_v)
+            eng.cuda_kernels.clear()
+        nbr_got, cnt_got = np.asarray(nb_v[3]), np.asarray(nb_v[4])
+        Rp = np.asarray(Rs_v, np.float64)
+        Lp = np.asarray(L_cur, np.float64)
+        d = Rp[:, None, :] - Rp[None, :, :]
+        d -= Lp * np.floor(d / Lp + 0.5)
+        r2 = np.sum(d * d, axis=-1)
+        np.fill_diagonal(r2, np.inf)
+        mask = r2 < float(eng.rc) ** 2
+        cnt_exp = mask.sum(axis=1)
+        np.testing.assert_array_equal(cnt_got, cnt_exp)
+        for i in range(len(Rp)):
+            np.testing.assert_array_equal(nbr_got[i, :cnt_exp[i]], np.flatnonzero(mask[i]))
+
+    rng = np.random.default_rng(7)
+    vl = eng.verlet_init(R0, L0, skin=skin)
+    R = R0
+    rebuilds = 0
+    for step in range(12):
+        # Cumulative ~0.07 A/step random displacement -> exercises both cache hits and rebuilds
+        R = R + jnp.asarray(rng.normal(0.0, 0.05, size=R0.shape), jnp.float64)
+        e_ref, f_ref, o_ref, _ = eng._jit(R, L0)
+        prev_ref = vl[0]
+        e_vl, f_vl, o_vl, _, vl = eval_vl(R, L0, vl)
+        if not bool(jnp.array_equal(prev_ref, vl[0])):
+            rebuilds += 1
+        assert int(o_ref) == 0 and int(o_vl) == 0
+        assert abs(float(e_vl - e_ref)) * 1000.0 / len(atoms) < 1e-3
+        assert float(jnp.max(jnp.abs(f_vl - f_ref))) * 1000.0 < 1.0
+        if step in (0, 2, 5, 11):
+            _check_exact_neighbor_set(R, L0, vl)
+        if step in (0, 5, 11):
+            _, ff_ref, _, _ = ef_std(R, L0, mf)
+            _, ff_vl, _, _, _ = ef_vl(R, L0, mf, vl)
+            _, fc_ref, _, _ = ec_std(R, L0, mf)
+            _, fc_vl, _, _, _ = ec_vl(R, L0, mf, vl)
+            assert float(jnp.max(jnp.abs(ff_vl - ff_ref))) * 1000.0 < 1.0
+            assert float(jnp.max(jnp.abs(fc_vl - fc_ref))) * 1000.0 < 1.0
+    assert 0 < rebuilds < 12, f"expected both hits and rebuilds, got {rebuilds}/12"
+
+    # NPT affine and non-affine box scaling (exact FP64 fractional rebuild check)
+    for mode in ("affine", "non_affine"):
+        vl = eng.verlet_init(R0, L0, skin=skin)
+        for step in range(6):
+            scale = jnp.asarray(1.0 + 0.008 * np.sin(0.9 * (step + 1)), jnp.float64)
+            Ln = L0 * scale
+            noise = jnp.asarray(rng.normal(0.0, 0.04, size=R0.shape), jnp.float64)
+            Rn = (R0 * scale + noise) if mode == "affine" else (R0 + noise)
+            e_ref, f_ref, o_ref, _ = eng._jit(Rn, Ln)
+            e_vl, f_vl, o_vl, _, vl = eval_vl(Rn, Ln, vl)
+            assert int(o_ref) == 0 and int(o_vl) == 0
+            assert abs(float(e_vl - e_ref)) * 1000.0 / len(atoms) < 1e-3
+            assert float(jnp.max(jnp.abs(f_vl - f_ref))) * 1000.0 < 1.0
+            if step in (1, 4):
+                _check_exact_neighbor_set(Rn, Ln, vl)
+
+    # Reject small boxes (ks > 0 or box < 3*(rc + skin))
+    small = _water((1, 1, 1))
+    eng_small = _engine("so3lr-tauri-m-2606", small, "float32", keep_attention=True, kernels="cuda")
+    with pytest.raises(ValueError):
+        eng_small.verlet_fn(skin=skin)
+    with pytest.raises(ValueError):
+        eng.verlet_fn(skin=10.0)

@@ -434,6 +434,119 @@ static ffi::Error EllSortImpl(cudaStream_t stream,
 }
 
 // ===================================================================================== //
+// 2b. EllFilter: exact Verlet skin compaction (float4 fast scan, 0 SMEM, 0 sort!)
+// ===================================================================================== //
+__global__ void ef_wrap_pos_f4(const double* __restrict__ px, const double* __restrict__ py,
+                               const double* __restrict__ pz, const double* __restrict__ box,
+                               float4* __restrict__ pos_w, int n) {
+  const int a = blockIdx.x * 256 + threadIdx.x;
+  if (a >= n) return;
+  pos_w[a] = make_float4((float)wrap_box(__ldg(px + a), box[0]),
+                         (float)wrap_box(__ldg(py + a), box[1]),
+                         (float)wrap_box(__ldg(pz + a), box[2]), 0.f);
+}
+
+struct EllFilterParams {
+  const double *px, *py, *pz, *box;
+  const float4 *pos_w;
+  const int *nbr_skin, *cnt_skin, *row0;
+  int *nbr, *cnt, *lo, *hi;
+  double rc2;
+  int n, nl, K_skin, K;
+};
+
+__global__ void __launch_bounds__(ELL_WPB * 32, 4) ell_filter_kernel(EllFilterParams p) {
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  const int r0 = p.row0[0];
+  const int al = blockIdx.x * ELL_WPB + warp;
+  if (al >= p.nl) return;
+  const int a = r0 + al;
+  if (a >= p.n) return;
+
+  const double Lx = p.box[0], Ly = p.box[1], Lz = p.box[2];
+  const double inv_Lx = 1.0 / Lx, inv_Ly = 1.0 / Ly, inv_Lz = 1.0 / Lz;
+  const float Lxf = (float)Lx, Lyf = (float)Ly, Lzf = (float)Lz;
+  const float hLxf = 0.5f * Lxf, hLyf = 0.5f * Lyf, hLzf = 0.5f * Lzf;
+  const float4 pa = __ldg(p.pos_w + a);
+  const double rc2 = p.rc2;
+  const float rc2_lo = (float)(rc2 - 2e-2), rc2_hi = (float)(rc2 + 2e-2);
+  const int K = p.K, K_skin = p.K_skin;
+  const int n_skin = min(p.cnt_skin[a], K_skin);
+
+  const int* src = p.nbr_skin + (size_t)a * K_skin;
+  int* dst = p.nbr + (size_t)a * K;
+  int n_found = 0, lo_c = 0, hi_c = 0;
+
+  for (int k0 = 0; k0 < n_skin; k0 += 32) {
+    const int kk = k0 + lane;
+    bool hit = false;
+    int v = INT_MAX;
+    if (kk < n_skin) {
+      v = __ldg(src + kk);
+      if (v < INT_MAX) {
+        const float4 pb = __ldg(p.pos_w + v);
+        float fx = pb.x - pa.x, fy = pb.y - pa.y, fz = pb.z - pa.z;
+        fx -= (fx > hLxf) ? Lxf : ((fx < -hLxf) ? -Lxf : 0.f);
+        fy -= (fy > hLyf) ? Lyf : ((fy < -hLyf) ? -Lyf : 0.f);
+        fz -= (fz > hLzf) ? Lzf : ((fz < -hLzf) ? -Lzf : 0.f);
+        const float r2f = fmaf(fx, fx, fmaf(fy, fy, fz * fz));
+        hit = (r2f < rc2_lo);
+        if (!hit && r2f < rc2_hi) {
+          double ddx = __ldg(p.px + v) - __ldg(p.px + a); ddx -= Lx * floor(ddx * inv_Lx + 0.5);
+          double ddy = __ldg(p.py + v) - __ldg(p.py + a); ddy -= Ly * floor(ddy * inv_Ly + 0.5);
+          double ddz = __ldg(p.pz + v) - __ldg(p.pz + a); ddz -= Lz * floor(ddz * inv_Lz + 0.5);
+          hit = (ddx * ddx + ddy * ddy + ddz * ddz < rc2);
+        }
+      }
+    }
+    const unsigned mask = __ballot_sync(0xffffffff, hit);
+    if (mask) {
+      const int slot = n_found + __popc(mask & ((1u << lane) - 1u));
+      if (hit && slot < K) {
+        dst[slot] = v;
+        if (v < r0) ++lo_c;
+        if (v < a) ++hi_c;
+      }
+      n_found += __popc(mask);
+    }
+  }
+  const int nf = min(n_found, K);
+  for (int i = nf + lane; i < K; i += 32) dst[i] = INT_MAX;
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) {
+    lo_c += __shfl_xor_sync(0xffffffff, lo_c, o);
+    hi_c += __shfl_xor_sync(0xffffffff, hi_c, o);
+  }
+  if (lane == 0) {
+    p.cnt[a] = n_found;
+    p.lo[al] = lo_c;
+    p.hi[al] = hi_c;
+  }
+}
+
+static ffi::Error EllFilterImpl(cudaStream_t stream,
+                                F64 px, F64 py, F64 pz, F64 box,
+                                S32 nbr_skin, S32 cnt_skin, S32 row0,
+                                RS32 nbr, RS32 cnt, RS32 lo, RS32 hi, RF32 pos_w,
+                                double rc2, int64_t K_skin, int64_t K, int64_t NL) {
+  EllFilterParams p{};
+  p.px = px.typed_data(); p.py = py.typed_data(); p.pz = pz.typed_data(); p.box = box.typed_data();
+  p.pos_w = reinterpret_cast<const float4*>(pos_w->typed_data());
+  p.nbr_skin = nbr_skin.typed_data(); p.cnt_skin = cnt_skin.typed_data(); p.row0 = row0.typed_data();
+  p.nbr = nbr->typed_data(); p.cnt = cnt->typed_data(); p.lo = lo->typed_data(); p.hi = hi->typed_data();
+  p.rc2 = rc2;
+  p.n = (int)px.dimensions()[0]; p.nl = (int)NL;
+  p.K_skin = (int)K_skin; p.K = (int)K;
+  if (p.n <= 0 || p.nl <= 0) return launch_status();
+  ef_wrap_pos_f4<<<(p.n + 255) / 256, 256, 0, stream>>>(
+      p.px, p.py, p.pz, p.box, reinterpret_cast<float4*>(pos_w->typed_data()), p.n);
+  if (p.nl < p.n) cudaMemsetAsync(p.cnt, 0, (size_t)p.n * sizeof(int), stream);
+  const int grid = (p.nl + ELL_WPB - 1) / ELL_WPB;
+  ell_filter_kernel<<<grid, ELL_WPB * 32, 0, stream>>>(p);
+  return launch_status();
+}
+
+// ===================================================================================== //
 // 3. PairPrepV2: unordered pair records (PI, PG) + 1-bit signed PIDX + fused ZBL/NLH repulsion!
 // ===================================================================================== //
 struct PrepV2Params {
@@ -818,6 +931,14 @@ SO3LR_FFI_HANDLER(EllSort, EllSortImpl,
         .Ret<S32>().Ret<S32>().Ret<S32>().Ret<S32>()
         .Attr<double>("rc2").Attr<int64_t>("NX").Attr<int64_t>("NY").Attr<int64_t>("NZ")
         .Attr<int64_t>("K").Attr<int64_t>("NL").Attr<int64_t>("KS"));
+
+SO3LR_FFI_HANDLER(EllFilter, EllFilterImpl,
+    ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>()
+        .Arg<F64>().Arg<F64>().Arg<F64>().Arg<F64>()
+        .Arg<S32>().Arg<S32>().Arg<S32>()
+        .Ret<S32>().Ret<S32>().Ret<S32>().Ret<S32>().Ret<F32>()
+        .Attr<double>("rc2").Attr<int64_t>("K_skin").Attr<int64_t>("K")
+        .Attr<int64_t>("NL"));
 
 SO3LR_FFI_HANDLER(PairPrepV2, PairPrepV2Impl,
     ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>()

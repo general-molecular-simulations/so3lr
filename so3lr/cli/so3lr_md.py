@@ -64,8 +64,8 @@ from collections import namedtuple
 
 from ..md_observables import is_per_atom_observable
 from ..md_settings_validation import (
-    DEFAULT_PRECISION, model_precision, normalize_npt_coupling, resolve_ensemble, resolve_precision,
-    state_precision, validate_md_counts)
+    DEFAULT_PRECISION, flash_only_md, model_precision, normalize_npt_coupling, resolve_ensemble,
+    resolve_precision, state_precision, validate_md_counts)
 from .presentation import get_reporter, make_console_handler
 
 
@@ -2006,6 +2006,7 @@ def save_restart_checkpoints(
     restart_save_path: Optional[str] = None,
     pysages_result=None,
     restart_pysages_save_path: Optional[str] = None,
+    respa_mf=None,
 ) -> Optional[str]:
     """Persist one accepted cycle; return the SO3LR checkpoint written (the file a run resumes
     from), or None when only PySAGES state was saved."""
@@ -2018,6 +2019,7 @@ def save_restart_checkpoints(
             restart_save_path,
             ensemble=ensemble,
             fractional_coordinates=fractional_coordinates,
+            respa_mf=respa_mf,
         )
     if restart_pysages_save_path is not None:
         save_pysages_state(pysages_result, restart_pysages_save_path)
@@ -2039,6 +2041,9 @@ def perform_md(
                                     already available. Defaults to None.
     """
     all_settings = resolve_ensemble(all_settings)  # also for direct Python callers
+    flash_only = flash_only_md(all_settings)
+    if flash_only:
+        raise ValueError(f"{flash_only} runs on the flash engine only, not the neighbour-list engine")
     # Setup logger (first: setup_run may warn of a deprecated setting)
     log_file = all_settings.get('log_file')
     setup_logger(log_file)
@@ -3160,7 +3165,10 @@ def run_on_flash(settings: Dict, atoms, task: str, start: Callable):
     from so3lr.flash.check import cpu_problem, device_problem, flash_problem, validate_options
     validate_options(settings)
     engine = settings.get('engine') or 'auto'
+    flash_only = flash_only_md(settings) if task == 'md' else None
     if engine == 'standard':
+        if flash_only:
+            raise ValueError(f"{flash_only} runs on the flash engine only (engine auto or flash, not standard)")
         get_reporter().update_info(engine='standard', device_count=1, kernels='JAX')
         logger.info("Engine: neighbour-list potential (--engine standard)")
         return False, None
@@ -3193,6 +3201,8 @@ def run_on_flash(settings: Dict, atoms, task: str, start: Callable):
         gc.collect()                # the failed engine's arrays, before the other one starts
     if engine == 'flash':
         raise ValueError(f"--engine flash: {problem}")
+    if flash_only:
+        raise ValueError(f"{flash_only} runs on the flash engine only, and flash cannot run this: {problem}")
     logger.info(f"Engine: neighbour-list potential (flash cannot: {problem})")
     # auto stays on the neighbour-list potential without a GPU (the CPU engine is asked for):
     # a hint where it could run, which never stops the run
@@ -3585,7 +3595,8 @@ def save_state(
     cycle: int,
     path_to_save: str,
     ensemble: str = 'nvt',
-    fractional_coordinates: bool = True
+    fractional_coordinates: bool = True,
+    respa_mf=None,
 ) -> str:
     """
     Save the state of the simulation and return the actual .npz filename.
@@ -3657,6 +3668,8 @@ def save_state(
             rng=state.rng,
             fix_center_of_mass=bool(getattr(state, 'fix_center_of_mass', False)),
         )
+    if respa_mf is not None:
+        state_dict['respa_mf'] = np.stack([np.asarray(a) for a in respa_mf], axis=0)
     state_dict.update(ensemble=ensemble)
     # Preserve NumPy's historical suffix behavior while writing through a file
     # handle, so a serialization failure cannot truncate the last checkpoint.

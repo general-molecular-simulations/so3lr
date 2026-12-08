@@ -424,6 +424,7 @@ def _register(prefix, var, prec, qk16=False):
     _register_targets(prefix, {
         "grid": (libs["geom"], "BuildGridFast"),
         "ell": (libs["geom"], "EllSort"),
+        "ell_filter": (libs["geom"], "EllFilter"),
         "prep": (libs["geom"], "PairPrepV2"),
         "slab_sort": (libs["geom"], "SlabSort"),
         "unsort_f3": (libs["geom"], "UnsortF3"),
@@ -1158,6 +1159,42 @@ class CudaKernels:
         rec = self._records(pos3, ns, cnt, _row_arg(eng._r0, eng._r0), eng.nl, with_sr=True)
         self._pp = rec[:4]
         return (order, cell_start, cell_of, ns, cnt) + rec
+
+    def build_skin(self, pos3, rc_skin, K_skin, nc_skin, box_d):
+        """Build sorted Verlet skin neighbor list (rc + skin) on a skin-wide cell grid."""
+        eng = self.eng
+        pos3 = _f64(pos3)
+        box_d = jnp.asarray(box_d, jnp.float64)
+        order, cell_start, cell_of, px_o, py_o, pz_o, pos_o = self._grid_call(pos3, box_d, nc_skin)
+        r0 = _row_arg(eng._r0, eng._r0)
+        nbr_skin, cnt_skin, _, _ = self._ell_call(
+            pos3, px_o, py_o, pz_o, pos_o, box_d, order, cell_start, cell_of,
+            r0, rc_skin, nc_skin, K_skin, eng.nl, eng.ks)
+        return nbr_skin, cnt_skin
+
+    def build_from_skin(self, pos3, nbr_skin, cnt_skin, need_lr=True):
+        """Filter cached sorted skin list to exact r < rc (float4 fast scan, 0 SMEM, 0 sort) + PairPrepV2.
+        Only builds the LR cell grid when need_lr=True (skipped on RESPA fast steps!)."""
+        eng = self.eng
+        pos3 = _f64(pos3)
+        px, py, pz = pos3
+        box_d = eng._box(px)
+        n, K, nl = eng.n, eng.K, eng.nl
+        K_skin = int(nbr_skin.shape[1])
+        i32, f32, S = jnp.int32, jnp.float32, jax.ShapeDtypeStruct
+        r0 = _row_arg(eng._r0, eng._r0)
+        ns, cnt, lo, hi, _ = jax.ffi.ffi_call(
+            f"{self.prefix}_ell_filter", (S((n, K), i32), S((n,), i32), S((nl,), i32), S((nl,), i32), S((n, 4), f32)))(
+            px, py, pz, box_d, nbr_skin, cnt_skin, r0,
+            rc2=float(eng.rc ** 2), K_skin=np.int64(K_skin), K=np.int64(K), NL=np.int64(nl))
+        rec = self._records(pos3, ns, cnt, r0, nl, with_sr=True, lo_hi=(lo, hi))
+        self._pp = rec[:4]
+        if need_lr:
+            order, cell_start, cell_of, px_o, py_o, pz_o, _ = self._grid_call(pos3, box_d, eng.nc)
+            self._pord = None if eng.staged else (px_o, py_o, pz_o)
+            return (order, cell_start, cell_of, ns, cnt) + rec + (self._pord or ())
+        self._pord = None
+        return (None, None, None, ns, cnt) + rec
 
     def _records(self, pos3, ns, cnt, row0, nl, with_sr=False, lo_hi=None):
         """The pair records (PI, PG, PIDX, off) of the rows [r0, r0 + nl) (r0 = row0[0]), with

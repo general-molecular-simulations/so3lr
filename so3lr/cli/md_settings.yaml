@@ -40,6 +40,8 @@ precision: "mixed"                         # "float32" or "float64" throughout, 
 matmul_precision: "highest"                # JAX matmul precision: "default" / "high" / "highest". "highest" forces full float32 and avoids TF32 drift on GPUs. [Default: "highest"]
 engine: "auto"                             # MD engine: "auto" (flash on an NVIDIA GPU or AMD MI355X when it covers the run, else the neighbour-list engine; the log says which), "flash" or "standard" [Default: "auto"]
 flash_mode: "auto"                         # Flash memory mode, fastest first: "fast", "default", "lean", "leanest", "minimal"; "auto" picks the fastest that fits [Default: "auto"]
+verlet_skin: null                          # Exact Verlet neighbor-list skin in Å (flash CUDA kernels, single GPU; e.g. 0.8): caches sorted SR skin lists and rebuilds automatically when 2*max||dR|| + box_drift >= skin (exact neighbor set; forces match a fresh build up to float rounding). null or 0 = off. [Default: null]  (CLI: --verlet-skin)
+respa_lr: 1                                # Single-VJP symplectic r-RESPA long-range + PME interval (flash GPU engine, single GPU): evaluate LR + PME every respa_lr steps (e.g. 2, 3, 4; requires md_steps % respa_lr == 0; NVE/NVT/Langevin). 1 = off. [Default: 1]  (CLI: --respa-lr)
 
 ## Input/Output Settings
 input_file: "path/to/geometry.xyz"         # Path to the initial geometry file (required)
