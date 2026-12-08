@@ -50,9 +50,10 @@ def _check(name, a, b, tol=1e-10):
     assert float(np.abs(a - b).max()) <= tol * scale, f"{name}: max|diff| {np.abs(a - b).max():.2e} of {scale:.2e}"
 
 
+@pytest.mark.parametrize("bspline", [False, True], ids=["pme", "p3m"])
 @pytest.mark.parametrize("smearing,spacing,chunk", [(2.0, 1.55, 23), (4.0, 2.0, 1 << 20)])
-def test_pme_electrostatics_matches_jaxpme(smearing, spacing, chunk):
-    """Energy per atom, dE/dq, forces and dE/d(strain) of the mesh part, float64."""
+def test_pme_electrostatics_matches_jaxpme(smearing, spacing, chunk, bspline):
+    """Energy per atom, dE/dq, forces and dE/d(strain) of the mesh part (PME and P3M), float64."""
     import jaxpme
     rng, L, R = _cloud(n=64)
     q = rng.normal(size=len(R))
@@ -60,13 +61,14 @@ def test_pme_electrostatics_matches_jaxpme(smearing, spacing, chunk):
     pbc = jnp.array([True, True, True])
     kgrid = jaxpme.kspace.get_kgrid_mesh(jnp.diag(jnp.asarray(L)), mesh_spacing=jnp.array([spacing]))
     assert tuple(kgrid.shape) == mesh
+    solver_cls = jaxpme.solvers.p3m if bspline else jaxpme.solvers.pme
 
     def e_ref(R, q, s=1.0):
         # box and positions scaled by s together, as jax-md's NPT strain (s per axis or one)
         cell = jnp.diag(jnp.asarray(L)) * s
         recip = jaxpme.kspace.get_reciprocal(cell)
         kvec = jaxpme.kspace.generate_kvectors(recip, kgrid.shape, dtype=jnp.float64, for_ewald=False)
-        solver = jaxpme.solvers.pme(jaxpme.potentials.potential(), interpolation_nodes=4)
+        solver = solver_cls(jaxpme.potentials.potential(), interpolation_nodes=4)
         pot = solver.kspace(jnp.array([smearing]), q, recip, kgrid, kvec, R * s, jnp.prod(jnp.asarray(L) * s),
                             cell, pbc)
         return KE * q * pot
@@ -79,7 +81,7 @@ def test_pme_electrostatics_matches_jaxpme(smearing, spacing, chunk):
         # the isotropic strain derivative
         w_r = jax.grad(lambda s: e_ref(R, q, s).sum())(jnp.ones(3))
         out = E.pme_electrostatics(tuple(R[:, a] for a in range(3)), q, list(L), mesh, smearing, KE,
-                                   jnp.float64, chunk)
+                                   jnp.float64, chunk, bspline=bspline)
         return er, gR, gq, w_r, out
 
     er, gR, gq, w_ref, (e, g, f, w) = eval_both(jnp.asarray(R), jnp.asarray(q))
@@ -1225,9 +1227,9 @@ def test_ase_calculator_matches_neighbour_lists(pme):
         assert np.abs(f - f_ref).max() < 1e-5, (step, np.abs(f - f_ref).max())
 
 
-@GPU
-def test_ase_calculator_refuses_what_flash_cannot_take():
+def test_ase_calculator_refuses_what_flash_cannot_take(monkeypatch):
     from so3lr import FlashCalculator
+    monkeypatch.setattr(check, "device_problem", lambda: None)
     atoms = _water((3, 3, 3))
     atoms.pbc = [True, True, False]
     atoms.calc = FlashCalculator(precision="float64")
@@ -1340,13 +1342,13 @@ def test_eval_on_flash_matches_neighbour_lists(tmp_path, pme):
         assert np.allclose(a.positions, b.positions)
 
 
-@GPU
-def test_eval_falls_back_for_other_targets(tmp_path):
+def test_eval_falls_back_for_other_targets(tmp_path, monkeypatch):
     """The default targets include dipoles and ratios, which flash does not compute: auto
     runs the neighbour-list model and says why."""
     from so3lr.cli.so3lr_eval import evaluate_so3lr_on
     from ase.io import write
-    write(tmp_path / "data.extxyz", [_water((3, 3, 3))])
+    monkeypatch.setattr(check, "device_problem", lambda: None)
+    write(tmp_path / "data.extxyz", [_acetone()])
     evaluate_so3lr_on(str(tmp_path / "data.extxyz"), log_file=str(tmp_path / "o.log"))
     log = (tmp_path / "o.log").read_text()
     assert "flash cannot: it evaluates energy and forces, not dipole_vec, hirshfeld_ratios" in log, log[-2000:]
@@ -1477,22 +1479,26 @@ def test_opt_on_flash_follows_neighbour_lists(tmp_path, model):
         assert np.abs(d).max() < 1e-6, np.abs(d).max()
 
 
-@GPU
 def test_auto_falls_back_when_flash_fails_to_start(tmp_path, monkeypatch):
     """A flash engine that cannot be built (say, a kernel that does not compile on this
     GPU): auto runs the neighbour-list potential and says why."""
     from ase.io import write
+    from so3lr.cli import so3lr_md
     from so3lr.cli.so3lr_cli import YAML_DEFAULTS
-    from so3lr.cli.so3lr_md import run
     from so3lr.flash import md as flash_md
 
     def broken(*args, **kwargs):
         raise RuntimeError("no kernels here")
+
+    fell_back = []
+    monkeypatch.setattr(check, "device_problem", lambda: None)
     monkeypatch.setattr(flash_md, "build_engine", broken)
-    write(tmp_path / "w.xyz", _water((3, 3, 3)))
-    run(dict(YAML_DEFAULTS, input_file=str(tmp_path / "w.xyz"), output_file=str(tmp_path / "o.hdf5"),
-             output_format="hdf5", log_file=str(tmp_path / "o.log"), ensemble="nvt", relax_before_run=False,
-             md_cycles=1, md_steps=2, save_buffer=1))
+    monkeypatch.setattr(so3lr_md, "perform_md", lambda *args, **kwargs: fell_back.append(True))
+    write(tmp_path / "w.xyz", _water((1, 1, 1)))
+    so3lr_md.run(dict(YAML_DEFAULTS, input_file=str(tmp_path / "w.xyz"), output_file=str(tmp_path / "o.hdf5"),
+                      output_format="hdf5", log_file=str(tmp_path / "o.log"), ensemble="nvt", relax_before_run=False,
+                      md_cycles=1, md_steps=2, save_buffer=1))
+    assert fell_back == [True]
     log = (tmp_path / "o.log").read_text()
     assert "flash cannot: it failed to start: RuntimeError: no kernels here" in log, log[-2000:]
 
@@ -1773,14 +1779,14 @@ def test_eval_in_free_space_matches_neighbour_lists(tmp_path):
         assert np.abs(a.arrays["forces_so3lr"] - b.arrays["forces_so3lr"]).max() < 1e-5
 
 
-@GPU
-def test_eval_falls_back_for_a_monomer_moved_away(tmp_path):
+def test_eval_falls_back_for_a_monomer_moved_away(tmp_path, monkeypatch):
     """so3lr eval (auto, 1000 A) on a dimer and on the dimer with a monomer moved 1 um away, as
     binding benchmarks lay them out: free space's box around the second is too large for the
     cell grid, so auto runs the neighbour-list potential and says why (flash raised here)."""
     from ase.calculators.singlepoint import SinglePointCalculator
     from ase.io import read, write
     from so3lr.cli.so3lr_eval import evaluate_so3lr_on
+    monkeypatch.setattr(check, "device_problem", lambda: None)
     frames = [_dimer(), _dimer(1e4)]
     for a in frames:
         a.calc = SinglePointCalculator(a, energy=0.0, forces=np.zeros((len(a), 3)))
@@ -1874,7 +1880,7 @@ def _domain_inputs(model=None, precision="float64"):
 @pytest.mark.parametrize("model", [None, "so3lr"])
 def test_domains_match_one_call(model):
     """A domain at a time (domains.py) gives one call's energy and forces in float64, in
-    2x2x2 and 3x2x1 domains; no PME with domains."""
+    2x2x2 and 3x2x1 domains."""
     from so3lr.flash.domains import FlashDomains
     args, R = _domain_inputs(model)
     e_ref, f_ref = E.FlashSO3LR(*args).energy_forces(R)
@@ -1882,12 +1888,6 @@ def test_domains_match_one_call(model):
         e, f = FlashDomains(*args, splits=splits).energy_forces(R)
         _check(f"energy, {splits}", e, e_ref, 1e-12)
         _check(f"forces, {splits}", f, f_ref, 1e-10)
-    with pytest.raises(NotImplementedError):
-        FlashDomains(*args, splits=(2, 2, 2), pme_electrostatics=(2.0, 1.55))
-    with pytest.raises(ValueError, match="narrower than the halo"):
-        FlashDomains(*args, splits=(8, 1, 1))
-    with pytest.raises(ValueError, match="at least one above 1"):
-        FlashDomains(*args, splits=(1, 1, 1))
 
 
 @GPU
@@ -2187,12 +2187,15 @@ def test_cuda_kernels_for_less_shared_memory(monkeypatch, limits, fits, declines
             cuda.attach(eng, strict=True)
 
 
-@CUDA
 def test_cuda_kernels_asked_for_say_why_they_do_not_fit(monkeypatch):
     """flash_kernels cuda where the CUDA kernels fit none of their modes and the mode that fits
     is one they do not serve (the attention in passes): the MD's engine says so, with the memory
     they need."""
-    from so3lr.flash import md as flash_md
+    from so3lr.flash import cuda, md as flash_md
+    from so3lr.flash.cuda import build
+    monkeypatch.setattr(cuda, "problem", lambda: None)
+    monkeypatch.setattr(build, "problem", lambda: None)
+    monkeypatch.setattr(build, "smem", lambda: SMEM_163K)
     monkeypatch.setattr(flash_md, "_free_bytes", lambda: 1 << 29)
     with pytest.raises(RuntimeError, match="flash_kernels cuda.*GiB of the 0 free.*minimal"):
         flash_md.build_engine(_water((3, 3, 3)), dict(model_path="so3lr-tauri-m-2606", flash_kernels="cuda"),
@@ -3772,14 +3775,15 @@ def test_cuda_fused_heads_post256_and_fp32_proj(model):
     gc = jnp.asarray(rng.normal(0.0, 0.5, (n,)), jnp.float32)
     we = jnp.asarray(rng.integers(0, 2, (n,)), jnp.float32)
 
-    out_f = jax.jit(lambda xx, zz: ck.heads(xx, zz))(x, z)
-    gx_f = jax.jit(lambda xx, gr, g_a, g_c, w: ck.head_backward(xx, gr, g_a, g_c, w_e=w))(x, gq, ga, gc, we)
-    gx_tiny = jax.jit(lambda xx, gr, g_a, g_c, w: ck.head_backward(xx, gr, g_a, g_c, w_e=w))(
-        x, gq * 1e-10, ga * 1e-10, gc * 1e-10, we * 1e-10)
-    gx_big = jax.jit(lambda xx, gr, g_a, g_c, w: ck.head_backward(xx, gr, g_a, g_c, w_e=w))(
-        x, gq * 1e6, ga * 1e6, gc * 1e6, we * 1e6)
+    heads_fn = jax.jit(lambda xx, zz: ck.heads(xx, zz))
+    bwd_fn = jax.jit(lambda xx, gr, g_a, g_c, w: ck.head_backward(xx, gr, g_a, g_c, w_e=w))
+    out_f = heads_fn(x, z)
+    gx_f = bwd_fn(x, gq, ga, gc, we)
+    gx_tiny = bwd_fn(x, gq * 1e-10, ga * 1e-10, gc * 1e-10, we * 1e-10)
+    gx_big = bwd_fn(x, gq * 1e6, ga * 1e6, gc * 1e6, we * 1e6)
 
     saved = ck._fused_heads_kind
+    saved_prec = ck._heads_prec
     ck._fused_heads_kind = None
     ck._heads_prec = "highest"
     try:
@@ -3788,6 +3792,8 @@ def test_cuda_fused_heads_post256_and_fp32_proj(model):
         gx_r = jax.jit(lambda xx, gr, g_a, g_c, w: ck.head_backward(xx, gr, g_a, g_c, w_e=w))(x, gq, ga, gc, we)
     finally:
         ck._fused_heads_kind = saved
+        ck._heads_prec = saved_prec
+        ck._heads_vjp = None
 
     for name, a, b in zip(("e_loc", "raw_q", "a0", "c6"), out_f, out_r):
         _check(f"heads {name}", a, b, 1e-5)
@@ -3942,8 +3948,7 @@ def test_domains_shard_map_multistep():
     all_nbrs=False (splits=(4,1,1)) across consecutive displaced positions, matching FlashSO3LR."""
     from so3lr.flash.domains import FlashDomains
     atoms = _water((6, 3, 3))  # Lx=74.6 A (> 4*18.1), N=10368
-    from so3lr.flash.loader import load_params
-    params, statics = load_params("so3lr-tauri-m-2606", precision="float32", lr_cutoff=10.0)
+    params, statics = _load_params_cached("so3lr-tauri-m-2606", "float32", 10.0)
     args = (params, statics, atoms.get_atomic_numbers(), np.asarray(atoms.cell[:]))
     R0 = atoms.get_positions()
     rng = np.random.default_rng(5)
@@ -3973,8 +3978,7 @@ def test_pme_win_overflow_recovery(monkeypatch):
     """Overflow code 8 (PME window too narrow): real PmeGather2Win kernel overflow on P >= 4
     with clustered atoms triggers over_out == 1, disables PmeGather2Win, rebuilds cleanly, and
     matches 1-GPU energy/forces/strain (plus 2-GPU _recover unit check when fewer than 4 GPUs)."""
-    from so3lr.flash.loader import load_params
-    params, statics = load_params("so3lr-tauri-m-2606", precision="float32", lr_cutoff=12.0)
+    params, statics = _load_params_cached("so3lr-tauri-m-2606", "float32", 12.0)
     if len(jax.local_devices()) >= 4:
         # Water slab occupying z in [0, 50) inside a 200 A box (mesh 256^3, halo_axis=2):
         # ranks 2 & 3 own slab 1 (grid [112, 272)), so atoms at iz in [32, 64) overflow PmeGather2Win.
@@ -4068,10 +4072,9 @@ def test_domains_widen_during_sweep1_and_oom_fallback(monkeypatch):
     back from shard_map due to tight memory (A2)."""
     from so3lr.flash import domains as domains_mod
     from so3lr.flash.domains import FlashDomains
-    from so3lr.flash.loader import load_params
 
     atoms = _water((6, 3, 3))  # Lx=74.6 A, N=10368 (3456 rigid water molecules)
-    params, statics = load_params("so3lr-tauri-m-2606", precision="float32", lr_cutoff=10.0)
+    params, statics = _load_params_cached("so3lr-tauri-m-2606", "float32", 10.0)
     box = np.asarray(atoms.cell[:])
     # Compress rigid water molecule centers inside domain 2 (x in [41, 52]) so domain 2 has
     # >48 neighbours while domain 0 stays <=48, forcing K to widen mid-Sweep-1 after domain 0
@@ -4198,13 +4201,12 @@ def test_cuda_mass_weighted_net_force_and_perm_parity():
     """CUDA UnsortF3 + dual-mesh PME preserve exact mass-weighted net-force removal
     (non-uniform masses, unsorted atom order) and caller-supplied 3D Morton perm across
     single- and multi-GPU runs."""
-    from so3lr.flash.loader import load_params
     from so3lr.mlff.utils.kspace_utils import net_force_weights, remove_net_force_array
 
     atoms = _water((4, 3, 3))[:-1]
     R = jnp.asarray(atoms.get_positions(), jnp.float64)
     masses = atoms.get_masses()
-    params, statics = load_params("so3lr-tauri-m-2606", precision="float32", lr_cutoff=12.0)
+    params, statics = _load_params_cached("so3lr-tauri-m-2606", "float32", 12.0)
     pme_kw = dict(pme_electrostatics=(2.0, 1.55), pme_dispersion=(4.0, 1.55))
 
     eng_raw = E.FlashSO3LR(
@@ -4249,12 +4251,10 @@ def test_cuda_mass_weighted_net_force_and_perm_parity():
 def test_cuda_dual_mesh_p3m_bspline_parity():
     """All dual-mesh and slab CUDA PME kernels support 4-node cubic B-spline P3M
     electrostatics (with Lagrange dispersion) matching a pure-JAX P3M reference."""
-    from so3lr.flash.loader import load_params
-
     atoms = _water((4, 3, 3))
     R = jnp.asarray(atoms.get_positions(), jnp.float64)
     L = jnp.asarray(np.diag(np.asarray(atoms.cell[:])), jnp.float64)
-    params, statics = load_params("so3lr-tauri-m-2606", precision="float32", lr_cutoff=12.0)
+    params, statics = _load_params_cached("so3lr-tauri-m-2606", "float32", 12.0)
     pme_kw = dict(pme_electrostatics=(2.0, 1.55), pme_dispersion=(4.0, 1.55))
 
     eng = E.FlashSO3LR(
@@ -4390,7 +4390,7 @@ def test_cuda_dual_mesh_p3m_bspline_parity():
         params, statics, atoms.get_atomic_numbers(), np.asarray(atoms.cell[:]),
         keep_attention=True, kernels="cuda", kernel_precision="strict", pme_bspline=True, **pme_kw)
     e1, f1, w1 = eng_p3m.energy_forces_strain(R, diag=True)
-    params64, statics64 = load_params("so3lr-tauri-m-2606", precision="float64", lr_cutoff=12.0)
+    params64, statics64 = _load_params_cached("so3lr-tauri-m-2606", "float64", 12.0)
     eng64 = E.FlashSO3LR(
         params64, statics64, atoms.get_atomic_numbers(), np.asarray(atoms.cell[:]),
         kernels="pallas", pme_bspline=True, **pme_kw)
@@ -4407,3 +4407,386 @@ def test_cuda_dual_mesh_p3m_bspline_parity():
         _check("2GPU dual-mesh p3m energy", e2, e1, 2e-6)
         _check("2GPU dual-mesh p3m forces", f2, f1, 5e-5)
         _check("2GPU dual-mesh p3m strain", w2, w1, 5e-5)
+
+
+def test_flash_evaluate_helpers_and_evaluate_flash(monkeypatch):
+    """CPU unit coverage for so3lr.flash.evaluate: charge_and_spin, _order, and
+    evaluate_flash (unsupported elements, first-frame FlashUnavailable vs later raw
+    re-raise, box_margin selection, and keep_predictions with finite/NaN/missing labels)."""
+    from ase.calculators.singlepoint import SinglePointCalculator
+    from so3lr.flash import evaluate as ev
+    from so3lr.flash.md import FlashUnavailable
+
+    a0 = _acetone()
+    assert ev.charge_and_spin(a0) == (0.0, 0.0)
+    a0.info = {"charge": -1, "multiplicity": 3}
+    assert ev.charge_and_spin(a0) == (-1.0, 2.0)
+    assert ev.charge_and_spin(a0, total_charge=2, num_unpaired_electrons=1) == (2.0, 1.0)
+    a0.info = {"charge": None, "spin": 3}
+    assert ev.charge_and_spin(a0) == (0.0, 2.0)
+
+    w1 = _water((1, 1, 1))
+    w2 = _scaled(w1, 1.1)
+    w3 = w1.copy()
+    ac = _acetone()
+    frames = [w1, ac, w2, w3]
+    systems = [(0.0, 0.0)] * 4
+    order, boxes_move = ev._order(frames, systems, dict(kspace_electrostatics="pme"))
+    assert boxes_move is True
+    # Group 0 (periodic water: frames 0, 2, 3) comes before group 1 (free-space acetone: frame 1),
+    # with identical-box frames 0 and 3 adjacent before the larger-box frame 2.
+    assert order == [0, 3, 2, 1]
+    order_static, boxes_static = ev._order([w1, w3, ac], [(0.0, 0.0)] * 3, {})
+    assert boxes_static is False
+    assert order_static == [0, 1, 2]
+
+    # Unsupported elements fail before SinglePoints is constructed.
+    bad = _acetone()
+    bad.numbers[0] = 86
+    monkeypatch.setattr(ev, "SinglePoints", lambda *a, **kw: pytest.fail("SinglePoints must not be called"))
+    with pytest.raises(ValueError, match="Z=86"):
+        ev.evaluate_flash([bad], {"model_path": "so3lr-tauri-s-2606"}, ("energy", "forces"))
+
+    # First-frame error wraps in FlashUnavailable; later-frame error propagates raw.
+    class _FailOn:
+        def __init__(self, fail_at):
+            self.fail_at = fail_at
+            self.calls = 0
+
+        def __call__(self, atoms, charge, spin):
+            idx = self.calls
+            self.calls += 1
+            if idx == self.fail_at:
+                raise RuntimeError(f"boom {idx}")
+            return -1.0, np.zeros((len(atoms), 3), np.float64), idx == 0
+
+    monkeypatch.setattr(ev, "SinglePoints", lambda *a, **kw: _FailOn(0))
+    with pytest.raises(FlashUnavailable, match="RuntimeError: boom 0") as exc_info:
+        ev.evaluate_flash([_acetone(), _acetone()], {"model_path": "so3lr-tauri-s-2606"}, ("energy",))
+    assert isinstance(exc_info.value.__cause__, RuntimeError)
+
+    monkeypatch.setattr(ev, "SinglePoints", lambda *a, **kw: _FailOn(1))
+    with pytest.raises(RuntimeError, match="boom 1"):
+        ev.evaluate_flash([_acetone(), _acetone()], {"model_path": "so3lr-tauri-s-2606"}, ("energy",))
+
+    # Happy path with keep_predictions, finite/NaN/missing labels, and box_margin plumbing.
+    seen_margins = []
+
+    class _MockPoints:
+        def __init__(self, settings, task="eval", box_margin=0.0):
+            seen_margins.append((task, box_margin))
+            self.calls = 0
+
+        def __call__(self, atoms, charge, spin):
+            self.calls += 1
+            pred_e = -10.0 + float(charge)
+            pred_f = np.ones((len(atoms), 3), np.float64) * 0.5
+            return pred_e, pred_f, self.calls == 1
+
+    monkeypatch.setattr(ev, "SinglePoints", _MockPoints)
+    f0 = _water((1, 1, 1))[:3]
+    f0.set_cell(np.diag([30.0, 30.0, 30.0]))
+    f0.pbc = True
+    f0.info["charge"] = 1
+    f0.calc = SinglePointCalculator(f0, energy=-8.0, forces=np.zeros((3, 3), np.float64))
+    f1 = f0.copy()
+    f1.set_cell(np.diag([31.0, 31.0, 31.0]))
+    f1_forces = np.full((3, 3), 0.5, np.float64)
+    f1_forces[0, 0] = np.nan  # ignored by finite_label_errors
+    f1.calc = SinglePointCalculator(f1, forces=f1_forces)  # energy label absent
+
+    (tot_abs, tot_sq, tot_n), (t_first, t_rest, n_rest) = ev.evaluate_flash(
+        [f0, f1], {"model_path": "so3lr-tauri-s-2606"}, ("energy", "forces"), keep_predictions=True)
+    assert seen_margins == [("eval", check.NPT_BOX_MARGIN)]
+    assert n_rest == 1 and t_first >= 0.0 and t_rest >= 0.0
+    assert tot_n["energy"] == 1 and tot_abs["energy"] == pytest.approx(1.0) and tot_sq["energy"] == pytest.approx(1.0)
+    assert tot_n["forces"] == 9 + 8
+    assert tot_abs["forces"] == pytest.approx(9 * 0.5)
+    assert tot_sq["forces"] == pytest.approx(9 * 0.25)
+    assert f0.calc is None and f1.calc is None
+    assert f0.info["energy_so3lr"] == pytest.approx(-9.0)
+    assert f0.info["energy"] == pytest.approx(-8.0)
+    assert "energy" not in f1.info
+    assert f0.info["charge"] == 1
+    np.testing.assert_allclose(f0.arrays["forces_so3lr"], 0.5)
+    np.testing.assert_allclose(f0.arrays["forces"], 0.0)
+
+
+def test_flash_domains_init_validation_and_helpers():
+    """CPU unit coverage for so3lr.flash.domains: FlashDomains.__init__ guards,
+    pick_splits with devices > 1 / custom kib_per_row, and pure geometry helpers."""
+    from so3lr.flash import domains as D
+
+    statics = dict(num_layers=3, cutoff=4.5, long_range_cutoff=12.0,
+                   num_features=128, degrees=[1, 2, 3, 4], dtype=jnp.float32)
+    z = np.array([8, 1, 1, 8, 1, 1], np.int32)
+    box = np.diag([60.0, 60.0, 60.0])
+
+    # Validation guards (split out from GPU test_domains_match_one_call + remaining branches)
+    with pytest.raises(NotImplementedError, match="PME with domains"):
+        D.FlashDomains({}, statics, z, box, splits=(2, 2, 2), pme_electrostatics=(2.0, 1.55))
+    with pytest.raises(NotImplementedError, match="PME with domains"):
+        D.FlashDomains({}, statics, z, box, splits=(2, 2, 2), pme_dispersion=(2.0, 1.55))
+    with pytest.raises(ValueError, match="devices="):
+        D.FlashDomains({}, statics, z, box, splits=(2, 2, 2), devices=0)
+    with pytest.raises(ValueError, match="devices="):
+        D.FlashDomains({}, statics, z, box, splits=(2, 2, 2), devices=len(jax.local_devices()) + 1)
+    with pytest.raises(ValueError, match="at least one above 1"):
+        D.FlashDomains({}, statics, z, box, splits=(1, 1, 1))
+    with pytest.raises(ValueError, match="three positive counts"):
+        D.FlashDomains({}, statics, z, box, splits=(2, 2))
+    with pytest.raises(ValueError, match="three positive counts"):
+        D.FlashDomains({}, statics, z, box, splits=(2, 0, 1))
+    skew = box.copy()
+    skew[0, 1] = 1.0
+    with pytest.raises(ValueError, match="orthorhombic"):
+        D.FlashDomains({}, statics, z, skew, splits=(2, 2, 2))
+    with pytest.raises(ValueError, match="narrower than the halo"):
+        D.FlashDomains({}, statics, z, box, splits=(6, 1, 1))
+    with pytest.raises(ValueError, match="overlaps itself"):
+        D.FlashDomains({}, statics, z, np.diag([40.0, 40.0, 40.0]), splits=(2, 1, 1))
+
+    # Pure helpers: _halo, _pad, _domain_of, _inside, _dummies
+    assert D._halo(statics) == pytest.approx(3 * 4.5 + 0.1)
+    assert D._pad(1000) == 1024 and D._pad(1024) == 2048
+    dom = D.FlashDomains({}, statics, z, box, splits=(2, 2, 1))
+    assert dom.nd == 4
+    R = jnp.asarray([
+        [1.0, 1.0, 5.0],     # domain (0, 0, 0) -> 0
+        [35.0, 1.0, 5.0],    # domain (1, 0, 0) -> 2
+        [1.0, 35.0, 5.0],    # domain (0, 1, 0) -> 1
+        [59.0, 59.0, 5.0],   # domain (1, 1, 0) -> 3 (in halo of (0,0,0) across periodic seam)
+        [-1.0, 31.0, 5.0],   # wraps to (59, 31, 5) -> domain (1, 1, 0) -> 3
+        [45.0, 45.0, 5.0],   # deep inside (1, 1, 0), outside h=2 halo of (0, 0, 0)
+    ], jnp.float64)
+    np.testing.assert_array_equal(np.asarray(dom._domain_of(R)), [0, 2, 1, 3, 3, 3])
+    inside = np.asarray(dom._inside(R, (0, 0, 0), h=2.0))
+    np.testing.assert_array_equal(inside, [True, False, False, True, True, False])
+    dummies = dom._dummies([60.0, 60.0, 60.0], h=2.0, count=5)
+    assert dummies.shape == (5, 3)
+    assert np.all(dummies[:, 0] >= 30.0 + 2.0 * 2.0 + dom.rc + 0.5)
+
+    # pick_splits: devices > 1 balancing & custom kib_per_row
+    big_box = np.diag([2160.0] * 3)
+    k_one = D.pick_splits(10 ** 9, big_box, statics, 64 << 30, devices=1)[0]
+    k_many = D.pick_splits(10 ** 9, big_box, statics, 64 << 30, devices=8)[0]
+    assert k_many >= k_one > 1
+    assert 2160.0 / k_many >= D._halo(statics)
+    assert D.pick_splits(10 ** 5, np.diag([200.0] * 3), statics, 64 << 30, kib_per_row=1.0) == (1, 1, 1)
+    assert D.pick_splits(10 ** 7, np.diag([200.0] * 3), statics, 8 << 30, kib_per_row=10.0)[0] > 1
+
+
+def test_cuda_planning_and_build_helpers(monkeypatch):
+    """CPU unit coverage for so3lr.flash.cuda and so3lr.flash.cuda.build: variant,
+    unsupported, plan, pick_mode, CudaKernels.replan, kernel_flags, layer0_flags,
+    bwd_copies, arch, and build.problem."""
+    from types import SimpleNamespace
+    from so3lr.flash import cuda
+    from so3lr.flash.cuda import build
+
+    def _fake_eng(**kw):
+        statics = dict(num_layers=3, cutoff=4.5, long_range_cutoff=12.0, num_features=128,
+                       num_heads=4, degrees=[1, 2, 3, 4], dtype=jnp.float32)
+        base = dict(n=100_000, nl=100_000, statics=statics, dtype=jnp.float32,
+                    F=128, nh=4, G=32, M=24, sh=32, K=64, split=False, blocks=False,
+                    keep=True, keep_attention=True, staged=False)
+        base.update(kw)
+        return SimpleNamespace(**base)
+
+    # variant: valid M / L and invalid shapes
+    assert cuda.variant(_fake_eng()) == M_VARIANT
+    l_statics = dict(num_layers=3, cutoff=4.5, long_range_cutoff=12.0, num_features=256,
+                     num_heads=8, degrees=[1, 1, 2, 2, 3, 3, 4, 4], dtype=jnp.float32)
+    assert cuda.variant(_fake_eng(F=256, nh=8, M=48, sh=64, statics=l_statics)) == L_VARIANT
+    assert cuda.variant(_fake_eng(G=16)) is None
+    assert cuda.variant(_fake_eng(nh=6)) is None
+    assert cuda.variant(_fake_eng(sh=30)) is None
+    assert cuda.variant(_fake_eng(statics=dict(_fake_eng().statics, degrees=[1, 2, 3, 5]))) is None
+
+    # unsupported: every guard branch
+    monkeypatch.setattr(cuda, "problem", lambda: "no nvcc (stub)")
+    assert cuda.unsupported(_fake_eng()) == "no nvcc (stub)"
+    monkeypatch.setattr(cuda, "problem", lambda: None)
+    monkeypatch.setattr(build, "smem", lambda: SMEM_163K)
+    assert cuda.unsupported(_fake_eng(dtype=jnp.float64)) == "float64"
+    assert "32 features per head" in cuda.unsupported(_fake_eng(G=16))
+    assert "Pallas kernels" in cuda.unsupported(_fake_eng(split=True))
+    assert "Pallas kernels" in cuda.unsupported(_fake_eng(blocks=True))
+    assert cuda.unsupported(_fake_eng(), precision="strict") is None
+    monkeypatch.setattr(build, "smem", lambda: SMEM_48K)
+    assert "more shared memory" in cuda.unsupported(_fake_eng(), precision="fast")
+
+    # plan: kept, chunked, staged cap, and too-small
+    monkeypatch.setattr(build, "smem", lambda: SMEM_163K)
+    eng = _fake_eng(n=100_000, nl=100_000)
+    assert cuda.plan(eng, 64 * cuda.GIB, "strict") == (None, None)
+    kept = cuda.kept_bytes(eng, "strict")
+    budget, why = cuda.plan(eng, kept - cuda.GIB, "strict")
+    assert why is None and budget is not None and budget >= cuda.MIN_CHUNK
+    eng_staged = _fake_eng(n=2_000_000, nl=2_000_000, staged=True)
+    b_staged, why_s = cuda.plan(eng_staged, 40 * cuda.GIB, "strict")
+    assert why_s is None and b_staged <= cuda.STAGE_SHARE * 40 * cuda.GIB
+    assert cuda.plan(eng, 1 << 28, "strict")[0] is None
+    assert "chunk of rows" in cuda.plan(eng, 1 << 28, "strict")[1]
+
+    # pick_mode: fast, default fallback, too-small, and unsupported
+    fake_params = {
+        "feature_embeddings_0": {"Embed_0": {"embedding": np.zeros((1, 128), np.float32)}},
+        "layers_0": {"attention_block": {"spherical_filter1_layer_1": {"kernel": np.zeros((1, 32), np.float32)}}},
+    }
+    statics = _fake_eng().statics
+    assert cuda.pick_mode(10_000, 32 * cuda.GIB, fake_params, statics, "strict") == ("fast", None)
+    assert cuda.pick_mode(10_000, 1 << 20, fake_params, statics, "strict")[0] is None
+    assert cuda.pick_mode(10_000, 32 * cuda.GIB, fake_params, dict(statics, dtype=jnp.float64), "strict") == (None, "float64")
+    # Pick a free-memory window where jitted fast fails chunked_kib_per_atom (extra 4.8*w floats)
+    # while staged default still fits.
+    e_fast = _fake_eng(n=1_000_000, nl=1_000_000, staged=False, keep=True, keep_attention=True)
+    e_def = _fake_eng(n=1_000_000, nl=1_000_000, staged=True, keep=True, keep_attention=True)
+    need_fast = e_fast.n * cuda.chunked_kib_per_atom(e_fast) * 1024 * cuda.MARGIN + cuda.GIB + cuda.MIN_CHUNK
+    need_def = e_def.n * cuda.chunked_kib_per_atom(e_def) * 1024 * cuda.MARGIN + cuda.GIB + cuda.MIN_CHUNK
+    mid_free = 0.5 * (need_fast + need_def)
+    assert cuda.pick_mode(1_000_000, mid_free, fake_params, statics, "strict") == ("default", None)
+
+    # CudaKernels.replan: explicit chunk, kept stays kept, widened switches to chunked, too-small -> MIN_CHUNK
+    def _bare_ck(eng_obj, chunk, free, budget):
+        ck = object.__new__(cuda.CudaKernels)
+        ck.eng, ck.precision = eng_obj, "strict"
+        ck._chunk, ck._free, ck._budget = chunk, free, budget
+        ck._pp = ck._pord = ck._heads_vjp = None
+        ck._post_vjp, ck._proj = {}, {}
+        wired = []
+        ck.wire = lambda: wired.append(True)
+        return ck, wired
+
+    ck_fixed, wired = _bare_ck(_fake_eng(n=10_000, nl=10_000), chunk=512, free=None, budget=None)
+    ck_fixed.replan()
+    # Balanced chunking over nl=10_000: 20 equal chunks of 500 rows (ceil(10_000 / ceil(10_000 / 512))).
+    assert not wired and ck_fixed._chunk == 512 and ck_fixed.chunk == 500
+
+    e_rep = _fake_eng(n=50_000, nl=50_000, K=64)
+    ck_kept, wired = _bare_ck(e_rep, chunk=None, free=64 * cuda.GIB, budget=None)
+    ck_kept.replan()
+    assert not wired and ck_kept._budget is None and ck_kept.chunk is None
+
+    need_before = cuda.kept_bytes(e_rep, "strict")
+    e_rep.K = 192
+    ck_switch, wired = _bare_ck(e_rep, chunk=None, free=need_before + cuda.GIB, budget=None)
+    ck_switch.replan()
+    assert wired == [True] and ck_switch._budget is not None
+    assert 1 <= ck_switch.chunk <= e_rep.nl and ck_switch.kib > 0.0
+
+    ck_tiny, wired = _bare_ck(_fake_eng(n=500_000, nl=500_000, K=256), chunk=None, free=1 << 28, budget=None)
+    ck_tiny.replan()
+    assert wired == [True] and ck_tiny._budget == cuda.MIN_CHUNK
+
+    # build.kernel_flags, layer0_flags, bwd_copies, arch
+    monkeypatch.setenv("SO3LR_CUDA_FLAGS", "-lineinfo")
+    monkeypatch.setattr(build, "smem", lambda: SMEM_227K)
+    sf = build.kernel_flags(M_VARIANT, precision="strict")
+    assert sf["fwd"][0] == "attn_pair7.cu" and "-DPREC=0" in sf["fwd"][1] and "-lineinfo" in sf["fwd"][1]
+    assert "-DRANK=48" in sf["bwd"][1] and "--use_fast_math" in sf["lr"][1]
+    ff_l = build.kernel_flags(L_VARIANT, precision="fast")
+    assert "-DPREC=3" in ff_l["fwd"][1] and "-DRANK=32" in ff_l["fwd"][1]
+    assert "-DUSE_BWD_V4" in ff_l["bwd"][1] and "-DNPW=8" in ff_l["bwd"][1]
+    assert build.layer0_flags(M_VARIANT, 8)[0] == "layer0.cu"
+    assert "-DVT=8" in build.layer0_flags(M_VARIANT, 8)[1]
+    assert build.bwd_copies(M_VARIANT, "strict") == 1
+    assert build.bwd_copies(L_VARIANT, "strict") == 2
+    monkeypatch.setattr(build, "smem", lambda: SMEM_80K)
+    assert build.bwd_copies(M_VARIANT, "fast") == 2
+
+    for cc, expected_arch in (("8.0", "sm_80"), ("9.0", "sm_90a"), ("10.0", "sm_100")):
+        monkeypatch.setattr(jax, "local_devices", lambda cc=cc: [SimpleNamespace(compute_capability=cc)])
+        assert build.arch() == expected_arch
+
+    # build.problem: every branch (clearing @cache before & after)
+    try:
+        build.problem.cache_clear()
+        monkeypatch.setattr(jax, "local_devices", lambda: (_ for _ in ()).throw(RuntimeError("no init")))
+        assert "no JAX device" in build.problem()
+
+        build.problem.cache_clear()
+        monkeypatch.setattr(jax, "local_devices", lambda: [SimpleNamespace(platform="cpu")])
+        assert "no GPU" in build.problem()
+
+        build.problem.cache_clear()
+        monkeypatch.setattr(jax, "local_devices", lambda: [SimpleNamespace(platform="gpu", compute_capability="9.0")])
+        monkeypatch.setattr(build, "is_rocm", lambda: True)
+        assert build.problem() == "an AMD GPU"
+
+        build.problem.cache_clear()
+        monkeypatch.setattr(build, "is_rocm", lambda: False)
+        monkeypatch.setattr(jax, "local_devices", lambda: [SimpleNamespace(platform="gpu", compute_capability="7.5")])
+        assert "compute capability 7.5" in build.problem()
+
+        build.problem.cache_clear()
+        monkeypatch.setattr(jax, "local_devices", lambda: [SimpleNamespace(platform="gpu", compute_capability="9.0")])
+        monkeypatch.setattr(build, "smem", lambda: (_ for _ in ()).throw(build.BuildError("driver err")))
+        assert "shared memory unknown" in build.problem()
+
+        build.problem.cache_clear()
+        monkeypatch.setattr(build, "smem", lambda: SMEM_163K)
+        monkeypatch.setattr(build, "nvcc_path", lambda: (_ for _ in ()).throw(RuntimeError("nvcc not found")))
+        assert "nvcc not found" in build.problem()
+
+        build.problem.cache_clear()
+        monkeypatch.setattr(build, "nvcc_path", lambda: "/usr/bin/nvcc")
+        assert build.problem() is None
+    finally:
+        build.problem.cache_clear()
+
+
+def test_check_reserve_gpu_validate_and_settings_edge_cases(monkeypatch):
+    """CPU unit coverage for check.reserve_gpu, check.validate_options, and
+    check.settings_problem edge branches."""
+    import os
+
+    # reserve_gpu: 0.97 on 1 device, 0.90 on >1 devices, preserves pre-set env, skips standard/unsupported
+    monkeypatch.delenv("XLA_PYTHON_CLIENT_MEM_FRACTION", raising=False)
+    check.reserve_gpu(dict(SETTINGS, engine="auto"))
+    assert os.environ["XLA_PYTHON_CLIENT_MEM_FRACTION"] == "0.97"
+
+    monkeypatch.delenv("XLA_PYTHON_CLIENT_MEM_FRACTION", raising=False)
+    check.reserve_gpu(dict(SETTINGS, engine="flash", flash_devices=2))
+    assert os.environ["XLA_PYTHON_CLIENT_MEM_FRACTION"] == "0.90"
+
+    monkeypatch.setenv("XLA_PYTHON_CLIENT_MEM_FRACTION", "0.55")
+    check.reserve_gpu(dict(SETTINGS, engine="auto"))
+    assert os.environ["XLA_PYTHON_CLIENT_MEM_FRACTION"] == "0.55"
+
+    monkeypatch.delenv("XLA_PYTHON_CLIENT_MEM_FRACTION", raising=False)
+    check.reserve_gpu(dict(SETTINGS, engine="standard"))
+    assert "XLA_PYTHON_CLIENT_MEM_FRACTION" not in os.environ
+
+    check.reserve_gpu(dict(SETTINGS, observables=["dipole"]))
+    assert "XLA_PYTHON_CLIENT_MEM_FRACTION" not in os.environ
+
+    # validate_options: bool and negative flash_devices
+    for bad in (dict(flash_devices=True), dict(flash_devices=-1)):
+        with pytest.raises(ValueError, match="flash_devices"):
+            check.validate_options(bad)
+
+    # settings_problem: atom_mask_path, kspace_interp_nodes != 4, bad task, bad ensemble
+    assert "mask file" in check.settings_problem(dict(SETTINGS, atom_mask_path="mask.txt"))
+    assert "4 nodes" in check.settings_problem(dict(SETTINGS, kspace_electrostatics="pme", kspace_interp_nodes=6))
+    assert "not nph" in check.settings_problem(dict(SETTINGS, ensemble="nph"))
+    with pytest.raises(ValueError, match="task must be one of"):
+        check.settings_problem(SETTINGS, task="bogus")
+
+
+def test_layer0_helpers():
+    """CPU unit coverage for so3lr.flash.layer0 pure helpers: problem, padded, ev_columns."""
+    from types import SimpleNamespace
+    from so3lr.flash import layer0
+
+    assert layer0.problem(SimpleNamespace(x0_table=np.zeros((16, 128)))) is None
+    why = layer0.problem(SimpleNamespace(x0_table=np.zeros((17, 128))))
+    assert why is not None and "17 elements" in why
+
+    for t_in, expected in ((1, 2), (2, 2), (3, 4), (4, 4), (5, 8), (9, 16), (16, 16)):
+        assert layer0.padded(t_in) == expected
+
+    cols = layer0.ev_columns([1, 2], [(0, 0), (3, 3)])
+    assert len(cols) == 3 + 5
+    assert cols[:3] == ((0, 0, 0, -1.0), (0, 1, 1, -1.0), (0, 2, 2, -1.0))
+    assert cols[3:] == ((1, 3, 3, 1.0), (1, 4, 4, 1.0), (1, 5, 5, 1.0), (1, 6, 6, 1.0), (1, 7, 7, 1.0))

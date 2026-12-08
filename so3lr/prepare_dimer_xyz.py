@@ -64,6 +64,7 @@ def get_monomer_info(atoms):
     if selection_b is not None and not isinstance(selection_b, str):
         selection_b = str(selection_b)
     
+    monomer_a_indices, monomer_b_indices = [], []
     # Check if we have valid selections (both must be present and non-empty)
     if selection_a and selection_b and str(selection_a).strip() and str(selection_b).strip():
         # Parse existing selections

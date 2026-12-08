@@ -15,11 +15,22 @@ try:
 except ImportError:
     from jax import enable_x64 as _enable_x64
 
-from so3lr.mlff.nn.observable.dispersion_ref_data import C6_coef, C6_coef_legacy
+from ase.units import Bohr, Hartree
+
+from so3lr.mlff.nn.observable.dispersion_ref_data import (
+    C6_coef,
+    C6_coef_legacy,
+    alphas,
+)
 from so3lr.mlff.nn.observable.observable_sparse import (
     DispersionEnergyKspace,
     DispersionEnergySparse,
+    ElectrostaticEnergyKspace,
     _batched_kspace_dispersion,
+    _batched_kspace_electrostatic,
+    compute_avg_dispersion_coefficients,
+    dispersion_tail_correction_energy,
+    gamma_cubic_fit,
 )
 
 
@@ -315,3 +326,160 @@ def test_padded_reciprocal_dispersion_has_finite_c6_gradients(do_ewald):
     assert np.all(np.isfinite(np.asarray(gradient)))
     npt.assert_array_equal(np.asarray(gradient[2:]), np.zeros(2))
     assert np.all(np.asarray(gradient[:2]) != 0.0)
+
+
+def test_compute_avg_dispersion_coefficients_matches_manual_pair_average():
+    """compute_avg_dispersion_coefficients matches manual all-pairs Casimir-Polder average."""
+    with _enable_x64():
+        z = jnp.array([8, 1, 1], dtype=jnp.int32)
+        h = jnp.array([0.92, 0.78, 0.85], dtype=jnp.float64)
+        c6r = jnp.array([1.15, 0.65, 0.72], dtype=jnp.float64)
+
+        c6_avg, c8_avg, c10_avg = compute_avg_dispersion_coefficients(z, h, c6r)
+
+        # Manual N x N sum over all ordered pairs (i, j), including self pairs i == j.
+        alpha_i = np.asarray(alphas, dtype=np.float64)[np.asarray(z) - 1] * np.asarray(h)
+        c6_i = np.asarray(C6_coef, dtype=np.float64)[np.asarray(z) - 1] * np.asarray(c6r)
+        ai = alpha_i[:, None]
+        aj = alpha_i[None, :]
+        ci = c6_i[:, None]
+        cj = c6_i[None, :]
+        a_ij = 0.5 * (ai + aj)
+        c6_ij = 2.0 * ci * cj * ai * aj / (ai ** 2 * cj + aj ** 2 * ci)
+        gamma_ij = np.asarray(gamma_cubic_fit(jnp.asarray(a_ij.ravel(), dtype=jnp.float64))).reshape(a_ij.shape)
+        c8_ij = 5.0 / gamma_ij * c6_ij
+        c10_ij = 245.0 / 8.0 / (gamma_ij ** 2) * c6_ij
+
+        npt.assert_allclose(c6_avg, np.mean(c6_ij), rtol=1e-12, atol=1e-14)
+        npt.assert_allclose(c8_avg, np.mean(c8_ij), rtol=1e-12, atol=1e-14)
+        npt.assert_allclose(c10_avg, np.mean(c10_ij), rtol=1e-12, atol=1e-14)
+
+
+def test_dispersion_tail_correction_formula_scaling_and_pressure_grad():
+    """Tail correction matches analytical formula, 1/V & 1/r_c^3 scaling, and pressure gradient."""
+    with _enable_x64():
+        n_atoms = 12
+        c6_avg = jnp.asarray(18.5, dtype=jnp.float64)
+        c8_avg = jnp.asarray(210.0, dtype=jnp.float64)
+        c10_avg = jnp.asarray(3400.0, dtype=jnp.float64)
+        zero = jnp.asarray(0.0, dtype=jnp.float64)
+        r_c = 10.0
+        box_diag = jnp.array([15.0, 16.0, 18.0], dtype=jnp.float64)
+        box_mat = jnp.diag(box_diag)
+
+        tail_vg = jax.jit(
+            jax.value_and_grad(
+                lambda b, c6, c8, c10, ron, roff: dispersion_tail_correction_energy(
+                    b, n_atoms, c6, c8, c10, r_on=ron, r_off=roff
+                )
+            )
+        )
+
+        # Narrow switching width approaches the sharp-cutoff analytical C6 formula:
+        # E_tail = -(2/3) * pi * N^2 * C6_avg / (V_bohr * r_c_bohr^3) * Hartree
+        e_sharp, _ = tail_vg(
+            box_diag, c6_avg, zero, zero, jnp.asarray(r_c - 1e-5), jnp.asarray(r_c)
+        )
+        v_bohr = float(jnp.prod(box_diag)) / (Bohr ** 3)
+        r_c_bohr = r_c / Bohr
+        expected_c6_only = (
+            -(2.0 / 3.0) * np.pi * (n_atoms ** 2) * float(c6_avg) / (v_bohr * r_c_bohr ** 3) * Hartree
+        )
+        npt.assert_allclose(float(e_sharp), expected_c6_only, rtol=1e-5, atol=1e-12)
+        assert float(e_sharp) < 0.0
+
+        # 1D diagonal box and 2D diagonal matrix agree identically; 1D grad matches -E/L_k.
+        r_on_j, r_off_j = jnp.asarray(8.0), jnp.asarray(10.0)
+        e_1d, grad_d = tail_vg(box_diag, c6_avg, c8_avg, c10_avg, r_on_j, r_off_j)
+        e_2d, _ = tail_vg(box_mat, c6_avg, c8_avg, c10_avg, r_on_j, r_off_j)
+        npt.assert_allclose(e_1d, e_2d, rtol=1e-14, atol=1e-14)
+        npt.assert_allclose(grad_d, -e_1d / box_diag, rtol=1e-12, atol=1e-14)
+
+        # Exact 1/V volume scaling (box lengths * s => V * s^3 => E * s^-3).
+        s = 1.3
+        e_scaled_v, _ = tail_vg(box_diag * s, c6_avg, c8_avg, c10_avg, r_on_j, r_off_j)
+        npt.assert_allclose(e_scaled_v, e_1d / (s ** 3), rtol=1e-12, atol=1e-14)
+
+        # Exact 1/r_c^3 cutoff scaling for C6-only (including scale-invariant switching region).
+        alpha_r = 1.4
+        e_c6_base, _ = tail_vg(box_diag, c6_avg, zero, zero, r_on_j, r_off_j)
+        e_c6_scaled_r, _ = tail_vg(
+            box_diag, c6_avg, zero, zero, r_on_j * alpha_r, r_off_j * alpha_r
+        )
+        npt.assert_allclose(e_c6_scaled_r, e_c6_base / (alpha_r ** 3), rtol=1e-12, atol=1e-14)
+
+        # Analytical gradient w.r.t. 2D triclinic box matches dE_tail/dH = -E_tail * H^{-T}
+        # and hydrostatic pressure P_tail = -dE_tail/dV = E_tail / V.
+        triclinic = jnp.array(
+            [[14.0, 1.2, 0.3], [0.0, 15.0, 0.7], [0.0, 0.0, 16.0]], dtype=jnp.float64
+        )
+        e_tri, grad_tri = tail_vg(triclinic, c6_avg, c8_avg, c10_avg, r_on_j, r_off_j)
+        npt.assert_allclose(grad_tri, -e_tri * jnp.linalg.inv(triclinic).T, rtol=1e-12, atol=1e-14)
+        v_tri = jnp.abs(jnp.linalg.det(triclinic))
+        p_from_virial = -jnp.sum(triclinic * grad_tri) / (3.0 * v_tri)
+        npt.assert_allclose(p_from_virial, e_tri / v_tri, rtol=1e-12, atol=1e-14)
+
+
+@pytest.mark.parametrize('kspace_method', ['pme', 'ewald'])
+def test_batched_kspace_electrostatic_matches_single_and_masks_nonperiodic(kspace_method):
+    """_batched_kspace_electrostatic matches single-graph on PBC and zeroes non-PBC/padding."""
+    with _enable_x64(False):
+        module = ElectrostaticEnergyKspace(
+            prop_keys=None,
+            partial_charges=None,
+            kspace_method=kspace_method,
+            interpolation_nodes=4,
+        )
+        cell = jnp.array([[9.0, 0.4, 0.1], [0.0, 8.5, 0.3], [0.0, 0.0, 8.0]], dtype=jnp.float32)
+        single = {
+            'positions': jnp.array([[0.2, 0.3, 0.4], [1.7, 0.8, 0.6]], dtype=jnp.float32),
+            'partial_charges': jnp.array([0.6, -0.6], dtype=jnp.float32),
+            'k_grid': jnp.ones((8, 8, 8), dtype=jnp.float32),
+            'k_smearing': jnp.asarray(2.0, dtype=jnp.float32),
+            'cell': cell,
+            'node_mask': jnp.array([True, True]),
+        }
+
+        single_e, single_f = _energy_and_forces(
+            lambda p: module.apply({}, {**single, 'positions': p})['electrostatic_energy_kspace'],
+            single['positions'],
+        )
+
+        # Graph 0: periodic dipole; graph 1: real non-periodic atom (zero cell); graph 2: padding.
+        batched = {
+            **single,
+            'positions': jnp.concatenate([
+                single['positions'],
+                jnp.array([[0.5, 0.6, 0.7], [0.0, 0.0, 0.0]], dtype=jnp.float32),
+            ]),
+            'partial_charges': jnp.array([0.6, -0.6, 0.5, 0.0], dtype=jnp.float32),
+            'cell': jnp.stack([cell, jnp.zeros((3, 3), dtype=jnp.float32), jnp.zeros((3, 3), dtype=jnp.float32)]),
+            'pbc': jnp.array([[True, True, True], [False, False, False], [False, False, False]]),
+            'node_mask': jnp.array([True, True, True, False]),
+            'batch_segments': jnp.array([0, 0, 1, 2], dtype=jnp.int32),
+            'graph_mask': jnp.array([True, True, False]),
+        }
+        bound_module = module.bind({})
+
+        @jax.jit
+        def _batched_e_and_f(positions, pbc_flags):
+            def neg_total(p):
+                e = _batched_kspace_electrostatic(
+                    bound_module, {**batched, 'positions': p, 'pbc': pbc_flags}
+                )['electrostatic_energy_kspace']
+                return -jnp.sum(e), e
+            (_, e), f = jax.value_and_grad(neg_total, has_aux=True)(positions)
+            return e, f
+
+        batched_e, batched_f = _batched_e_and_f(batched['positions'], batched['pbc'])
+        assert np.all(np.isfinite(np.asarray(batched_e)))
+        assert np.all(np.isfinite(np.asarray(batched_f)))
+        npt.assert_allclose(batched_e[:2], single_e, rtol=3e-5, atol=1e-6)
+        npt.assert_allclose(batched_f[:2], single_f, rtol=3e-5, atol=1e-6)
+        npt.assert_array_equal(np.asarray(batched_e[2:]), np.zeros(2))
+        npt.assert_array_equal(np.asarray(batched_f[2:]), np.zeros((2, 3)))
+
+        # Explicit pbc=False zeroes even a non-zero cell (reuses same compiled program!).
+        vacuum_e, vacuum_f = _batched_e_and_f(batched['positions'], jnp.zeros((3, 3), dtype=bool))
+        npt.assert_array_equal(np.asarray(vacuum_e), np.zeros(4))
+        npt.assert_array_equal(np.asarray(vacuum_f), np.zeros((4, 3)))

@@ -20,7 +20,11 @@ import numpy as np
 import numpy.testing as npt
 import pytest
 
-from so3lr.restraints import cylindrical_restraint_energy, parse_cylinder_settings
+from so3lr.restraints import (
+    build_cylinder_restraint,
+    cylindrical_restraint_energy,
+    parse_cylinder_settings,
+)
 
 
 # --------------------------------------------------------------------------- #
@@ -299,6 +303,30 @@ class TestMinimumImage:
         grad = jax.grad(lambda X: cylindrical_restraint_energy(X, jnp.asarray(idx), w, **kw))
         npt.assert_allclose(grad(jnp.asarray(wrapped)), grad(jnp.asarray(R)), rtol=1e-10, atol=1e-12)
 
+    def test_periodic_2d_box_matches_1d_and_reference(self):
+        """A (3, 3) diagonal box matrix works identically to a (3,) side vector for both
+        energy and gradient, including when the guest wraps across a box face."""
+        L = np.array([10.0, 12.0, 14.0])
+        box_2d = np.diag(L)
+        R, idx, w = make_system()
+        R = R.copy()
+        R[idx] = np.array([[-0.6, 4.0, 2.0], [0.5, 4.3, 2.4], [0.9, 3.8, 1.7]])
+        R[idx] %= L
+        origin = np.array([1.0, 1.0, 0.0])
+        common = dict(axis_hat=jnp.asarray(AXIS), origin=jnp.asarray(origin),
+                      radius=RADIUS, k_r=KR, axial_min=0.0, axial_max=1.0, k_z=2.0,
+                      periodic=True)
+        e_1d = E_jax(R, idx, w, box=jnp.asarray(L), **common)
+        e_2d = E_jax(R, idx, w, box=jnp.asarray(box_2d), **common)
+        e_ref = ref_energy(R, idx, np.asarray(w), AXIS, origin, RADIUS, KR,
+                           axial_min=0.0, axial_max=1.0, k_z=2.0, box=box_2d, periodic=True)
+        assert e_2d > 0.1
+        npt.assert_allclose(e_2d, e_1d, rtol=1e-12)
+        npt.assert_allclose(e_2d, e_ref, rtol=1e-12)
+        g_1d = jax.grad(lambda X: cylindrical_restraint_energy(X, jnp.asarray(idx), w, box=jnp.asarray(L), **common))(jnp.asarray(R))
+        g_2d = jax.grad(lambda X: cylindrical_restraint_energy(X, jnp.asarray(idx), w, box=jnp.asarray(box_2d), **common))(jnp.asarray(R))
+        npt.assert_allclose(g_2d, g_1d, rtol=1e-12, atol=1e-12)
+
 
 class TestGeneralAxis:
     def test_projection_matches_reference(self):
@@ -357,7 +385,11 @@ class TestParseSettings:
         {'cylinder_restraint_enabled': True, 'cylinder_restraint_atom_indices': [1],
          'cylinder_restraint_radius': -1.0},  # bad radius
         {'cylinder_restraint_enabled': True, 'cylinder_restraint_atom_indices': [1],
+         'cylinder_restraint_radius': 0.0},  # zero radius rejected
+        {'cylinder_restraint_enabled': True, 'cylinder_restraint_atom_indices': [1],
          'cylinder_restraint_radius': 5.0, 'cylinder_restraint_force_constant': -1.0},  # bad k_r
+        {'cylinder_restraint_enabled': True, 'cylinder_restraint_atom_indices': [1],
+         'cylinder_restraint_radius': 5.0, 'cylinder_restraint_axial_force_constant': -0.5},  # bad k_z
         {'cylinder_restraint_enabled': True, 'cylinder_restraint_atom_indices': [1],
          'cylinder_restraint_radius': 5.0, 'cylinder_restraint_axis': [0, 0, 0]},  # zero axis
         {'cylinder_restraint_enabled': True, 'cylinder_restraint_atom_indices': [1],
@@ -406,6 +438,77 @@ class TestParseSettings:
                                      'cylinder_restraint_axis': None})
         assert s['k_r'] == 5.0 and s['k_z'] == 5.0
         npt.assert_array_equal(s['axis'], [0.0, 0.0, 1.0])
+
+    def test_zero_kr_allowed(self):
+        """k_r=0.0 is valid (e.g. axial-only confinement with explicit k_z > 0)."""
+        s = parse_cylinder_settings({
+            'cylinder_restraint_enabled': True,
+            'cylinder_restraint_atom_indices': [0, 1],
+            'cylinder_restraint_radius': 5.0,
+            'cylinder_restraint_force_constant': 0.0,
+        })
+        assert s['k_r'] == 0.0 and s['k_z'] == 0.0
+        s_ax = parse_cylinder_settings({
+            'cylinder_restraint_enabled': True,
+            'cylinder_restraint_atom_indices': [0, 1],
+            'cylinder_restraint_radius': 5.0,
+            'cylinder_restraint_force_constant': 0.0,
+            'cylinder_restraint_axial_force_constant': 2.5,
+        })
+        assert s_ax['k_r'] == 0.0 and s_ax['k_z'] == 2.5
+
+
+class TestBuildCylinderRestraint:
+    """Validation and box-center derivation in build_cylinder_restraint."""
+
+    @staticmethod
+    def _base(**overrides):
+        cfg = parse_cylinder_settings({
+            'cylinder_restraint_enabled': True,
+            'cylinder_restraint_atom_indices': [0, 2],
+            'cylinder_restraint_radius': 2.0,
+            'cylinder_restraint_axis': [0.0, 0.0, 2.0],
+            'cylinder_restraint_force_constant': 3.0,
+        })
+        cfg.update(overrides)
+        return cfg
+
+    @pytest.mark.parametrize("bad_indices", [[-1], [3], [0, 5]])
+    def test_out_of_range_indices_raise(self, bad_indices):
+        cfg = self._base(atom_indices=bad_indices)
+        with pytest.raises(ValueError, match="out-of-range"):
+            build_cylinder_restraint(cfg, masses=[12.0, 1.0, 16.0], box=np.array([10.0, 10.0, 10.0]),
+                                     dtype=jnp.float64)
+
+    @pytest.mark.parametrize("bad_masses", [[12.0, 1.0, 0.0], [-1.0, 1.0, 16.0]])
+    def test_non_positive_mass_raises(self, bad_masses):
+        cfg = self._base()
+        with pytest.raises(ValueError, match="non-positive mass"):
+            build_cylinder_restraint(cfg, masses=bad_masses, box=np.array([10.0, 10.0, 10.0]),
+                                     dtype=jnp.float64)
+
+    @pytest.mark.parametrize("free_box", [np.array([0.0]), np.array(0.0)])
+    def test_origin_none_with_free_box_raises(self, free_box):
+        cfg = self._base(origin=None)
+        with pytest.raises(ValueError, match="origin must be given explicitly"):
+            build_cylinder_restraint(cfg, masses=[12.0, 1.0, 16.0], box=free_box, dtype=jnp.float64)
+
+    def test_2d_box_center_derivation_and_free_box_with_origin(self):
+        cfg = self._base(origin=None)
+        box_2d = np.diag([10.0, 14.0, 18.0])
+        built = build_cylinder_restraint(cfg, masses=[12.0, 1.0, 4.0], box=box_2d, dtype=jnp.float64)
+        assert built['periodic'] is True
+        npt.assert_allclose(np.asarray(built['origin']), [5.0, 7.0, 9.0], atol=1e-12)
+        npt.assert_allclose(np.asarray(built['axis_hat']), [0.0, 0.0, 1.0], atol=1e-12)
+        npt.assert_allclose(np.asarray(built['weights']).reshape(-1), [0.75, 0.25], atol=1e-12)
+        assert built['origin'].dtype == jnp.float64
+
+        cfg_free = self._base(origin=np.array([1.0, 2.0, 3.0]))
+        built_free = build_cylinder_restraint(cfg_free, masses=[12.0, 1.0, 4.0],
+                                              box=np.array([0.0]), dtype=jnp.float32)
+        assert built_free['periodic'] is False
+        npt.assert_allclose(np.asarray(built_free['origin']), [1.0, 2.0, 3.0], atol=1e-6)
+        assert built_free['origin'].dtype == jnp.float32
 
 
 class TestRegression:

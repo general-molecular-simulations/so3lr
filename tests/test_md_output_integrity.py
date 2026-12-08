@@ -1,5 +1,7 @@
 """Regression tests for lossless MD trajectory and restart output."""
 
+from unittest import mock
+
 import h5py
 import jax.numpy as jnp
 import numpy as np
@@ -9,7 +11,15 @@ from ase.io import read
 from jax_md import simulate
 
 from so3lr.cli import so3lr_md
-from so3lr.md_settings_validation import validate_md_counts
+from so3lr.md_settings_validation import (
+    DEFAULT_PRESSURE,
+    canonical_ensemble,
+    expand_indices,
+    load_settings_yaml,
+    refuse_existing,
+    resolve_ensemble,
+    validate_md_counts,
+)
 from so3lr.pbc import lattice_rows
 from so3lr.cli.so3lr_md import (
     _validate_md_output_write_policy,
@@ -345,3 +355,107 @@ def test_output_writers_write_through_symlinks(tmp_path, kind, dangling):
         save_state(_nve_state([[0., 0., 0.]]), np.ones(3), 1, str(link), ensemble='nve')
     assert link.is_symlink()
     assert target.read_bytes() not in (b'', b'previous output')
+
+
+# --- md_settings_validation unit tests -------------------------------------
+
+@pytest.mark.parametrize('bad_dt', [0, -1, -0.5, float('nan'), float('inf'), float('-inf'), True, False, 'abc'])
+def test_validate_md_counts_rejects_invalid_md_dt(bad_dt):
+    with pytest.raises(ValueError, match='md_dt must be a positive, finite timestep'):
+        validate_md_counts({'md_dt': bad_dt})
+
+
+@pytest.mark.parametrize('good_dt', [None, 1e-4, 0.5, 1])
+def test_validate_md_counts_accepts_valid_md_dt(good_dt):
+    validate_md_counts({'md_dt': good_dt})
+
+
+@pytest.mark.parametrize(
+    'spec, expected',
+    [
+        (5, [5]),
+        (np.int64(7), [7]),
+        ([0, 2, 4], [0, 2, 4]),
+        ((0, '3-5', 9), [0, 3, 4, 5, 9]),
+        ('0-3', [0, 1, 2, 3]),
+        ('0-2, 5, 8-9', [0, 1, 2, 5, 8, 9]),
+        ('1 4-6  10', [1, 4, 5, 6, 10]),
+        (np.array([2, 6]), [2, 6]),
+    ],
+)
+def test_expand_indices_valid_forms(spec, expected):
+    assert expand_indices(spec) == expected
+
+
+@pytest.mark.parametrize(
+    'bad_spec',
+    [True, False, [0, True], 1.5, [0, 2.5], '5-2', '1-2-3', 'abc', '1-', '-2', {'a': 1}],
+)
+def test_expand_indices_rejects_bools_floats_and_malformed_ranges(bad_spec):
+    with pytest.raises(ValueError):
+        expand_indices(bad_spec)
+
+
+def test_canonical_and_resolve_ensemble_behavior():
+    import logging
+
+    assert canonical_ensemble('NVT') == 'nvt'
+    assert canonical_ensemble(' nvt_langevin ') == 'nvt-langevin'
+    assert canonical_ensemble('NPT') == 'npt'
+    assert canonical_ensemble('NVE') == 'nve'
+
+    with pytest.raises(ValueError, match="did you mean 'nvt-langevin'"):
+        canonical_ensemble('nvt_langevn')
+    with pytest.raises(ValueError, match="Unknown ensemble 'bogus'") as exc_info:
+        canonical_ensemble('bogus')
+    assert 'did you mean' not in str(exc_info.value)
+
+    # NPT defaults md_P to DEFAULT_PRESSURE (1.0 bar)
+    npt = resolve_ensemble({'ensemble': 'NPT'})
+    assert npt == {'ensemble': 'npt', 'md_P': DEFAULT_PRESSURE}
+    assert DEFAULT_PRESSURE == 1.0
+
+    # Non-NPT drops md_P and logs a warning
+    src = {'ensemble': 'nve', 'md_P': 2.5}
+    warnings = []
+    with mock.patch.object(
+        logging.getLogger('SO3LR'), 'warning', side_effect=lambda msg, *a, **k: warnings.append(msg)
+    ):
+        resolved = resolve_ensemble(src)
+    assert resolved == {'ensemble': 'nve', 'md_P': None}
+    assert src == {'ensemble': 'nve', 'md_P': 2.5}
+    assert any('md_P=2.5 is ignored: the ensemble is nve, not npt.' in w for w in warnings)
+
+
+def test_load_settings_yaml_scientific_notation_and_empty_files(tmp_path):
+    sci = tmp_path / 'sci.yaml'
+    sci.write_text("md_dt: 1e-3\nforce_convergence: 2.5E-2\noffset: -4e+1\ntext: '1e-3'\n")
+    loaded = load_settings_yaml(sci)
+    assert loaded == {'md_dt': 1e-3, 'force_convergence': 2.5e-2, 'offset': -40.0, 'text': '1e-3'}
+    assert isinstance(loaded['md_dt'], float)
+
+    empty = tmp_path / 'empty.yaml'
+    empty.write_text('')
+    assert load_settings_yaml(empty) == {}
+
+    comments_only = tmp_path / 'comments.yaml'
+    comments_only.write_text('# only comments\n\n')
+    assert load_settings_yaml(comments_only) == {}
+
+
+def test_refuse_existing_rejects_non_regular_files_and_existing_regular_files(tmp_path):
+    folder = tmp_path / 'output_dir'
+    folder.mkdir()
+    with pytest.raises(RuntimeError, match='regular file'):
+        refuse_existing(folder, overwrite=False)
+    with pytest.raises(RuntimeError, match='regular file'):
+        _validate_md_output_write_policy(
+            output_file=folder, output_format='extxyz', overwrite=True, restart_load_path=None
+        )
+
+    existing = tmp_path / 'existing.xyz'
+    existing.write_text('data')
+    with pytest.raises(RuntimeError, match='already exists'):
+        refuse_existing(existing, overwrite=False)
+    refuse_existing(existing, overwrite=True)
+    refuse_existing(tmp_path / 'fresh.xyz', overwrite=False)

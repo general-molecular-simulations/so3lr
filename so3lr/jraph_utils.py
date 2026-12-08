@@ -44,7 +44,8 @@ def jraph_to_ase_atoms(graph):
 
     # Write any additional observable quantities that were added to nodes
     _handled_node_keys = {'positions', 'atomic_numbers', 'forces', 'forces_so3lr',
-                          'hirshfeld_ratios', 'hirshfeld_ratios_so3lr'}
+                          'hirshfeld_ratios', 'hirshfeld_ratios_so3lr',
+                          'c6_ratios', 'c6_ratios_so3lr'}
     for key in graph.nodes:
         if key.endswith('_so3lr') and key not in _handled_node_keys:
             atoms.arrays[key] = graph.nodes[key]

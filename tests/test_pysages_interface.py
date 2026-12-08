@@ -14,9 +14,6 @@ tests/test_pysages_cli.py.
 import pathlib
 
 import pytest
-
-pytest.importorskip("pysages", reason="PySAGES is an optional dependency")
-
 import numpy as np
 import jax
 import jax.numpy as jnp
@@ -25,6 +22,8 @@ import yaml
 
 from so3lr.cli.so3lr_md import handle_box
 from so3lr.cli.so3lr_pysages_interface import HAS_PYSAGES
+
+NEED_PYSAGES = pytest.mark.skipif(not HAS_PYSAGES, reason="PySAGES is an optional dependency")
 
 # ---------------------------------------------------------------------------
 # Paths and shared settings
@@ -56,6 +55,7 @@ def _write_yaml(path, data):
 # 1. Import guard / optional dependency
 # ===========================================================================
 
+@NEED_PYSAGES
 class TestImportGuard:
     """Tests for optional PySAGES import behavior."""
 
@@ -270,6 +270,7 @@ class TestHandleBox:
 # 3. PySAGES interface functions (unit tests)
 # ===========================================================================
 
+@NEED_PYSAGES
 class TestCreatePysagesInterfaceFns:
     """Tests for create_pysages_interface_fns."""
 
@@ -434,6 +435,7 @@ class TestCreatePysagesInterfaceFns:
         np.testing.assert_array_equal(ctx_state_after_step.extras["k_grid"], k_grid)
 
 
+@NEED_PYSAGES
 class TestParsePysagesInput:
     """Tests for parse_pysages_input."""
 
@@ -472,13 +474,16 @@ _CV_DISPATCH_CASES = [
     ({'type': 'acylindricity', 'indices': [0, 1, 2, 3]}, 'Acylindricity'),
     ({'type': 'shapeanisotropy', 'indices': [0, 1, 2, 3]}, 'ShapeAnisotropy'),
     ({'type': 'differenceofdistances', 'indices': [0, 1, 2, 3]}, 'DifferenceOfDistances'),
+    ({'type': 'meanofdistances', 'indices': [0, 1, 2, 3]}, 'MeanOfDistances'),
     ({'type': 'distance_pbc', 'grp1': [0, 1], 'grp2': [2, 3]}, 'DistancePBC'),
     ({'type': 'differenceofdistances_pbc', 'indices': [0, 1, 2, 3]},
      'DifferenceOfDistancesPBC'),
+    ({'type': 'meanofdistances_pbc', 'indices': [0, 1, 2, 3]}, 'MeanOfDistancesPBC'),
 ]
 _PBC_CV_CASES = [cv for cv, _ in _CV_DISPATCH_CASES if cv['type'].endswith('_pbc')]
 
 
+@NEED_PYSAGES
 class TestProcessCV:
     """Tests for process_cv."""
 
@@ -1002,7 +1007,164 @@ class TestProcessCV:
         np.testing.assert_array_equal(np.asarray(new.charge_sites), np.asarray(
             self._chargesep_sites(pos, species, box, charge_sites='all').charge_sites))
 
+    # ------------------------------------------------------------------
+    # Additional CV dispatchers: meanofdistances(_pbc), component,
+    # relativecomponent(_pbc), ringphase, ringamplitude.
+    # ------------------------------------------------------------------
 
+    @staticmethod
+    def _eval_built_cv(cv, pos):
+        """Evaluate any PySAGES CV and its gradient through pysages.colvars.core.build."""
+        import collections
+        from pysages.colvars.core import build
+        Snap = collections.namedtuple("Snap", ("positions", "indices"))
+        fn = build(cv, differentiate=True)
+        X = jnp.asarray(pos, dtype=jnp.float64)
+        xi, grad = fn(Snap(X, jnp.arange(X.shape[0], dtype=jnp.uint32)))
+        return float(xi.squeeze()), np.asarray(grad).reshape(X.shape)
+
+    def test_meanofdistances_and_pbc_evaluate(self):
+        """meanofdistances and meanofdistances_pbc construct and evaluate both Euclidean
+        and minimum-image mean pair distances with finite gradients."""
+        from so3lr.cli.so3lr_pysages_interface import process_cv
+        import pysages.colvars
+
+        cv = process_cv({'type': 'meanofdistances', 'indices': [0, 1, 2, 3]})
+        assert isinstance(cv, pysages.colvars.MeanOfDistances)
+        pos = np.array([
+            [0.0, 0.0, 0.0],
+            [3.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [0.0, 4.0, 0.0],
+        ])
+        xi, grad = self._eval_built_cv(cv, pos)
+        assert xi == pytest.approx(3.5, abs=1e-12)
+        assert np.all(np.isfinite(grad)) and np.abs(grad).max() > 0.0
+
+        box = jnp.array([10.0, 10.0, 10.0])
+        cv_pbc = process_cv({'type': 'meanofdistances_pbc', 'indices': [0, 1, 2, 3]}, box=box)
+        assert isinstance(cv_pbc, pysages.colvars.MeanOfDistancesPBC)
+        # Across periodic seams: min-image distances are 1.0 and 3.0 -> mean 2.0 (raw: 9.0, 7.0)
+        pos_pbc = np.array([
+            [0.5, 0.0, 0.0],
+            [9.5, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 8.0, 0.0],
+        ])
+        xi_pbc, grad_pbc = self._eval_built_cv(cv_pbc, pos_pbc)
+        assert xi_pbc == pytest.approx(2.0, abs=1e-12)
+        assert np.all(np.isfinite(grad_pbc)) and np.abs(grad_pbc).max() > 0.0
+
+    def test_component_cv_plumbs_axis_and_evaluates(self):
+        """component returns the specified Cartesian barycenter component."""
+        from so3lr.cli.so3lr_pysages_interface import process_cv
+        import pysages.colvars
+
+        cv = process_cv({'type': 'component', 'indices': [0, 1], 'axis': 2})
+        assert isinstance(cv, pysages.colvars.Component)
+        assert cv.axis == 2
+        pos = np.array([
+            [1.0, 2.0, 3.0],
+            [5.0, 6.0, 9.0],
+            [10.0, 10.0, 10.0],
+        ])
+        xi, grad = self._eval_built_cv(cv, pos)
+        assert xi == pytest.approx(6.0, abs=1e-12)
+        np.testing.assert_allclose(grad[:, 2], [0.5, 0.5, 0.0], atol=1e-12)
+        np.testing.assert_allclose(grad[:, :2], 0.0, atol=1e-12)
+
+    def test_relativecomponent_cv_evaluates_and_validates(self):
+        """relativecomponent expands grp1/grp2, is translation-invariant with zero-sum
+        gradient, and rejects missing grp1 or grp2."""
+        from so3lr.cli.so3lr_pysages_interface import process_cv
+        import pysages.colvars
+
+        for bad in (
+            {'type': 'relativecomponent', 'grp2': [2, 3], 'axis': 2},
+            {'type': 'relativecomponent', 'grp1': [0, 1], 'axis': 2},
+        ):
+            with pytest.raises(ValueError, match="relativecomponent requires explicit"):
+                process_cv(bad)
+
+        cv = process_cv({'type': 'relativecomponent', 'grp1': '0-1', 'grp2': [2, 3, 4], 'axis': 2})
+        assert isinstance(cv, pysages.colvars.RelativeComponent)
+        assert cv.axis == 2
+        pos = np.array([
+            [0.0, 0.0, 7.0],
+            [0.0, 0.0, 9.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 0.0, 2.0],
+            [0.0, 0.0, 3.0],
+        ])
+        xi, grad = self._eval_built_cv(cv, pos)
+        assert xi == pytest.approx(8.0 - 2.0, abs=1e-12)
+        np.testing.assert_allclose(grad.sum(axis=0), 0.0, atol=1e-12)
+        xi_shifted, _ = self._eval_built_cv(cv, pos + np.array([1.2, -3.4, 5.6]))
+        assert xi_shifted == pytest.approx(xi, abs=1e-12)
+
+    def test_relativecomponent_pbc_cv_evaluates_and_validates(self):
+        """relativecomponent_pbc wraps across periodic seams and rejects missing box
+        or missing grp1/grp2."""
+        from so3lr.cli.so3lr_pysages_interface import process_cv
+        import pysages.colvars
+
+        with pytest.raises(ValueError, match="relativecomponent_pbc requires the simulation box"):
+            process_cv({'type': 'relativecomponent_pbc', 'grp1': '0-1', 'grp2': '2-3', 'axis': 2})
+        box = jnp.array([10.0, 10.0, 10.0])
+        for bad in (
+            {'type': 'relativecomponent_pbc', 'grp2': '2-3', 'axis': 2},
+            {'type': 'relativecomponent_pbc', 'grp1': '0-1', 'axis': 2},
+        ):
+            with pytest.raises(ValueError, match="relativecomponent_pbc requires explicit"):
+                process_cv(bad, box=box)
+
+        cv = process_cv(
+            {'type': 'relativecomponent_pbc', 'grp1': '0-1', 'grp2': '2-3', 'axis': 2},
+            box=box,
+        )
+        assert isinstance(cv, pysages.colvars.RelativeComponentPBC)
+        assert cv.axis == 2
+        # grp1 straddles the z=0/10 seam (9.5 and 0.5 -> whole barycenter at 0.0 mod 10);
+        # grp2 mean is 3.0 -> wrapped difference in (-5, 5] is -3.0.
+        pos = np.array([
+            [0.0, 0.0, 9.5],
+            [0.0, 0.0, 0.5],
+            [0.0, 0.0, 2.0],
+            [0.0, 0.0, 4.0],
+        ])
+        xi, grad = self._eval_built_cv(cv, pos)
+        assert xi == pytest.approx(-3.0, abs=1e-12)
+        np.testing.assert_allclose(grad.sum(axis=0), 0.0, atol=1e-12)
+
+    def test_ringphase_and_ringamplitude_cvs_evaluate(self):
+        """ringphase and ringamplitude construct Cremer-Pople ring CVs and agree with
+        the analytical pucker amplitude and phase on a puckered 5-membered ring."""
+        from so3lr.cli.so3lr_pysages_interface import process_cv
+        import pysages.colvars.angles
+
+        cv_phase = process_cv({'type': 'ringphase', 'indices': [0, 1, 2, 3, 4]})
+        cv_amp = process_cv({'type': 'ringamplitude', 'indices': [0, 1, 2, 3, 4]})
+        assert isinstance(cv_phase, pysages.colvars.angles.RingPhaseAngle)
+        assert isinstance(cv_amp, pysages.colvars.angles.RingAmplitude)
+
+        # Puckered regular pentagon of radius 1.5 A with out-of-plane m=2 mode:
+        # for r_j = (R cos t_j, R sin t_j, z_j), mean-plane normal points along -z,
+        # so z_j = -q0 * sqrt(2/5) * cos(2 * t_j + phi0) yields exact (q0, phi0).
+        j = np.arange(5, dtype=np.float64)
+        t = 2.0 * np.pi * j / 5.0
+        q0, phi0 = 0.4, 0.7
+        z = -q0 * np.sqrt(2.0 / 5.0) * np.cos(2.0 * t + phi0)
+        pos = np.column_stack([1.5 * np.cos(t), 1.5 * np.sin(t), z])
+
+        amp, grad_amp = self._eval_built_cv(cv_amp, pos)
+        phase, grad_phase = self._eval_built_cv(cv_phase, pos)
+        assert amp == pytest.approx(q0, abs=1e-6)
+        assert phase == pytest.approx(phi0, abs=1e-6)
+        assert np.all(np.isfinite(grad_amp)) and np.abs(grad_amp).max() > 0.0
+        assert np.all(np.isfinite(grad_phase)) and np.abs(grad_phase).max() > 0.0
+
+
+@NEED_PYSAGES
 class TestRestartMethodMismatch:
     """warn_restart_method_mismatch: pysages_input settings that a PySAGES restart
     ignores because it continues with the restart file's method."""
@@ -1098,6 +1260,7 @@ class TestRestartMethodMismatch:
         assert warn_restart_method_mismatch(build(mode='base'), old) == ['cv[0].mode', 'cv[0].n0']
 
 
+@NEED_PYSAGES
 class TestGetPysagesMethod:
     """Tests for get_pysages_method."""
 
@@ -1211,6 +1374,7 @@ class TestGetPysagesMethod:
         assert method.restraints is None
 
 
+@NEED_PYSAGES
 class TestProcessGrid:
     """Tests for process_grid."""
 
@@ -1341,6 +1505,7 @@ def _npt_box_data(ref_box, box_pos=None):
     }
 
 
+@NEED_PYSAGES
 class TestUpdateAfterPysages:
     """Behavioural tests for update_so3lr_after_pysages.
 
@@ -1661,6 +1826,7 @@ class TestUpdateAfterPysages:
 # 4b. NVE / NPT state reconstruction
 # ===========================================================================
 
+@NEED_PYSAGES
 class TestStateReconstruction:
     """Tests for NPT state reconstruction from PySAGES snapshot data.
 
@@ -1806,6 +1972,7 @@ _WARN_SUBSTR = "cartesian coordinates for periodic systems"
 _NPT_INFO_SUBSTR = "NPT+PySAGES: overriding enforce_cartesian_coordinates=False"
 
 
+@NEED_PYSAGES
 class TestPerformMdEnforceCartesianGating:
     """Tests for the enforce_cartesian_coordinates gating in perform_md.
 
@@ -1904,4 +2071,153 @@ class TestPerformMdEnforceCartesianGating:
             f"(do_es={do_es}, ensemble={ensemble!r}, init_flag={init_flag}): "
             f"expected_info={expect_info}, saw info={info_seen}.\n"
             f"--- output ---\n{output}"
+        )
+
+
+# ===========================================================================
+# 6. Restart dtype normalization, ensemble check, and CV log helpers
+#    (run both with and without PySAGES installed)
+# ===========================================================================
+
+
+class TestLoadPysagesRestart:
+    """Tests for load_pysages_restart's snapshot vs state dtype contract."""
+
+    def test_normalizes_snapshots_and_preserves_float64_states(self, monkeypatch):
+        from typing import NamedTuple
+        import so3lr.cli.so3lr_pysages_interface as iface
+
+        class _Snap(NamedTuple):
+            positions: object
+            vel_mass: object
+            chain_data: object
+            step_id: object
+            extra: object
+
+        class _MethodState(NamedTuple):
+            Fsum: object
+            hist: object
+            bias: object
+
+        class _FakeResult:
+            # Plain object (not a JAX pytree), matching pysages.Result.
+            def __init__(self, snapshots, states):
+                self.snapshots = snapshots
+                self.states = states
+
+        prior_x64 = jax.config.read("jax_enable_x64")
+        jax.config.update("jax_enable_x64", True)
+        try:
+            def _make_fake():
+                snap = _Snap(
+                    positions=jnp.ones((2, 3), dtype=jnp.float64),
+                    vel_mass=(jnp.zeros((2, 3), dtype=jnp.float32), jnp.ones((2, 1), dtype=jnp.float64)),
+                    chain_data={
+                        'tau': jnp.array(100.0, dtype=jnp.float32),
+                        'position': jnp.zeros(3, dtype=jnp.float64),
+                    },
+                    step_id=jnp.array(7, dtype=jnp.int32),
+                    extra=None,
+                )
+                state = _MethodState(
+                    Fsum=jnp.ones((4, 1), dtype=jnp.float64),
+                    hist=jnp.ones((4, 1), dtype=jnp.int64),
+                    bias=jnp.zeros((2, 3), dtype=jnp.float64),
+                )
+                return _FakeResult([snap], [state])
+
+            monkeypatch.setattr(iface, "load_pysages_state", lambda path: _make_fake())
+            res32 = iface.load_pysages_restart("dummy.pkl", jnp.float32)
+            s32 = res32.snapshots[0]
+            assert s32.positions.dtype == jnp.float32
+            assert s32.vel_mass[0].dtype == jnp.float32
+            assert s32.vel_mass[1].dtype == jnp.float32
+            assert s32.chain_data['tau'].dtype == jnp.float32
+            assert s32.chain_data['position'].dtype == jnp.float32
+            assert s32.step_id.dtype == jnp.int32
+            assert s32.extra is None
+            # Method states stay float64 regardless of run dtype.
+            assert res32.states[0].Fsum.dtype == jnp.float64
+            assert res32.states[0].hist.dtype == jnp.int64
+            assert res32.states[0].bias.dtype == jnp.float64
+
+            res64 = iface.load_pysages_restart("dummy.pkl", jnp.float64)
+            s64 = res64.snapshots[0]
+            assert s64.positions.dtype == jnp.float64
+            assert s64.vel_mass[0].dtype == jnp.float64
+            assert s64.chain_data['tau'].dtype == jnp.float64
+            assert s64.step_id.dtype == jnp.int32
+            assert res64.states[0].Fsum.dtype == jnp.float64
+
+            # snapshots=None is accepted without error.
+            monkeypatch.setattr(iface, "load_pysages_state", lambda path: _FakeResult(None, _make_fake().states))
+            res_none = iface.load_pysages_restart("dummy.pkl", jnp.float32)
+            assert res_none.snapshots is None
+            assert res_none.states[0].Fsum.dtype == jnp.float64
+        finally:
+            jax.config.update("jax_enable_x64", prior_x64)
+
+
+class TestCheckPysagesRestartEnsemble:
+    """Tests for check_pysages_restart_ensemble."""
+
+    def test_refuses_ensemble_change_unless_reset_only_or_inactive(self):
+        from so3lr.cli.so3lr_md import RestartInNewEnsembleError
+        from so3lr.cli.so3lr_pysages_interface import check_pysages_restart_ensemble
+
+        err = RestartInNewEnsembleError({'ensemble': 'nvt'}, 'npt', reset_only=False)
+        with pytest.raises(ValueError, match=r"nvt -> npt") as exc_info:
+            check_pysages_restart_ensemble(err, restart_pysages=True, ensemble='npt')
+        assert exc_info.value.__cause__ is err
+
+        # Allowed when restart_reset (reset_only=True) or when PySAGES restart is inactive.
+        err_reset = RestartInNewEnsembleError({'ensemble': 'nvt'}, 'nvt', reset_only=True)
+        assert check_pysages_restart_ensemble(err_reset, restart_pysages=True, ensemble='nvt') is None
+        assert check_pysages_restart_ensemble(err, restart_pysages=False, ensemble='npt') is None
+
+
+class TestCvLogHelpers:
+    """Tests for cv_log_size and discard_cv_rows."""
+
+    def test_missing_file_truncation_and_discard_header(self, tmp_path, monkeypatch):
+        from so3lr.cli.so3lr_pysages_interface import (
+            CV_LOG, CV_LOG_DISCARDED, cv_log_size, discard_cv_rows,
+        )
+
+        monkeypatch.chdir(tmp_path)
+        log = tmp_path / CV_LOG
+        discarded = tmp_path / CV_LOG_DISCARDED
+
+        # Non-existent file: size is 0 and discard is a clean no-op.
+        assert cv_log_size() == 0
+        discard_cv_rows(0, "no file yet")
+        assert not log.exists() and not discarded.exists()
+
+        # Accepted rows recorded; discarding with no appended bytes creates nothing.
+        accepted = "1.0 2.0\n1.1 2.1\n"
+        log.write_text(accepted)
+        start = cv_log_size()
+        assert start == len(accepted.encode())
+        discard_cv_rows(start, "empty tail")
+        assert log.read_text() == accepted
+        assert not discarded.exists()
+
+        # Appended bad rows are truncated from CV_LOG and moved with a '# note' header.
+        bad1 = "9.9 9.9\n8.8 8.8\n"
+        with open(log, "a") as f:
+            f.write(bad1)
+        discard_cv_rows(start, "5 steps from step 2, attempt 1")
+        assert cv_log_size() == start
+        assert log.read_text() == accepted
+        assert discarded.read_text() == "# 5 steps from step 2, attempt 1\n" + bad1
+
+        # A second discard appends under its own header without overwriting the first.
+        bad2 = "7.7 7.7\n"
+        with open(log, "a") as f:
+            f.write(bad2)
+        discard_cv_rows(start, "5 steps from step 2, attempt 2")
+        assert log.read_text() == accepted
+        assert discarded.read_text() == (
+            "# 5 steps from step 2, attempt 1\n" + bad1
+            + "# 5 steps from step 2, attempt 2\n" + bad2
         )

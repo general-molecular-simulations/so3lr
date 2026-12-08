@@ -1,3 +1,4 @@
+import flax.linen as nn
 import pytest
 
 import jax
@@ -6,7 +7,9 @@ import jax.numpy as jnp
 import numpy.testing as npt
 
 from so3lr.mlff.nn.layer import SO3kratesLayerSparse
+from so3lr.mlff.nn.layer.so3krates_layer_sparse import functional_rms_norm
 from so3lr.mlff.nn import GeometryEmbedSparse
+from so3lr.mlff.nn.stacknet.stacknet_sparse import StackNetSparse
 
 rng1, rng2 = jax.random.split(jax.random.PRNGKey(0), 2)
 
@@ -193,3 +196,171 @@ def test_rotation_equivariance():
         output.get('ev')[:, :3][:, P],
         atol=1e-5
     )
+
+
+def _tiny_graph_inputs():
+    """Tiny 4-atom, 6-edge, 8-feature graph for fast jitted layer/StackNet tests."""
+    k1, k2, k3 = jax.random.split(jax.random.PRNGKey(123), 3)
+    return dict(
+        x=jax.random.normal(k1, (4, 8), dtype=jnp.float32),
+        ev=jax.random.normal(k2, (4, 8), dtype=jnp.float32),
+        rbf_ij=jax.random.normal(k3, (6, 4), dtype=jnp.float32),
+        ylm_ij=jnp.ones((6, 8), dtype=jnp.float32),
+        cut=jnp.full((6,), 0.8, dtype=jnp.float32),
+        idx_i=jnp.array([0, 1, 1, 2, 2, 3], dtype=jnp.int32),
+        idx_j=jnp.array([1, 0, 2, 1, 3, 2], dtype=jnp.int32),
+    )
+
+
+def test_so3krates_layer_rms_norm_qk_norm_spherical_filter_and_msg_norm():
+    """Jitted checks for use_rms_norm, qk_norm, use_spherical_filter=False, and message_normalization."""
+    inp = _tiny_graph_inputs()
+    base_kw = dict(degrees=[1, 2], num_heads=2, num_features_head=4, use_spherical_filter=False)
+
+    # One shared param tree (use_spherical_filter=False, use_rms_norm=True has no LN params,
+    # qk_norm uses parameter-free functional_rms_norm) tested under a single jitted call:
+    # baseline vs (use_rms_norm + qk_norm + message_normalization='avg_num_neighbors').
+    layer_base = SO3kratesLayerSparse(**base_kw)
+    layer_opts = SO3kratesLayerSparse(
+        **base_kw,
+        layer_normalization_1=True,
+        layer_normalization_2=True,
+        use_rms_norm=True,
+        qk_norm=True,
+        message_normalization='avg_num_neighbors',
+        avg_num_neighbors=6.0,
+    )
+    params = jax.jit(lambda k, kw: layer_opts.init(k, **kw))(jax.random.PRNGKey(0), inp)
+    assert 'layer_normalization_1' not in params['params']
+    assert 'layer_normalization_2' not in params['params']
+    assert 'spherical_filter1_layer_1' not in params['params']['attention_block']
+    assert 'spherical_filter2_layer_1' not in params['params']['attention_block']
+
+    @jax.jit
+    def _run_both(p, kw):
+        return layer_base.apply(p, **kw), layer_opts.apply(p, **kw)
+
+    out_base, out_opts = _run_both(params, inp)
+    for out in (out_base, out_opts):
+        assert out['x'].shape == inp['x'].shape
+        assert out['ev'].shape == inp['ev'].shape
+        assert bool(jnp.all(jnp.isfinite(out['x'])))
+        assert bool(jnp.all(jnp.isfinite(out['ev'])))
+    npt.assert_allclose(jnp.sqrt(jnp.mean(out_opts['x'] ** 2, axis=-1)), jnp.ones(4), atol=1e-4)
+    assert not jnp.allclose(out_opts['x'], out_base['x'])
+
+    # functional_rms_norm used by qk_norm normalizes RMS along the feature axis.
+    normed = functional_rms_norm(inp['x'])
+    npt.assert_allclose(jnp.sqrt(jnp.mean(normed ** 2, axis=-1)), jnp.ones(4), atol=1e-5)
+
+    # Missing avg_num_neighbors or invalid message_normalization raises ValueError.
+    with pytest.raises(ValueError, match='avg_num_neighbors'):
+        jax.eval_shape(
+            lambda k, kw: SO3kratesLayerSparse(
+                **base_kw,
+                message_normalization='avg_num_neighbors',
+                avg_num_neighbors=None,
+            ).init(k, **kw),
+            jax.random.PRNGKey(0),
+            inp,
+        )
+
+    with pytest.raises(ValueError, match='is not supported'):
+        jax.eval_shape(
+            lambda k, kw: SO3kratesLayerSparse(
+                **base_kw,
+                message_normalization='bogus_normalization',
+            ).init(k, **kw),
+            jax.random.PRNGKey(0),
+            inp,
+        )
+
+
+class _PassThroughEmbed(nn.Module):
+    def __call__(self, inputs):
+        return inputs['x']
+
+
+class _SumObservable(nn.Module):
+    def __call__(self, inputs):
+        return {'energy': jnp.sum(inputs['x'], axis=-1)}
+
+
+def test_stacknet_sparse_residual_scalars_representations_and_validation():
+    """StackNetSparse supports use_residual_scalars, return_representations_bool, and validates inputs."""
+    inp = _tiny_graph_inputs()
+    layers = [
+        SO3kratesLayerSparse(
+            degrees=[1, 2], use_spherical_filter=False, num_heads=2, num_features_head=4
+        )
+        for _ in range(2)
+    ]
+
+    # use_residual_scalars=True creates resid_lambdas (1.0) & x0_lambdas (0.1) per layer.
+    net_res = StackNetSparse(
+        geometry_embeddings=[],
+        feature_embeddings=[_PassThroughEmbed()],
+        layers=layers,
+        observables=[_SumObservable()],
+        prop_keys={},
+        use_residual_scalars=True,
+    )
+    params_res = jax.jit(lambda k, kw: net_res.init(k, kw))(jax.random.PRNGKey(0), inp)
+    npt.assert_allclose(params_res['params']['resid_lambdas'], jnp.ones(2))
+    npt.assert_allclose(params_res['params']['x0_lambdas'], jnp.full(2, 0.1))
+
+    # return_representations_bool=True returns only atomic_representations of shape (N, F).
+    net_repr = StackNetSparse(
+        geometry_embeddings=[],
+        feature_embeddings=[_PassThroughEmbed()],
+        layers=layers,
+        observables=[_SumObservable()],
+        prop_keys={},
+        use_residual_scalars=True,
+        return_representations_bool=True,
+    )
+
+    @jax.jit
+    def _apply_pair(p, kw):
+        return net_res.apply(p, kw), net_repr.apply(p, kw)
+
+    out_res, out_repr = _apply_pair(params_res, inp)
+    assert out_res['energy'].shape == (4,)
+    assert bool(jnp.all(jnp.isfinite(out_res['energy'])))
+    assert list(out_repr.keys()) == ['atomic_representations']
+    assert out_repr['atomic_representations'].shape == (4, 8)
+    assert bool(jnp.all(jnp.isfinite(out_repr['atomic_representations'])))
+
+    # Changing x0_lambdas affects the residual stream and output energy.
+    params_mod = {
+        'params': {**params_res['params'], 'x0_lambdas': jnp.full(2, 0.5, dtype=jnp.float32)}
+    }
+    out_mod, _ = _apply_pair(params_mod, inp)
+    assert not jnp.allclose(out_mod['energy'], out_res['energy'])
+
+    # Empty observables or empty feature_embeddings raises ValueError in setup().
+    with pytest.raises(ValueError, match='observables'):
+        jax.eval_shape(
+            lambda k, kw: StackNetSparse(
+                geometry_embeddings=[],
+                feature_embeddings=[_PassThroughEmbed()],
+                layers=layers,
+                observables=[],
+                prop_keys={},
+            ).init(k, kw),
+            jax.random.PRNGKey(0),
+            inp,
+        )
+
+    with pytest.raises(ValueError, match='feature_embeddings'):
+        jax.eval_shape(
+            lambda k, kw: StackNetSparse(
+                geometry_embeddings=[],
+                feature_embeddings=[],
+                layers=layers,
+                observables=[_SumObservable()],
+                prop_keys={},
+            ).init(k, kw),
+            jax.random.PRNGKey(0),
+            inp,
+        )

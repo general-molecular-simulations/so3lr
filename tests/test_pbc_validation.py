@@ -1,13 +1,34 @@
+import json
+import pickle
+from types import SimpleNamespace
+
 import jax.numpy as jnp
 import jraph
 import numpy as np
 import pytest
 from ase import Atoms
 
+try:
+    from jax.experimental import enable_x64 as _enable_x64
+except ImportError:
+    from jax import enable_x64 as _enable_x64
+
+from so3lr.mlff.calculators import exact_neighbors
+from so3lr.mlff.calculators.ase_calculator import AseCalculatorSparse, matrix_to_voigt
+from so3lr.mlff.calculators.potential import build_long_range_kwargs, load_model_from_workdir
 from so3lr.mlff.data.dataloader_sparse_ase import ASE_to_jraph
 from so3lr.mlff.data.dataloader_sparse_npz import entry_to_jraph
 from so3lr.mlff.utils.jraph_utils import graph_to_batch_fn
-from so3lr.pbc import is_fully_periodic
+from so3lr.mlff.utils.kspace_utils import kspace_grid_shape, setup_kspace_grid
+from so3lr.model_config import is_legacy_model
+from so3lr.model_registry import DEFAULT_MODEL, display_name, model_aliases
+from so3lr.pbc import (
+    box_to_diag,
+    cell_heights,
+    is_fully_periodic,
+    lattice_rows,
+    minimum_image_problem,
+)
 
 
 @pytest.mark.parametrize(
@@ -118,3 +139,291 @@ def test_degenerate_and_nonfinite_cells_report_zero_heights(cell):
     assert minimum_cell_height(cell) == 0.0
     assert minimum_image_problem(cell, cutoff=4.5) is not None
     assert needs_exact(cell, cutoff=4.5, lr_cutoff=12.0) is True
+
+
+def test_pbc_lattice_rows_box_to_diag_skewed_heights_and_exact_boundary():
+    """lattice_rows, box_to_diag, skewed-cell heights (< side length), and height == 2*cutoff."""
+    assert lattice_rows(None) is None
+    vec = jnp.array([5.0, 6.0, 7.0])
+    assert lattice_rows(vec) is vec
+    mat = jnp.array([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 10.0]])
+    np.testing.assert_array_equal(lattice_rows(mat), mat.T)
+    batched = jnp.stack([mat, 2.0 * mat])
+    np.testing.assert_array_equal(lattice_rows(batched), jnp.swapaxes(batched, -1, -2))
+
+    assert box_to_diag(None) is None
+    assert box_to_diag(vec) is vec
+    np.testing.assert_array_equal(box_to_diag(jnp.diag(vec)), vec)
+
+    # Sheared cell with 45-deg angle between a=(10,0,0) and b=(10,10,0):
+    # side lengths are [10, 10*sqrt(2), 10], perpendicular heights are [10/sqrt(2), 10, 10].
+    skewed = np.array([[10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [0.0, 0.0, 10.0]])
+    heights = cell_heights(skewed)
+    side_lengths = np.linalg.norm(skewed, axis=1)
+    np.testing.assert_allclose(heights, [10.0 / np.sqrt(2.0), 10.0, 10.0], rtol=1e-12)
+    assert heights[0] < side_lengths[0]
+    assert heights[1] < side_lengths[1]
+
+    # Exact height == 2 * cutoff boundary: minimum_image_problem accepts >= 2*cutoff,
+    # rejects strictly < 2*cutoff; needs_exact uses <= 2*cutoff so boundary routes to exact.
+    cutoff = 4.5
+    at_boundary = np.diag([2.0 * cutoff, 2.0 * cutoff, 2.0 * cutoff])
+    below_boundary = np.diag([2.0 * cutoff - 1e-4, 2.0 * cutoff, 2.0 * cutoff])
+    assert minimum_image_problem(at_boundary, cutoff=cutoff) is None
+    assert minimum_image_problem(below_boundary, cutoff=cutoff) is not None
+    assert exact_neighbors.needs_exact(at_boundary, cutoff=cutoff, lr_cutoff=None) is True
+
+
+def test_kspace_grid_shape_and_setup_kspace_grid():
+    """kspace_grid_shape and setup_kspace_grid handle box shapes, reuse/rebuild, None, and x64->f32 cast."""
+    box_mat = jnp.diag(jnp.array([10.0, 12.0, 14.0], dtype=jnp.float32))
+    assert kspace_grid_shape(None, 2.0, box_mat) is None
+
+    for method in ('pme', 'ewald'):
+        shape = kspace_grid_shape(method, 2.0, box_mat)
+        assert isinstance(shape, tuple) and len(shape) == 3 and all(s > 0 for s in shape)
+
+        # box.shape == (3,) matches diagonal (3, 3) box.
+        g_mat, s_mat = setup_kspace_grid(method, 4.0, 2.0, box_mat)
+        g_vec, s_vec = setup_kspace_grid(method, 4.0, 2.0, jnp.array([10.0, 12.0, 14.0]))
+        assert g_mat.shape == shape and g_vec.shape == shape
+        np.testing.assert_allclose(s_mat, s_vec)
+
+        # box.shape == (1,) builds cubic cell.
+        g_cubic, _ = setup_kspace_grid(method, 4.0, 2.0, jnp.array([10.0]))
+        assert g_cubic.shape == kspace_grid_shape(method, 2.0, jnp.eye(3) * 10.0)
+
+        # Existing k_grid of matching shape is reused; mismatched shape triggers rebuild.
+        sentinel = jnp.full(shape, 42.0, dtype=g_mat.dtype)
+        g_reused, _ = setup_kspace_grid(method, 4.0, 2.0, box_mat, k_grid=sentinel)
+        assert g_reused is sentinel
+
+        wrong_grid = jnp.ones((1, 1, 1), dtype=g_mat.dtype)
+        g_rebuilt, _ = setup_kspace_grid(method, 4.0, 2.0, box_mat, k_grid=wrong_grid)
+        assert g_rebuilt is not wrong_grid and g_rebuilt.shape == shape
+
+    # Invalid box shape raises ValueError.
+    with pytest.raises(ValueError, match='Invalid box shape'):
+        setup_kspace_grid('pme', 4.0, 2.0, jnp.ones((2, 2)))
+
+    # kspace_electrostatics=None returns (None, None).
+    assert setup_kspace_grid(None, 4.0, 2.0, box_mat) == (None, None)
+    assert setup_kspace_grid(None, 4.0, 2.0, box_mat, dtype=jnp.float32) == (None, None)
+
+    # Under x64=True, dtype=jnp.float32 downcasts both k_grid and k_smearing from float64.
+    with _enable_x64(True):
+        _, s_default = setup_kspace_grid('pme', 4.0, 2.0, box_mat)
+        assert s_default.dtype == jnp.float64
+        g_f32, s_f32 = setup_kspace_grid('pme', 4.0, 2.0, box_mat, dtype=jnp.float32)
+        assert g_f32.dtype == jnp.float32
+        assert s_f32.dtype == jnp.float32
+
+
+def test_matrix_to_voigt_and_ase_calculator_validation_guards():
+    """matrix_to_voigt averages asymmetric off-diagonals; AseCalculatorSparse rejects invalid flag combos."""
+    asym = jnp.array([
+        [1.0, 2.0, 3.0],
+        [4.0, 5.0, 6.0],
+        [7.0, 8.0, 9.0],
+    ], dtype=jnp.float32)
+    np.testing.assert_allclose(
+        matrix_to_voigt(asym),
+        [1.0, 5.0, 9.0, 7.0, 5.0, 3.0],
+        atol=1e-6,
+    )
+    with pytest.raises(ValueError, match='3x3'):
+        matrix_to_voigt(jnp.zeros((2, 2)))
+
+    dummy_pot = SimpleNamespace(cutoff=4.5, long_range_bool=False, long_range_cutoff=None)
+    common = dict(
+        potential=dummy_pot,
+        capacity_multiplier=1.25,
+        buffer_size_multiplier=1.25,
+        skin=0.0,
+        dtype=np.float32,
+        has_aux=False,
+    )
+
+    with pytest.raises(ValueError, match='neighbor_backend'):
+        AseCalculatorSparse(
+            calculate_stress=False, calculate_hessian=False, neighbor_backend='invalid', **common
+        )
+
+    with pytest.raises(ValueError, match='output_atom_indices'):
+        AseCalculatorSparse(
+            calculate_stress=False,
+            calculate_hessian=False,
+            observables=['energy_grad'],
+            output_atom_indices=None,
+            **common,
+        )
+
+    with pytest.raises(AssertionError, match='stress and hessian'):
+        AseCalculatorSparse(calculate_stress=True, calculate_hessian=True, **common)
+
+    with pytest.raises(AssertionError, match='stress and observables gradients'):
+        AseCalculatorSparse(
+            calculate_stress=True,
+            calculate_hessian=False,
+            observables=['energy_grad'],
+            output_atom_indices=[0],
+            **common,
+        )
+
+    with pytest.raises(AssertionError, match='hessian and observables gradients'):
+        AseCalculatorSparse(
+            calculate_stress=False,
+            calculate_hessian=True,
+            observables=['energy_grad'],
+            output_atom_indices=[0],
+            **common,
+        )
+
+
+def test_potential_build_long_range_kwargs_and_load_validation(tmp_path):
+    """build_long_range_kwargs maps kspace keys; load_model_from_workdir validates LR & model args."""
+    base = build_long_range_kwargs(12.0, 2.0, 'sparse')
+    assert base == dict(
+        cutoff_lr=12.0,
+        dispersion_energy_cutoff_lr_damping=2.0,
+        neighborlist_format_lr='sparse',
+    )
+    with_kspace = build_long_range_kwargs(
+        12.0,
+        2.0,
+        'sparse',
+        kspace_electrostatics='ewald',
+        kspace_interp_nodes=6,
+        kspace_dispersion='ewald',
+        kspace_dispersion_interp_nodes=5,
+    )
+    assert with_kspace['coulomb_kspace_method'] == 'ewald'
+    assert with_kspace['coulomb_kspace_interp_nodes'] == 6
+    assert with_kspace['dispersion_kspace_do_ewald'] is True
+    assert with_kspace['dispersion_kspace_interp_nodes'] == 5
+
+    with_pme_disp = build_long_range_kwargs(12.0, 2.0, 'sparse', kspace_dispersion='pme')
+    assert with_pme_disp['dispersion_kspace_do_ewald'] is False
+
+    # Minimal workdir with explicit flags so _load doesn't inspect checkpoint structure.
+    workdir = tmp_path / 'model_dir'
+    workdir.mkdir()
+    cfg = {
+        'model': {
+            'dispersion_energy_bool': True,
+            'electrostatic_energy_bool': False,
+            'legacy_so3lr_bool': False,
+            'use_final_bias_bool': False,
+        }
+    }
+    (workdir / 'hyperparameters.json').write_text(json.dumps(cfg))
+    with open(workdir / 'params.pkl', 'wb') as f:
+        pickle.dump({'params': {}}, f)
+
+    with pytest.raises(ValueError, match='long_range_kwargs'):
+        load_model_from_workdir(str(workdir), long_range_kwargs=None)
+
+    with pytest.raises(ValueError, match='greater than zero'):
+        load_model_from_workdir(
+            str(workdir),
+            long_range_kwargs=build_long_range_kwargs(0.0, 1.0, 'sparse'),
+        )
+
+    with pytest.raises(ValueError, match='must not be None'):
+        load_model_from_workdir(
+            str(workdir),
+            long_range_kwargs=build_long_range_kwargs(10.0, None, 'sparse'),
+        )
+
+    with pytest.raises(ValueError, match='0 < dispersion_energy_cutoff_lr_damping <= cutoff_lr'):
+        load_model_from_workdir(
+            str(workdir),
+            long_range_kwargs=build_long_range_kwargs(10.0, 12.0, 'sparse'),
+        )
+
+    with pytest.raises(ValueError, match='must be None'):
+        load_model_from_workdir(
+            str(workdir),
+            long_range_kwargs=build_long_range_kwargs(None, 2.0, 'sparse'),
+        )
+
+    with pytest.raises(ValueError, match='not a valid model'):
+        load_model_from_workdir(
+            str(workdir),
+            model='not_a_model',
+            long_range_kwargs=build_long_range_kwargs(10.0, 2.0, 'sparse'),
+            from_file=True,
+        )
+
+
+def test_exact_neighbors_build_capacity_and_skin():
+    """exact_neighbors.build supports lr_cutoff=None, capacity reuse/growth, and needs_exact skin."""
+    atoms = Atoms(
+        'H2',
+        positions=[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+        cell=np.diag([4.0, 4.0, 4.0]),
+        pbc=[True, True, True],
+    )
+
+    # lr_cutoff=None: long-range lists mirror short-range lists identically.
+    nb_local = exact_neighbors.build(atoms, cutoff=2.5, lr_cutoff=None)
+    np.testing.assert_array_equal(nb_local.idx_i_lr, nb_local.centers)
+    np.testing.assert_array_equal(nb_local.idx_j_lr, nb_local.others)
+    np.testing.assert_array_equal(nb_local.shifts_lr, nb_local.shifts)
+
+    # Capacity reuse when pair count still fits; growth when cell compresses and pair count exceeds cap.
+    nb1 = exact_neighbors.build(atoms, cutoff=2.5, lr_cutoff=4.0, multiplier=1.5)
+    atoms_nudged = Atoms(
+        'H2',
+        positions=[[0.0, 0.0, 0.0], [1.05, 0.0, 0.0]],
+        cell=np.diag([4.0, 4.0, 4.0]),
+        pbc=[True, True, True],
+    )
+    nb2 = exact_neighbors.build(atoms_nudged, cutoff=2.5, lr_cutoff=4.0, prev=nb1, multiplier=1.5)
+    assert len(nb2.centers) == len(nb1.centers)
+    assert len(nb2.idx_i_lr) == len(nb1.idx_i_lr)
+
+    atoms_dense = Atoms(
+        'H2',
+        positions=[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+        cell=np.diag([2.2, 2.2, 2.2]),
+        pbc=[True, True, True],
+    )
+    nb3 = exact_neighbors.build(atoms_dense, cutoff=2.5, lr_cutoff=4.0, prev=nb1, multiplier=1.5)
+    assert len(nb3.centers) > len(nb1.centers)
+    assert len(nb3.idx_i_lr) > len(nb1.idx_i_lr)
+    # Padded slots point to index N with zero shifts.
+    pad_mask = nb3.centers == len(atoms_dense)
+    assert np.any(pad_mask)
+    np.testing.assert_array_equal(nb3.shifts[pad_mask], 0)
+
+    # needs_exact accounts for skin: cell height 10.5 is OK for rc=4.5 (2*4.5=9 < 10.5 < 13.5),
+    # but skin=0.8 raises effective rc to 5.3 (2*5.3=10.6 >= 10.5) -> True.
+    cell = np.diag([10.5, 10.5, 10.5])
+    assert exact_neighbors.needs_exact(cell, cutoff=4.5, lr_cutoff=None, skin=0.0) is False
+    assert exact_neighbors.needs_exact(cell, cutoff=4.5, lr_cutoff=None, skin=0.8) is True
+
+
+def test_is_legacy_model_and_display_name(tmp_path):
+    """is_legacy_model reads config or returns False on missing dir; display_name resolves aliases."""
+    legacy_dir = tmp_path / 'legacy_m'
+    legacy_dir.mkdir()
+    (legacy_dir / 'hyperparameters.json').write_text(
+        json.dumps({'model': {'legacy_so3lr_bool': True, 'use_final_bias_bool': True}})
+    )
+    v2_dir = tmp_path / 'v2_m'
+    v2_dir.mkdir()
+    (v2_dir / 'hyperparameters.json').write_text(
+        json.dumps({'model': {'legacy_so3lr_bool': False, 'use_final_bias_bool': False}})
+    )
+
+    assert is_legacy_model(legacy_dir) is True
+    assert is_legacy_model(v2_dir) is False
+    assert is_legacy_model(tmp_path / 'nonexistent_model_dir') is False
+    assert is_legacy_model('not-a-registered-model-name') is False
+
+    assert display_name(None) == DEFAULT_MODEL
+    assert display_name('so3lr') == 'so3lr'
+    for alias, canonical in model_aliases().items():
+        assert display_name(alias) == canonical
+    assert display_name('/custom/path/to/model') == '/custom/path/to/model'

@@ -1,10 +1,15 @@
+import pickle
 from types import SimpleNamespace
 
 import jax.numpy as jnp
+import jraph
+import numpy as np
 import numpy.testing as npt
 import optax
 import pytest
 from so3lr.mlff import training_utils
+from so3lr.mlff.data import preprocessing, transformations
+from so3lr.mlff.utils import checkpoint_utils
 
 
 def test_optimizer():
@@ -309,3 +314,172 @@ def test_both_ratio_spellings_are_refused(fn_factory):
                          weights={'a0_ratios': 1.0, 'hirshfeld_ratios': 1.0})
     with pytest.raises(ValueError, match='both spellings'):
         eval_fn({}, batch)
+
+
+def test_reduce_lr_on_plateau_step_cooldown_floor_and_reset():
+    """_reduce_lr_on_plateau_step enforces patience, cooldown, min_scale floor, and improvement reset."""
+    params = {'w': jnp.ones((2,))}
+    opt_plain = training_utils.make_optimizer(name='adam', learning_rate=1e-3, reduce_lr_on_plateau=False)
+    assert not training_utils._has_plateau_lr_knob(opt_plain.init(params))
+
+    opt = training_utils.make_optimizer(name='adam', learning_rate=1e-3, reduce_lr_on_plateau=True)
+    opt_state = opt.init(params)
+    assert training_utils._has_plateau_lr_knob(opt_state)
+    npt.assert_allclose(optax.tree_utils.tree_get(opt_state, 'plateau_lr_scale'), 1.0)
+
+    state = dict(best_loss=10.0, wait=0, cooldown_counter=0, scale=1.0)
+    cfg = dict(factor=0.5, patience=2, min_scale=0.3, min_delta=0.1, cooldown=2)
+
+    def advance(eval_loss, step):
+        nonlocal opt_state
+        opt_state, state['best_loss'], state['wait'], state['cooldown_counter'], state['scale'] = (
+            training_utils._reduce_lr_on_plateau_step(
+                opt_state, eval_loss, **state, **cfg, step=step
+            )
+        )
+
+    # Clear improvement resets wait and updates best_loss.
+    advance(5.0, step=1)
+    assert state == dict(best_loss=5.0, wait=0, cooldown_counter=0, scale=1.0)
+
+    # Marginal drop (<= min_delta) increments wait; clear improvement resets wait to 0.
+    advance(4.95, step=2)
+    assert state['wait'] == 1 and state['scale'] == 1.0
+    advance(4.0, step=3)
+    assert state['best_loss'] == 4.0 and state['wait'] == 0 and state['scale'] == 1.0
+
+    # Two stalled evaluations hit patience=2 -> shrink scale 1.0 -> 0.5, set cooldown=2.
+    advance(4.0, step=4)
+    assert state['wait'] == 1 and state['scale'] == 1.0
+    advance(4.0, step=5)
+    npt.assert_allclose(state['scale'], 0.5)
+    npt.assert_allclose(optax.tree_utils.tree_get(opt_state, 'plateau_lr_scale'), 0.5)
+    assert state['wait'] == 0 and state['cooldown_counter'] == 2
+
+    # First eval during cooldown: decrements cooldown 2 -> 1 without incrementing wait.
+    advance(4.0, step=6)
+    assert state['cooldown_counter'] == 1 and state['wait'] == 0
+    npt.assert_allclose(state['scale'], 0.5)
+
+    # Second eval: cooldown reaches 0 and resumes counting (wait=1); next stalled eval hits patience=2
+    # and clamps new_scale = max(0.5 * 0.5, 0.3) = 0.3 (min_scale floor).
+    advance(4.0, step=7)
+    assert state['cooldown_counter'] == 0 and state['wait'] == 1
+    advance(4.0, step=8)
+    npt.assert_allclose(state['scale'], 0.3)
+    npt.assert_allclose(optax.tree_utils.tree_get(opt_state, 'plateau_lr_scale'), 0.3)
+    assert state['cooldown_counter'] == 2
+
+    # Already at min_scale floor: further stalls never drop below 0.3.
+    for s in range(9, 14):
+        advance(4.0, step=s)
+    npt.assert_allclose(state['scale'], 0.3)
+    npt.assert_allclose(optax.tree_utils.tree_get(opt_state, 'plateau_lr_scale'), 0.3)
+
+
+def test_make_optimizer_gradient_clipping_and_unknown_optimizer():
+    """make_optimizer applies configured gradient clipping and rejects unknown optimizer names."""
+    opt = training_utils.make_optimizer(
+        name='sgd',
+        learning_rate=1.0,
+        gradient_clipping='clip_by_global_norm',
+        gradient_clipping_args={'max_norm': 1.0},
+    )
+    params = {'w': jnp.array([0.0, 0.0], dtype=jnp.float32)}
+    state = opt.init(params)
+
+    # Large gradient (norm 50) is clipped to norm 1 -> update = -grad / 50.
+    updates_large, state = opt.update({'w': jnp.array([30.0, 40.0], dtype=jnp.float32)}, state, params)
+    npt.assert_allclose(updates_large['w'], jnp.array([-0.6, -0.8], dtype=jnp.float32), atol=1e-6)
+
+    # Small gradient (norm 0.5) passes through unclipped.
+    updates_small, _ = opt.update({'w': jnp.array([0.3, 0.4], dtype=jnp.float32)}, state, params)
+    npt.assert_allclose(updates_small['w'], jnp.array([-0.3, -0.4], dtype=jnp.float32), atol=1e-6)
+
+    with pytest.raises(ValueError, match='Unknown optimizer'):
+        training_utils.make_optimizer(name='not_a_real_optimizer_xyz')
+
+
+def test_per_atom_shift_lse_shifts_and_avg_neighbors():
+    """Exact synthetic checks for get_per_atom_shift, calculate_lse_energy_shifts, and avg neighbors."""
+    true_e = {1: -13.6, 6: -37.8, 8: -75.0}
+    # H2, H2O, CH4, CO2 (padded with 0 to length 5)
+    z_padded = np.array([
+        [1, 1, 0, 0, 0],
+        [8, 1, 1, 0, 0],
+        [6, 1, 1, 1, 1],
+        [6, 8, 8, 0, 0],
+    ], dtype=np.int32)
+    q = np.array([
+        2 * true_e[1],
+        true_e[8] + 2 * true_e[1],
+        true_e[6] + 4 * true_e[1],
+        true_e[6] + 2 * true_e[8],
+    ], dtype=np.float64)
+
+    shifts, q_scaled = preprocessing.get_per_atom_shift(z=z_padded, q=q, pad_value=0)
+    assert shifts.shape == (9,)
+    npt.assert_allclose(shifts[0], 0.0, atol=1e-12)
+    npt.assert_allclose(shifts[1], true_e[1], atol=1e-12)
+    npt.assert_allclose(shifts[6], true_e[6], atol=1e-12)
+    npt.assert_allclose(shifts[8], true_e[8], atol=1e-12)
+    npt.assert_allclose(q_scaled, np.zeros_like(q), atol=1e-12)
+
+    # Also without pad_value on uniform-length structures.
+    z_fixed = np.array([[1, 1], [8, 8], [1, 8]], dtype=np.int32)
+    q_fixed = np.array([2 * true_e[1], 2 * true_e[8], true_e[1] + true_e[8]])
+    shifts_f, q_scaled_f = preprocessing.get_per_atom_shift(z=z_fixed, q=q_fixed, pad_value=None)
+    npt.assert_allclose(shifts_f[1], true_e[1], atol=1e-12)
+    npt.assert_allclose(shifts_f[8], true_e[8], atol=1e-12)
+    npt.assert_allclose(q_scaled_f, np.zeros_like(q_fixed), atol=1e-12)
+
+    # calculate_lse_energy_shifts on mixed plain graphs and (graph, lr) tuples with energy_unit=2.0.
+    def _mk_graph(z_vals, energy, n_edges):
+        n_nodes = len(z_vals)
+        return jraph.GraphsTuple(
+            nodes={'atomic_numbers': np.array(z_vals, dtype=np.int32)},
+            edges={},
+            senders=np.zeros(n_edges, dtype=np.int32),
+            receivers=np.zeros(n_edges, dtype=np.int32),
+            globals={'energy': np.array([energy], dtype=np.float64)},
+            n_node=np.array([n_nodes]),
+            n_edge=np.array([n_edges]),
+        )
+
+    dataset = [
+        _mk_graph([1, 1], q[0], n_edges=2),              # 2/2 = 1.0 neighbors/node
+        (_mk_graph([8, 1, 1], q[1], n_edges=6), {}),     # 6/3 = 2.0 neighbors/node
+        _mk_graph([6, 1, 1, 1, 1], q[2], n_edges=15),    # 15/5 = 3.0 neighbors/node
+        (_mk_graph([6, 8, 8], q[3], n_edges=12), {}),    # 12/3 = 4.0 neighbors/node
+    ]
+    lse = transformations.calculate_lse_energy_shifts(dataset, energy_unit=2.0)
+    assert len(lse) == 119
+    npt.assert_allclose(lse['1'], 2.0 * true_e[1], atol=1e-10)
+    npt.assert_allclose(lse['6'], 2.0 * true_e[6], atol=1e-10)
+    npt.assert_allclose(lse['8'], 2.0 * true_e[8], atol=1e-10)
+    assert lse['0'] == 0.0 and lse['2'] == 0.0
+
+    avg_nb = transformations.calculate_average_number_of_neighbors(dataset)
+    npt.assert_allclose(avg_nb, (1.0 + 2.0 + 3.0 + 4.0) / 4.0, atol=1e-12)
+
+
+def test_checkpoint_utils_missing_dir_and_params_pkl_precedence(tmp_path):
+    """load_params_from_checkpoint raises on missing dir; load_params_from_workdir prefers params.pkl."""
+    with pytest.raises(ValueError, match='does not exist'):
+        checkpoint_utils.load_params_from_checkpoint(str(tmp_path / 'no_such_ckpt'))
+
+    # Empty workdir without params.pkl or checkpoints/ -> ValueError.
+    empty_dir = tmp_path / 'empty_workdir'
+    empty_dir.mkdir()
+    with pytest.raises(ValueError, match='does not exist'):
+        checkpoint_utils.load_params_from_workdir(str(empty_dir))
+
+    # params.pkl present -> loaded directly without touching checkpoints/.
+    workdir = tmp_path / 'with_pkl'
+    workdir.mkdir()
+    expected = {'params': {'layer': np.array([1.0, 2.0, 3.0])}}
+    with open(workdir / 'params.pkl', 'wb') as f:
+        pickle.dump(expected, f)
+
+    loaded = checkpoint_utils.load_params_from_workdir(str(workdir))
+    npt.assert_array_equal(loaded['params']['layer'], expected['params']['layer'])
