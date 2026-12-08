@@ -1075,6 +1075,7 @@ def to_jax_md_custom(
         precision: jnp.dtype = jnp.float32,
         num_unpaired_electrons: float = 0.,
         remove_net_force: bool = False,
+        masses=None,
         **neighbor_kwargs
 ):
     """Create neighbor functions and a jax-md energy function for the MD engine.
@@ -1100,8 +1101,10 @@ def to_jax_md_custom(
         total_charge: Total charge of the system.
         precision: Precision to use for the auxiliary graph arrays.
         num_unpaired_electrons: Number of unpaired electrons (spin).
-        remove_net_force: Forces minus their mean, so they sum to zero
+        remove_net_force: Remove the net force so forces sum to zero
             (see :func:`so3lr.jaxmd_utils.without_net_force`).
+        masses: Optional per-atom masses for mass-weighted net-force removal
+            (uniform subtraction when None).
         **neighbor_kwargs: Additional keyword arguments for neighbor functions.
 
     Returns:
@@ -1124,6 +1127,7 @@ def to_jax_md_custom(
         num_unpaired_electrons=num_unpaired_electrons,
         precision=precision,
         remove_net_force=remove_net_force,
+        masses=masses,
         **neighbor_kwargs,
     )
 
@@ -1166,6 +1170,7 @@ def process_model(
     fractional_coordinates: bool = False,
     has_aux: bool = False,
     remove_net_force: bool = False,
+    masses=None,
 ) -> Tuple[callable, callable, callable]:
     """
     Process the model and create the neighbor functions and energy function.
@@ -1188,9 +1193,11 @@ def process_model(
                     coordinates or not (needs to be True for periodic systems).
                                             Defaults to False.
         has_aux (bool, optional): Unused; the returned function takes has_aux per call.
-        remove_net_force (bool, optional): Forces minus their mean, so they sum to
+        remove_net_force (bool, optional): Remove the net force so forces sum to
                     zero (k-space; see :func:`remove_kspace_net_force`).
                                             Defaults to False.
+        masses (array-like, optional): Per-atom masses for mass-weighted net-force
+                    removal (uniform subtraction when None). Defaults to None.
 
     Returns:
         Tuple[callable, callable, callable]: Short- and long-range neighbor functions
@@ -1220,6 +1227,7 @@ def process_model(
         buffer_size_multiplier_sr=buffer_size_multiplier_sr,
         minimum_cell_size_multiplier=minimum_cell_size_multiplier,
         remove_net_force=remove_net_force,
+        masses=masses,
     )
 
     return neighbor_fn, neighbor_fn_lr, energy_or_obs_fn
@@ -1956,7 +1964,7 @@ def perform_md(
     kspace_npt_cycles = all_settings.get('kspace_npt_cycles', 100)
     remove_net_force = remove_kspace_net_force(all_settings)
     if remove_net_force:
-        logger.info('K-space: net force removed (forces minus their mean; kspace_remove_net_force).')
+        logger.info('K-space: net force removed (mass-weighted; kspace_remove_net_force).')
 
     # Dispersion PME settings
     kspace_dispersion = all_settings.get('kspace_dispersion', None)
@@ -2256,6 +2264,7 @@ def perform_md(
         buffer_size_multiplier_sr=buffer_size_multiplier_sr,
         minimum_cell_size_multiplier=minimum_cell_size_multiplier,
         remove_net_force=remove_net_force,
+        masses=state.mass if restart else initial_geometry_dict['masses'],
         has_aux=len(observables)>0,
     )
     if cell is not None:
@@ -3268,6 +3277,7 @@ def perform_min(
         buffer_size_multiplier_sr=buffer_size_multiplier_sr,
         minimum_cell_size_multiplier=minimum_cell_size_multiplier,
         remove_net_force=remove_kspace_net_force(all_settings),
+        masses=initial_geometry_dict['masses'],
     )
 
     k_grid, k_smearing = setup_kspace_grid(
