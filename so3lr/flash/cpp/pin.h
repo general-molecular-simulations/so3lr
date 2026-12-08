@@ -166,6 +166,9 @@ inline int64_t env_int(const char* name, int64_t dflt) {
 struct Plan {
   bool on = false;
   std::vector<int> cpus;                   // the workers' CPUs: worker t (t >= 1) on cpus[(t - 1) % size]
+#if defined(__linux__) && defined(_OPENMP)
+  cpu_set_t master_mask{};                 // the master's affinity mask (restored when switching to unpinned)
+#endif
 };
 
 #if defined(__linux__) && defined(_OPENMP)
@@ -256,7 +259,7 @@ inline std::atomic<int>& compact() {
 // by the master, before the region: the plan for a team of `threads` (cached per master thread for
 // its last mask, CPU and team size: one sched_getaffinity a call)
 inline const Plan& plan(int threads) {
-  static const Plan off;
+  static const Plan off{};
 #if defined(__linux__) && defined(_OPENMP)
   if (threads <= 1 || !enabled()) return off;
   struct Cache {
@@ -280,6 +283,7 @@ inline const Plan& plan(int threads) {
   const int cmp = compact().load(std::memory_order_relaxed);
   if (c.master != master || c.threads != threads || c.compact != cmp) {
     c.plan = Plan();
+    c.plan.master_mask = set;
     if (threads >= c.cores) {
       for (int cpu : c.ordered)
         if (cpu != master) c.plan.cpus.push_back(cpu);
@@ -305,8 +309,14 @@ inline const Plan& plan(int threads) {
 // by each thread t of the team, first thing in the region
 inline void pin(const Plan& pl, int t) {
 #if defined(__linux__) && defined(_OPENMP)
-  if (!pl.on || t == 0) return;
+  if (t == 0) return;
   static thread_local int pinned = -1;
+  if (!pl.on) {
+    if (pinned != -1 && CPU_COUNT(&pl.master_mask) > 0 &&
+        pthread_setaffinity_np(pthread_self(), sizeof(pl.master_mask), &pl.master_mask) == 0)
+      pinned = -1;
+    return;
+  }
   const int cpu = pl.cpus[(size_t)(t - 1) % pl.cpus.size()];
   if (pinned == cpu) return;
   cpu_set_t one;

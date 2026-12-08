@@ -26,6 +26,7 @@
 #include <utility>
 #include <vector>
 
+#include "cells.h"
 #include "dense.h"
 #include "pin.h"
 #include "sched.h"
@@ -330,11 +331,9 @@ struct Batch {
     auto prep_pair = [&](int q, T* cin) {
       if constexpr (W || DERIV) {
         const T t = p.rt[a[q]] * inv_h;
-        T i0f = std::floor(t);
-        i0f = i0f < T(0) ? T(0) : (i0f > T(p.nodes - 2) ? T(p.nodes - 2) : i0f);
-        const int i0 = (int)i0f;
+        const int i0 = floor_clamp(t, 0, p.nodes - 2);
         i0_a[q] = i0;
-        uu_a[q] = t - i0f;
+        uu_a[q] = t - (T)i0;
         if (q < 3) prefetch_span(p.tab + (size_t)i0 * 4 * F, sizeof(T) * 8 * F);
       }
       compute_ev_cin<T, SAVE_DIFF>(p, p.ev + (size_t)ii[q] * M, p.ev + (size_t)j[q] * M,
@@ -1529,10 +1528,13 @@ static bool backward_hybrid(const Params<T>& p, const HSched& h, const T* S, con
     alignas(64) T iq1[F], ik1[F], iq2[F], ik2[F];
     rr.claim(t, [&](int r) {
       const int i0 = h.lo(r), i1 = h.lo(r + 1);
-      for (T* o : {gq1, gk1, gq2, gk2}) std::memset(o + (size_t)i0 * F, 0, sizeof(T) * F * (i1 - i0));
-      std::memset(gev + (size_t)i0 * M, 0, sizeof(T) * M * (i1 - i0));
-      T* hbase = halo + (size_t)h.hoff[r] * WB2;
-      std::memset(hbase, 0, sizeof(T) * WB2 * (h.hoff[r + 1] - h.hoff[r]));
+      if (i1 > i0) {
+        for (T* o : {gq1, gk1, gq2, gk2}) std::memset(o + (size_t)i0 * F, 0, sizeof(T) * F * (i1 - i0));
+        std::memset(gev + (size_t)i0 * M, 0, sizeof(T) * M * (i1 - i0));
+      }
+      T* hbase = halo ? halo + (size_t)h.hoff[r] * WB2 : nullptr;
+      const int nh = h.hoff[r + 1] - h.hoff[r];
+      if (h.H > 0 && nh > 0) std::memset(hbase, 0, sizeof(T) * WB2 * nh);
       int cur_i = -1;
       auto flush_i = [&]() {
         if (cur_i < 0) return;

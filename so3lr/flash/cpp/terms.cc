@@ -20,6 +20,7 @@
 #include <cstring>
 #include <vector>
 
+#include "cells.h"
 #include "pin.h"
 #include "xla/ffi/api/ffi.h"
 
@@ -36,10 +37,9 @@ constexpr int NH = VNH, M = VM, NY = 24;
 template <typename T>
 static inline int interval(T r, T h, int nodes, T& uu) {
   const T t = r / h;
-  T i0f = std::floor(t);
-  i0f = i0f < T(0) ? T(0) : (i0f > T(nodes - 2) ? T(nodes - 2) : i0f);
-  uu = t - i0f;
-  return (int)i0f;
+  const int i0 = floor_clamp(t, 0, nodes - 2);
+  uu = t - (T)i0;
+  return i0;
 }
 
 // so3lr's switching_fn(x, on, off) and its derivative
@@ -600,6 +600,13 @@ template <typename T> static inline void lsqrt_ir(LV<T> r2, LV<T>& r, LV<T>& ir)
 #ifdef LR_AVX2_SIMD
   if constexpr (std::is_same<T, float>::value) {
     __m256 x; __builtin_memcpy(&x, &r2, sizeof(x));
+    if (__builtin_expect(_mm256_movemask_ps(_mm256_cmp_ps(x, _mm256_set1_ps(1e-30f), _CMP_LT_OQ)) != 0, 0)) {
+      __m256 rv = _mm256_sqrt_ps(x);
+      __m256 y = _mm256_div_ps(_mm256_set1_ps(1.0f), rv);
+      __builtin_memcpy(&r, &rv, sizeof(r));
+      __builtin_memcpy(&ir, &y, sizeof(ir));
+      return;
+    }
     __m256 y = _mm256_rsqrt_ps(x);
     __m256 half_x = _mm256_mul_ps(_mm256_set1_ps(0.5f), x);
     y = _mm256_mul_ps(y, _mm256_fnmadd_ps(half_x, _mm256_mul_ps(y, y), _mm256_set1_ps(1.5f)));
@@ -866,7 +873,6 @@ struct LrGrid {
   bool pbc = false, mi = false;               // mi: an axis by the minimum image
   PT L[3] = {0, 0, 0}, iL[3] = {0, 0, 0};     // the box; 1 / L on the minimum-image axes (else 0)
   double lo[3] = {0, 0, 0}, ext[3] = {1, 1, 1}, cs[3] = {1, 1, 1};   // cs: cells per unit length
-  PT iB[3] = {0, 0, 0};                       // 1 / L (periodic)
   cpupin::tvector<int> start;                 // each cell's first slot
   LrBuf<int> order, cell, cof;                // order: the atom at each slot; cell: each slot's
   LrBuf<PT> xbuf, pos;                        // positions by slot (staggered SoA); by atom
@@ -896,7 +902,7 @@ struct LrGrid {
         k[a] = 0; nc[a] = 1;
         for (int kk = reach; kk >= 1 && k[a] == 0; --kk) {
           const double v = std::floor(ext[a] * kk / rce);
-          if (!pbc || v >= 2 * kk + 1) { k[a] = kk; nc[a] = (int)std::min(std::max(v, 1.0), 1024.0); }
+          if (!pbc || v >= 2 * kk + 1) { k[a] = kk; nc[a] = floor_clamp(v, 1, 1024); }
         }
         total *= nc[a];
       }
@@ -910,7 +916,6 @@ struct LrGrid {
     for (int a = 0; a < 3; ++a) {
       w[a] = ext[a] / nc[a];
       cs[a] = nc[a] / ext[a];
-      iB[a] = pbc ? PT(1) / L[a] : PT(0);
       const bool by_image = pbc && k[a] == 0;
       iL[a] = by_image ? PT(1) / L[a] : PT(0);
       mi |= by_image;
@@ -951,13 +956,18 @@ struct LrGrid {
       PT v = R[3 * i + a];
       double u;
       if (pbc) {
-        const PT vw = v - L[a] * std::floor(v * iB[a]);
+        const double vd = (double)v, Ld = (double)L[a];
+        double wd = vd - Ld * std::floor(vd / Ld);
+        if (wd < 0.0) wd += Ld;
+        if (wd >= Ld) wd -= Ld;
+        PT vw = (PT)wd;
+        if (vw >= L[a]) vw -= L[a];
         if (k[a] > 0) v = vw;
         u = (double)vw;
       } else {
         u = (double)v - lo[a];
       }
-      c[a] = std::min(std::max((int)std::floor(u * cs[a]), 0), nc[a] - 1);
+      c[a] = floor_clamp(u * cs[a], 0, nc[a] - 1);
       pos[3 * (size_t)i + a] = v;
     }
     cof[i] = (c[2] * nc[1] + c[1]) * nc[0] + c[0];
@@ -1753,8 +1763,8 @@ static T long_range_t(const LR<PT, T>& p, T* gR, T* gW, T* gq, T* gal, T* gc6) {
         LV<T> r, ir; lsqrt_ir<T>(r2, r, ir);
         const LV<T> rt = FAR ? lsel<T>(r > rtab, lsplat(rtab), r) : r;
         LV<T> fi = lfloor<T>(rt * inv_phs);
-        fi = lsel<T>(fi < T(0), zero, fi);
-        fi = lsel<T>(fi > hmax, lsplat(hmax), fi);
+        fi = lsel<T>(fi >= T(0), fi, zero);
+        fi = lsel<T>(fi <= hmax, fi, lsplat(hmax));
         const LV<T> uu = rt * inv_phs - fi, u2 = uu * uu, u3 = u2 * uu;
         const LV<T> h01 = T(3) * u2 - T(2) * u3;
         const LV<T> h10 = phs * (u3 - T(2) * u2 + uu), h11 = phs * (u3 - u2);
@@ -2006,13 +2016,27 @@ template <ffi::DataType PD, ffi::DataType DT>
 static ffi::Error LrImpl(B<PD> R, B<PD> box, B<DT> q, B<DT> al, B<DT> c6, B<DT> phi_v, B<DT> phi_d,
                          B<DT> c6lr_v, B<DT> c6lr_d, B<DT> cst, RB<DT> e, RB<DT> gR, RB<DT> gW, RB<DT> gq, RB<DT> gal,
                          RB<DT> gc6, int64_t flags, int64_t threads) {
-  LR<ffi::NativeType<PD>, ffi::NativeType<DT>> p;
+  using T = ffi::NativeType<DT>;
+  const int n = (int)q.dimensions()[0];
+  const int f = (int)flags;
+  if ((f & 3) == 0 || n <= 0) {
+    e->typed_data()[0] = T(0);
+    std::fill_n(gW->typed_data(), 3, T(0));
+    if (n > 0) {
+      std::fill_n(gR->typed_data(), (size_t)3 * n, T(0));
+      std::fill_n(gq->typed_data(), (size_t)n, T(0));
+      std::fill_n(gal->typed_data(), (size_t)n, T(0));
+      std::fill_n(gc6->typed_data(), (size_t)n, T(0));
+    }
+    return ffi::Error::Success();
+  }
+  LR<ffi::NativeType<PD>, T> p;
   p.R = R.typed_data(); p.box = box.typed_data();
   p.q = q.typed_data(); p.al = al.typed_data(); p.c6 = c6.typed_data();
   p.phi_v = phi_v.typed_data(); p.phi_d = phi_d.typed_data(); p.c6lr_v = c6lr_v.typed_data();
   p.c6lr_d = c6lr_d.typed_data(); p.cst = cst.typed_data();
-  p.n = (int)q.dimensions()[0];
-  p.nodes = (int)phi_v.dimensions()[0]; p.flags = (int)flags;
+  p.n = n;
+  p.nodes = (int)phi_v.dimensions()[0]; p.flags = f;
   p.threads = cpupin::nthreads(threads);
   e->typed_data()[0] = long_range(p, gR->typed_data(), gW->typed_data(), gq->typed_data(), gal->typed_data(),
                                   gc6->typed_data());

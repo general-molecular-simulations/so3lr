@@ -442,6 +442,8 @@ class CpuSO3LR:
                  kernels="auto", positions=None, remove_net_force=False):
         z = np.asarray(z).astype(np.int32).reshape(-1)
         self.n = int(z.shape[0])
+        if self.n < 1:
+            raise ValueError("CPU engine: structure has no atoms")
         box_L = _checked_sides(box, statics["cutoff"], statics["long_range_cutoff"])
         # atoms in space-filling-curve order of ``positions`` (each atom's partners near it in
         # memory); the calls take and give the caller's order
@@ -1336,8 +1338,10 @@ class CpuSO3LR:
             al = (m.alphas[com.z - 1] * a0).astype(dt)
             c6s = (m.c6tab[com.z - 1] * c6).astype(dt)
             w_disp = jnp.sqrt(jnp.maximum(m.c6tab[com.z - 1] * c6, 0.0)) if m.pme_disp else None
-        e_lr = self._cpp_lr(R, eps, jnp.zeros(3, R.dtype) if L is None else L, q.astype(dt), al, c6s, state["lr"])
-        e = e_loc + self._cpp_rep(nbr, rr, (state["rep"], com)).astype(acc) + e_lr.astype(acc)
+        e = e_loc + self._cpp_rep(nbr, rr, (state["rep"], com)).astype(acc)
+        if m.elec or m.disp:
+            e_lr = self._cpp_lr(R, eps, jnp.zeros(3, R.dtype) if L is None else L, q.astype(dt), al, c6s, state["lr"])
+            e = e + e_lr.astype(acc)
         if m.pme_el or m.pme_disp:
             e = e + self._mesh_cpp(R, L, eps, q_mesh, w_disp, kerns, strain, meshes, state["pme"]).astype(acc)
         return e
@@ -1399,6 +1403,10 @@ class CpuSO3LR:
     def _evaluate(self, R, box, strain):
         L = self._box(box)
         pd = self.position_dtype
+        if not np.isfinite(R).all():
+            acc = jnp.promote_types(pd, self.dtype)
+            return (jnp.asarray(jnp.nan, acc), jnp.full((self.n, 3), jnp.nan, pd),
+                    jnp.full((3,), jnp.nan, pd) if strain else None)
         # the box and eps (zeros) as device arrays, made again only when the box changes
         lkey = None if L is None else L.tobytes()
         if self._dev is None or self._dev_key != lkey:
@@ -1408,6 +1416,7 @@ class CpuSO3LR:
         if self.kernels == "cpp":
             # the run-time team (serial.cc; the process's, for calls traced with self.workers:
             # set before every call, other engines may share the traced value)
+            self._lib.so3lr_pin_compact(int(self._compact))
             self._lib.so3lr_team_set(int(self.workers), int(self.team))
             # rows, energy, forces (permuted/negated/net-free inside jit) in one program; rows cut
             # short (more partners than K) widen and the call runs again

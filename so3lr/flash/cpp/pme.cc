@@ -45,7 +45,7 @@ static inline void lagrange4(PT u, int n, int* idx, T* w, T* dw) {
     dw[3] = (T(-2) + T(24) * x + T(24) * x2) / T(48);
   }
   const int b = wrap_mod((long)i0 - 1, n);
-  for (int t = 0; t < 4; ++t) idx[t] = b + t < n ? b + t : b + t - n;
+  for (int t = 0; t < 4; ++t) idx[t] = wrap_mod((long)b + t, n);
 }
 
 #ifndef PME_SERIAL
