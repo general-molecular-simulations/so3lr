@@ -610,9 +610,16 @@ class TestProcessCV:
     @staticmethod
     def _evaluate(cv, pos):
         groups = [np.asarray(cv.indices)[np.asarray(g)] for g in cv.groups]
-        f = lambda X: cv.function(*(X[g] for g in groups))
-        X = jnp.asarray(pos)
-        return float(f(X)), np.asarray(jax.grad(f)(X))
+        val_and_grad = jax.jit(jax.value_and_grad(lambda X: cv.function(*(X[g] for g in groups))))
+        xi, grad = val_and_grad(jnp.asarray(pos))
+        return float(xi), np.asarray(grad)
+
+    @staticmethod
+    def _evaluate_path(cv, frames):
+        groups = [np.asarray(cv.indices)[np.asarray(g)] for g in cv.groups]
+        fn = jax.jit(jax.vmap(jax.value_and_grad(lambda X: cv.function(*(X[g] for g in groups)))))
+        xis, grads = fn(jnp.asarray(frames))
+        return np.asarray(xis), np.asarray(grads)
 
     def test_ionsitedistance_cv_groups_and_defaults(self):
         import pysages.colvars.coordinates
@@ -682,15 +689,12 @@ class TestProcessCV:
         path = np.linspace(2.98, 3.72, 41)            # transferring H along N -> O
         frame = lambda x: np.array(site + heavy + acceptor + others + [(x, 2.0, 2.0)])
         cv = self._isd(frame(path[0]), species, box)
-        xis, gnorm = [], []
-        for x in path:
-            xi, grad = self._evaluate(cv, frame(x))
-            assert np.all(np.isfinite(grad))
-            xis.append(xi)
-            gnorm.append(np.linalg.norm(grad))
+        xis, grads = self._evaluate_path(cv, np.stack([frame(x) for x in path]))
+        assert np.all(np.isfinite(grads))
+        gnorm = np.linalg.norm(grads.reshape(len(path), -1), axis=1)
         assert xis[-1] == pytest.approx(2.7, abs=1e-3)          # H3O+ at 2.7 A
         assert np.max(np.abs(np.diff(xis))) < 0.02
-        assert min(gnorm) > 0.5 and max(gnorm) < 5.0
+        assert gnorm.min() > 0.5 and gnorm.max() < 5.0
 
     def test_ionsitedistance_smooth_water_to_water_hop(self):
         """A proton hopping between two waters 2.45 A apart (5 -> 7.45 A from the site)
@@ -709,17 +713,13 @@ class TestProcessCV:
         frame = lambda x: np.array(base + [(x, 0.0, 0.0)])
         path = np.linspace(5.98, 6.47, 99)
         cv = self._isd(frame(path[0]), species, box, indices=[0])
-        xis, gnorm = [], []
-        for x in path:
-            xi, grad = self._evaluate(cv, frame(x))
-            assert np.all(np.isfinite(grad))
-            xis.append(xi)
-            gnorm.append(np.linalg.norm(grad[-1]))                       # hopping H
-        xis = np.array(xis)
+        xis, grads = self._evaluate_path(cv, np.stack([frame(x) for x in path]))
+        assert np.all(np.isfinite(grads))
+        gnorm = np.linalg.norm(grads[:, -1, :], axis=1)                  # hopping H
         assert xis[0] == pytest.approx(5.0, abs=1e-6)
         assert xis[-1] == pytest.approx(7.45, abs=1e-6)
         assert np.all(np.diff(xis) >= -1e-9)                             # monotonic, no dip
-        assert max(gnorm) < 100.0
+        assert gnorm.max() < 100.0
         # 80 % of the change is spread over > 0.03 A of proton motion (> 3 MD steps)
         c = np.cumsum(np.abs(np.diff(xis)))
         c /= c[-1]
@@ -1768,11 +1768,12 @@ class TestStateReconstruction:
         init_fn, apply_fn = simulate.npt_nose_hoover(
             energy_fn, shift, dt=1e-3, pressure=1.0, kT=1.0
         )
+        apply_jit = jax.jit(apply_fn)
 
         # A real state (correct scalar dUdV), advanced so chains/box are populated.
         st = init_fn(key, R, box=box)
         for _ in range(5):
-            st = apply_fn(st)
+            st = apply_jit(st)
 
         # Round-trip through the interface exactly as update_so3lr_after_pysages does.
         th, ba = st.thermostat, st.barostat
@@ -1788,7 +1789,7 @@ class TestStateReconstruction:
         # Drive the re-init'd state through real integrator steps (this used to crash).
         s = reinit
         for _ in range(10):
-            s = apply_fn(s)
+            s = apply_jit(s)
 
         assert jnp.shape(s.box_momentum) == ()
         assert jnp.shape(s.dUdV) == ()

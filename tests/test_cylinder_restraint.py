@@ -440,17 +440,29 @@ def _brownian_dynamics(force_fn, x0, kT, steps, dt, seed):
     stationary distribution (the interior is force-free, hence uniform) so a modest
     number of steps suffices to equilibrate the thin tails. Returns pooled samples.
     """
-    rng = np.random.default_rng(seed)
-    x = np.asarray(x0, dtype=float)
-    noise_scale = np.sqrt(2.0 * kT * dt)
-    collect = []
+    x_init = jnp.asarray(x0, dtype=jnp.float64 if jax.config.jax_enable_x64 else jnp.float32)
+    noise_scale = jnp.asarray(np.sqrt(2.0 * kT * dt), dtype=x_init.dtype)
+    dt_j = jnp.asarray(dt, dtype=x_init.dtype)
     burn = steps // 2
-    for t in range(steps):
-        F = np.asarray(force_fn(jnp.asarray(x)))
-        x = x + F * dt + noise_scale * rng.normal(size=x.shape)
-        if t >= burn:
-            collect.append(x.copy())
-    return np.concatenate(collect, axis=0)
+    collect_steps = steps - burn
+
+    def step(carry, _):
+        x, key = carry
+        key, sub = jax.random.split(key)
+        x = x + force_fn(x) * dt_j + noise_scale * jax.random.normal(sub, x.shape, dtype=x.dtype)
+        return (x, key), x
+
+    @jax.jit
+    def run(x, key):
+        def burn_body(_, carry):
+            return step(carry, None)[0]
+
+        carry = jax.lax.fori_loop(0, burn, burn_body, (x, key))
+        _, traj = jax.lax.scan(step, carry, None, length=collect_steps)
+        return traj
+
+    traj = np.asarray(run(x_init, jax.random.PRNGKey(seed)))
+    return traj.reshape(-1, traj.shape[-1])
 
 
 @pytest.mark.slow

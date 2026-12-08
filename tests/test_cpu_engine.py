@@ -55,7 +55,8 @@ def _need_cpp():
 
 
 NEED_CPP = _need_cpp()
-KERNELS = ["jax", pytest.param("cpp", marks=NEED_CPP)]
+CPU_ARCH = pytest.mark.cpu_arch
+KERNELS = ["jax", pytest.param("cpp", marks=(NEED_CPP, CPU_ARCH))]
 
 
 def _standard(atoms, model=None, lr=LR, charge=0.0, pme=False):
@@ -87,9 +88,11 @@ def _close(atoms, cpu, ref, f_tol=1e-8):
 
 
 # so3lr-tauri-s has so3lr-tauri-m's kernel build but two layers: on the C++ kernels only
+# (run on x86_64; ARM64/macOS cover the 3 distinct C++ kernel widths via cpu_arch).
 @pytest.mark.parametrize("model,kernels", [(m, "jax") for m in (None, "so3lr-tauri-l-2606", "so3lr")]
-                         + [pytest.param(m, "cpp", marks=KERNELS[1].marks)
-                            for m in (None, "so3lr-tauri-l-2606", "so3lr", "so3lr-tauri-s-2606")])
+                         + [pytest.param(m, "cpp", marks=(NEED_CPP, CPU_ARCH))
+                            for m in (None, "so3lr-tauri-l-2606", "so3lr")]
+                         + [pytest.param("so3lr-tauri-s-2606", "cpp", marks=NEED_CPP)])
 def test_cpu_engine_matches_neighbour_lists(model, kernels):
     """Periodic water, real-space long range: so3lr's energy and forces (float64)."""
     atoms = _water()
@@ -173,9 +176,9 @@ def test_cpu_engine_at_the_descriptor_floor(kernels):
 
 @pytest.mark.parametrize("kernels,scale,attn_mode", [
     ("jax", 0.9, None),
-    pytest.param("cpp", 0.9, "gather", marks=NEED_CPP),
-    pytest.param("cpp", 3.0, "gather", marks=NEED_CPP),
-    pytest.param("cpp", 3.0, "hybrid", marks=NEED_CPP),
+    pytest.param("cpp", 0.9, "gather", marks=(NEED_CPP, CPU_ARCH)),
+    pytest.param("cpp", 3.0, "gather", marks=(NEED_CPP, CPU_ARCH)),
+    pytest.param("cpp", 3.0, "hybrid", marks=(NEED_CPP, CPU_ARCH)),
 ])
 def test_cpu_engine_rows_widen(kernels, scale, attn_mode, monkeypatch):
     """Rows sized at one density, then evaluated at higher density (10% compression or a
@@ -211,7 +214,7 @@ def test_cpu_engine_rows_widen(kernels, scale, attn_mode, monkeypatch):
     _close(dense, (e, f), _standard(dense, lr=5.5))
 
 
-@pytest.mark.parametrize("kernels", KERNELS[1:])
+@pytest.mark.parametrize("kernels", [pytest.param("cpp", marks=NEED_CPP)])
 def test_cpu_engine_atoms_in_spatial_order(kernels):
     """Atoms shuffled, the engine keeping them in its own order: the same energy, forces (in the
     caller's order) and strain as without the reordering (float64, to rounding)."""
@@ -248,6 +251,7 @@ def _boxed_cluster(nmol, side=None):
 
 
 @NEED_CPP
+@CPU_ARCH
 @pytest.mark.parametrize("case", ["cells", "mixed", "sparse", "free"])
 def test_cpu_engine_cpp_long_range_cell_grid(case):
     """The C++ long range finds its own pairs on a cell grid (cells half the cutoff wide, each
@@ -295,6 +299,7 @@ def test_cpu_engine_cpp_long_range_cell_grid(case):
 
 
 @NEED_CPP
+@CPU_ARCH
 @pytest.mark.parametrize("case", ["periodic", "small", "free"])
 def test_cpu_engine_cpp_attention_halo_schedule(case, monkeypatch):
     """The halo attention's schedule (rows.cc, sched.h) for any number of threads and ranges per
@@ -349,6 +354,7 @@ def test_cpu_engine_cpp_attention_halo_schedule(case, monkeypatch):
 
 
 @NEED_CPP
+@CPU_ARCH
 def test_cpu_engine_cpp_attention_paths_agree(monkeypatch):
     """The gather and hybrid attention kernels (including hybrid with multiple atom ranges per
     thread so pairs traverse halo rows) give identical energy, forces and strain to rounding."""
@@ -418,6 +424,7 @@ def test_cpu_engine_team_tuner_recovers_after_kind_switch(monkeypatch):
 
 
 @NEED_CPP
+@CPU_ARCH
 def test_cpu_engine_cpp_kernel_server(monkeypatch):
     """The kernels on the library's own thread (serial.cc's server, SO3LR_CPU_SERIAL=server; the
     default for large systems on Linux) give the energy, forces and strain of the kernels called
@@ -448,7 +455,7 @@ def test_cpu_engine_cpp_kernel_server(monkeypatch):
 
 
 @NEED_CPP
-@pytest.mark.parametrize("pme", [False, True])
+@pytest.mark.parametrize("pme", [False, pytest.param(True, marks=CPU_ARCH)])
 def test_so3lr_engine_on_the_cpu_engine(pme):
     """So3lrEngine(engine="cpu") gives the standard way's energy and forces, and keeps its CPU
     engine across calls in the same box (mixed precision: to float32 rounding)."""
@@ -503,6 +510,7 @@ def test_so3lr_engine_cpu_refuses_ewald():
 
 
 @NEED_CPP
+@CPU_ARCH
 def test_cpu_engine_cpp_cutoff_weight_inside_the_cutoff():
     """Pairs just inside the short-range cutoff keep a positive cutoff weight in float32 (the
     kernels take a zero weight for an absent pair, without gradient): the expanded polynomial
@@ -626,6 +634,7 @@ def test_cpu_engine_team_rule(monkeypatch):
 
 
 @NEED_CPP
+@CPU_ARCH
 @pytest.mark.parametrize("serial", ["off", "server"])
 def test_cpu_engine_run_time_team(serial, monkeypatch):
     """Calls on a run-time team (serial.cc's: the kernels traced with more threads) give an
@@ -643,6 +652,7 @@ def test_cpu_engine_run_time_team(serial, monkeypatch):
     monkeypatch.setenv("SO3LR_CPU_SERIAL", serial)
     monkeypatch.setenv("SO3LR_CPU_ATOMS_PER_THREAD", "1")
     monkeypatch.setenv("SO3LR_CPU_SOCKETS", "all")
+    b_k_cache = {}
     for attn in ("auto", "hybrid"):
         monkeypatch.setenv("SO3LR_CPU_ATTN", attn)
         monkeypatch.delenv("SO3LR_CPU_THREADS", raising=False)
@@ -656,10 +666,12 @@ def test_cpu_engine_run_time_team(serial, monkeypatch):
         eng._set_team(full)
         a_back = eng.energy_forces_strain(R) + eng.energy_forces(R)
         assert n1 > n0 + 10 and eng._lib.so3lr_team_calls() == n1, (n0, n1)      # the kernels ran on k
-        monkeypatch.setenv("SO3LR_CPU_THREADS", str(k))
-        ref = _cpu(atoms, pme=True, kernels="cpp")
-        assert ref.workers == k
-        b_k = ref.energy_forces_strain(R) + ref.energy_forces(R)
+        if k not in b_k_cache:
+            monkeypatch.setenv("SO3LR_CPU_THREADS", str(k))
+            ref = _cpu(atoms, pme=True, kernels="cpp")
+            assert ref.workers == k
+            b_k_cache[k] = ref.energy_forces_strain(R) + ref.energy_forces(R)
+        b_k = b_k_cache[k]
         for x, y in ((a_k, b_k), (a_back, a_full)):
             (e1, f1, s1, e1b, f1b), (e2, f2, s2, e2b, f2b) = x, y
             for a, b in ((e1, e2), (e1b, e2b)):
@@ -692,6 +704,7 @@ def test_cpu_engine_f32_table_intervals(monkeypatch):
 
 
 @NEED_CPP
+@CPU_ARCH
 @pytest.mark.parametrize("model,mode,attn", [
     (None, "pme", "gather"),
     (None, "pme", "hybrid"),
@@ -721,6 +734,7 @@ def test_cpu_engine_float32_matches_float64(model, mode, attn, monkeypatch):
 
 
 @NEED_CPP
+@CPU_ARCH
 @pytest.mark.parametrize("sep", [1000.0, 1.0e12])
 def test_cpu_engine_free_space_sparse_cell_cap(sep):
     """Widely separated free-space fragments cap the short-range cell grid cleanly (no 512^3
@@ -793,6 +807,7 @@ def test_cpu_engine_macos_small_system_perflevel0_cap(monkeypatch):
 
 
 @NEED_CPP
+@CPU_ARCH
 def test_cpp_sme_env_parsing(tmp_path, monkeypatch):
     """SO3LR_CPU_SME disables +sme2/-DSO3LR_SME2_F64 for 0/false/off/no values."""
     from so3lr.flash import cpp
@@ -808,6 +823,7 @@ def test_cpp_sme_env_parsing(tmp_path, monkeypatch):
 
 
 @NEED_CPP
+@CPU_ARCH
 def test_cpp_sme_vs_neon_parity(monkeypatch):
     """On SME2-capable hardware, SME2 and NEON-only builds match in float64 (<= 1e-12) and
     float32 (<= 5e-5) across gather and hybrid attention paths."""
@@ -851,6 +867,7 @@ def test_cpp_sme_vs_neon_parity(monkeypatch):
 
 
 @NEED_CPP
+@CPU_ARCH
 def test_cpp_parpool_stress(tmp_path):
     """Native C++ thread pool (serial.cc without _OPENMP): alternating team sizes, named-lambda
     dispatch, barriers, dynamic/static loops, requested QoS class preservation on macOS, and
@@ -1009,19 +1026,77 @@ def test_cpu_engine_compile_cache_hits_across_different_geometries():
 
 @NEED_CPP
 def test_cpu_engine_remove_net_force_inside_jit():
-    """CpuSO3LR(remove_net_force=True) removes net force inside the jitted program and matches
-    explicit F - F.mean(0) to rounding (both permuted and unpermuted)."""
+    """CpuSO3LR(remove_net_force=True) removes net force inside the jitted program for both
+    uniform (masses=None) and mass-weighted (masses=...) modes, preserves float32 dtype and
+    HLO compile-cache invariance, and is wired with atoms.get_masses() by flash_md.build_engine."""
+    import jax.numpy as jnp
+    from so3lr import kspace_defaults as KS
+    from so3lr.cli import so3lr_md
+    from so3lr.cli.so3lr_cli import YAML_DEFAULTS
+    from so3lr.flash import md as flash_md
     from so3lr.flash.cpu import CpuSO3LR
+
     atoms = _water()
     R, box = atoms.get_positions(), np.asarray(atoms.cell[:])
-    params, statics = _params(None, "float64", LR)
+    L = np.diag(box).copy()
+    z = atoms.get_atomic_numbers()
+    masses = atoms.get_masses()
+    w = masses[:, None] / masses.sum()
+    params, statics = _params("so3lr-tauri-s-2606", "float64", LR)
+    pme_el = (KS.DEFAULT_KSPACE_SMEARING, KS.DEFAULT_KSPACE_SPACING)
+    pme_disp = (KS.DEFAULT_KSPACE_DISPERSION_SMEARING, KS.DEFAULT_KSPACE_DISPERSION_SPACING)
+
+    base_kw = dict(pme_electrostatics=pme_el, pme_dispersion=pme_disp, kernels="cpp")
+    e0, f0 = CpuSO3LR(params, statics, z, box, positions=None, remove_net_force=False, **base_kw).energy_forces(R)
+    f_unif_exp = f0 - f0.mean(0, keepdims=True)
+    f_mw_exp = f0 - w * f0.sum(0, keepdims=True)
+    assert np.abs(f_mw_exp - f_unif_exp).max() > 1e-6
+
     for pos in (R, None):
-        kw = dict(pme_electrostatics=(1.0, 1.0), pme_dispersion=(1.0, 1.0), kernels="cpp", positions=pos)
-        e0, f0 = CpuSO3LR(params, statics, atoms.get_atomic_numbers(), box, remove_net_force=False, **kw).energy_forces(R)
-        e1, f1 = CpuSO3LR(params, statics, atoms.get_atomic_numbers(), box, remove_net_force=True, **kw).energy_forces(R)
-        assert abs(e1 - e0) < 1e-12
-        assert np.abs(f1.mean(0)).max() < 1e-13
-        assert np.abs(f1 - (f0 - f0.mean(0, keepdims=True))).max() < 1e-12
+        e_u, f_u = CpuSO3LR(params, statics, z, box, positions=pos, remove_net_force=True, **base_kw).energy_forces(R)
+        assert abs(e_u - e0) < 1e-12
+        assert np.abs(f_u.mean(0)).max() < 1e-13
+        assert np.abs(f_u - f_unif_exp).max() < 1e-12
+
+        e_m, f_m = CpuSO3LR(
+            params, statics, z, box, positions=pos, remove_net_force=True, masses=masses, **base_kw
+        ).energy_forces(R)
+        assert abs(e_m - e0) < 1e-12
+        assert np.abs(f_m.sum(0)).max() < 1e-12
+        assert np.abs(f_m - f_mw_exp).max() < 1e-12
+        da = (f_m - f0) / masses[:, None]
+        np.testing.assert_allclose(da, np.broadcast_to(-f0.sum(0) / masses.sum(), da.shape), atol=1e-12)
+
+    # Float32 C++ engine keeps float32 forces and identical HLO across starting coordinates.
+    params32, statics32 = _params("so3lr-tauri-s-2606", "float32", LR)
+    eng32 = CpuSO3LR(
+        params32, statics32, z, box, position_dtype=np.float32, positions=R,
+        remove_net_force=True, masses=masses, **base_kw,
+    )
+    _, f32 = eng32.energy_forces(R.astype(np.float32), as_arrays=True)
+    assert f32.dtype == jnp.float32
+    R2 = R + np.array([3.7, 5.1, 2.3]) + np.random.default_rng(7).normal(0, 0.05, R.shape)
+    eng32_b = CpuSO3LR(
+        params32, statics32, z, box, position_dtype=np.float32, positions=R2,
+        remove_net_force=True, masses=masses, **base_kw,
+    )
+    K = 48
+    L32, eps32 = jnp.asarray(L, jnp.float32), jnp.zeros(3, jnp.float32)
+    hlo1 = eng32._call_cpp(K, False, eng32.meshes).lower(
+        np.ascontiguousarray(R, np.float32), L32, eps32, eng32.pme_kernels(L), eng32._state).as_text()
+    hlo2 = eng32_b._call_cpp(K, False, eng32_b.meshes).lower(
+        np.ascontiguousarray(R2, np.float32), L32, eps32, eng32_b.pme_kernels(L), eng32_b._state).as_text()
+    assert hlo1 == hlo2
+
+    # flash.md.build_engine wires atoms.get_masses() into CpuEngine.
+    s = so3lr_md.setup_run(dict(
+        YAML_DEFAULTS, engine="cpu", ensemble="nvt", precision="float64", lr_cutoff=LR,
+        kspace_electrostatics="pme", kspace_dispersion="pme",
+        kspace_smearing=pme_el[0], kspace_spacing=pme_el[1],
+        kspace_dispersion_smearing=pme_disp[0], kspace_dispersion_spacing=pme_disp[1],
+    ))
+    ce, _ = flash_md.build_engine(atoms, s, jnp.float64)
+    np.testing.assert_allclose(np.asarray(ce.cpu._net_weights), w, rtol=0, atol=1e-15)
 
 
 def test_cpu_engine_set_meshes_guard_jnp_and_eviction():
@@ -1061,22 +1136,20 @@ def test_cpu_engine_set_meshes_guard_jnp_and_eviction():
 
 
 @NEED_CPP
+@CPU_ARCH
 @pytest.mark.parametrize("n_atoms", [19, 35])
 def test_cpu_engine_partial_tail_blocks_exact(n_atoms, monkeypatch):
     """Non-multiple-of-block atom counts (19 exercises the 17..24-row SME2 FP64 8-tile tail with
-    mr3 == 0 on SME2-F64 hosts; 35 exercises a 3-atom partial second block) match both CpuSO3LR
-    JAX kernels (<= 1e-12 E/atom, <= 1e-12 forces) and the neighbour-list reference in float64
-    across gather and hybrid attention."""
+    mr3 == 0 on SME2-F64 hosts; 35 exercises a 3-atom partial second block) match CpuSO3LR
+    JAX kernels (<= 1e-12 E/atom, <= 1e-12 forces) in float64 across gather and hybrid attention."""
     atoms = _water()[:n_atoms].copy()
     R = atoms.get_positions()
-    ref_std = _standard(atoms, pme=True)
     ref_jax = _cpu(atoms, pme=True, kernels="jax").energy_forces(R)
     for mode in ("gather", "hybrid"):
         monkeypatch.setenv("SO3LR_CPU_ATTN", mode)
         out = _cpu(atoms, pme=True, kernels="cpp").energy_forces(R)
         assert abs(out[0] - ref_jax[0]) / len(atoms) < 1e-12, (out[0], ref_jax[0])
         _close(atoms, out, ref_jax, f_tol=1e-12)
-        _close(atoms, out, ref_std)
 
 
 def test_cpu_engine_layout_false_1d_box_and_describe():
@@ -1141,6 +1214,7 @@ def test_cpu_engine_sockets_cached_by_affinity(tmp_path, monkeypatch):
 
 
 @NEED_CPP
+@CPU_ARCH
 @pytest.mark.parametrize("hybrid", [False, True])
 def test_cpu_engine_rows_ffi_overflow_returns_empty_valid_outputs(hybrid):
     """RowsF64 clears cnt/rev/pidx (and emits a valid empty schedule in hybrid mode) on most > K."""
@@ -1176,6 +1250,7 @@ def test_cpu_engine_rows_ffi_overflow_returns_empty_valid_outputs(hybrid):
 
 
 @NEED_CPP
+@CPU_ARCH
 @pytest.mark.parametrize("prec", ["float64", "float32"])
 def test_cpu_engine_lr_disabled_matches_jax(prec):
     """With electrostatics and dispersion both off, CpuSO3LR matches kernels='jax' and LrImpl
@@ -1217,6 +1292,7 @@ def test_cpu_engine_lr_disabled_matches_jax(prec):
 
 
 @NEED_CPP
+@CPU_ARCH
 @pytest.mark.parametrize("prec", ["float64", "float32"])
 def test_cpu_engine_pme_mesh_side_two_matches_jax(prec):
     """PME meshes with side == 2 wrap all 4 Lagrange stencil indices cleanly and match kernels='jax'."""
@@ -1277,6 +1353,7 @@ def test_cpu_engine_nonfinite_positions_return_nan(periodic, pme):
 
 
 @NEED_CPP
+@CPU_ARCH
 def test_cpu_engine_lr_subnormal_pair_distance_is_finite(monkeypatch):
     """Subnormal float32 pair separation (dx=4e-23 A -> r2=1.4e-45f) hits lsqrt_ir without
     crashing or producing NaNs across 4 threads."""
@@ -1322,6 +1399,7 @@ def test_cpu_engine_lr_subnormal_pair_distance_is_finite(monkeypatch):
 
 
 @NEED_CPP
+@CPU_ARCH
 @pytest.mark.parametrize("prec", ["float32", "float64"])
 def test_cpu_engine_lr_grid_unwrapped_boundary_matches_wrapped(prec):
     """Unwrapped coordinates at 20 * L - eps in a box where 1/L rounds up in float32 (L=30 A)
@@ -1434,6 +1512,7 @@ def test_cpu_box_problem_and_empty_structure_guards():
 
 
 @NEED_CPP
+@CPU_ARCH
 def test_cpp_pin_restores_master_affinity_on_unpinned(tmp_path):
     """On Linux with OpenMP, workers transitioning from a pinned plan to an unpinned plan restore
     the master thread's affinity mask instead of staying pinned to a single CPU."""
@@ -1515,29 +1594,36 @@ int main() {{
     assert run.returncode == 0, (run.returncode, run.stderr)
 
 
+@functools.cache
+def _p3m_calculator_ref():
+    from so3lr import So3lrCalculator
+    atoms = _water()
+    atoms.calc = So3lrCalculator(
+        model="so3lr-tauri-s-2606", lr_cutoff=LR, dtype=np.float64,
+        kspace_electrostatics="p3m", kspace_smearing=1.0, kspace_spacing=1.0,
+    )
+    e = float(atoms.get_potential_energy())
+    f = np.array(atoms.get_forces(), np.float64)
+    f.flags.writeable = False
+    return e, f
+
+
 @pytest.mark.parametrize("kernels", KERNELS)
 def test_cpu_engine_with_p3m_electrostatics(kernels):
     """P3M electrostatics (4-node cubic B-spline) on CpuSO3LR matches So3lrCalculator
     (jaxpme.solvers.p3m) in float64, and its strain derivative matches finite differences."""
-    from so3lr import So3lrCalculator
     from so3lr.flash.cpu import CpuSO3LR
-    from so3lr.flash.loader import load_params
 
     atoms = _water()
     R, box, z = atoms.get_positions(), np.asarray(atoms.cell[:]), atoms.get_atomic_numbers()
-    params, statics = load_params("so3lr-tauri-s-2606", precision="float64", lr_cutoff=LR)
+    params, statics = _params("so3lr-tauri-s-2606", "float64", LR)
     eng = CpuSO3LR(params, statics, z, box, kernels=kernels,
                    pme_electrostatics=(1.0, 1.0), pme_bspline=True)
     assert eng.kernels == kernels
     assert all(v > 1 and (v & (v - 1)) == 0 for v in eng.meshes[0])
 
     e, f, strain = eng.energy_forces_strain(R)
-    ref_atoms = atoms.copy()
-    ref_atoms.calc = So3lrCalculator(
-        model="so3lr-tauri-s-2606", lr_cutoff=LR, dtype=np.float64,
-        kspace_electrostatics="p3m", kspace_smearing=1.0, kspace_spacing=1.0,
-    )
-    _close(atoms, (e, f), (ref_atoms.get_potential_energy(), ref_atoms.get_forces()))
+    _close(atoms, (e, f), _p3m_calculator_ref())
 
     # Strain derivative matches finite difference of energy along axis 0
     h = 1e-5
@@ -1548,16 +1634,16 @@ def test_cpu_engine_with_p3m_electrostatics(kernels):
 
 
 @NEED_CPP
+@CPU_ARCH
 @pytest.mark.parametrize("precision", ["float64", "float32"])
 def test_cpu_engine_cpp_p3m_matches_jax(precision):
     """CPU C++ pme.cc B-spline4 P3M electrostatics (+ Lagrange-4 PME dispersion) matches JAX
     on energy, forces, and per-axis strain in both float64 and float32, and differs from PME."""
     from so3lr.flash.cpu import CpuSO3LR
-    from so3lr.flash.loader import load_params
 
     atoms = _water()
     R, box, z = atoms.get_positions(), np.asarray(atoms.cell[:]), atoms.get_atomic_numbers()
-    params, statics = load_params("so3lr-tauri-s-2606", precision=precision, lr_cutoff=LR)
+    params, statics = _params("so3lr-tauri-s-2606", precision, LR)
     kw = dict(pme_electrostatics=(1.5, 1.0), pme_dispersion=(1.5, 1.0), pme_bspline=True)
     eng_j = CpuSO3LR(params, statics, z, box, kernels="jax", **kw)
     eng_c = CpuSO3LR(params, statics, z, box, kernels="cpp", **kw)

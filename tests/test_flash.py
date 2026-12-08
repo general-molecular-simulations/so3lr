@@ -798,6 +798,7 @@ def _same_run(out, ref, tol):
             _check(f"method state {k}", getattr(method_state, k), getattr(method_ref, k), 10 * tol)
 
 
+@pytest.mark.pysages
 def test_flash_runs_pysages_as_perform_md(tmp_path, monkeypatch):
     """perform_md_flash's PySAGES path (here around the neighbour-list potential) gives
     perform_md's ABF run: per-step CVs, trajectory, final state, the ABF accumulators, and
@@ -829,6 +830,7 @@ def test_flash_runs_pysages_as_perform_md(tmp_path, monkeypatch):
             _check(f"ABF {k}", getattr(abf, k), getattr(abf_ref, k), 1e-8)
 
 
+@pytest.mark.pysages
 def test_perform_md_repeats_an_overflowed_pysages_cycle(tmp_path, monkeypatch):
     """A neighbour-list overflow in perform_md's first PySAGES cycle repeats it from the last
     accepted state and PySAGES result: the same run as without one. The discarded attempt's
@@ -853,6 +855,7 @@ def test_perform_md_repeats_an_overflowed_pysages_cycle(tmp_path, monkeypatch):
     _check("discarded CVs", np.loadtxt(discarded), ref[3][:5], 1e-9)
 
 
+@pytest.mark.pysages
 def test_flash_continues_a_perform_md_pysages_run(tmp_path, monkeypatch):
     """A PySAGES restart of perform_md continued by perform_md_flash, and by perform_md:
     the same run (the ABF state and the MD state carry over between the engines)."""
@@ -870,6 +873,7 @@ def test_flash_continues_a_perform_md_pysages_run(tmp_path, monkeypatch):
     _check("ABF Fsum", abf.Fsum, abf_ref.Fsum, 1e-8)
 
 
+@pytest.mark.pysages
 def test_flash_runs_pysages_in_nve(tmp_path, monkeypatch):
     """A harmonic bias in NVE on flash (the NVE state rebuilt after each cycle) gives
     perform_md's run."""
@@ -880,6 +884,7 @@ def test_flash_runs_pysages_in_nve(tmp_path, monkeypatch):
     _same_run(out, ref, 1e-9)
 
 
+@pytest.mark.pysages
 def test_flash_runs_pysages_in_float32_and_mixed(tmp_path, monkeypatch):
     """float32: flash gives perform_md's run. mixed (a float64 MD state around a float32 model,
     the default precision): both engines continue a float32 PySAGES restart of perform_md
@@ -906,6 +911,7 @@ def test_flash_runs_pysages_in_float32_and_mixed(tmp_path, monkeypatch):
     assert len(cv) == 10 and int(np.asarray(method_state.hist).sum()) == 25
 
 
+@pytest.mark.pysages
 def test_flash_runs_pysages_without_a_coordination_number(tmp_path, monkeypatch):
     """CVs that need no neighbour list (ionsitedistance finds the waters in the starting
     positions; distance_pbc) on 512 waters: flash gives perform_md's run."""
@@ -928,6 +934,7 @@ def test_flash_runs_pysages_without_a_coordination_number(tmp_path, monkeypatch)
     _same_run(out, ref, 1e-4)
 
 
+@pytest.mark.pysages
 def test_flash_pysages_falls_back_from_a_staged_mode(tmp_path, monkeypatch):
     """A system that only a staged memory mode fits: auto runs the PySAGES run on the
     neighbour-list potential, having written nothing on flash."""
@@ -940,6 +947,7 @@ def test_flash_pysages_falls_back_from_a_staged_mode(tmp_path, monkeypatch):
     assert len(cv) == 10 and int(np.asarray(method_state.hist).sum()) == 10
 
 
+@pytest.mark.pysages
 def test_flash_runs_chargeseparation_charge_sites_as_perform_md(tmp_path, monkeypatch):
     """chargeseparation with charge_sites: both engines take the neutral H counts from the
     input structure (same CVs); a PySAGES restart whose pysages_input differs from the
@@ -960,6 +968,7 @@ def test_flash_runs_chargeseparation_charge_sites_as_perform_md(tmp_path, monkey
         assert "PySAGES restart: cv[0].charge_sites in pysages_input is None" in log
 
 
+@pytest.mark.pysages
 def test_flash_saves_pysages_state_without_an_md_checkpoint(tmp_path, monkeypatch):
     """restart_pysages_save_path without restart_save_path: flash saves the PySAGES state
     alone, as perform_md does."""
@@ -1422,6 +1431,7 @@ def test_auto_falls_back_when_flash_fails_to_start(tmp_path, monkeypatch):
 
 
 @GPU
+@pytest.mark.pysages
 def test_flash_runs_pysages(tmp_path):
     """ABF (a coordination number and a distance) on 5,184 waters, continued from one
     checkpoint, both engines in the default precision (mixed: a float64 MD state around a

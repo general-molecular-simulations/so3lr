@@ -578,10 +578,13 @@ class TestPMEJaxMD:
 
         # d E / d eps_xy through the perturbation path (what quantity.stress uses)
         e01 = jnp.zeros((3, 3), dtype=DTYPE).at[0, 1].set(1.0)
-        analytic = jax.grad(lambda t: energy(box, perturbation=jnp.eye(3, dtype=DTYPE) + t * e01))(0.0)
+        analytic = jax.jit(
+            jax.grad(lambda t: energy(box, perturbation=jnp.eye(3, dtype=DTYPE) + t * e01))
+        )(0.0)
         # ... and by finite differences of the deformed box itself
         h = 1e-5
-        numeric = (energy((jnp.eye(3) + h * e01) @ box) - energy((jnp.eye(3) - h * e01) @ box)) / (2 * h)
+        energy_jit = jax.jit(lambda bx: energy(bx))
+        numeric = (energy_jit((jnp.eye(3) + h * e01) @ box) - energy_jit((jnp.eye(3) - h * e01) @ box)) / (2 * h)
         npt.assert_allclose(float(analytic), float(numeric), rtol=1e-4, atol=1e-6)
 
 
