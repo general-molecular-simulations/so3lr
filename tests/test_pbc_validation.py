@@ -371,31 +371,27 @@ def test_exact_neighbors_build_capacity_and_skin():
     np.testing.assert_array_equal(nb_local.idx_j_lr, nb_local.others)
     np.testing.assert_array_equal(nb_local.shifts_lr, nb_local.shifts)
 
-    # Capacity reuse when pair count still fits; growth when cell compresses and pair count exceeds cap.
+    # Capacity growth when cell compresses, and capacity reuse when pair count later shrinks
+    # (prev=nb_dense retains nb_dense's larger capacity, whereas a fresh build allocates smaller buffers).
     nb1 = exact_neighbors.build(atoms, cutoff=2.5, lr_cutoff=4.0, multiplier=1.5)
-    atoms_nudged = Atoms(
-        'H2',
-        positions=[[0.0, 0.0, 0.0], [1.05, 0.0, 0.0]],
-        cell=np.diag([4.0, 4.0, 4.0]),
-        pbc=[True, True, True],
-    )
-    nb2 = exact_neighbors.build(atoms_nudged, cutoff=2.5, lr_cutoff=4.0, prev=nb1, multiplier=1.5)
-    assert len(nb2.centers) == len(nb1.centers)
-    assert len(nb2.idx_i_lr) == len(nb1.idx_i_lr)
-
     atoms_dense = Atoms(
         'H2',
         positions=[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
         cell=np.diag([2.2, 2.2, 2.2]),
         pbc=[True, True, True],
     )
-    nb3 = exact_neighbors.build(atoms_dense, cutoff=2.5, lr_cutoff=4.0, prev=nb1, multiplier=1.5)
-    assert len(nb3.centers) > len(nb1.centers)
-    assert len(nb3.idx_i_lr) > len(nb1.idx_i_lr)
+    nb_dense = exact_neighbors.build(atoms_dense, cutoff=2.5, lr_cutoff=4.0, prev=nb1, multiplier=1.5)
+    assert len(nb_dense.centers) > len(nb1.centers)
+    assert len(nb_dense.idx_i_lr) > len(nb1.idx_i_lr)
     # Padded slots point to index N with zero shifts.
-    pad_mask = nb3.centers == len(atoms_dense)
+    pad_mask = nb_dense.centers == len(atoms_dense)
     assert np.any(pad_mask)
-    np.testing.assert_array_equal(nb3.shifts[pad_mask], 0)
+    np.testing.assert_array_equal(nb_dense.shifts[pad_mask], 0)
+
+    # Rebuilding the sparser structure with prev=nb_dense keeps the larger capacity for both lists.
+    nb_reused = exact_neighbors.build(atoms, cutoff=2.5, lr_cutoff=4.0, prev=nb_dense, multiplier=1.5)
+    assert len(nb_reused.centers) == len(nb_dense.centers) > len(nb1.centers)
+    assert len(nb_reused.idx_i_lr) == len(nb_dense.idx_i_lr) > len(nb1.idx_i_lr)
 
     # needs_exact accounts for skin: cell height 10.5 is OK for rc=4.5 (2*4.5=9 < 10.5 < 13.5),
     # but skin=0.8 raises effective rc to 5.3 (2*5.3=10.6 >= 10.5) -> True.

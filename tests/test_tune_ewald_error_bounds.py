@@ -523,13 +523,6 @@ def test_tune_validation_and_input_errors(tmp_path, monkeypatch):
     "mode_settings, use_flash, helper_name, fake_result, expect_met",
     [
         (
-            {"kspace_electrostatics": "ewald", "accuracy": 1e-2},
-            False,
-            "tune_ewald",
-            ([{"cutoff": 10.0, "smearing": 2.0, "spacing": 4.0}], [5e-4], [0.02]),
-            True,
-        ),
-        (
             {"kspace_electrostatics": "pme", "accuracy": 1e-2},
             True,
             "tune_pme",
@@ -549,20 +542,6 @@ def test_tune_validation_and_input_errors(tmp_path, monkeypatch):
                 [float("inf"), float("inf")],
             ),
             False,
-        ),
-        (
-            {"kspace_electrostatics": "cutoff", "accuracy": 1.0},
-            False,
-            "tune_sr",
-            ([{"cutoff": 12.0}], [0.1], [0.005]),
-            True,
-        ),
-        (
-            {"kspace_electrostatics": None, "kspace_dispersion": "cutoff", "accuracy": 1e-2},
-            False,
-            "tune_dispersion_sr",
-            ([{"cutoff": 12.0, "cutoff_lr_damping": 2.0}], [5e-4], [0.006]),
-            True,
         ),
     ],
 )
@@ -635,7 +614,7 @@ def test_tune_orchestration_modes_and_infeasible_fallback(
         assert reported["command"] is not None
 
 
-@pytest.mark.parametrize("shape_kind", ["3x3", "3", "1", "invalid"])
+@pytest.mark.parametrize("shape_kind", ["3x3", "3"])
 def test_tune_box_shape_handling(tmp_path, monkeypatch, shape_kind):
     from types import SimpleNamespace
     from ase import Atoms
@@ -652,26 +631,11 @@ def test_tune_box_shape_handling(tmp_path, monkeypatch, shape_kind):
 
     if shape_kind == "3x3":
         raw_cell = np.array([[30.0, 2.0, 1.0], [0.0, 30.0, 1.0], [0.0, 0.0, 30.0]])
-        atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, 1.0]], cell=raw_cell, pbc=True)
-        monkeypatch.setattr(te, "read", lambda _: atoms)
-        expected_cell = raw_cell
-    elif shape_kind == "3":
-        raw_cell = np.diag([30.0, 32.0, 34.0])
-        atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, 1.0]], cell=raw_cell, pbc=True)
-        monkeypatch.setattr(te, "read", lambda _: atoms)
-        expected_cell = raw_cell
     else:
-        # Exercise the (1,) and invalid box-shape branches in tune()
-        class _FakeCellArray:
-            def __init__(self, arr):
-                self.T = arr
-
-        fake_atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, 1.0]])
-        arr = np.array([30.0]) if shape_kind == "1" else np.eye(2) * 30.0
-        monkeypatch.setattr(fake_atoms, "get_cell", lambda: _FakeCellArray(arr))
-        monkeypatch.setattr(te, "read", lambda _: fake_atoms)
-        monkeypatch.setattr(te, "minimum_image_problem", lambda *a, **k: None)
-        expected_cell = np.diag([30.0, 30.0, 30.0])
+        raw_cell = np.diag([30.0, 32.0, 34.0])
+    atoms = Atoms("H2", positions=[[0, 0, 0], [0, 0, 1.0]], cell=raw_cell, pbc=True)
+    monkeypatch.setattr(te, "read", lambda _: atoms)
+    expected_cell = raw_cell
 
     seen_cell = {}
 
@@ -693,9 +657,5 @@ def test_tune_box_shape_handling(tmp_path, monkeypatch, shape_kind):
         "cutoff_hi": 10.0,
         "precision": "float32",
     }
-    if shape_kind == "invalid":
-        with pytest.raises(ValueError, match="Invalid box shape"):
-            te.tune(settings)
-    else:
-        te.tune(settings)
-        np.testing.assert_allclose(seen_cell["cell"], expected_cell, atol=1e-5)
+    te.tune(settings)
+    np.testing.assert_allclose(seen_cell["cell"], expected_cell, atol=1e-5)

@@ -463,7 +463,7 @@ def test_per_atom_shift_lse_shifts_and_avg_neighbors():
     npt.assert_allclose(avg_nb, (1.0 + 2.0 + 3.0 + 4.0) / 4.0, atol=1e-12)
 
 
-def test_checkpoint_utils_missing_dir_and_params_pkl_precedence(tmp_path):
+def test_checkpoint_utils_missing_dir_and_params_pkl_precedence(tmp_path, monkeypatch):
     """load_params_from_checkpoint raises on missing dir; load_params_from_workdir prefers params.pkl."""
     with pytest.raises(ValueError, match='does not exist'):
         checkpoint_utils.load_params_from_checkpoint(str(tmp_path / 'no_such_ckpt'))
@@ -474,12 +474,17 @@ def test_checkpoint_utils_missing_dir_and_params_pkl_precedence(tmp_path):
     with pytest.raises(ValueError, match='does not exist'):
         checkpoint_utils.load_params_from_workdir(str(empty_dir))
 
-    # params.pkl present -> loaded directly without touching checkpoints/.
+    # Both params.pkl and checkpoints/ present -> params.pkl wins without touching checkpoints/.
     workdir = tmp_path / 'with_pkl'
-    workdir.mkdir()
+    (workdir / 'checkpoints').mkdir(parents=True)
     expected = {'params': {'layer': np.array([1.0, 2.0, 3.0])}}
     with open(workdir / 'params.pkl', 'wb') as f:
         pickle.dump(expected, f)
 
+    monkeypatch.setattr(
+        checkpoint_utils,
+        'load_params_from_checkpoint',
+        lambda *a, **k: pytest.fail('should load params.pkl before falling back to checkpoints/'),
+    )
     loaded = checkpoint_utils.load_params_from_workdir(str(workdir))
     npt.assert_array_equal(loaded['params']['layer'], expected['params']['layer'])

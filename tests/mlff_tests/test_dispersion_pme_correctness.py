@@ -329,8 +329,28 @@ def test_padded_reciprocal_dispersion_has_finite_c6_gradients(do_ewald):
 
 
 def test_compute_avg_dispersion_coefficients_matches_manual_pair_average():
-    """compute_avg_dispersion_coefficients matches manual all-pairs Casimir-Polder average."""
+    """compute_avg_dispersion_coefficients matches independent reference values and manual N x N average."""
     with _enable_x64():
+        # Hard-coded independent reference values for single-species H (z=[1], h=1, c6r=1)
+        # and an O-H heteronuclear pair (z=[8, 1], h=[0.9, 0.8], c6r=[1.1, 0.7]).
+        c6_h, c8_h, c10_h = compute_avg_dispersion_coefficients(
+            jnp.array([1], dtype=jnp.int32),
+            jnp.array([1.0], dtype=jnp.float64),
+            jnp.array([1.0], dtype=jnp.float64),
+        )
+        npt.assert_allclose(float(c6_h), 6.916624000000, rtol=1e-9, atol=1e-12)
+        npt.assert_allclose(float(c8_h), 93.356395753209, rtol=1e-9, atol=1e-12)
+        npt.assert_allclose(float(c10_h), 1543.583310201117, rtol=1e-9, atol=1e-12)
+
+        c6_oh, c8_oh, c10_oh = compute_avg_dispersion_coefficients(
+            jnp.array([8, 1], dtype=jnp.int32),
+            jnp.array([0.9, 0.8], dtype=jnp.float64),
+            jnp.array([1.1, 0.7], dtype=jnp.float64),
+        )
+        npt.assert_allclose(float(c6_oh), 10.851676508661, rtol=1e-9, atol=1e-12)
+        npt.assert_allclose(float(c8_oh), 143.965849459993, rtol=1e-9, atol=1e-12)
+        npt.assert_allclose(float(c10_oh), 2341.954870194661, rtol=1e-9, atol=1e-12)
+
         z = jnp.array([8, 1, 1], dtype=jnp.int32)
         h = jnp.array([0.92, 0.78, 0.85], dtype=jnp.float64)
         c6r = jnp.array([1.15, 0.65, 0.72], dtype=jnp.float64)

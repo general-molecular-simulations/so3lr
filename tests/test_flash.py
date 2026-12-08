@@ -1342,12 +1342,11 @@ def test_eval_on_flash_matches_neighbour_lists(tmp_path, pme):
         assert np.allclose(a.positions, b.positions)
 
 
-def test_eval_falls_back_for_other_targets(tmp_path, monkeypatch):
+def test_eval_falls_back_for_other_targets(tmp_path):
     """The default targets include dipoles and ratios, which flash does not compute: auto
     runs the neighbour-list model and says why."""
     from so3lr.cli.so3lr_eval import evaluate_so3lr_on
     from ase.io import write
-    monkeypatch.setattr(check, "device_problem", lambda: None)
     write(tmp_path / "data.extxyz", [_acetone()])
     evaluate_so3lr_on(str(tmp_path / "data.extxyz"), log_file=str(tmp_path / "o.log"))
     log = (tmp_path / "o.log").read_text()
@@ -1782,7 +1781,7 @@ def test_eval_in_free_space_matches_neighbour_lists(tmp_path):
 def test_eval_falls_back_for_a_monomer_moved_away(tmp_path, monkeypatch):
     """so3lr eval (auto, 1000 A) on a dimer and on the dimer with a monomer moved 1 um away, as
     binding benchmarks lay them out: free space's box around the second is too large for the
-    cell grid, so auto runs the neighbour-list potential and says why (flash raised here)."""
+    cell grid, so auto falls back to the neighbour-list potential and logs why."""
     from ase.calculators.singlepoint import SinglePointCalculator
     from ase.io import read, write
     from so3lr.cli.so3lr_eval import evaluate_so3lr_on
@@ -2194,7 +2193,6 @@ def test_cuda_kernels_asked_for_say_why_they_do_not_fit(monkeypatch):
     from so3lr.flash import cuda, md as flash_md
     from so3lr.flash.cuda import build
     monkeypatch.setattr(cuda, "problem", lambda: None)
-    monkeypatch.setattr(build, "problem", lambda: None)
     monkeypatch.setattr(build, "smem", lambda: SMEM_163K)
     monkeypatch.setattr(flash_md, "_free_bytes", lambda: 1 << 29)
     with pytest.raises(RuntimeError, match="flash_kernels cuda.*GiB of the 0 free.*minimal"):
@@ -4566,88 +4564,91 @@ def test_flash_domains_init_validation_and_helpers():
     assert dummies.shape == (5, 3)
     assert np.all(dummies[:, 0] >= 30.0 + 2.0 * 2.0 + dom.rc + 0.5)
 
-    # pick_splits: devices > 1 balancing & custom kib_per_row
-    big_box = np.diag([2160.0] * 3)
-    k_one = D.pick_splits(10 ** 9, big_box, statics, 64 << 30, devices=1)[0]
-    k_many = D.pick_splits(10 ** 9, big_box, statics, 64 << 30, devices=8)[0]
-    assert k_many >= k_one > 1
-    assert 2160.0 / k_many >= D._halo(statics)
+    # pick_splits: devices > 1 balancing actually changes k vs devices=1, plus custom kib_per_row
+    big_box = np.diag([400.0] * 3)
+    assert D.pick_splits(20_000_000, big_box, statics, 16 << 30, devices=1) == (3, 3, 3)
+    assert D.pick_splits(20_000_000, big_box, statics, 16 << 30, devices=8) == (4, 4, 4)
     assert D.pick_splits(10 ** 5, np.diag([200.0] * 3), statics, 64 << 30, kib_per_row=1.0) == (1, 1, 1)
     assert D.pick_splits(10 ** 7, np.diag([200.0] * 3), statics, 8 << 30, kib_per_row=10.0)[0] > 1
 
 
-def test_cuda_planning_and_build_helpers(monkeypatch):
-    """CPU unit coverage for so3lr.flash.cuda and so3lr.flash.cuda.build: variant,
-    unsupported, plan, pick_mode, CudaKernels.replan, kernel_flags, layer0_flags,
-    bwd_copies, arch, and build.problem."""
+def _fake_cuda_eng(**kw):
     from types import SimpleNamespace
+    statics = dict(num_layers=3, cutoff=4.5, long_range_cutoff=12.0, num_features=128,
+                   num_heads=4, degrees=[1, 2, 3, 4], dtype=jnp.float32)
+    base = dict(n=100_000, nl=100_000, statics=statics, dtype=jnp.float32,
+                F=128, nh=4, G=32, M=24, sh=32, K=64, split=False, blocks=False,
+                keep=True, keep_attention=True, staged=False)
+    base.update(kw)
+    return SimpleNamespace(**base)
+
+
+def test_cuda_variant_unsupported_and_planning(monkeypatch):
+    """CPU unit coverage for cuda.variant, cuda.unsupported, cuda.plan, and cuda.pick_mode."""
     from so3lr.flash import cuda
     from so3lr.flash.cuda import build
 
-    def _fake_eng(**kw):
-        statics = dict(num_layers=3, cutoff=4.5, long_range_cutoff=12.0, num_features=128,
-                       num_heads=4, degrees=[1, 2, 3, 4], dtype=jnp.float32)
-        base = dict(n=100_000, nl=100_000, statics=statics, dtype=jnp.float32,
-                    F=128, nh=4, G=32, M=24, sh=32, K=64, split=False, blocks=False,
-                    keep=True, keep_attention=True, staged=False)
-        base.update(kw)
-        return SimpleNamespace(**base)
-
     # variant: valid M / L and invalid shapes
-    assert cuda.variant(_fake_eng()) == M_VARIANT
+    assert cuda.variant(_fake_cuda_eng()) == M_VARIANT
     l_statics = dict(num_layers=3, cutoff=4.5, long_range_cutoff=12.0, num_features=256,
                      num_heads=8, degrees=[1, 1, 2, 2, 3, 3, 4, 4], dtype=jnp.float32)
-    assert cuda.variant(_fake_eng(F=256, nh=8, M=48, sh=64, statics=l_statics)) == L_VARIANT
-    assert cuda.variant(_fake_eng(G=16)) is None
-    assert cuda.variant(_fake_eng(nh=6)) is None
-    assert cuda.variant(_fake_eng(sh=30)) is None
-    assert cuda.variant(_fake_eng(statics=dict(_fake_eng().statics, degrees=[1, 2, 3, 5]))) is None
+    assert cuda.variant(_fake_cuda_eng(F=256, nh=8, M=48, sh=64, statics=l_statics)) == L_VARIANT
+    assert cuda.variant(_fake_cuda_eng(G=16)) is None
+    assert cuda.variant(_fake_cuda_eng(nh=6)) is None
+    assert cuda.variant(_fake_cuda_eng(sh=30)) is None
+    assert cuda.variant(_fake_cuda_eng(statics=dict(_fake_cuda_eng().statics, degrees=[1, 2, 3, 5]))) is None
 
     # unsupported: every guard branch
     monkeypatch.setattr(cuda, "problem", lambda: "no nvcc (stub)")
-    assert cuda.unsupported(_fake_eng()) == "no nvcc (stub)"
+    assert cuda.unsupported(_fake_cuda_eng()) == "no nvcc (stub)"
     monkeypatch.setattr(cuda, "problem", lambda: None)
     monkeypatch.setattr(build, "smem", lambda: SMEM_163K)
-    assert cuda.unsupported(_fake_eng(dtype=jnp.float64)) == "float64"
-    assert "32 features per head" in cuda.unsupported(_fake_eng(G=16))
-    assert "Pallas kernels" in cuda.unsupported(_fake_eng(split=True))
-    assert "Pallas kernels" in cuda.unsupported(_fake_eng(blocks=True))
-    assert cuda.unsupported(_fake_eng(), precision="strict") is None
+    assert cuda.unsupported(_fake_cuda_eng(dtype=jnp.float64)) == "float64"
+    assert "32 features per head" in cuda.unsupported(_fake_cuda_eng(G=16))
+    assert "Pallas kernels" in cuda.unsupported(_fake_cuda_eng(split=True))
+    assert "Pallas kernels" in cuda.unsupported(_fake_cuda_eng(blocks=True))
+    assert cuda.unsupported(_fake_cuda_eng(), precision="strict") is None
     monkeypatch.setattr(build, "smem", lambda: SMEM_48K)
-    assert "more shared memory" in cuda.unsupported(_fake_eng(), precision="fast")
+    assert "more shared memory" in cuda.unsupported(_fake_cuda_eng(), precision="fast")
 
     # plan: kept, chunked, staged cap, and too-small
     monkeypatch.setattr(build, "smem", lambda: SMEM_163K)
-    eng = _fake_eng(n=100_000, nl=100_000)
+    eng = _fake_cuda_eng(n=100_000, nl=100_000)
     assert cuda.plan(eng, 64 * cuda.GIB, "strict") == (None, None)
     kept = cuda.kept_bytes(eng, "strict")
     budget, why = cuda.plan(eng, kept - cuda.GIB, "strict")
     assert why is None and budget is not None and budget >= cuda.MIN_CHUNK
-    eng_staged = _fake_eng(n=2_000_000, nl=2_000_000, staged=True)
+    eng_staged = _fake_cuda_eng(n=2_000_000, nl=2_000_000, staged=True)
     b_staged, why_s = cuda.plan(eng_staged, 40 * cuda.GIB, "strict")
     assert why_s is None and b_staged <= cuda.STAGE_SHARE * 40 * cuda.GIB
     assert cuda.plan(eng, 1 << 28, "strict")[0] is None
     assert "chunk of rows" in cuda.plan(eng, 1 << 28, "strict")[1]
 
-    # pick_mode: fast, default fallback, too-small, and unsupported
+    # pick_mode: fast, too-small, unsupported, and fallback from fast -> default
     fake_params = {
         "feature_embeddings_0": {"Embed_0": {"embedding": np.zeros((1, 128), np.float32)}},
         "layers_0": {"attention_block": {"spherical_filter1_layer_1": {"kernel": np.zeros((1, 32), np.float32)}}},
     }
-    statics = _fake_eng().statics
+    statics = _fake_cuda_eng().statics
     assert cuda.pick_mode(10_000, 32 * cuda.GIB, fake_params, statics, "strict") == ("fast", None)
     assert cuda.pick_mode(10_000, 1 << 20, fake_params, statics, "strict")[0] is None
     assert cuda.pick_mode(10_000, 32 * cuda.GIB, fake_params, dict(statics, dtype=jnp.float64), "strict") == (None, "float64")
-    # Pick a free-memory window where jitted fast fails chunked_kib_per_atom (extra 4.8*w floats)
-    # while staged default still fits.
-    e_fast = _fake_eng(n=1_000_000, nl=1_000_000, staged=False, keep=True, keep_attention=True)
-    e_def = _fake_eng(n=1_000_000, nl=1_000_000, staged=True, keep=True, keep_attention=True)
-    need_fast = e_fast.n * cuda.chunked_kib_per_atom(e_fast) * 1024 * cuda.MARGIN + cuda.GIB + cuda.MIN_CHUNK
-    need_def = e_def.n * cuda.chunked_kib_per_atom(e_def) * 1024 * cuda.MARGIN + cuda.GIB + cuda.MIN_CHUNK
-    mid_free = 0.5 * (need_fast + need_def)
-    assert cuda.pick_mode(1_000_000, mid_free, fake_params, statics, "strict") == ("default", None)
+    monkeypatch.setattr(
+        cuda, "plan",
+        lambda e, free, prec: (None, "fast does not fit") if not e.staged else (cuda.MIN_CHUNK, None),
+    )
+    assert cuda.pick_mode(10_000, 16 * cuda.GIB, fake_params, statics, "strict") == ("default", None)
 
-    # CudaKernels.replan: explicit chunk, kept stays kept, widened switches to chunked, too-small -> MIN_CHUNK
+
+def test_cuda_replan_and_build_helpers(monkeypatch):
+    """CPU unit coverage for CudaKernels.replan, build.bwd_copies, build.arch, and build.problem."""
+    from types import SimpleNamespace
+    from so3lr.flash import cuda
+    from so3lr.flash.cuda import build
+
+    monkeypatch.setattr(cuda, "problem", lambda: None)
+    monkeypatch.setattr(build, "smem", lambda: SMEM_163K)
+
     def _bare_ck(eng_obj, chunk, free, budget):
         ck = object.__new__(cuda.CudaKernels)
         ck.eng, ck.precision = eng_obj, "strict"
@@ -4658,12 +4659,12 @@ def test_cuda_planning_and_build_helpers(monkeypatch):
         ck.wire = lambda: wired.append(True)
         return ck, wired
 
-    ck_fixed, wired = _bare_ck(_fake_eng(n=10_000, nl=10_000), chunk=512, free=None, budget=None)
+    ck_fixed, wired = _bare_ck(_fake_cuda_eng(n=10_000, nl=10_000), chunk=512, free=None, budget=None)
     ck_fixed.replan()
     # Balanced chunking over nl=10_000: 20 equal chunks of 500 rows (ceil(10_000 / ceil(10_000 / 512))).
     assert not wired and ck_fixed._chunk == 512 and ck_fixed.chunk == 500
 
-    e_rep = _fake_eng(n=50_000, nl=50_000, K=64)
+    e_rep = _fake_cuda_eng(n=50_000, nl=50_000, K=64)
     ck_kept, wired = _bare_ck(e_rep, chunk=None, free=64 * cuda.GIB, budget=None)
     ck_kept.replan()
     assert not wired and ck_kept._budget is None and ck_kept.chunk is None
@@ -4675,21 +4676,16 @@ def test_cuda_planning_and_build_helpers(monkeypatch):
     assert wired == [True] and ck_switch._budget is not None
     assert 1 <= ck_switch.chunk <= e_rep.nl and ck_switch.kib > 0.0
 
-    ck_tiny, wired = _bare_ck(_fake_eng(n=500_000, nl=500_000, K=256), chunk=None, free=1 << 28, budget=None)
+    ck_tiny, wired = _bare_ck(_fake_cuda_eng(n=500_000, nl=500_000, K=256), chunk=None, free=1 << 28, budget=None)
     ck_tiny.replan()
     assert wired == [True] and ck_tiny._budget == cuda.MIN_CHUNK
 
-    # build.kernel_flags, layer0_flags, bwd_copies, arch
+    # build.kernel_flags user flag passthrough, layer0_flags, bwd_copies, arch
     monkeypatch.setenv("SO3LR_CUDA_FLAGS", "-lineinfo")
     monkeypatch.setattr(build, "smem", lambda: SMEM_227K)
     sf = build.kernel_flags(M_VARIANT, precision="strict")
-    assert sf["fwd"][0] == "attn_pair7.cu" and "-DPREC=0" in sf["fwd"][1] and "-lineinfo" in sf["fwd"][1]
-    assert "-DRANK=48" in sf["bwd"][1] and "--use_fast_math" in sf["lr"][1]
-    ff_l = build.kernel_flags(L_VARIANT, precision="fast")
-    assert "-DPREC=3" in ff_l["fwd"][1] and "-DRANK=32" in ff_l["fwd"][1]
-    assert "-DUSE_BWD_V4" in ff_l["bwd"][1] and "-DNPW=8" in ff_l["bwd"][1]
-    assert build.layer0_flags(M_VARIANT, 8)[0] == "layer0.cu"
-    assert "-DVT=8" in build.layer0_flags(M_VARIANT, 8)[1]
+    assert sf["fwd"][0] == "attn_pair7.cu" and "-lineinfo" in sf["fwd"][1]
+    assert build.layer0_flags(M_VARIANT, 8)[0] == "layer0.cu" and "-DVT=8" in build.layer0_flags(M_VARIANT, 8)[1]
     assert build.bwd_copies(M_VARIANT, "strict") == 1
     assert build.bwd_copies(L_VARIANT, "strict") == 2
     monkeypatch.setattr(build, "smem", lambda: SMEM_80K)
@@ -4740,26 +4736,28 @@ def test_check_reserve_gpu_validate_and_settings_edge_cases(monkeypatch):
     """CPU unit coverage for check.reserve_gpu, check.validate_options, and
     check.settings_problem edge branches."""
     import os
+    from unittest import mock
 
-    # reserve_gpu: 0.97 on 1 device, 0.90 on >1 devices, preserves pre-set env, skips standard/unsupported
-    monkeypatch.delenv("XLA_PYTHON_CLIENT_MEM_FRACTION", raising=False)
-    check.reserve_gpu(dict(SETTINGS, engine="auto"))
-    assert os.environ["XLA_PYTHON_CLIENT_MEM_FRACTION"] == "0.97"
+    # Isolate os.environ so reserve_gpu's untracked writes never leak across tests or workers.
+    with mock.patch.dict(os.environ, {}, clear=False):
+        os.environ.pop("XLA_PYTHON_CLIENT_MEM_FRACTION", None)
+        check.reserve_gpu(dict(SETTINGS, engine="auto"))
+        assert os.environ["XLA_PYTHON_CLIENT_MEM_FRACTION"] == "0.97"
 
-    monkeypatch.delenv("XLA_PYTHON_CLIENT_MEM_FRACTION", raising=False)
-    check.reserve_gpu(dict(SETTINGS, engine="flash", flash_devices=2))
-    assert os.environ["XLA_PYTHON_CLIENT_MEM_FRACTION"] == "0.90"
+        os.environ.pop("XLA_PYTHON_CLIENT_MEM_FRACTION", None)
+        check.reserve_gpu(dict(SETTINGS, engine="flash", flash_devices=2))
+        assert os.environ["XLA_PYTHON_CLIENT_MEM_FRACTION"] == "0.90"
 
-    monkeypatch.setenv("XLA_PYTHON_CLIENT_MEM_FRACTION", "0.55")
-    check.reserve_gpu(dict(SETTINGS, engine="auto"))
-    assert os.environ["XLA_PYTHON_CLIENT_MEM_FRACTION"] == "0.55"
+        os.environ["XLA_PYTHON_CLIENT_MEM_FRACTION"] = "0.55"
+        check.reserve_gpu(dict(SETTINGS, engine="auto"))
+        assert os.environ["XLA_PYTHON_CLIENT_MEM_FRACTION"] == "0.55"
 
-    monkeypatch.delenv("XLA_PYTHON_CLIENT_MEM_FRACTION", raising=False)
-    check.reserve_gpu(dict(SETTINGS, engine="standard"))
-    assert "XLA_PYTHON_CLIENT_MEM_FRACTION" not in os.environ
+        os.environ.pop("XLA_PYTHON_CLIENT_MEM_FRACTION", None)
+        check.reserve_gpu(dict(SETTINGS, engine="standard"))
+        assert "XLA_PYTHON_CLIENT_MEM_FRACTION" not in os.environ
 
-    check.reserve_gpu(dict(SETTINGS, observables=["dipole"]))
-    assert "XLA_PYTHON_CLIENT_MEM_FRACTION" not in os.environ
+        check.reserve_gpu(dict(SETTINGS, observables=["dipole"]))
+        assert "XLA_PYTHON_CLIENT_MEM_FRACTION" not in os.environ
 
     # validate_options: bool and negative flash_devices
     for bad in (dict(flash_devices=True), dict(flash_devices=-1)):

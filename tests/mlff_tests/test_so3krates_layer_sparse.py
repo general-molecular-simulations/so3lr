@@ -213,41 +213,44 @@ def _tiny_graph_inputs():
 
 
 def test_so3krates_layer_rms_norm_qk_norm_spherical_filter_and_msg_norm():
-    """Jitted checks for use_rms_norm, qk_norm, use_spherical_filter=False, and message_normalization."""
+    """Jitted checks testing use_rms_norm, qk_norm, use_spherical_filter=False, and
+    message_normalization independently so each option is verified directly."""
     inp = _tiny_graph_inputs()
     base_kw = dict(degrees=[1, 2], num_heads=2, num_features_head=4, use_spherical_filter=False)
 
-    # One shared param tree (use_spherical_filter=False, use_rms_norm=True has no LN params,
-    # qk_norm uses parameter-free functional_rms_norm) tested under a single jitted call:
-    # baseline vs (use_rms_norm + qk_norm + message_normalization='avg_num_neighbors').
+    # All four configurations share the exact same parameter tree (parameter-free RMSNorm/qk_norm).
     layer_base = SO3kratesLayerSparse(**base_kw)
-    layer_opts = SO3kratesLayerSparse(
-        **base_kw,
-        layer_normalization_1=True,
-        layer_normalization_2=True,
-        use_rms_norm=True,
-        qk_norm=True,
-        message_normalization='avg_num_neighbors',
-        avg_num_neighbors=6.0,
-    )
-    params = jax.jit(lambda k, kw: layer_opts.init(k, **kw))(jax.random.PRNGKey(0), inp)
+    layer_rms = SO3kratesLayerSparse(**base_kw, layer_normalization_1=True, layer_normalization_2=True, use_rms_norm=True)
+    layer_qk = SO3kratesLayerSparse(**base_kw, qk_norm=True)
+    layer_msg = SO3kratesLayerSparse(**base_kw, message_normalization='avg_num_neighbors', avg_num_neighbors=6.0)
+
+    params = jax.jit(lambda k, kw: layer_rms.init(k, **kw))(jax.random.PRNGKey(0), inp)
     assert 'layer_normalization_1' not in params['params']
     assert 'layer_normalization_2' not in params['params']
     assert 'spherical_filter1_layer_1' not in params['params']['attention_block']
     assert 'spherical_filter2_layer_1' not in params['params']['attention_block']
 
     @jax.jit
-    def _run_both(p, kw):
-        return layer_base.apply(p, **kw), layer_opts.apply(p, **kw)
+    def _run_all(p, kw):
+        return (
+            layer_base.apply(p, **kw),
+            layer_rms.apply(p, **kw),
+            layer_qk.apply(p, **kw),
+            layer_msg.apply(p, **kw),
+        )
 
-    out_base, out_opts = _run_both(params, inp)
-    for out in (out_base, out_opts):
+    out_base, out_rms, out_qk, out_msg = _run_all(params, inp)
+    for out in (out_base, out_rms, out_qk, out_msg):
         assert out['x'].shape == inp['x'].shape
         assert out['ev'].shape == inp['ev'].shape
         assert bool(jnp.all(jnp.isfinite(out['x'])))
         assert bool(jnp.all(jnp.isfinite(out['ev'])))
-    npt.assert_allclose(jnp.sqrt(jnp.mean(out_opts['x'] ** 2, axis=-1)), jnp.ones(4), atol=1e-4)
-    assert not jnp.allclose(out_opts['x'], out_base['x'])
+
+    # Each option independently alters the output relative to baseline (unmasked by LN2):
+    npt.assert_allclose(jnp.sqrt(jnp.mean(out_rms['x'] ** 2, axis=-1)), jnp.ones(4), atol=1e-4)
+    assert not jnp.allclose(out_rms['x'], out_base['x'])
+    assert not jnp.allclose(out_qk['x'], out_base['x']) or not jnp.allclose(out_qk['ev'], out_base['ev'])
+    assert not jnp.allclose(out_msg['x'], out_base['x']) and not jnp.allclose(out_msg['ev'], out_base['ev'])
 
     # functional_rms_norm used by qk_norm normalizes RMS along the feature axis.
     normed = functional_rms_norm(inp['x'])

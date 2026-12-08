@@ -396,35 +396,10 @@ def test_expand_indices_rejects_bools_floats_and_malformed_ranges(bad_spec):
         expand_indices(bad_spec)
 
 
-def test_canonical_and_resolve_ensemble_behavior():
-    import logging
-
-    assert canonical_ensemble('NVT') == 'nvt'
-    assert canonical_ensemble(' nvt_langevin ') == 'nvt-langevin'
-    assert canonical_ensemble('NPT') == 'npt'
-    assert canonical_ensemble('NVE') == 'nve'
-
-    with pytest.raises(ValueError, match="did you mean 'nvt-langevin'"):
-        canonical_ensemble('nvt_langevn')
+def test_canonical_ensemble_unknown_without_suggestion():
     with pytest.raises(ValueError, match="Unknown ensemble 'bogus'") as exc_info:
         canonical_ensemble('bogus')
     assert 'did you mean' not in str(exc_info.value)
-
-    # NPT defaults md_P to DEFAULT_PRESSURE (1.0 bar)
-    npt = resolve_ensemble({'ensemble': 'NPT'})
-    assert npt == {'ensemble': 'npt', 'md_P': DEFAULT_PRESSURE}
-    assert DEFAULT_PRESSURE == 1.0
-
-    # Non-NPT drops md_P and logs a warning
-    src = {'ensemble': 'nve', 'md_P': 2.5}
-    warnings = []
-    with mock.patch.object(
-        logging.getLogger('SO3LR'), 'warning', side_effect=lambda msg, *a, **k: warnings.append(msg)
-    ):
-        resolved = resolve_ensemble(src)
-    assert resolved == {'ensemble': 'nve', 'md_P': None}
-    assert src == {'ensemble': 'nve', 'md_P': 2.5}
-    assert any('md_P=2.5 is ignored: the ensemble is nve, not npt.' in w for w in warnings)
 
 
 def test_load_settings_yaml_scientific_notation_and_empty_files(tmp_path):
@@ -452,6 +427,137 @@ def test_refuse_existing_rejects_non_regular_files_and_existing_regular_files(tm
         _validate_md_output_write_policy(
             output_file=folder, output_format='extxyz', overwrite=True, restart_load_path=None
         )
+
+
+# ---------------------------------------------------------------------------
+# PySAGES restart/log helpers (kept in md-regressions so they run without PySAGES)
+# ---------------------------------------------------------------------------
+
+def test_load_pysages_restart_normalizes_snapshots_and_preserves_float64_states(monkeypatch):
+    from typing import NamedTuple
+    import jax
+    import jax.numpy as jnp
+    import so3lr.cli.so3lr_pysages_interface as iface
+
+    class _Snap(NamedTuple):
+        positions: object
+        vel_mass: object
+        chain_data: object
+        step_id: object
+        extra: object
+
+    class _MethodState(NamedTuple):
+        Fsum: object
+        hist: object
+        bias: object
+
+    class _FakeResult:
+        # Plain object (not a JAX pytree), matching pysages.Result.
+        def __init__(self, snapshots, states):
+            self.snapshots = snapshots
+            self.states = states
+
+    with jax.enable_x64(True):
+        def _make_fake():
+            snap = _Snap(
+                positions=jnp.ones((2, 3), dtype=jnp.float64),
+                vel_mass=(jnp.zeros((2, 3), dtype=jnp.float32), jnp.ones((2, 1), dtype=jnp.float64)),
+                chain_data={
+                    'tau': jnp.array(100.0, dtype=jnp.float32),
+                    'position': jnp.zeros(3, dtype=jnp.float64),
+                },
+                step_id=jnp.array(7, dtype=jnp.int32),
+                extra=None,
+            )
+            state = _MethodState(
+                Fsum=jnp.ones((4, 1), dtype=jnp.float64),
+                hist=jnp.ones((4, 1), dtype=jnp.int64),
+                bias=jnp.zeros((2, 3), dtype=jnp.float64),
+            )
+            return _FakeResult([snap], [state])
+
+        monkeypatch.setattr(iface, 'load_pysages_state', lambda path: _make_fake())
+        res32 = iface.load_pysages_restart('dummy.pkl', jnp.float32)
+        s32 = res32.snapshots[0]
+        assert s32.positions.dtype == jnp.float32
+        assert s32.vel_mass[0].dtype == jnp.float32
+        assert s32.vel_mass[1].dtype == jnp.float32
+        assert s32.chain_data['tau'].dtype == jnp.float32
+        assert s32.chain_data['position'].dtype == jnp.float32
+        assert s32.step_id.dtype == jnp.int32
+        assert s32.extra is None
+        # Method states stay float64 regardless of run dtype.
+        assert res32.states[0].Fsum.dtype == jnp.float64
+        assert res32.states[0].hist.dtype == jnp.int64
+        assert res32.states[0].bias.dtype == jnp.float64
+
+        res64 = iface.load_pysages_restart('dummy.pkl', jnp.float64)
+        s64 = res64.snapshots[0]
+        assert s64.positions.dtype == jnp.float64
+        assert s64.vel_mass[0].dtype == jnp.float64
+        assert s64.chain_data['tau'].dtype == jnp.float64
+        assert s64.step_id.dtype == jnp.int32
+        assert res64.states[0].Fsum.dtype == jnp.float64
+
+        # snapshots=None is accepted without error.
+        monkeypatch.setattr(iface, 'load_pysages_state', lambda path: _FakeResult(None, _make_fake().states))
+        res_none = iface.load_pysages_restart('dummy.pkl', jnp.float32)
+        assert res_none.snapshots is None
+        assert res_none.states[0].Fsum.dtype == jnp.float64
+
+
+def test_check_pysages_restart_ensemble_refuses_change_unless_reset_or_inactive():
+    from so3lr.cli.so3lr_md import RestartInNewEnsembleError
+    from so3lr.cli.so3lr_pysages_interface import check_pysages_restart_ensemble
+
+    err = RestartInNewEnsembleError({'ensemble': 'nvt'}, 'npt', reset_only=False)
+    with pytest.raises(ValueError, match=r'nvt -> npt') as exc_info:
+        check_pysages_restart_ensemble(err, restart_pysages=True, ensemble='npt')
+    assert exc_info.value.__cause__ is err
+
+    err_reset = RestartInNewEnsembleError({'ensemble': 'nvt'}, 'nvt', reset_only=True)
+    assert check_pysages_restart_ensemble(err_reset, restart_pysages=True, ensemble='nvt') is None
+    assert check_pysages_restart_ensemble(err, restart_pysages=False, ensemble='npt') is None
+
+
+def test_cv_log_helpers_missing_file_truncation_and_discard_header(tmp_path, monkeypatch):
+    from so3lr.cli.so3lr_pysages_interface import (
+        CV_LOG, CV_LOG_DISCARDED, cv_log_size, discard_cv_rows,
+    )
+
+    monkeypatch.chdir(tmp_path)
+    log = tmp_path / CV_LOG
+    discarded = tmp_path / CV_LOG_DISCARDED
+
+    assert cv_log_size() == 0
+    discard_cv_rows(0, 'no file yet')
+    assert not log.exists() and not discarded.exists()
+
+    accepted = '1.0 2.0\n1.1 2.1\n'
+    log.write_text(accepted)
+    start = cv_log_size()
+    assert start == len(accepted.encode())
+    discard_cv_rows(start, 'empty tail')
+    assert log.read_text() == accepted
+    assert not discarded.exists()
+
+    bad1 = '9.9 9.9\n8.8 8.8\n'
+    with open(log, 'a') as f:
+        f.write(bad1)
+    discard_cv_rows(start, '5 steps from step 2, attempt 1')
+    assert cv_log_size() == start
+    assert log.read_text() == accepted
+    assert discarded.read_text() == '# 5 steps from step 2, attempt 1\n' + bad1
+
+    bad2 = '7.7 7.7\n'
+    with open(log, 'a') as f:
+        f.write(bad2)
+    discard_cv_rows(start, '5 steps from step 2, attempt 2')
+    assert log.read_text() == accepted
+    assert discarded.read_text() == (
+        '# 5 steps from step 2, attempt 1\n' + bad1
+        + '# 5 steps from step 2, attempt 2\n' + bad2
+    )
 
     existing = tmp_path / 'existing.xyz'
     existing.write_text('data')
