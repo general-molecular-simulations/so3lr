@@ -32,7 +32,7 @@
 #include "xla/ffi/api/ffi.h"
 #if defined(__x86_64__) && defined(__AVX__)
 #include <immintrin.h>
-#define ATTN_NT 1                          // non-temporal stores (stream_row)
+#define ATTN_NT 1                          // non-temporal stores (stream_vstore)
 #elif defined(__aarch64__)
 #include <arm_neon.h>
 #endif
@@ -61,6 +61,8 @@ struct Params {
   // moff[e + 1]) (so3lr's layout; else the per-component loops)
   int moff[NH + 1];
   bool mrun = false;
+  bool yperm = false;
+  alignas(16) uint8_t md_tbl[M * 4];
 };
 
 template <typename T>
@@ -74,6 +76,22 @@ static void finish_params(Params<T>& p) {
     while (p.mrun && m < M && p.md[m] == e) ++m;
     p.moff[e + 1] = m;
   }
+  if constexpr (M == NY) {
+    uint32_t seen = 0;
+    bool ok = true;
+    for (int m = 0; m < M; ++m) {
+      const int y = p.yc[m];
+      if (y < 0 || y >= NY || (seen & (1u << y))) { ok = false; break; }
+      seen |= (1u << y);
+    }
+    p.yperm = ok && seen == ((1u << NY) - 1u);
+  }
+  if constexpr (NH <= 8) {
+    for (int m = 0; m < M; ++m) {
+      const int b = 4 * p.md[m];
+      for (int q = 0; q < 4; ++q) p.md_tbl[4 * m + q] = (uint8_t)(b + q);
+    }
+  }
 }
 
 // 32-byte vectors (dense.h): the filters' products with their sums in registers
@@ -86,26 +104,37 @@ static inline void vstore(T* p, V<T> v) { pstore(p, v); }
 template <typename T>
 static inline V<T> vsplat(T x) { return V<T>{} + x; }
 template <typename T>
-static inline T hsum(V<T> v) {                 // the lanes' sum (in lane order on non-NEON; pairwise on NEON f32)
+static inline T hsum(V<T> v) {                 // the lanes' sum (in lane order on non-NEON; pairwise on NEON)
 #if defined(__ARM_NEON)
   if constexpr (sizeof(T) == 4) {
     float32x4_t lo, hi;
     __builtin_memcpy(&lo, &v, 16);
     __builtin_memcpy(&hi, reinterpret_cast<const char*>(&v) + 16, 16);
     return vaddvq_f32(vaddq_f32(lo, hi));
+  } else if constexpr (sizeof(T) == 8) {
+    float64x2_t lo, hi;
+    __builtin_memcpy(&lo, &v, 16);
+    __builtin_memcpy(&hi, reinterpret_cast<const char*>(&v) + 16, 16);
+    return vaddvq_f64(vaddq_f64(lo, hi));
   }
 #endif
   T s = v[0];
   for (int k = 1; k < VW<T>; ++k) s += v[k];
   return s;
 }
-// the lane sums of four vectors (float32 with AVX or NEON)
+// the lane sums of four vectors (AVX or NEON)
 template <typename T>
 static inline void sum4(V<T> a, V<T> b, V<T> c, V<T> d, T* r) {
 #if defined(__AVX__)
   if constexpr (sizeof(T) == 4) {
     const __m256 t = _mm256_hadd_ps(_mm256_hadd_ps((__m256)a, (__m256)b), _mm256_hadd_ps((__m256)c, (__m256)d));
     _mm_storeu_ps((float*)r, _mm_add_ps(_mm256_castps256_ps128(t), _mm256_extractf128_ps(t, 1)));
+    return;
+  } else if constexpr (sizeof(T) == 8) {
+    const __m256d ab = _mm256_hadd_pd((__m256d)a, (__m256d)b);
+    const __m256d cd = _mm256_hadd_pd((__m256d)c, (__m256d)d);
+    _mm_storeu_pd((double*)r, _mm_add_pd(_mm256_castpd256_pd128(ab), _mm256_extractf128_pd(ab, 1)));
+    _mm_storeu_pd((double*)r + 2, _mm_add_pd(_mm256_castpd256_pd128(cd), _mm256_extractf128_pd(cd, 1)));
     return;
   }
 #elif defined(__ARM_NEON)
@@ -120,18 +149,29 @@ static inline void sum4(V<T> a, V<T> b, V<T> c, V<T> d, T* r) {
     const float32x4_t cd = vpaddq_f32(fold(c), fold(d));
     vst1q_f32((float*)r, vpaddq_f32(ab, cd));
     return;
+  } else if constexpr (sizeof(T) == 8) {
+    auto fold = [](V<double> v) {
+      float64x2_t lo, hi;
+      __builtin_memcpy(&lo, &v, 16);
+      __builtin_memcpy(&hi, reinterpret_cast<const char*>(&v) + 16, 16);
+      return vaddq_f64(lo, hi);
+    };
+    vst1q_f64((double*)r, vpaddq_f64(fold(a), fold(b)));
+    vst1q_f64((double*)r + 2, vpaddq_f64(fold(c), fold(d)));
+    return;
   }
 #endif
   r[0] = hsum<T>(a); r[1] = hsum<T>(b); r[2] = hsum<T>(c); r[3] = hsum<T>(d);
 }
 
-#if defined(DENSE_FAST_SIG)
+#if defined(DENSE_VEC_SIG)
 #define ATTN_FAST_SIG 1
-static inline void silu8(const float* pre, float* sg, float* h) {
-  const __m256 z = _mm256_loadu_ps(pre);
-  const __m256 s = psig8(z);
-  _mm256_storeu_ps(sg, s);
-  _mm256_storeu_ps(h, _mm256_mul_ps(z, s));
+template <typename T, bool NEED_H, bool NEED_SP>
+static inline void silu_vec(const T* pre, T* h, T* sp) {
+  const V<T> z = vload(pre);
+  const V<T> s = psig(z);
+  if constexpr (NEED_H) vstore(h, z * s);
+  if constexpr (NEED_SP) vstore(sp, s * (T(1) + z * (T(1) - s)));
 }
 #endif
 
@@ -155,14 +195,11 @@ static inline __m256 perm_g(__m256 g, const int32_t* md8) {
 // Panel-packed 2-vector column microkernel (64 B sequential stride, zero L1d power-of-2 set
 // conflicts) with MR=6/4/1 register blocking (12 accum + 2 weight + 1 bcast = 15/16 AVX2 YMMs).
 // gemm_packed is kept noinline so GCC dedicates all 16 YMMs to the GEMM with zero register spills.
-template <typename T, int K, int MR, bool ADD, typename RowA, typename RowC>
+template <typename T, int K, int MR, typename RowA, typename RowC>
 static inline __attribute__((always_inline)) void gemm_panel_mr(RowA row_a, const T* wp0, RowC row_c, int q0, int cb) {
   constexpr int W = VW<T>, BLK = 2 * W;
   V<T> acc[MR][2];
-  for (int m = 0; m < MR; ++m) {
-    if constexpr (ADD) { acc[m][0] = vload(row_c(q0 + m) + cb); acc[m][1] = vload(row_c(q0 + m) + cb + W); }
-    else               { acc[m][0] = V<T>{}; acc[m][1] = V<T>{}; }
-  }
+  for (int m = 0; m < MR; ++m) { acc[m][0] = V<T>{}; acc[m][1] = V<T>{}; }
   const T* wp = wp0;
   for (int k = 0; k < K; ++k, wp += BLK) {
     V<T> w0 = vload(wp), w1 = vload(wp + W);
@@ -179,48 +216,49 @@ static inline __attribute__((always_inline)) void gemm_panel_mr(RowA row_a, cons
   }
 }
 
-template <typename T, int K, int N, bool ADD, typename RowA, typename RowC>
+template <typename T, int K, int N, typename RowA, typename RowC>
 static __attribute__((noinline)) void gemm_packed(RowA row_a, const T* wp_all, RowC row_c, int np) {
   constexpr int BLK = 2 * VW<T>;
   if constexpr (N % BLK == 0) {
     for (int cb = 0; cb < N; cb += BLK) {
       const T* const wp0 = wp_all + (size_t)cb * K;
       int q0 = 0;
-      for (; q0 + 6 <= np; q0 += 6) gemm_panel_mr<T, K, 6, ADD>(row_a, wp0, row_c, q0, cb);
-      if (q0 + 4 <= np) { gemm_panel_mr<T, K, 4, ADD>(row_a, wp0, row_c, q0, cb); q0 += 4; }
-      for (; q0 < np; ++q0) gemm_panel_mr<T, K, 1, ADD>(row_a, wp0, row_c, q0, cb);
+      for (; q0 + 6 <= np; q0 += 6) gemm_panel_mr<T, K, 6>(row_a, wp0, row_c, q0, cb);
+      if (q0 + 4 <= np) { gemm_panel_mr<T, K, 4>(row_a, wp0, row_c, q0, cb); q0 += 4; }
+      for (; q0 < np; ++q0) gemm_panel_mr<T, K, 1>(row_a, wp0, row_c, q0, cb);
     }
     return;
   }
   for (int c = 0; c < N; ++c)
     for (int q = 0; q < np; ++q) {
-      T a = ADD ? row_c(q)[c] : T(0);
+      T a = T(0);
       for (int k = 0; k < K; ++k) a += row_a(q)[k] * wp_all[(size_t)k * N + c];
       row_c(q)[c] = a;
     }
 }
 
 template <typename T>
-static inline void gemm_h_wb_blk(const T (*h)[SH], const T* wb, T* const* w, int np) {
-  gemm_packed<T, SH, F, true>([&](int q) { return h[q]; }, wb, [&](int q) { return w[q]; }, np);
+static inline void gemm_h_wb_blk(const T (*h)[SH], const T* wb, T (*loc)[2 * F], int off, int np) {
+  gemm_packed<T, SH, F>([&](int q) { return h[q]; }, wb, [&](int q) { return loc[q] + off; }, np);
 }
 template <typename T>
 static inline void gemm_h_wb_pair(const T (*h1)[SH], const T (*h2)[SH], const T* wb1, const T* wb2,
-                                  T* const* w1, T* const* w2, int np) {
-  if (sme2::pair_gemm<T, true>(&h1[0][0], &h2[0][0], SH, wb1, wb2, SH, F, sme2::PtrsC<T>{w1}, sme2::PtrsC<T>{w2}, np))
+                                  T (*loc)[2 * F], int np) {
+  if (sme2::pair_gemm<T>(&h1[0][0], &h2[0][0], SH, wb1, wb2, SH, F,
+                         sme2::StridedC<T>{&loc[0][0], 2 * F}, sme2::StridedC<T>{&loc[0][F], 2 * F}, np))
     return;
-  gemm_h_wb_blk<T>(h1, wb1, w1, np);
-  gemm_h_wb_blk<T>(h2, wb2, w2, np);
+  gemm_h_wb_blk<T>(h1, wb1, loc, 0, np);
+  gemm_h_wb_blk<T>(h2, wb2, loc, F, np);
 }
 template <typename T>
 static inline void gemm_gt_wbt_blk(const T (*gt)[F], const T* wbt, T (*gh)[SH], int np) {
-  gemm_packed<T, F, SH, false>([&](int q) { return gt[q]; }, wbt, [&](int q) { return gh[q]; }, np);
+  gemm_packed<T, F, SH>([&](int q) { return gt[q]; }, wbt, [&](int q) { return gh[q]; }, np);
 }
 template <typename T>
 static inline void gemm_gt_wbt_pair(const T (*gt1)[F], const T (*gt2)[F], const T* wbt1, const T* wbt2,
                                     T (*gh1)[SH], T (*gh2)[SH], int np) {
-  if (sme2::pair_gemm<T, false>(&gt1[0][0], &gt2[0][0], F, wbt1, wbt2, F, SH,
-                                sme2::StridedC<T>{&gh1[0][0], SH}, sme2::StridedC<T>{&gh2[0][0], SH}, np))
+  if (sme2::pair_gemm<T>(&gt1[0][0], &gt2[0][0], F, wbt1, wbt2, F, SH,
+                         sme2::StridedC<T>{&gh1[0][0], SH}, sme2::StridedC<T>{&gh2[0][0], SH}, np))
     return;
   gemm_gt_wbt_blk<T>(gt1, wbt1, gh1, np);
   gemm_gt_wbt_blk<T>(gt2, wbt2, gh2, np);
@@ -232,7 +270,7 @@ static inline void prefetch_span(const void* p, size_t bytes) {
   for (size_t o = 0; o < bytes; o += cpupin::CACHE_LINE) __builtin_prefetch(c + o);
 }
 
-template <typename T>
+template <typename T, bool SAVE_DIFF>
 static inline __attribute__((always_inline)) void compute_ev_cin(const Params<T>& p, const T* evi, const T* evj,
                                                                  T* diff_q, T* cin) {
   if (p.mrun) {
@@ -240,7 +278,7 @@ static inline __attribute__((always_inline)) void compute_ev_cin(const Params<T>
       alignas(32) T sq[M];
       for (int m = 0; m < M; m += VW<T>) {
         const V<T> d = vload(evj + m) - vload(evi + m);
-        vstore(diff_q + m, d);
+        if constexpr (SAVE_DIFF) vstore(diff_q + m, d);
         vstore(sq + m, d * d);
       }
       for (int e = 0; e < NH; ++e) {
@@ -253,7 +291,7 @@ static inline __attribute__((always_inline)) void compute_ev_cin(const Params<T>
         T c2 = 0;
         for (int m = p.moff[e]; m < p.moff[e + 1]; ++m) {
           const T d = evj[m] - evi[m];
-          diff_q[m] = d;
+          if constexpr (SAVE_DIFF) diff_q[m] = d;
           c2 += d * d;
         }
         cin[e] = c2 * p.cdeg[e];
@@ -262,34 +300,33 @@ static inline __attribute__((always_inline)) void compute_ev_cin(const Params<T>
   } else {
     for (int e = 0; e < NH; ++e) cin[e] = 0;
     for (int m = 0; m < M; ++m) {
-      diff_q[m] = evj[m] - evi[m];
-      cin[p.md[m]] += diff_q[m] * diff_q[m];
+      const T d = evj[m] - evi[m];
+      if constexpr (SAVE_DIFF) diff_q[m] = d;
+      cin[p.md[m]] += d * d;
     }
     for (int e = 0; e < NH; ++e) cin[e] *= p.cdeg[e];
   }
 }
 
 // Filter evaluation for up to BP pairs {i, j} (i < j): per-degree |ev_j - ev_i|^2,
-// spherical MLP hidden layers (pre-activations + sigmoids kept), (W) w = h Wb + b + Hermite(rt),
-// and (DERIV) radial Hermite d/d(rt).
+// spherical MLP hidden layers ((W) h = silu(pre), (DERIV) sp = silu'(pre)),
+// and (W) spherical GEMM h Wb into loc. Callers fuse radial Hermite / d/d(rt) with their pass.
 template <typename T, bool W, bool DERIV, int BP>
 struct Batch {
   static constexpr int CAP = BP;
+  static constexpr bool SAVE_DIFF = W && DERIV;
   int np;
   int ii[BP], a[BP], b[BP], j[BP], pid[BP];   // the lower atom, its slot, j's slot of i, the partner, the pair
   T c[BP];
-  alignas(64) T diff[BP][M];
-  alignas(64) T pre1[BP][SH], pre2[BP][SH], sg1[BP][SH], sg2[BP][SH], h1[BP][SH], h2[BP][SH];
-  T* wst = nullptr;                      // (W) the kept filters: pair p's w1 at wst + 2 F p, w2 after (null: in loc)
-  bool stream = false;                   // (W) the filters in loc all the same, the caller streams them to wst
-  T *w1[BP], *w2[BP];                    // (W) the batch's rows there
-  alignas(64) T loc[W ? BP : 1][2 * F];  // (W) the filters in cache (no wst, or stream)
-  alignas(64) T dr1[DERIV ? BP : 1][F], dr2[DERIV ? BP : 1][F];
+  int i0_a[BP];
+  T uu_a[BP];
+  alignas(64) T diff[SAVE_DIFF ? BP : 1][M];
+  alignas(64) T h1[W ? BP : 1][SH], h2[W ? BP : 1][SH];
+  alignas(64) T sp1[DERIV ? BP : 1][SH], sp2[DERIV ? BP : 1][SH];
+  alignas(64) T loc[W ? BP : 1][2 * F];       // (W) spherical GEMM output h Wb in L1 cache
 
   inline void run(const Params<T>& p) {
-    const T h = p.spacing, inv_h = T(1) / h;
-    int i0_a[BP];
-    T uu_a[BP];
+    const T inv_h = T(1) / p.spacing;
     auto prep_pair = [&](int q, T* cin) {
       if constexpr (W || DERIV) {
         const T t = p.rt[a[q]] * inv_h;
@@ -300,15 +337,16 @@ struct Batch {
         uu_a[q] = t - i0f;
         if (q < 3) prefetch_span(p.tab + (size_t)i0 * 4 * F, sizeof(T) * 8 * F);
       }
-      if constexpr (W) {
-        if (wst && !stream) { w1[q] = wst + (size_t)pid[q] * 2 * F; w2[q] = w1[q] + F; }
-        else { w1[q] = loc[q]; w2[q] = loc[q] + F; }
-      }
-      compute_ev_cin(p, p.ev + (size_t)ii[q] * M, p.ev + (size_t)j[q] * M, diff[q], cin);
+      compute_ev_cin<T, SAVE_DIFF>(p, p.ev + (size_t)ii[q] * M, p.ev + (size_t)j[q] * M,
+                                   diff[SAVE_DIFF ? q : 0], cin);
     };
     // Phase 1: spherical hidden layers (vectorized ev_diff + wa/silu) & precompute table coords + prefetch
 #if defined(__ARM_NEON)
     if constexpr (std::is_same<T, float>::value && SH % 4 == 0) {
+      const float32x4_t one = vdupq_n_f32(1.0f);
+      auto sp4 = [&](float32x4_t x, float32x4_t sx) {
+        return vmulq_f32(sx, vfmaq_f32(one, x, vsubq_f32(one, sx)));
+      };
       alignas(64) float cin_a[BP][NH];
       for (int q = 0; q < np; ++q) prep_pair(q, cin_a[q]);
       int q = 0;
@@ -326,20 +364,24 @@ struct Batch {
             y0 = vfmaq_n_f32(y0, w2v, c0); y1 = vfmaq_n_f32(y1, w2v, c1);
             y2 = vfmaq_n_f32(y2, w2v, c2); y3 = vfmaq_n_f32(y3, w2v, c3);
           }
-          vst1q_f32(pre1[q] + s, x0); vst1q_f32(pre1[q + 1] + s, x1);
-          vst1q_f32(pre1[q + 2] + s, x2); vst1q_f32(pre1[q + 3] + s, x3);
           const float32x4_t sx0 = psig4(x0), sx1 = psig4(x1), sx2 = psig4(x2), sx3 = psig4(x3);
-          vst1q_f32(sg1[q] + s, sx0); vst1q_f32(sg1[q + 1] + s, sx1);
-          vst1q_f32(sg1[q + 2] + s, sx2); vst1q_f32(sg1[q + 3] + s, sx3);
-          vst1q_f32(h1[q] + s, vmulq_f32(x0, sx0)); vst1q_f32(h1[q + 1] + s, vmulq_f32(x1, sx1));
-          vst1q_f32(h1[q + 2] + s, vmulq_f32(x2, sx2)); vst1q_f32(h1[q + 3] + s, vmulq_f32(x3, sx3));
-          vst1q_f32(pre2[q] + s, y0); vst1q_f32(pre2[q + 1] + s, y1);
-          vst1q_f32(pre2[q + 2] + s, y2); vst1q_f32(pre2[q + 3] + s, y3);
+          if constexpr (W) {
+            vst1q_f32(h1[q] + s, vmulq_f32(x0, sx0)); vst1q_f32(h1[q + 1] + s, vmulq_f32(x1, sx1));
+            vst1q_f32(h1[q + 2] + s, vmulq_f32(x2, sx2)); vst1q_f32(h1[q + 3] + s, vmulq_f32(x3, sx3));
+          }
+          if constexpr (DERIV) {
+            vst1q_f32(sp1[q] + s, sp4(x0, sx0)); vst1q_f32(sp1[q + 1] + s, sp4(x1, sx1));
+            vst1q_f32(sp1[q + 2] + s, sp4(x2, sx2)); vst1q_f32(sp1[q + 3] + s, sp4(x3, sx3));
+          }
           const float32x4_t sy0 = psig4(y0), sy1 = psig4(y1), sy2 = psig4(y2), sy3 = psig4(y3);
-          vst1q_f32(sg2[q] + s, sy0); vst1q_f32(sg2[q + 1] + s, sy1);
-          vst1q_f32(sg2[q + 2] + s, sy2); vst1q_f32(sg2[q + 3] + s, sy3);
-          vst1q_f32(h2[q] + s, vmulq_f32(y0, sy0)); vst1q_f32(h2[q + 1] + s, vmulq_f32(y1, sy1));
-          vst1q_f32(h2[q + 2] + s, vmulq_f32(y2, sy2)); vst1q_f32(h2[q + 3] + s, vmulq_f32(y3, sy3));
+          if constexpr (W) {
+            vst1q_f32(h2[q] + s, vmulq_f32(y0, sy0)); vst1q_f32(h2[q + 1] + s, vmulq_f32(y1, sy1));
+            vst1q_f32(h2[q + 2] + s, vmulq_f32(y2, sy2)); vst1q_f32(h2[q + 3] + s, vmulq_f32(y3, sy3));
+          }
+          if constexpr (DERIV) {
+            vst1q_f32(sp2[q] + s, sp4(y0, sy0)); vst1q_f32(sp2[q + 1] + s, sp4(y1, sy1));
+            vst1q_f32(sp2[q + 2] + s, sp4(y2, sy2)); vst1q_f32(sp2[q + 3] + s, sp4(y3, sy3));
+          }
         }
       }
       for (; q < np; ++q) {
@@ -349,15 +391,77 @@ struct Batch {
             x = vfmaq_n_f32(x, vld1q_f32(p.wa1 + e * SH + s), cin_a[q][e]);
             y = vfmaq_n_f32(y, vld1q_f32(p.wa2 + e * SH + s), cin_a[q][e]);
           }
-          vst1q_f32(pre1[q] + s, x); vst1q_f32(pre2[q] + s, y);
           const float32x4_t sx = psig4(x), sy = psig4(y);
-          vst1q_f32(sg1[q] + s, sx); vst1q_f32(sg2[q] + s, sy);
-          vst1q_f32(h1[q] + s, vmulq_f32(x, sx)); vst1q_f32(h2[q] + s, vmulq_f32(y, sy));
+          if constexpr (W) {
+            vst1q_f32(h1[q] + s, vmulq_f32(x, sx)); vst1q_f32(h2[q] + s, vmulq_f32(y, sy));
+          }
+          if constexpr (DERIV) {
+            vst1q_f32(sp1[q] + s, sp4(x, sx)); vst1q_f32(sp2[q] + s, sp4(y, sy));
+          }
+        }
+      }
+    } else if constexpr (std::is_same<T, double>::value && SH % 2 == 0) {
+      const float64x2_t one = vdupq_n_f64(1.0);
+      auto sp2d = [&](float64x2_t x, float64x2_t sx) {
+        return vmulq_f64(sx, vfmaq_f64(one, x, vsubq_f64(one, sx)));
+      };
+      alignas(64) double cin_a[BP][NH];
+      for (int q = 0; q < np; ++q) prep_pair(q, cin_a[q]);
+      int q = 0;
+      for (; q + 4 <= np; q += 4) {
+        for (int s = 0; s < SH; s += 2) {
+          float64x2_t b1 = vld1q_f64(p.ba1 + s), b2 = vld1q_f64(p.ba2 + s);
+          float64x2_t x0 = b1, x1 = b1, x2 = b1, x3 = b1;
+          float64x2_t y0 = b2, y1 = b2, y2 = b2, y3 = b2;
+          for (int e = 0; e < NH; ++e) {
+            const float64x2_t w1v = vld1q_f64(p.wa1 + e * SH + s);
+            const float64x2_t w2v = vld1q_f64(p.wa2 + e * SH + s);
+            const double c0 = cin_a[q][e], c1 = cin_a[q + 1][e], c2 = cin_a[q + 2][e], c3 = cin_a[q + 3][e];
+            x0 = vfmaq_n_f64(x0, w1v, c0); x1 = vfmaq_n_f64(x1, w1v, c1);
+            x2 = vfmaq_n_f64(x2, w1v, c2); x3 = vfmaq_n_f64(x3, w1v, c3);
+            y0 = vfmaq_n_f64(y0, w2v, c0); y1 = vfmaq_n_f64(y1, w2v, c1);
+            y2 = vfmaq_n_f64(y2, w2v, c2); y3 = vfmaq_n_f64(y3, w2v, c3);
+          }
+          const float64x2_t sx0 = psig2d(x0), sx1 = psig2d(x1), sx2 = psig2d(x2), sx3 = psig2d(x3);
+          if constexpr (W) {
+            vst1q_f64(h1[q] + s, vmulq_f64(x0, sx0)); vst1q_f64(h1[q + 1] + s, vmulq_f64(x1, sx1));
+            vst1q_f64(h1[q + 2] + s, vmulq_f64(x2, sx2)); vst1q_f64(h1[q + 3] + s, vmulq_f64(x3, sx3));
+          }
+          if constexpr (DERIV) {
+            vst1q_f64(sp1[q] + s, sp2d(x0, sx0)); vst1q_f64(sp1[q + 1] + s, sp2d(x1, sx1));
+            vst1q_f64(sp1[q + 2] + s, sp2d(x2, sx2)); vst1q_f64(sp1[q + 3] + s, sp2d(x3, sx3));
+          }
+          const float64x2_t sy0 = psig2d(y0), sy1 = psig2d(y1), sy2 = psig2d(y2), sy3 = psig2d(y3);
+          if constexpr (W) {
+            vst1q_f64(h2[q] + s, vmulq_f64(y0, sy0)); vst1q_f64(h2[q + 1] + s, vmulq_f64(y1, sy1));
+            vst1q_f64(h2[q + 2] + s, vmulq_f64(y2, sy2)); vst1q_f64(h2[q + 3] + s, vmulq_f64(y3, sy3));
+          }
+          if constexpr (DERIV) {
+            vst1q_f64(sp2[q] + s, sp2d(y0, sy0)); vst1q_f64(sp2[q + 1] + s, sp2d(y1, sy1));
+            vst1q_f64(sp2[q + 2] + s, sp2d(y2, sy2)); vst1q_f64(sp2[q + 3] + s, sp2d(y3, sy3));
+          }
+        }
+      }
+      for (; q < np; ++q) {
+        for (int s = 0; s < SH; s += 2) {
+          float64x2_t x = vld1q_f64(p.ba1 + s), y = vld1q_f64(p.ba2 + s);
+          for (int e = 0; e < NH; ++e) {
+            x = vfmaq_n_f64(x, vld1q_f64(p.wa1 + e * SH + s), cin_a[q][e]);
+            y = vfmaq_n_f64(y, vld1q_f64(p.wa2 + e * SH + s), cin_a[q][e]);
+          }
+          const float64x2_t sx = psig2d(x), sy = psig2d(y);
+          if constexpr (W) {
+            vst1q_f64(h1[q] + s, vmulq_f64(x, sx)); vst1q_f64(h2[q] + s, vmulq_f64(y, sy));
+          }
+          if constexpr (DERIV) {
+            vst1q_f64(sp1[q] + s, sp2d(x, sx)); vst1q_f64(sp2[q] + s, sp2d(y, sy));
+          }
         }
       }
     } else
 #endif
     {
+      alignas(64) T pr1[SH], pr2[SH];
       for (int q = 0; q < np; ++q) {
         T cin[NH];
         prep_pair(q, cin);
@@ -368,87 +472,35 @@ struct Batch {
             x += cin[e] * p.wa1[e * SH + s];
             y += cin[e] * p.wa2[e * SH + s];
           }
-          pre1[q][s] = x; pre2[q][s] = y;
+          pr1[s] = x; pr2[s] = y;
         }
 #if defined(ATTN_FAST_SIG)
-        if constexpr (std::is_same<T, float>::value && SH % 8 == 0) {
-          for (int s = 0; s < SH; s += 8) {
-            silu8(pre1[q] + s, sg1[q] + s, h1[q] + s);
-            silu8(pre2[q] + s, sg2[q] + s, h2[q] + s);
+        if constexpr (SH % VW<T> == 0) {
+          for (int s = 0; s < SH; s += VW<T>) {
+            silu_vec<T, W, DERIV>(pr1 + s, h1[W ? q : 0] + s, sp1[DERIV ? q : 0] + s);
+            silu_vec<T, W, DERIV>(pr2 + s, h2[W ? q : 0] + s, sp2[DERIV ? q : 0] + s);
           }
         } else
 #endif
         {
 #pragma omp simd
           for (int s = 0; s < SH; ++s) {
-            const T x = T(1) / (T(1) + pexp(-pre1[q][s])), y = T(1) / (T(1) + pexp(-pre2[q][s]));
-            sg1[q][s] = x; sg2[q][s] = y;
-            h1[q][s] = pre1[q][s] * x; h2[q][s] = pre2[q][s] * y;
+            const T x = T(1) / (T(1) + pexp(-pr1[s])), y = T(1) / (T(1) + pexp(-pr2[s]));
+            if constexpr (W) { h1[q][s] = pr1[s] * x; h2[q][s] = pr2[s] * y; }
+            if constexpr (DERIV) {
+              sp1[q][s] = x * (T(1) + pr1[s] * (T(1) - x));
+              sp2[q][s] = y * (T(1) + pr2[s] * (T(1) - y));
+            }
           }
         }
       }
     }
-    // Phase 2: radial Hermite interpolation (split Ch1 / Ch2 -> zero register spills, lookahead prefetch)
-    if constexpr (W || DERIV) {
-      for (int q = 0; q < np; ++q) {
-        if (q + 3 < np) prefetch_span(p.tab + (size_t)i0_a[q + 3] * 4 * F, sizeof(T) * 8 * F);
-        const int i0 = i0_a[q];
-        const T uu = uu_a[q], u2 = uu * uu, u3 = u2 * uu;
-        const T *a0 = p.tab + (size_t)i0 * 4 * F, *b0 = a0 + F, *e0 = a0 + 2 * F, *f0 = a0 + 3 * F;
-        const T *a1 = a0 + 4 * F, *b1 = b0 + 4 * F, *e1 = e0 + 4 * F, *f1 = f0 + 4 * F;
-        if constexpr (W && DERIV) {
-          const T c0 = T(2) * u3 - T(3) * u2 + T(1), c1 = T(3) * u2 - T(2) * u3;
-          const T c2 = h * (u3 - T(2) * u2 + uu), c3 = h * (u3 - u2);
-          const T g0 = (T(6) * u2 - T(6) * uu) * inv_h;
-          const T g2 = T(3) * u2 - T(4) * uu + T(1), g3 = T(3) * u2 - T(2) * uu;
-          T *ow1 = w1[q], *od1 = dr1[q], *ow2 = w2[q], *od2 = dr2[q];
-          const T *bb1 = p.bb1, *bb2 = p.bb2;
-#pragma omp simd
-          for (int f = 0; f < F; ++f) {
-            const T x0 = a0[f], x1 = a1[f], y0 = b0[f], y1 = b1[f];
-            ow1[f] = bb1[f] + (c0 * x0 + c1 * x1 + c2 * y0 + c3 * y1);
-            od1[f] = g0 * (x0 - x1) + g2 * y0 + g3 * y1;
-          }
-#pragma omp simd
-          for (int f = 0; f < F; ++f) {
-            const T x0 = e0[f], x1 = e1[f], y0 = f0[f], y1 = f1[f];
-            ow2[f] = bb2[f] + (c0 * x0 + c1 * x1 + c2 * y0 + c3 * y1);
-            od2[f] = g0 * (x0 - x1) + g2 * y0 + g3 * y1;
-          }
-        } else if constexpr (W) {
-          const T c0 = T(2) * u3 - T(3) * u2 + T(1), c1 = T(3) * u2 - T(2) * u3;
-          const T c2 = h * (u3 - T(2) * u2 + uu), c3 = h * (u3 - u2);
-          T *ow1 = w1[q], *ow2 = w2[q];
-          const T *bb1 = p.bb1, *bb2 = p.bb2;
-#pragma omp simd
-          for (int f = 0; f < F; ++f) ow1[f] = bb1[f] + (c0 * a0[f] + c1 * a1[f] + c2 * b0[f] + c3 * b1[f]);
-#pragma omp simd
-          for (int f = 0; f < F; ++f) ow2[f] = bb2[f] + (c0 * e0[f] + c1 * e1[f] + c2 * f0[f] + c3 * f1[f]);
-        } else if constexpr (DERIV) {
-          const T g0 = (T(6) * u2 - T(6) * uu) * inv_h, g1 = -g0;
-          const T g2 = T(3) * u2 - T(4) * uu + T(1), g3 = T(3) * u2 - T(2) * uu;
-          T *od1 = dr1[q], *od2 = dr2[q];
-#pragma omp simd
-          for (int f = 0; f < F; ++f) od1[f] = g0 * a0[f] + g1 * a1[f] + g2 * b0[f] + g3 * b1[f];
-#pragma omp simd
-          for (int f = 0; f < F; ++f) od2[f] = g0 * e0[f] + g1 * e1[f] + g2 * f0[f] + g3 * f1[f];
-        }
-      }
-    }
-    // Phase 3: panel-packed GEMM over all np pairs
+    // Phase 2: panel-packed spherical GEMM directly into L1-resident loc (StridedC)
     if constexpr (W) {
-      gemm_h_wb_pair<T>(h1, h2, p.wb1, p.wb2, w1, w2, np);
+      gemm_h_wb_pair<T>(h1, h2, p.wb1, p.wb2, loc, np);
     }
   }
 };
-
-template <typename T>
-static inline T dot3(const T* a, const T* b, const T* c) {
-  T s = 0;
-#pragma omp simd reduction(+ : s)
-  for (int g = 0; g < G; ++g) s += a[g] * b[g] * c[g];
-  return s;
-}
 
 template <typename T>
 static inline T dot2(const T* a, const T* b) {
@@ -470,8 +522,8 @@ struct NoPre { inline void operator()(size_t, int) const {} };
 
 // Each unordered pair is evaluated once by its lower atom; pids maps slots to pair or halo-row IDs.
 template <typename T, bool W, bool DERIV, int BP, typename Zero, typename Body, typename Pre = NoPre>
-static inline void each_pair_batch(const Params<T>& p, int i0, int i1, Batch<T, W, DERIV, BP>& b, Zero zero, Body body,
-                                   Pre pre = Pre(), const int32_t* pids = nullptr) {
+static inline void each_pair_batch(const Params<T>& p, int i0, int i1, Batch<T, W, DERIV, BP>& b, Zero zero,
+                                   Body body, Pre pre = Pre(), const int32_t* pids = nullptr) {
   if (!pids) pids = p.pidx;                       // each pair's pid (the gather path: its index)
   b.np = 0;
   for (int i = i0; i < i1; ++i)
@@ -557,21 +609,25 @@ static inline bool stream_ok(const void* w, size_t row_bytes, size_t rows) {
 #endif
 }
 template <typename T>
-static inline void stream_row(T* dst, const T* src) {      // 2 F values (stream_ok)
+static inline void stream_vstore(T* dst, V<T> v) {      // 32-byte aligned non-temporal store (stream_ok)
 #if defined(ATTN_NT)
-  float* d = reinterpret_cast<float*>(dst);
-  const float* s = reinterpret_cast<const float*>(src);
-  for (size_t o = 0; o < sizeof(T) * 2 * F / sizeof(float); o += 8) _mm256_stream_ps(d + o, _mm256_load_ps(s + o));
-#elif defined(__aarch64__)
-  float* d = reinterpret_cast<float*>(dst);
-  const float* s = reinterpret_cast<const float*>(src);
-  for (size_t o = 0; o < sizeof(T) * 2 * F / sizeof(float); o += 8) {
-    const float32x4_t a = vld1q_f32(s + o), b = vld1q_f32(s + o + 4);
-    asm volatile("stnp %q0, %q1, [%2]" :: "w"(a), "w"(b), "r"(d + o) : "memory");
+  if constexpr (std::is_same<T, float>::value) {
+    __m256 mv; __builtin_memcpy(&mv, &v, sizeof(mv));
+    _mm256_stream_ps(reinterpret_cast<float*>(dst), mv);
+    return;
+  } else if constexpr (std::is_same<T, double>::value) {
+    __m256d mv; __builtin_memcpy(&mv, &v, sizeof(mv));
+    _mm256_stream_pd(reinterpret_cast<double*>(dst), mv);
+    return;
   }
-#else
-  std::memcpy(dst, src, sizeof(T) * 2 * F);
+#elif defined(__aarch64__)
+  float32x4_t a, b;
+  __builtin_memcpy(&a, &v, 16);
+  __builtin_memcpy(&b, reinterpret_cast<const char*>(&v) + 16, 16);
+  asm volatile("stnp %q1, %q2, [%3]" : "=m"(*reinterpret_cast<char (*)[32]>(dst)) : "w"(a), "w"(b), "r"(dst));
+  return;
 #endif
+  vstore(dst, v);
 }
 
 static inline void stream_fence() {
@@ -590,59 +646,119 @@ static void forward(const Params<T>& p, T* mx, T* mev, T* Wst, T* S) {
   const cpupin::Plan& pins = cpupin::plan(p.threads);
   Runs rp(p.n, p.threads), ra(p.n, p.threads);
   const bool stream = KEEP_W && stream_ok(Wst, sizeof(T) * 2 * F, (size_t)p.n * p.K / 2 + 1);
+  const T h_sp = p.spacing;
   cpupin::Barrier bar;
   par::run(p.threads, [&](int t, int nth) {
   cpupin::pin(pins, t);
   constexpr int BPG = DENSE_BP<T>;
-  Batch<T, true, false, BPG> b;
-  b.wst = KEEP_W ? Wst : nullptr;
-  b.stream = stream;
+  using FwdBatch = Batch<T, true, false, BPG>;
+  FwdBatch b;
   rp.claim(t, [&](int ch) {
     auto zero = [&](size_t a, int r) {
       for (int t = 0; t < S2; ++t) S[a * S2 + t] = 0;
       if (r >= 0) for (int t = 0; t < S2; ++t) S[(size_t)r * S2 + t] = 0;
     };
-    each_pair_batch(p, ch * CH, std::min(p.n, ch * CH + CH), b, zero, [&](Batch<T, true, false, BPG>& bb) {
+    auto run_fwd_batch = [&](auto stream_tag, FwdBatch& bb) {
+      constexpr bool DO_STREAM = decltype(stream_tag)::value;
+      // Fused radial Hermite + filter bias + attention score dots (+ direct / NT Wst write).
       for (int q = 0; q < bb.np; ++q) {
-        const size_t fi = (size_t)bb.ii[q] * F;
-        const T *q1i = p.q1 + fi, *k1i = p.k1 + fi, *q2i = p.q2 + fi, *k2i = p.k2 + fi;
-        const size_t fj = (size_t)bb.j[q] * F;
-        const T *q1j = p.q1 + fj, *k1j = p.k1 + fj, *q2j = p.q2 + fj, *k2j = p.k2 + fj;
+        if (q + 3 < bb.np) prefetch_span(p.tab + (size_t)bb.i0_a[q + 3] * 4 * F, sizeof(T) * 8 * F);
+        const int i0 = bb.i0_a[q];
+        const T uu = bb.uu_a[q], u2 = uu * uu, u3 = u2 * uu;
+        const T c1 = T(3) * u2 - T(2) * u3;
+        const T c2 = h_sp * (u3 - T(2) * u2 + uu), c3 = h_sp * (u3 - u2);
+        const T* __restrict__ a0 = p.tab + (size_t)i0 * 4 * F;
+        const T* __restrict__ b0 = a0 + F;
+        const T* __restrict__ e0 = a0 + 2 * F;
+        const T* __restrict__ f0 = a0 + 3 * F;
+        const T* __restrict__ a1 = a0 + 4 * F;
+        const T* __restrict__ b1 = b0 + 4 * F;
+        const T* __restrict__ e1 = e0 + 4 * F;
+        const T* __restrict__ f1 = f0 + 4 * F;
+        const T* __restrict__ l1 = bb.loc[q];
+        const T* __restrict__ l2 = bb.loc[q] + F;
+        const T* __restrict__ bb1 = p.bb1;
+        const T* __restrict__ bb2 = p.bb2;
+        T* __restrict__ dw1 = KEEP_W ? Wst + (size_t)bb.pid[q] * 2 * F : nullptr;
+        T* __restrict__ dw2 = KEEP_W ? dw1 + F : nullptr;
+        const size_t fi = (size_t)bb.ii[q] * F, fj = (size_t)bb.j[q] * F;
+        const T* __restrict__ q1i = p.q1 + fi;
+        const T* __restrict__ k1i = p.k1 + fi;
+        const T* __restrict__ q2i = p.q2 + fi;
+        const T* __restrict__ k2i = p.k2 + fi;
+        const T* __restrict__ q1j = p.q1 + fj;
+        const T* __restrict__ k1j = p.k1 + fj;
+        const T* __restrict__ q2j = p.q2 + fj;
+        const T* __restrict__ k2j = p.k2 + fj;
         T* sa = S + (size_t)bb.a[q] * S2;
         T* sb = S + (size_t)bb.b[q] * S2;
         if constexpr (G % VW<T> == 0) {
-          // a head's four dot products in one pass over its features (each w row loaded once),
-          // in lanes, their four reductions together (sum4)
-          const T *w1 = bb.w1[q], *w2 = bb.w2[q];
+          const V<T> vc1 = vsplat(c1), vc2 = vsplat(c2), vc3 = vsplat(c3);
+          V<T> a1s[NH], b1s[NH];
           for (int h = 0; h < NH; ++h) {
-            V<T> a1{}, a2{}, b1{}, b2{};
+            V<T> a1v{}, b1v{};
+            const int o = h * G;
             for (int g = 0; g < G; g += VW<T>) {
-              const int f = h * G + g;
-              const V<T> x1 = vload(w1 + f), x2 = vload(w2 + f);
-              a1 += vload(q1i + f) * x1 * vload(k1j + f);
-              a2 += vload(q2i + f) * x2 * vload(k2j + f);
-              b1 += vload(q1j + f) * x1 * vload(k1i + f);
-              b2 += vload(q2j + f) * x2 * vload(k2i + f);
+              const int f = o + g;
+              const V<T> x0 = vload(a0 + f);
+              const V<T> x1 = (vload(bb1 + f) + vload(l1 + f))
+                              + (x0 - vc1 * (x0 - vload(a1 + f)) + vc2 * vload(b0 + f) + vc3 * vload(b1 + f));
+              a1v += (vload(q1i + f) * vload(k1j + f)) * x1;
+              b1v += (vload(q1j + f) * vload(k1i + f)) * x1;
+              if constexpr (KEEP_W) {
+                if constexpr (DO_STREAM) stream_vstore(dw1 + f, x1);
+                else vstore(dw1 + f, x1);
+              }
+            }
+            a1s[h] = a1v; b1s[h] = b1v;
+          }
+          for (int h = 0; h < NH; ++h) {
+            V<T> a2v{}, b2v{};
+            const int o = h * G;
+            for (int g = 0; g < G; g += VW<T>) {
+              const int f = o + g;
+              const V<T> x0 = vload(e0 + f);
+              const V<T> x2 = (vload(bb2 + f) + vload(l2 + f))
+                              + (x0 - vc1 * (x0 - vload(e1 + f)) + vc2 * vload(f0 + f) + vc3 * vload(f1 + f));
+              a2v += (vload(q2i + f) * vload(k2j + f)) * x2;
+              b2v += (vload(q2j + f) * vload(k2i + f)) * x2;
+              if constexpr (KEEP_W) {
+                if constexpr (DO_STREAM) stream_vstore(dw2 + f, x2);
+                else vstore(dw2 + f, x2);
+              }
             }
             T r[4];
-            sum4<T>(a1, a2, b1, b2, r);
+            sum4<T>(a1s[h], a2v, b1s[h], b2v, r);
             sa[h] = r[0]; sa[NH + h] = r[1]; sb[h] = r[2]; sb[NH + h] = r[3];
           }
         } else {
           for (int h = 0; h < NH; ++h) {
             const int o = h * G;
-            sa[h] = dot3(q1i + o, bb.w1[q] + o, k1j + o);
-            sa[NH + h] = dot3(q2i + o, bb.w2[q] + o, k2j + o);
-            sb[h] = dot3(q1j + o, bb.w1[q] + o, k1i + o);
-            sb[NH + h] = dot3(q2j + o, bb.w2[q] + o, k2i + o);
+            T s1a = 0, s2a = 0, s1b = 0, s2b = 0;
+            for (int g = 0; g < G; ++g) {
+              const int f = o + g;
+              const T x1 = (bb1[f] + l1[f]) + (a0[f] - c1 * (a0[f] - a1[f]) + c2 * b0[f] + c3 * b1[f]);
+              const T x2 = (bb2[f] + l2[f]) + (e0[f] - c1 * (e0[f] - e1[f]) + c2 * f0[f] + c3 * f1[f]);
+              s1a += q1i[f] * x1 * k1j[f];
+              s2a += q2i[f] * x2 * k2j[f];
+              s1b += q1j[f] * x1 * k1i[f];
+              s2b += q2j[f] * x2 * k2i[f];
+              if constexpr (KEEP_W) { dw1[f] = x1; dw2[f] = x2; }
+            }
+            sa[h] = s1a; sa[NH + h] = s2a; sb[h] = s1b; sb[NH + h] = s2b;
           }
         }
-        if (bb.stream) stream_row(Wst + (size_t)bb.pid[q] * 2 * F, bb.loc[q]);
       }
-    }, [&](size_t, int r) {
-      __builtin_prefetch(S + (size_t)r * S2, 1);
-    }, KEEP_W ? p.pidx : p.rev);
-    if (b.stream) stream_fence();         // the streamed filters visible before the backward
+    };
+    auto pre_s = [&](size_t, int r) { __builtin_prefetch(S + (size_t)r * S2, 1); };
+    if (stream) {
+      each_pair_batch(p, ch * CH, std::min(p.n, ch * CH + CH), b, zero,
+                      [&](FwdBatch& bb) { run_fwd_batch(std::true_type{}, bb); }, pre_s, KEEP_W ? p.pidx : p.rev);
+      stream_fence();                     // the streamed filters visible before the backward
+    } else {
+      each_pair_batch(p, ch * CH, std::min(p.n, ch * CH + CH), b, zero,
+                      [&](FwdBatch& bb) { run_fwd_batch(std::false_type{}, bb); }, pre_s, KEEP_W ? p.pidx : p.rev);
+    }
   });
   par::barrier(bar, nth);
   ra.claim(t, [&](int ch) {
@@ -654,6 +770,34 @@ static void forward(const Params<T>& p, T* mx, T* mev, T* Wst, T* S) {
       for (int f = 0; f < F; ++f) ax[f] = 0;
       for (int m = 0; m < M; ++m) aev[m] = 0;
       int nb = 0;
+      constexpr int KBV = 4;
+      const T* v1b[KBV];
+      T av_w[KBV][NH];
+      int nbv = 0;
+      auto flush_v = [&]() {
+        for (int h = 0; h < NH; ++h) {
+          const int o = h * G;
+          if (nbv == 4) {
+            const V<T> w0 = vsplat(av_w[0][h]), w1 = vsplat(av_w[1][h]);
+            const V<T> w2 = vsplat(av_w[2][h]), w3 = vsplat(av_w[3][h]);
+            const T *p0 = v1b[0] + o, *p1 = v1b[1] + o, *p2 = v1b[2] + o, *p3 = v1b[3] + o;
+            for (int g = 0; g < G; g += VW<T>) {
+              V<T> acc0 = vload(ax + o + g) + w0 * vload(p0 + g);
+              V<T> acc1 = w1 * vload(p1 + g);
+              acc0 += w2 * vload(p2 + g);
+              acc1 += w3 * vload(p3 + g);
+              vstore(ax + o + g, acc0 + acc1);
+            }
+          } else {
+            for (int u = 0; u < nbv; ++u) {
+              const V<T> wu = vsplat(av_w[u][h]);
+              const T* pu = v1b[u] + o;
+              for (int g = 0; g < G; g += VW<T>) vstore(ax + o + g, vload(ax + o + g) + wu * vload(pu + g));
+            }
+          }
+        }
+        nbv = 0;
+      };
       auto flush = [&]() {
         ylm_s_batch<T, KB>(yk, ux, uy, uz, Yc, nb);
         for (int m = 0; m < M; ++m) {
@@ -673,16 +817,23 @@ static void forward(const Params<T>& p, T* mx, T* mev, T* Wst, T* S) {
         if (c == T(0) || p.rev[a] < 0) continue;
         const T* s = S + a * S2;
         const T* v1j = p.v1 + (size_t)p.nbr[a] * F;
-        for (int h = 0; h < NH; ++h) {
-          const T A = c * s[h];
+        if constexpr (G % VW<T> == 0) {
+          v1b[nbv] = v1j;
+          for (int h = 0; h < NH; ++h) av_w[nbv][h] = c * s[h];
+          if (++nbv == KBV) flush_v();
+        } else {
+          for (int h = 0; h < NH; ++h) {
+            const T A = c * s[h];
 #pragma omp simd
-          for (int g = 0; g < G; ++g) ax[h * G + g] += A * v1j[h * G + g];
+            for (int g = 0; g < G; ++g) ax[h * G + g] += A * v1j[h * G + g];
+          }
         }
         const T* uv = p.u + 3 * a;
         ux[nb] = uv[0]; uy[nb] = uv[1]; uz[nb] = uv[2];
         for (int e = 0; e < NH; ++e) w2[e][nb] = c * s[NH + e];
         if (++nb == KB) flush();
       }
+      if constexpr (G % VW<T> == 0) { if (nbv) flush_v(); }
       if (nb) flush();
       std::memcpy(mx + (size_t)i * F, ax, sizeof(T) * F);
       std::memcpy(mev + (size_t)i * M, aev, sizeof(T) * M);
@@ -705,25 +856,89 @@ static inline void bwd_b1_atom(const Params<T>& p, const YC<T>& yk, const T* S, 
     cpupin::prefetchw_span(grt + a0, sizeof(T) * p.K);
     cpupin::prefetchw_span(gu + 3 * a0, sizeof(T) * 3 * p.K);
   }
-  alignas(64) T ux[KB], uy[KB], uz[KB], cc[KB], s2[NH][KB], ga2[NH][KB], Yc[NY][KB], gYc[NY][KB], gx[KB], gy[KB], gz[KB];
+  alignas(64) T ux[KB], uy[KB], uz[KB], cc[KB], s2[NH][KB], cs2[NH][KB], ga2[NH][KB], Yc[NY][KB], gYc[NY][KB], gx[KB], gy[KB], gz[KB];
   int slot[KB];
   for (int f = 0; f < F; ++f) av1[f] = 0;
   const size_t fi = (size_t)i * F;
   const T *gXi = gmx + fi, *gEi = gmev + (size_t)i * M;
+  constexpr int KB1 = 4;
+  const T *v1b[KB1], *gxb[KB1];
+  T* gab[KB1];
+  T ab1[KB1][NH];
+  int nb1 = 0;
+  auto flush_b1 = [&]() {
+    for (int h = 0; h < NH; ++h) {
+      const int o = h * G;
+      V<T> d0{}, d1{}, d2{}, d3{};
+      if (nb1 == 4) {
+        const V<T> a0 = vsplat(ab1[0][h]), a1 = vsplat(ab1[1][h]);
+        const V<T> a2 = vsplat(ab1[2][h]), a3 = vsplat(ab1[3][h]);
+        const T *u0 = v1b[0] + o, *u1 = v1b[1] + o, *u2 = v1b[2] + o, *u3 = v1b[3] + o;
+        const T *x0 = gxb[0] + o, *x1 = gxb[1] + o, *x2 = gxb[2] + o, *x3 = gxb[3] + o;
+        for (int g = 0; g < G; g += VW<T>) {
+          const V<T> gx_v = vload(gXi + o + g);
+          V<T> av0 = vload(av1 + o + g) + a0 * vload(x0 + g);
+          V<T> av1_b = a1 * vload(x1 + g);
+          d0 += gx_v * vload(u0 + g);
+          d1 += gx_v * vload(u1 + g);
+          d2 += gx_v * vload(u2 + g);
+          d3 += gx_v * vload(u3 + g);
+          av0 += a2 * vload(x2 + g);
+          av1_b += a3 * vload(x3 + g);
+          vstore(av1 + o + g, av0 + av1_b);
+        }
+        T rr[4];
+        sum4<T>(d0, d1, d2, d3, rr);
+        gab[0][h] = rr[0]; gab[1][h] = rr[1]; gab[2][h] = rr[2]; gab[3][h] = rr[3];
+      } else {
+        for (int g = 0; g < G; g += VW<T>) {
+          const int f = o + g;
+          const V<T> gx_v = vload(gXi + f);
+          V<T> av = vload(av1 + f);
+          if (nb1 > 0) { d0 += gx_v * vload(v1b[0] + f); av += vsplat(ab1[0][h]) * vload(gxb[0] + f); }
+          if (nb1 > 1) { d1 += gx_v * vload(v1b[1] + f); av += vsplat(ab1[1][h]) * vload(gxb[1] + f); }
+          if (nb1 > 2) { d2 += gx_v * vload(v1b[2] + f); av += vsplat(ab1[2][h]) * vload(gxb[2] + f); }
+          vstore(av1 + f, av);
+        }
+        if (nb1 > 0) gab[0][h] = hsum<T>(d0);
+        if (nb1 > 1) gab[1][h] = hsum<T>(d1);
+        if (nb1 > 2) gab[2][h] = hsum<T>(d2);
+      }
+    }
+    nb1 = 0;
+  };
   int nb = 0;
   auto flush = [&]() {
+    if constexpr (G % VW<T> == 0) { if (nb1) flush_b1(); }
     ylm_s_batch<T, KB>(yk, ux, uy, uz, Yc, nb);
-    for (int e = 0; e < NH; ++e)
-      for (int tt = 0; tt < nb; ++tt) ga2[e][tt] = 0;
-    for (int y = 0; y < NY; ++y)
-      for (int tt = 0; tt < nb; ++tt) gYc[y][tt] = 0;
-    for (int m = 0; m < M; ++m) {
-      const int e = p.md[m], yc = p.yc[m];
-      const T g = gEi[m];
+    for (int e = 0; e < NH; ++e) {
 #pragma omp simd
       for (int tt = 0; tt < nb; ++tt) {
-        ga2[e][tt] += g * Yc[yc][tt];
-        gYc[yc][tt] += cc[tt] * s2[e][tt] * g;
+        ga2[e][tt] = 0;
+        cs2[e][tt] = cc[tt] * s2[e][tt];
+      }
+    }
+    if (p.yperm) {
+      for (int m = 0; m < M; ++m) {
+        const int e = p.md[m], yc = p.yc[m];
+        const T g = gEi[m];
+#pragma omp simd
+        for (int tt = 0; tt < nb; ++tt) {
+          ga2[e][tt] += g * Yc[yc][tt];
+          gYc[yc][tt] = cs2[e][tt] * g;
+        }
+      }
+    } else {
+      for (int y = 0; y < NY; ++y)
+        for (int tt = 0; tt < nb; ++tt) gYc[y][tt] = 0;
+      for (int m = 0; m < M; ++m) {
+        const int e = p.md[m], yc = p.yc[m];
+        const T g = gEi[m];
+#pragma omp simd
+        for (int tt = 0; tt < nb; ++tt) {
+          ga2[e][tt] += g * Yc[yc][tt];
+          gYc[yc][tt] += cs2[e][tt] * g;
+        }
       }
     }
     ylm_vjp_s_batch<T, KB>(yk, ux, uy, uz, gYc, gx, gy, gz, nb);
@@ -761,24 +976,18 @@ static inline void bwd_b1_atom(const Params<T>& p, const YC<T>& yk, const T* S, 
     const T *v1j = p.v1 + fj, *gXj = gmx + fj;
     const T* sr = S + (size_t)r * S2;
     const T cr = p.ce[r];
-    if constexpr (G % VW<T> == 0 && NH % 4 == 0) {
-      for (int h = 0; h < NH; h += 4) {
-        V<T> d[4] = {};
-        for (int e = 0; e < 4; ++e)
-          for (int g = 0; g < G; g += VW<T>) {
-            const int f = (h + e) * G + g;
-            d[e] += vload(gXi + f) * vload(v1j + f);
-          }
-        sum4<T>(d[0], d[1], d[2], d[3], ga + h);
-      }
+    if constexpr (G % VW<T> == 0) {
+      v1b[nb1] = v1j; gxb[nb1] = gXj; gab[nb1] = ga;
+      for (int h = 0; h < NH; ++h) ab1[nb1][h] = cr * sr[h];
+      if (++nb1 == KB1) flush_b1();
     } else {
       for (int h = 0; h < NH; ++h) ga[h] = dot2(gXi + h * G, v1j + h * G);
-    }
-    for (int h = 0; h < NH; ++h) {
-      const int o = h * G;
-      const T A = cr * sr[h];
+      for (int h = 0; h < NH; ++h) {
+        const int o = h * G;
+        const T A = cr * sr[h];
 #pragma omp simd
-      for (int g = 0; g < G; ++g) av1[o + g] += A * gXj[o + g];
+        for (int g = 0; g < G; ++g) av1[o + g] += A * gXj[o + g];
+      }
     }
     const T* uv = p.u + 3 * a;
     const T* s = S + a * S2;
@@ -787,24 +996,40 @@ static inline void bwd_b1_atom(const Params<T>& p, const YC<T>& yk, const T* S, 
     if (++nb == KB) flush();
   }
   if (nb) flush();
+  else if constexpr (G % VW<T> == 0) { if (nb1) flush_b1(); }
   std::memcpy(gv1 + fi, av1, sizeof(T) * F);
 }
 
 // Shared SiLU backward + per-degree gcin reduction (gather B2 & backward_hybrid).
+// sp1, sp2 hold precomputed silu'(pre1), silu'(pre2) from Batch::run.
 template <typename T>
-static inline __attribute__((always_inline)) void silu_gcin(const Params<T>& p, const T* pre1, const T* pre2,
-                                                            const T* sg1, const T* sg2, T* gh1, T* gh2, T* gcin) {
+static inline __attribute__((always_inline)) void silu_gcin(const Params<T>& p, const T* __restrict__ sp1,
+                                                            const T* __restrict__ sp2, T* __restrict__ gh1,
+                                                            T* __restrict__ gh2, T* __restrict__ gcin) {
   if constexpr (SH % VW<T> == 0) {
     constexpr int NV = SH / VW<T>;
-#if defined(__ARM_NEON)
-    if constexpr (NV > 4 && NH % 4 == 0) {
-      for (int k = 0; k < NV; ++k) {
-        const int sc = k * VW<T>;
-        const V<T> sa = vload(sg1 + sc), sb = vload(sg2 + sc);
-        vstore(gh1 + sc, vload(gh1 + sc) * (sa * (T(1) + vload(pre1 + sc) * (T(1) - sa))));
-        vstore(gh2 + sc, vload(gh2 + sc) * (sb * (T(1) + vload(pre2 + sc) * (T(1) - sb))));
+    if constexpr (NH % 4 == 0) {
+      // First 4 heads fuse gh*sp (writing back gh only when additional 4-head groups follow).
+      {
+        V<T> x0{}, x1{}, x2{}, x3{};
+        for (int k = 0; k < NV; ++k) {
+          const int sc = k * VW<T>;
+          const V<T> a = vload(gh1 + sc) * vload(sp1 + sc);
+          const V<T> b = vload(gh2 + sc) * vload(sp2 + sc);
+          if constexpr (NH > 4) {
+            vstore(gh1 + sc, a);
+            vstore(gh2 + sc, b);
+          }
+          x0 += a * vload(p.wa1 + 0 * SH + sc) + b * vload(p.wa2 + 0 * SH + sc);
+          x1 += a * vload(p.wa1 + 1 * SH + sc) + b * vload(p.wa2 + 1 * SH + sc);
+          x2 += a * vload(p.wa1 + 2 * SH + sc) + b * vload(p.wa2 + 2 * SH + sc);
+          x3 += a * vload(p.wa1 + 3 * SH + sc) + b * vload(p.wa2 + 3 * SH + sc);
+        }
+        T r[4];
+        sum4<T>(x0, x1, x2, x3, r);
+        for (int q = 0; q < 4; ++q) gcin[q] = T(2) * r[q] * p.cdeg[q];
       }
-      for (int e = 0; e < NH; e += 4) {
+      for (int e = 4; e < NH; e += 4) {
         V<T> x0{}, x1{}, x2{}, x3{};
         for (int k = 0; k < NV; ++k) {
           const int sc = k * VW<T>;
@@ -820,13 +1045,11 @@ static inline __attribute__((always_inline)) void silu_gcin(const Params<T>& p, 
       }
       return;
     }
-#endif
     V<T> g1[NV], g2[NV];
     for (int k = 0; k < NV; ++k) {
       const int sc = k * VW<T>;
-      const V<T> sa = vload(sg1 + sc), sb = vload(sg2 + sc);
-      g1[k] = vload(gh1 + sc) * (sa * (T(1) + vload(pre1 + sc) * (T(1) - sa)));
-      g2[k] = vload(gh2 + sc) * (sb * (T(1) + vload(pre2 + sc) * (T(1) - sb)));
+      g1[k] = vload(gh1 + sc) * vload(sp1 + sc);
+      g2[k] = vload(gh2 + sc) * vload(sp2 + sc);
     }
     for (int e = 0; e < NH; ++e) {
       V<T> x{};
@@ -837,9 +1060,8 @@ static inline __attribute__((always_inline)) void silu_gcin(const Params<T>& p, 
   } else {
 #pragma omp simd
     for (int sc = 0; sc < SH; ++sc) {
-      const T sa = sg1[sc], sb = sg2[sc];
-      gh1[sc] *= sa * (T(1) + pre1[sc] * (T(1) - sa));
-      gh2[sc] *= sb * (T(1) + pre2[sc] * (T(1) - sb));
+      gh1[sc] *= sp1[sc];
+      gh2[sc] *= sp2[sc];
     }
     for (int e = 0; e < NH; ++e) {
       T x = 0;
@@ -870,6 +1092,7 @@ static void backward_gather(const Params<T>& p, const T* Wst, const T* S, const 
     {
       using B2Batch = Batch<T, false, true, BPG>;
       B2Batch b;
+      const T inv_h = T(1) / p.spacing;
       alignas(64) T gt1[BPG][F], gt2[BPG][F], gh1[BPG][SH], gh2[BPG][SH];
       r2.claim(tid, [&](int ch) {
         auto zero = [&](size_t a, int r) {
@@ -880,45 +1103,65 @@ static void backward_gather(const Params<T>& p, const T* Wst, const T* S, const 
           }
         };
         each_pair_batch(p, ch * CH, std::min(p.n, ch * CH + CH), b, zero, [&](B2Batch& bb) {
+          // Fused radial Hermite derivative + B2 pair cotangents.
           for (int q = 0; q < bb.np; ++q) {
+            if (q + 3 < bb.np) prefetch_span(p.tab + (size_t)bb.i0_a[q + 3] * 4 * F, sizeof(T) * 8 * F);
+            const int i0 = bb.i0_a[q];
+            const T uu = bb.uu_a[q], u2 = uu * uu;
+            const T g0 = (T(6) * u2 - T(6) * uu) * inv_h;
+            const T g2 = T(3) * u2 - T(4) * uu + T(1), g3 = T(3) * u2 - T(2) * uu;
+            const T* __restrict__ a0 = p.tab + (size_t)i0 * 4 * F;
+            const T* __restrict__ b0 = a0 + F;
+            const T* __restrict__ e0 = a0 + 2 * F;
+            const T* __restrict__ f0 = a0 + 3 * F;
+            const T* __restrict__ a1 = a0 + 4 * F;
+            const T* __restrict__ b1 = b0 + 4 * F;
+            const T* __restrict__ e1 = e0 + 4 * F;
+            const T* __restrict__ f1 = f0 + 4 * F;
             const size_t fi = (size_t)bb.ii[q] * F, fj = (size_t)bb.j[q] * F;
-            const T *q1i = p.q1 + fi, *k1i = p.k1 + fi, *q2i = p.q2 + fi, *k2i = p.k2 + fi;
-            const T *q1j = p.q1 + fj, *k1j = p.k1 + fj, *q2j = p.q2 + fj, *k2j = p.k2 + fj;
+            const T* __restrict__ q1i = p.q1 + fi;
+            const T* __restrict__ k1i = p.k1 + fi;
+            const T* __restrict__ q2i = p.q2 + fi;
+            const T* __restrict__ k2i = p.k2 + fi;
+            const T* __restrict__ q1j = p.q1 + fj;
+            const T* __restrict__ k1j = p.k1 + fj;
+            const T* __restrict__ q2j = p.q2 + fj;
+            const T* __restrict__ k2j = p.k2 + fj;
+            T* __restrict__ gt1q = gt1[q];
+            T* __restrict__ gt2q = gt2[q];
             const T *ga = GA + (size_t)bb.a[q] * S2, *gb = GA + (size_t)bb.b[q] * S2;
             const T c = bb.c[q], cb = p.ce[bb.b[q]];
             T ra = 0, rb = 0;
             if constexpr (G % VW<T> == 0) {
-#if defined(__ARM_NEON)
+              const V<T> vg0 = vsplat(g0), vg2 = vsplat(g2), vg3 = vsplat(g3);
               V<T> va1{}, va2{}, vb1{}, vb2{};
-#else
-              V<T> va{}, vb{};
-#endif
               for (int h = 0; h < NH; ++h) {
-                const V<T> x1 = vsplat(c * ga[h]), x2 = vsplat(c * ga[NH + h]);
-                const V<T> y1 = vsplat(cb * gb[h]), y2 = vsplat(cb * gb[NH + h]);
+                const V<T> x1 = vsplat(c * ga[h]), y1 = vsplat(cb * gb[h]);
+                const int o = h * G;
                 for (int g = 0; g < G; g += VW<T>) {
-                  const int f = h * G + g;
-                  const V<T> o1 = x1 * vload(q1i + f) * vload(k1j + f), o2 = x2 * vload(q2i + f) * vload(k2j + f);
-                  const V<T> p1 = y1 * vload(q1j + f) * vload(k1i + f), p2 = y2 * vload(q2j + f) * vload(k2i + f);
-                  vstore(gt1[q] + f, o1 + p1);
-                  vstore(gt2[q] + f, o2 + p2);
-                  const V<T> d1 = vload(bb.dr1[q] + f), d2 = vload(bb.dr2[q] + f);
-#if defined(__ARM_NEON)
-                  va1 += o1 * d1; va2 += o2 * d2;
-                  vb1 += p1 * d1; vb2 += p2 * d2;
-#else
-                  va += o1 * d1 + o2 * d2;
-                  vb += p1 * d1 + p2 * d2;
-#endif
+                  const int f = o + g;
+                  const V<T> d1 = vg0 * (vload(a0 + f) - vload(a1 + f)) + vg2 * vload(b0 + f) + vg3 * vload(b1 + f);
+                  const V<T> o1 = x1 * (vload(q1i + f) * vload(k1j + f));
+                  const V<T> p1 = y1 * (vload(q1j + f) * vload(k1i + f));
+                  vstore(gt1q + f, o1 + p1);
+                  va1 += o1 * d1; vb1 += p1 * d1;
                 }
               }
-#if defined(__ARM_NEON)
+              for (int h = 0; h < NH; ++h) {
+                const V<T> x2 = vsplat(c * ga[NH + h]), y2 = vsplat(cb * gb[NH + h]);
+                const int o = h * G;
+                for (int g = 0; g < G; g += VW<T>) {
+                  const int f = o + g;
+                  const V<T> d2 = vg0 * (vload(e0 + f) - vload(e1 + f)) + vg2 * vload(f0 + f) + vg3 * vload(f1 + f);
+                  const V<T> o2 = x2 * (vload(q2i + f) * vload(k2j + f));
+                  const V<T> p2 = y2 * (vload(q2j + f) * vload(k2i + f));
+                  vstore(gt2q + f, o2 + p2);
+                  va2 += o2 * d2; vb2 += p2 * d2;
+                }
+              }
               T r[4];
               sum4<T>(va1, va2, vb1, vb2, r);
               ra = r[0] + r[1]; rb = r[2] + r[3];
-#else
-              ra = hsum<T>(va); rb = hsum<T>(vb);
-#endif
             } else {
               for (int h = 0; h < NH; ++h) {
                 const int o = h * G;
@@ -927,11 +1170,13 @@ static void backward_gather(const Params<T>& p, const T* Wst, const T* S, const 
 #pragma omp simd reduction(+ : sa, sb)
                 for (int g = 0; g < G; ++g) {
                   const int f = o + g;
+                  const T d1 = g0 * (a0[f] - a1[f]) + g2 * b0[f] + g3 * b1[f];
+                  const T d2 = g0 * (e0[f] - e1[f]) + g2 * f0[f] + g3 * f1[f];
                   const T o1 = x1 * q1i[f] * k1j[f], o2 = x2 * q2i[f] * k2j[f];
                   const T p1 = y1 * q1j[f] * k1i[f], p2 = y2 * q2j[f] * k2i[f];
                   gt1[q][f] = o1 + p1; gt2[q][f] = o2 + p2;
-                  sa += o1 * bb.dr1[q][f] + o2 * bb.dr2[q][f];
-                  sb += p1 * bb.dr1[q][f] + p2 * bb.dr2[q][f];
+                  sa += o1 * d1 + o2 * d2;
+                  sb += p1 * d1 + p2 * d2;
                 }
                 ra += sa; rb += sb;
               }
@@ -941,7 +1186,7 @@ static void backward_gather(const Params<T>& p, const T* Wst, const T* S, const 
           }
           gemm_gt_wbt_pair<T>(gt1, gt2, p.wbt1, p.wbt2, gh1, gh2, bb.np);
           for (int q = 0; q < bb.np; ++q)
-            silu_gcin(p, bb.pre1[q], bb.pre2[q], bb.sg1[q], bb.sg2[q], gh1[q], gh2[q], Gp + (size_t)bb.pid[q] * NH);
+            silu_gcin(p, bb.sp1[q], bb.sp2[q], gh1[q], gh2[q], Gp + (size_t)bb.pid[q] * NH);
         }, [&](size_t, int r) {
           __builtin_prefetch(GA + (size_t)r * S2);
           __builtin_prefetch(grt + r, 1);
@@ -960,31 +1205,72 @@ static void backward_gather(const Params<T>& p, const T* Wst, const T* S, const 
         for (int f = 0; f < F; ++f) aq1[f] = ak1[f] = aq2[f] = ak2[f] = 0;
         for (int m = 0; m < M; ++m) aev[m] = 0;
         const T* evi = p.ev + (size_t)i * M;
-#if defined(__ARM_NEON)
         constexpr bool B3_BATCH = (G % VW<T> == 0);
-        constexpr int KB3 = (F <= 128) ? 8 : 4;
+        constexpr int KB3 = (F <= 128) ? 4 : 2;
         const T *w1b[KB3], *w2b[KB3], *q1b[KB3], *k1b[KB3], *q2b[KB3], *k2b[KB3];
         T x1b[KB3][NH], x2b[KB3][NH], y1b[KB3][NH], y2b[KB3][NH];
         int nb3 = 0;
-        auto flush_b3 = [&]() {
+        auto flush_ch = [&](const T* const* wb, const T* const* qb, const T* const* kb,
+                            const T (*xb)[NH], const T (*yb)[NH], T* aq, T* ak) {
           for (int h = 0; h < NH; ++h) {
             const int o = h * G;
-            for (int g = 0; g < G; g += VW<T>) {
-              const int f = o + g;
-              V<T> sq1 = vload(aq1 + f), sq2 = vload(aq2 + f), sk1 = vload(ak1 + f), sk2 = vload(ak2 + f);
-              for (int u = 0; u < nb3; ++u) {
-                const V<T> w1v = vload(w1b[u] + f), w2v = vload(w2b[u] + f);
-                sq1 += vsplat(x1b[u][h]) * w1v * vload(k1b[u] + f);
-                sq2 += vsplat(x2b[u][h]) * w2v * vload(k2b[u] + f);
-                sk1 += vsplat(y1b[u][h]) * vload(q1b[u] + f) * w1v;
-                sk2 += vsplat(y2b[u][h]) * vload(q2b[u] + f) * w2v;
+            if constexpr (KB3 == 4) {
+              if (nb3 == 4) {
+                const V<T> x0 = vsplat(xb[0][h]), x1 = vsplat(xb[1][h]), x2 = vsplat(xb[2][h]), x3 = vsplat(xb[3][h]);
+                const V<T> y0 = vsplat(yb[0][h]), y1 = vsplat(yb[1][h]), y2 = vsplat(yb[2][h]), y3 = vsplat(yb[3][h]);
+                const T *w0 = wb[0] + o, *w1 = wb[1] + o, *w2 = wb[2] + o, *w3 = wb[3] + o;
+                const T *q0 = qb[0] + o, *q1 = qb[1] + o, *q2 = qb[2] + o, *q3 = qb[3] + o;
+                const T *k0 = kb[0] + o, *k1 = kb[1] + o, *k2 = kb[2] + o, *k3 = kb[3] + o;
+                for (int g = 0; g < G; g += VW<T>) {
+                  const V<T> wv0 = vload(w0 + g), wv1 = vload(w1 + g);
+                  V<T> sqa = vload(aq + o + g) + (x0 * wv0) * vload(k0 + g);
+                  V<T> ska = vload(ak + o + g) + (y0 * wv0) * vload(q0 + g);
+                  V<T> sqb = (x1 * wv1) * vload(k1 + g);
+                  V<T> skb = (y1 * wv1) * vload(q1 + g);
+                  const V<T> wv2 = vload(w2 + g), wv3 = vload(w3 + g);
+                  sqa += (x2 * wv2) * vload(k2 + g);
+                  ska += (y2 * wv2) * vload(q2 + g);
+                  sqb += (x3 * wv3) * vload(k3 + g);
+                  skb += (y3 * wv3) * vload(q3 + g);
+                  vstore(aq + o + g, sqa + sqb);
+                  vstore(ak + o + g, ska + skb);
+                }
+                continue;
               }
-              vstore(aq1 + f, sq1); vstore(aq2 + f, sq2); vstore(ak1 + f, sk1); vstore(ak2 + f, sk2);
+            }
+            if (nb3 == 2) {
+              const V<T> x0 = vsplat(xb[0][h]), x1 = vsplat(xb[1][h]);
+              const V<T> y0 = vsplat(yb[0][h]), y1 = vsplat(yb[1][h]);
+              const T *w0 = wb[0] + o, *w1 = wb[1] + o;
+              const T *q0 = qb[0] + o, *q1 = qb[1] + o;
+              const T *k0 = kb[0] + o, *k1 = kb[1] + o;
+              for (int g = 0; g < G; g += VW<T>) {
+                const V<T> wv0 = vload(w0 + g), wv1 = vload(w1 + g);
+                V<T> sq = vload(aq + o + g) + (x0 * wv0) * vload(k0 + g);
+                V<T> sk = vload(ak + o + g) + (y0 * wv0) * vload(q0 + g);
+                sq += (x1 * wv1) * vload(k1 + g);
+                sk += (y1 * wv1) * vload(q1 + g);
+                vstore(aq + o + g, sq);
+                vstore(ak + o + g, sk);
+              }
+            } else {
+              for (int u = 0; u < nb3; ++u) {
+                const V<T> xu = vsplat(xb[u][h]), yu = vsplat(yb[u][h]);
+                const T *wu = wb[u] + o, *qu = qb[u] + o, *ku = kb[u] + o;
+                for (int g = 0; g < G; g += VW<T>) {
+                  const V<T> wv = vload(wu + g);
+                  vstore(aq + o + g, vload(aq + o + g) + (xu * wv) * vload(ku + g));
+                  vstore(ak + o + g, vload(ak + o + g) + (yu * wv) * vload(qu + g));
+                }
+              }
             }
           }
+        };
+        auto flush_b3 = [&]() {
+          flush_ch(w1b, q1b, k1b, x1b, y1b, aq1, ak1);
+          flush_ch(w2b, q2b, k2b, x2b, y2b, aq2, ak2);
           nb3 = 0;
         };
-#endif
         for (int k = 0; k < p.K; ++k) {
           const size_t a = (size_t)i * p.K + k;
           if (k + LA < p.K && p.rev[a + LA] >= 0) {
@@ -1002,7 +1288,6 @@ static void backward_gather(const Params<T>& p, const T* Wst, const T* S, const 
           const T *ga = GA + a * S2, *gr = GA + (size_t)r * S2;
           const T cr = p.ce[r];
           const T *w1 = Wst + (size_t)pid * 2 * F, *w2 = w1 + F;
-#if defined(__ARM_NEON)
           if constexpr (B3_BATCH) {
             w1b[nb3] = w1; w2b[nb3] = w2;
             q1b[nb3] = p.q1 + fj; k1b[nb3] = p.k1 + fj; q2b[nb3] = p.q2 + fj; k2b[nb3] = p.k2 + fj;
@@ -1011,9 +1296,7 @@ static void backward_gather(const Params<T>& p, const T* Wst, const T* S, const 
               y1b[nb3][h] = cr * gr[h]; y2b[nb3][h] = cr * gr[NH + h];
             }
             if (++nb3 == KB3) flush_b3();
-          } else
-#endif
-          {
+          } else {
             const T *q1j = p.q1 + fj, *k1j = p.k1 + fj, *q2j = p.q2 + fj, *k2j = p.k2 + fj;
             for (int h = 0; h < NH; ++h) {
               const int o = h * G;
@@ -1030,18 +1313,29 @@ static void backward_gather(const Params<T>& p, const T* Wst, const T* S, const 
           }
           const T* gp = Gp + (size_t)pid * NH;
           const T* evj = p.ev + (size_t)j * M;
-#if defined(__ARM_NEON)
-          if constexpr (std::is_same<T, float>::value && M % 4 == 0) {
-            alignas(16) float gm[M];
-            if (p.mrun) {
-              for (int e = 0; e < NH; ++e)
-                for (int m = p.moff[e]; m < p.moff[e + 1]; ++m) gm[m] = gp[e];
-            } else {
-              for (int m = 0; m < M; ++m) gm[m] = gp[p.md[m]];
+#if defined(ATTN_PERM)
+          if constexpr (std::is_same<T, float>::value && M % 8 == 0 && NH <= 8) {
+            const __m256 g8 = load_g(gp);
+            for (int m = 0; m < M; m += 8) {
+              const __m256 diff = _mm256_sub_ps(_mm256_loadu_ps(evi + m), _mm256_loadu_ps(evj + m));
+              _mm256_storeu_ps(aev + m, _mm256_fmadd_ps(perm_g(g8, p.md + m), diff, _mm256_loadu_ps(aev + m)));
             }
-            for (int m = 0; m < M; m += 4)
-              vst1q_f32(aev + m, vfmaq_f32(vld1q_f32(aev + m), vld1q_f32(gm + m),
+          } else
+#elif defined(__ARM_NEON)
+          if constexpr (std::is_same<T, float>::value && M % 4 == 0 && NH == 4) {
+            const uint8x16_t gb = vreinterpretq_u8_f32(vld1q_f32(gp));
+            for (int m = 0; m < M; m += 4) {
+              const float32x4_t gm = vreinterpretq_f32_u8(vqtbl1q_u8(gb, vld1q_u8(p.md_tbl + 4 * m)));
+              vst1q_f32(aev + m, vfmaq_f32(vld1q_f32(aev + m), gm,
                                            vsubq_f32(vld1q_f32(evi + m), vld1q_f32(evj + m))));
+            }
+          } else if constexpr (std::is_same<T, float>::value && M % 4 == 0 && NH == 8) {
+            const uint8x16x2_t gb = {vreinterpretq_u8_f32(vld1q_f32(gp)), vreinterpretq_u8_f32(vld1q_f32(gp + 4))};
+            for (int m = 0; m < M; m += 4) {
+              const float32x4_t gm = vreinterpretq_f32_u8(vqtbl2q_u8(gb, vld1q_u8(p.md_tbl + 4 * m)));
+              vst1q_f32(aev + m, vfmaq_f32(vld1q_f32(aev + m), gm,
+                                           vsubq_f32(vld1q_f32(evi + m), vld1q_f32(evj + m))));
+            }
           } else
 #endif
           if (p.mrun) {
@@ -1053,9 +1347,7 @@ static void backward_gather(const Params<T>& p, const T* Wst, const T* S, const 
             for (int m = 0; m < M; ++m) aev[m] += gp[p.md[m]] * (evi[m] - evj[m]);
           }
         }
-#if defined(__ARM_NEON)
         if constexpr (B3_BATCH) { if (nb3) flush_b3(); }
-#endif
         std::memcpy(gq1 + fo, aq1, sizeof(T) * F); std::memcpy(gk1 + fo, ak1, sizeof(T) * F);
         std::memcpy(gq2 + fo, aq2, sizeof(T) * F); std::memcpy(gk2 + fo, ak2, sizeof(T) * F);
         std::memcpy(gev + (size_t)i * M, aev, sizeof(T) * M);
@@ -1077,7 +1369,25 @@ static inline void ev_back(const Params<T>& p, const T* g, const T* diff, T* ei,
     return;
   }
 #elif defined(__ARM_NEON)
-  if constexpr (std::is_same<T, float>::value) {
+  if constexpr (std::is_same<T, float>::value && M % 4 == 0 && NH == 4) {
+    const uint8x16_t gb = vreinterpretq_u8_f32(vld1q_f32(g));
+    for (int m = 0; m < M; m += 4) {
+      const float32x4_t gm = vreinterpretq_f32_u8(vqtbl1q_u8(gb, vld1q_u8(p.md_tbl + 4 * m)));
+      const float32x4_t v = vmulq_f32(gm, vld1q_f32(diff + m));
+      vst1q_f32(ei + m, vsubq_f32(vld1q_f32(ei + m), v));
+      vst1q_f32(ej + m, vaddq_f32(vld1q_f32(ej + m), v));
+    }
+    return;
+  } else if constexpr (std::is_same<T, float>::value && M % 4 == 0 && NH == 8) {
+    const uint8x16x2_t gb = {vreinterpretq_u8_f32(vld1q_f32(g)), vreinterpretq_u8_f32(vld1q_f32(g + 4))};
+    for (int m = 0; m < M; m += 4) {
+      const float32x4_t gm = vreinterpretq_f32_u8(vqtbl2q_u8(gb, vld1q_u8(p.md_tbl + 4 * m)));
+      const float32x4_t v = vmulq_f32(gm, vld1q_f32(diff + m));
+      vst1q_f32(ei + m, vsubq_f32(vld1q_f32(ei + m), v));
+      vst1q_f32(ej + m, vaddq_f32(vld1q_f32(ej + m), v));
+    }
+    return;
+  } else if constexpr (std::is_same<T, float>::value) {
     if (p.mrun) {
       for (int e = 0; e < NH; ++e) {
         const float32x4_t gv = vdupq_n_f32(g[e]);
@@ -1162,17 +1472,26 @@ static bool read_hsched(const int32_t* s, int64_t len, int n, int K, HSched& h) 
 constexpr int WB2 = 4 * F + M;
 
 template <typename T>
-static inline __attribute__((always_inline)) void b2_channel(const T* qi, const T* ki, const T* qj, const T* kj,
-                                                             const T* w, const T* dr, const T* ga, const T* gb,
-                                                             T ca, T cb, T* gt, T* iq, T* ik, T* bq, T* bk,
-                                                             V<T>& va, V<T>& vb) {
+static inline __attribute__((always_inline)) void b2_channel(
+    const T* __restrict__ qi, const T* __restrict__ ki, const T* __restrict__ qj, const T* __restrict__ kj,
+    const T* __restrict__ a0, const T* __restrict__ a1, const T* __restrict__ b0, const T* __restrict__ b1,
+    const T* __restrict__ bb, const T* __restrict__ loc,
+    T c1, T c2, T c3, T g0, T g2, T g3,
+    const T* __restrict__ ga, const T* __restrict__ gb,
+    T ca, T cb, T* __restrict__ gt, T* __restrict__ iq, T* __restrict__ ik, T* __restrict__ bq, T* __restrict__ bk,
+    V<T>& va, V<T>& vb) {
+  const V<T> vc1 = vsplat(c1), vc2 = vsplat(c2), vc3 = vsplat(c3);
+  const V<T> vg0 = vsplat(g0), vg2 = vsplat(g2), vg3 = vsplat(g3);
   for (int hh = 0; hh < NH; ++hh) {
     const V<T> X = vsplat(ca * ga[hh]), Y = vsplat(cb * gb[hh]);
     for (int g = 0; g < G; g += VW<T>) {
       const int f = hh * G + g;
+      const V<T> x0 = vload(a0 + f), dx = x0 - vload(a1 + f);
+      const V<T> y0 = vload(b0 + f), y1 = vload(b1 + f);
+      const V<T> u = (vload(bb + f) + vload(loc + f)) + (x0 - vc1 * dx + vc2 * y0 + vc3 * y1);
+      const V<T> e = vg0 * dx + vg2 * y0 + vg3 * y1;
       const V<T> qa = vload(qi + f), kb = vload(kj + f), qb = vload(qj + f), ka = vload(ki + f);
-      const V<T> u = vload(w + f), e = vload(dr + f);
-      const V<T> o = X * qa * kb, pp = Y * qb * ka;
+      const V<T> o = X * (qa * kb), pp = Y * (qb * ka);
       vstore(gt + f, o + pp);
       va += o * e; vb += pp * e;
       const V<T> xu = X * u, yu = Y * u;
@@ -1234,9 +1553,11 @@ static bool backward_hybrid(const Params<T>& p, const HSched& h, const T* S, con
       auto zero = [&](size_t a, int rev) {
         if (rev >= 0) { grt[a] = 0; grt[rev] = 0; }
       };
+      const T h_sp = p.spacing, inv_h = T(1) / h_sp;
       auto body = [&](Batch<T, true, true, BPH>& bb) {
         T* jev[BPH];
         for (int q = 0; q < bb.np; ++q) {
+          if (q + 3 < bb.np) prefetch_span(p.tab + (size_t)bb.i0_a[q + 3] * 4 * F, sizeof(T) * 8 * F);
           const int i = bb.ii[q], j = bb.j[q], a = bb.a[q], rev = bb.b[q];
           if (i != cur_i) {
             flush_i();
@@ -1255,6 +1576,14 @@ static bool backward_hybrid(const Params<T>& p, const HSched& h, const T* S, con
               cpupin::prefetchw_span(gq2 + fn, sizeof(T) * F); cpupin::prefetchw_span(gk2 + fn, sizeof(T) * F);
             }
           }
+          const int i0_t = bb.i0_a[q];
+          const T uu = bb.uu_a[q], u2 = uu * uu, u3 = u2 * uu;
+          const T c1 = T(3) * u2 - T(2) * u3;
+          const T c2 = h_sp * (u3 - T(2) * u2 + uu), c3 = h_sp * (u3 - u2);
+          const T g0 = (T(6) * u2 - T(6) * uu) * inv_h;
+          const T g2 = T(3) * u2 - T(4) * uu + T(1), g3 = T(3) * u2 - T(2) * uu;
+          const T *a0 = p.tab + (size_t)i0_t * 4 * F, *b0 = a0 + F, *e0 = a0 + 2 * F, *f0 = a0 + 3 * F;
+          const T *a1 = a0 + 4 * F, *b1 = b0 + 4 * F, *e1 = e0 + 4 * F, *f1 = f0 + 4 * F;
           const size_t fi = (size_t)i * F, fj = (size_t)j * F;
           const T *ga = GA + (size_t)a * S2, *gb = GA + (size_t)rev * S2;
           const T ca = bb.c[q], cb = p.ce[rev];
@@ -1268,29 +1597,34 @@ static bool backward_hybrid(const Params<T>& p, const HSched& h, const T* S, con
           T ra = 0, rb = 0;
           if constexpr (G % VW<T> == 0) {
             V<T> va{}, vb{};
-            b2_channel<T>(p.q1 + fi, p.k1 + fi, p.q1 + fj, p.k1 + fj, bb.w1[q], bb.dr1[q],
-                          ga, gb, ca, cb, gt1[q], iq1, ik1, bq1, bk1, va, vb);
-            b2_channel<T>(p.q2 + fi, p.k2 + fi, p.q2 + fj, p.k2 + fj, bb.w2[q], bb.dr2[q],
-                          ga + NH, gb + NH, ca, cb, gt2[q], iq2, ik2, bq2, bk2, va, vb);
+            b2_channel<T>(p.q1 + fi, p.k1 + fi, p.q1 + fj, p.k1 + fj, a0, a1, b0, b1, p.bb1, bb.loc[q],
+                          c1, c2, c3, g0, g2, g3, ga, gb, ca, cb, gt1[q], iq1, ik1, bq1, bk1, va, vb);
+            b2_channel<T>(p.q2 + fi, p.k2 + fi, p.q2 + fj, p.k2 + fj, e0, e1, f0, f1, p.bb2, bb.loc[q] + F,
+                          c1, c2, c3, g0, g2, g3, ga + NH, gb + NH, ca, cb, gt2[q], iq2, ik2, bq2, bk2, va, vb);
             ra = hsum<T>(va); rb = hsum<T>(vb);
           } else {
             const T *q1i = p.q1 + fi, *k1i = p.k1 + fi, *q2i = p.q2 + fi, *k2i = p.k2 + fi;
             const T *q1j = p.q1 + fj, *k1j = p.k1 + fj, *q2j = p.q2 + fj, *k2j = p.k2 + fj;
-            const T *w1 = bb.w1[q], *w2 = bb.w2[q], *d1 = bb.dr1[q], *d2 = bb.dr2[q];
+            const T *l1 = bb.loc[q], *l2 = bb.loc[q] + F, *bb1 = p.bb1, *bb2 = p.bb2;
             for (int hh = 0; hh < NH; ++hh) {
               const int o0 = hh * G;
               const T x1 = ca * ga[hh], x2 = ca * ga[NH + hh], y1 = cb * gb[hh], y2 = cb * gb[NH + hh];
               T s1 = 0, s2 = 0;
               for (int g = 0; g < G; ++g) {
                 const int f = o0 + g;
+                const T dx1 = a0[f] - a1[f], dx2 = e0[f] - e1[f];
+                const T w1 = (bb1[f] + l1[f]) + (a0[f] - c1 * dx1 + c2 * b0[f] + c3 * b1[f]);
+                const T w2 = (bb2[f] + l2[f]) + (e0[f] - c1 * dx2 + c2 * f0[f] + c3 * f1[f]);
+                const T d1 = g0 * dx1 + g2 * b0[f] + g3 * b1[f];
+                const T d2 = g0 * dx2 + g2 * f0[f] + g3 * f1[f];
                 const T o1 = x1 * q1i[f] * k1j[f], o2 = x2 * q2i[f] * k2j[f];
                 const T p1 = y1 * q1j[f] * k1i[f], p2 = y2 * q2j[f] * k2i[f];
                 gt1[q][f] = o1 + p1; gt2[q][f] = o2 + p2;
-                s1 += o1 * d1[f] + o2 * d2[f]; s2 += p1 * d1[f] + p2 * d2[f];
-                iq1[f] += x1 * w1[f] * k1j[f]; iq2[f] += x2 * w2[f] * k2j[f];
-                ik1[f] += y1 * q1j[f] * w1[f]; ik2[f] += y2 * q2j[f] * w2[f];
-                bq1[f] += y1 * w1[f] * k1i[f]; bq2[f] += y2 * w2[f] * k2i[f];
-                bk1[f] += x1 * q1i[f] * w1[f]; bk2[f] += x2 * q2i[f] * w2[f];
+                s1 += o1 * d1 + o2 * d2; s2 += p1 * d1 + p2 * d2;
+                iq1[f] += x1 * w1 * k1j[f]; iq2[f] += x2 * w2 * k2j[f];
+                ik1[f] += y1 * q1j[f] * w1; ik2[f] += y2 * q2j[f] * w2;
+                bq1[f] += y1 * w1 * k1i[f]; bq2[f] += y2 * w2 * k2i[f];
+                bk1[f] += x1 * q1i[f] * w1; bk2[f] += x2 * q2i[f] * w2;
               }
               ra += s1; rb += s2;
             }
@@ -1301,7 +1635,7 @@ static bool backward_hybrid(const Params<T>& p, const HSched& h, const T* S, con
         gemm_gt_wbt_pair<T>(gt1, gt2, p.wbt1, p.wbt2, gh1, gh2, bb.np);
         for (int q = 0; q < bb.np; ++q) {
           T gcin[NH];
-          silu_gcin(p, bb.pre1[q], bb.pre2[q], bb.sg1[q], bb.sg2[q], gh1[q], gh2[q], gcin);
+          silu_gcin(p, bb.sp1[q], bb.sp2[q], gh1[q], gh2[q], gcin);
           ev_back(p, gcin, bb.diff[q], gev + (size_t)bb.ii[q] * M, jev[q]);
         }
       };

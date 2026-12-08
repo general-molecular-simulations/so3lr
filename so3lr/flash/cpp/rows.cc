@@ -120,8 +120,13 @@ static inline int scan(const double* xs, const double* ys, const double* zs, con
       }
     const float64x2_t r2 = vfmaq_f64(vfmaq_f64(vmulq_f64(d[1], d[1]), d[0], d[0]), d[2], d[2]);
     const uint64x2_t ok = vandq_u64(vcltq_f64(r2, vc2), vcgtq_f64(r2, zero));
-    if (vgetq_lane_u64(ok, 0)) { if (m < cap) cand[m] = js[s]; ++m; }
-    if (vgetq_lane_u64(ok, 1)) { if (m < cap) cand[m] = js[s + 1]; ++m; }
+    // Branchless pack (cand has cap + 4 slots): eliminates mispredicted branches on ~15% hit rate.
+    const int ok0 = (int)(vgetq_lane_u64(ok, 0) & 1u);
+    const int ok1 = (int)(vgetq_lane_u64(ok, 1) & 1u);
+    cand[std::min(m, cap)] = js[s];
+    m += ok0;
+    cand[std::min(m, cap)] = js[s + 1];
+    m += ok1;
   }
 #else
   (void)ib;

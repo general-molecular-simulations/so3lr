@@ -178,6 +178,31 @@ inline int sysfs_int(int cpu, const char* what) {
   return v;
 }
 
+// Process-wide sysfs topology table built once via std::call_once so per-thread plan()/team_pkgs()
+// caches never re-open sysfs files across XLA threads or affinity changes.
+struct CpuTopo { int pkg, core; };
+inline CpuTopo read_cpu_topo(int c) {
+  int pkg = sysfs_int(c, "physical_package_id"), core = sysfs_int(c, "core_id");
+  return {pkg < 0 ? 0 : pkg, core < 0 ? c : core};
+}
+
+inline const std::vector<CpuTopo>& sysfs_topo() {
+  static std::once_flag once;
+  static std::vector<CpuTopo> tab;
+  std::call_once(once, [] {
+    long nconf = sysconf(_SC_NPROCESSORS_CONF);
+    int n = (nconf > 0 && nconf < CPU_SETSIZE) ? (int)nconf : CPU_SETSIZE;
+    tab.resize((size_t)n);
+    for (int c = 0; c < n; ++c) tab[(size_t)c] = read_cpu_topo(c);
+  });
+  return tab;
+}
+
+inline CpuTopo cpu_topo(int c) {
+  const auto& tab = sysfs_topo();
+  return (c >= 0 && (size_t)c < tab.size()) ? tab[(size_t)c] : read_cpu_topo(c);
+}
+
 // the CPUs of a mask ordered: one per physical core first (by package, the package with the
 // most of the mask's cores first, then by core: a core's chiplet's cores in a row), then the
 // cores' second hardware threads; and the number of cores. The packages by size: a team of one
@@ -188,9 +213,8 @@ inline void ordered_cpus(const cpu_set_t& set, std::vector<int>& out, int& cores
   std::vector<C> v;
   for (int c = 0; c < CPU_SETSIZE; ++c)
     if (CPU_ISSET(c, &set)) {
-      int pkg = sysfs_int(c, "physical_package_id"), core = sysfs_int(c, "core_id");
-      if (core < 0) { pkg = 0; core = c; }
-      v.push_back({c, pkg, core, 0, 0});
+      const CpuTopo tp = cpu_topo(c);
+      v.push_back({c, tp.pkg, tp.core, 0, 0});
     }
   std::sort(v.begin(), v.end(), [](const C& a, const C& b) {
     return a.pkg != b.pkg ? a.pkg < b.pkg : (a.core != b.core ? a.core < b.core : a.cpu < b.cpu); });
@@ -321,6 +345,14 @@ struct MmapAlloc {
 template <typename X>
 using tvector = std::vector<X, MmapAlloc<X>>;
 
+// Round element count up to a stride whose byte size is an odd multiple of 128 B, preventing
+// multi-array L1D cache-set aliasing on 4 KiB and 16 KiB set-associative caches.
+template <typename X>
+inline size_t stagger_stride(size_t n) {
+  const size_t blk = 256 / sizeof(X);
+  return ((n + blk - 1) & ~(blk - 1)) + (128 / sizeof(X));
+}
+
 // the calling thread's own array of at least n X, kept (grown, never shrunk) between calls; Tag
 // tells a caller's arrays apart. Its contents are left from the last use (not zeroed).
 template <typename X, typename Tag>
@@ -419,7 +451,7 @@ inline std::vector<int> team_pkgs(int threads) {
     pk.assign((size_t)threads, 0);
     multi = false;
     for (int t = 0; t < threads && !ordered.empty(); ++t) {
-      pk[(size_t)t] = sysfs_int(ordered[std::min<size_t>((size_t)t, ordered.size() - 1)], "physical_package_id");
+      pk[(size_t)t] = cpu_topo(ordered[std::min<size_t>((size_t)t, ordered.size() - 1)]).pkg;
       multi = multi || pk[(size_t)t] != pk[0];
     }
     last = set;
