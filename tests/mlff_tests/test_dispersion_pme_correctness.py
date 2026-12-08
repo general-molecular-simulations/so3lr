@@ -1,5 +1,7 @@
 """Scientific regression tests for the dispersion-PME decomposition."""
 
+import functools
+
 import flax.linen as nn
 import jax
 import jax.numpy as jnp
@@ -112,8 +114,11 @@ def _kspace_energies(*, legacy):
     else:
         inputs['c6_ratios'] = jnp.ones(2)
 
-    variables = module.init(jax.random.key(0), inputs)
-    single = jnp.sum(module.apply(variables, inputs)['dispersion_energy_kspace'])
+    assert jax.eval_shape(module.init, jax.random.key(0), inputs) == {}
+    variables = {}
+    single = jax.jit(lambda x: jnp.sum(module.apply(variables, x)['dispersion_energy_kspace']))(
+        inputs
+    )
 
     batched_inputs = dict(inputs)
     batched_inputs.update({
@@ -122,11 +127,9 @@ def _kspace_energies(*, legacy):
         'graph_mask': jnp.array([True]),
     })
     bound_module = module.bind(variables)
-    batched = jnp.sum(
-        _batched_kspace_dispersion(
-            bound_module, batched_inputs
-        )['dispersion_energy_kspace']
-    )
+    batched = jax.jit(
+        lambda x: jnp.sum(_batched_kspace_dispersion(bound_module, x)['dispersion_energy_kspace'])
+    )(batched_inputs)
     return float(single), float(batched)
 
 
@@ -166,14 +169,16 @@ def _heteronuclear_kspace_case(*, do_ewald, grid_size):
         'atomic_numbers': jnp.array([1, 8]),
         'predicted_c6_ratios': jnp.array([0.8, 1.3]),
     }
-    variables = module.init(jax.random.key(0), inputs)
-    return module, variables, inputs
+    return module, {}, inputs
 
 
 def _energy_and_forces(per_atom, positions):
-    """Per-atom energies and forces of a positions -> per-atom-energy function."""
-    energies = jax.jit(per_atom)(positions)
-    forces = jax.jit(jax.grad(lambda p: -jnp.sum(per_atom(p))))(positions)
+    """Per-atom energies and forces via a single fused value_and_grad JIT."""
+    def neg_total(p):
+        energies = per_atom(p)
+        return -jnp.sum(energies), energies
+
+    (_, energies), forces = jax.jit(jax.value_and_grad(neg_total, has_aux=True))(positions)
     return energies, forces
 
 
@@ -185,13 +190,39 @@ def _single_energy_and_forces(module, variables, inputs):
     )
 
 
-def _batched_energy_and_forces(module, variables, inputs):
-    """Batched (vmapped) reciprocal path."""
-    bound_module = module.bind(variables)
-    return _energy_and_forces(
-        lambda p: _batched_kspace_dispersion(
-            bound_module, {**inputs, 'positions': p})['dispersion_energy_kspace'],
-        inputs['positions'],
+@functools.lru_cache(maxsize=None)
+def _batched_val_and_grads_fn(do_ewald, grid_size):
+    """Cached fused batched (energies, forces, dE/dc6) solver per solver & grid."""
+    module = DispersionEnergyKspace(
+        prop_keys=None,
+        hirshfeld_ratios=None,
+        c6_ratios=_InputC6Head(),
+        do_ewald=do_ewald,
+        interpolation_nodes=4,
+        legacy=False,
+    )
+    bound_module = module.bind({})
+
+    @jax.jit
+    def fn(positions, c6, inputs):
+        def neg_total(p, c):
+            energies = _batched_kspace_dispersion(
+                bound_module, {**inputs, 'positions': p, 'predicted_c6_ratios': c}
+            )['dispersion_energy_kspace']
+            return -jnp.sum(energies), energies
+
+        (_, energies), (forces, neg_c6_grad) = jax.value_and_grad(
+            neg_total, argnums=(0, 1), has_aux=True
+        )(positions, c6)
+        return energies, forces, -neg_c6_grad
+
+    return fn
+
+
+def _batched_energy_and_grads(do_ewald, grid_size, inputs):
+    """Batched (vmapped) reciprocal energies, forces, and C6 gradients."""
+    return _batched_val_and_grads_fn(do_ewald, grid_size)(
+        inputs['positions'], inputs['predicted_c6_ratios'], inputs
     )
 
 
@@ -219,7 +250,8 @@ def test_mixed_periodicity_batch_is_finite_and_matches_single_graph(do_ewald):
             module, variables, single)
 
         # Graph 0 is periodic H-O, graph 1 a real non-periodic C atom, graph 2
-        # jraph-style padding. Both skipped graphs carry singular zero cells.
+        # jraph-style padding (unified 4N, 3G batch shape). Both skipped graphs
+        # carry singular zero cells.
         batched = {
             **single,
             'positions': jnp.concatenate([
@@ -231,7 +263,7 @@ def test_mixed_periodicity_batch_is_finite_and_matches_single_graph(do_ewald):
             'batch_segments': jnp.array([0, 0, 1, 2], dtype=jnp.int32),
             'graph_mask': jnp.array([True, True, False]),
         }
-        energies, forces = _batched_energy_and_forces(module, variables, batched)
+        energies, forces, _ = _batched_energy_and_grads(do_ewald, 8, batched)
 
     assert np.all(np.isfinite(np.asarray(energies)))
     assert np.all(np.isfinite(np.asarray(forces)))
@@ -245,42 +277,41 @@ def test_mixed_periodicity_batch_is_finite_and_matches_single_graph(do_ewald):
 def test_explicit_vacuum_flags_override_a_nonzero_batch_cell(do_ewald):
     """Keeping a vacuum box must not enable reciprocal-space interactions."""
     with _enable_x64(False):
-        module, variables, inputs = _heteronuclear_kspace_case(
-            do_ewald=do_ewald, grid_size=8)
-        inputs.update({
-            'cell': inputs['cell'][None, ...],
-            'pbc': jnp.zeros((1, 3), dtype=bool),
-            'batch_segments': jnp.zeros(2, dtype=jnp.int32),
-            'graph_mask': jnp.array([True]),
-        })
-        energies, forces = _batched_energy_and_forces(module, variables, inputs)
+        _, _, single = _heteronuclear_kspace_case(do_ewald=do_ewald, grid_size=8)
+        batched = {
+            **single,
+            'positions': jnp.concatenate([single['positions'], jnp.zeros((2, 3))]),
+            'cell': jnp.stack([single['cell'], jnp.zeros((3, 3)), jnp.zeros((3, 3))]),
+            'pbc': jnp.zeros((3, 3), dtype=bool),
+            'node_mask': jnp.array([True, True, False, False]),
+            'atomic_numbers': jnp.array([1, 8, 0, 0]),
+            'predicted_c6_ratios': jnp.array([0.8, 1.3, 0.0, 0.0]),
+            'batch_segments': jnp.array([0, 0, 1, 2], dtype=jnp.int32),
+            'graph_mask': jnp.array([True, False, False]),
+        }
+        energies, forces, _ = _batched_energy_and_grads(do_ewald, 8, batched)
 
-    npt.assert_array_equal(energies, np.zeros(2))
-    npt.assert_array_equal(forces, np.zeros((2, 3)))
+    npt.assert_array_equal(energies, np.zeros(4))
+    npt.assert_array_equal(forces, np.zeros((4, 3)))
 
 
 @pytest.mark.parametrize('do_ewald', [False, True], ids=['pme', 'ewald'])
 def test_padded_reciprocal_dispersion_has_finite_c6_gradients(do_ewald):
     """Training differentiates predicted C6 values as well as positions."""
     with _enable_x64(False):
-        module, variables, inputs = _heteronuclear_kspace_case(
-            do_ewald=do_ewald, grid_size=8)
-        inputs.update({
-            'positions': jnp.concatenate([inputs['positions'], jnp.zeros((1, 3))]),
-            'cell': jnp.stack([inputs['cell'], jnp.zeros((3, 3))]),
-            'atomic_numbers': jnp.array([1, 8, 0]),
-            'predicted_c6_ratios': jnp.array([0.8, 1.3, 0.0]),
-            'node_mask': jnp.array([True, True, False]),
-            'batch_segments': jnp.array([0, 0, 1], dtype=jnp.int32),
-            'graph_mask': jnp.array([True, False]),
-        })
-        bound_module = module.bind(variables)
-
-        def energy(c6):
-            return jnp.sum(_batched_kspace_dispersion(
-                bound_module, {**inputs, 'predicted_c6_ratios': c6}
-            )['dispersion_energy_kspace'])
-
-        gradient = jax.jit(jax.grad(energy))(inputs['predicted_c6_ratios'])
+        _, _, single = _heteronuclear_kspace_case(do_ewald=do_ewald, grid_size=8)
+        # Same (4N, 3G) padded shape as mixed-periodicity to reuse the compiled program.
+        batched = {
+            **single,
+            'positions': jnp.concatenate([single['positions'], jnp.zeros((2, 3))]),
+            'cell': jnp.stack([single['cell'], jnp.zeros((3, 3)), jnp.zeros((3, 3))]),
+            'atomic_numbers': jnp.array([1, 8, 0, 0]),
+            'predicted_c6_ratios': jnp.array([0.8, 1.3, 0.0, 0.0]),
+            'node_mask': jnp.array([True, True, False, False]),
+            'batch_segments': jnp.array([0, 0, 1, 2], dtype=jnp.int32),
+            'graph_mask': jnp.array([True, False, False]),
+        }
+        _, _, gradient = _batched_energy_and_grads(do_ewald, 8, batched)
     assert np.all(np.isfinite(np.asarray(gradient)))
-    assert float(gradient[-1]) == 0.0
+    npt.assert_array_equal(np.asarray(gradient[2:]), np.zeros(2))
+    assert np.all(np.asarray(gradient[:2]) != 0.0)

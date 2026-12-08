@@ -63,11 +63,37 @@ def package_dir():
     return get_package_dir()
 
 
+@pytest.fixture(scope='module')
+def dha_with_observables():
+    """Single float64 evaluation of dha with all observables enabled, shared across tests."""
+    atoms = read(get_package_dir() / 'tests/test_data/dha.xyz')
+    calc = AseCalculatorSparse.create_from_workdir(
+        workdir=MODEL_DIR,
+        lr_cutoff=12.,
+        dispersion_energy_cutoff_lr_damping=2.,
+        from_file=True,
+        dtype=np.float64,
+        has_aux=True,
+        observables=[
+            'zbl_repulsion', 'nn_energy', 'electrostatic_energy', 'dispersion_energy',
+            'dispersion_energy_undamped', 'electrostatic_energy_undamped',
+            'partial_charges', 'hirshfeld_ratios', 'x',
+        ],
+    )
+    atoms.calc = calc
+    atoms.cell = None
+    atoms.pbc = False
+
+    total_energy = float(atoms.get_potential_energy())
+    forces = np.array(atoms.get_forces(), dtype=np.float64)
+    aux = {k: np.array(v) for k, v in calc.results.get('aux', {}).items()}
+    return atoms, total_energy, forces, aux
+
+
 class TestObservablesExtraction:
     """Test class for observable extraction."""
 
-    @pytest.mark.parametrize('name', ['dha'])
-    def test_energy_components_sum_to_total_molecules(self, name: str, package_dir):
+    def test_energy_components_sum_to_total_molecules(self, dha_with_observables):
         """
         Test that extracted energy components sum approximately to total energy
         for molecular systems (non-periodic), and that the per-atom observables
@@ -76,30 +102,8 @@ class TestObservablesExtraction:
         undamped), undamped electrostatics of the damped sign, and one embedding
         row per atom.
         """
-        atoms = read(package_dir / f'tests/test_data/{name}.xyz')
-
-        # Create calculator with observables output
-        calc = AseCalculatorSparse.create_from_workdir(
-            workdir=MODEL_DIR,
-            lr_cutoff=12.,
-            dispersion_energy_cutoff_lr_damping=2.,
-            from_file=True,
-            dtype=np.float64,
-            has_aux=True,
-            observables=['zbl_repulsion', 'nn_energy', 'electrostatic_energy', 'dispersion_energy',
-                         'dispersion_energy_undamped', 'electrostatic_energy_undamped',
-                         'partial_charges', 'hirshfeld_ratios', 'x']
-        )
-
-        atoms.calc = calc
-        atoms.cell = None
-        atoms.pbc = False
-
-        # Get total energy
-        total_energy = atoms.get_potential_energy()
-
-        # Access the auxiliary outputs containing energy components
-        results = calc.results.get('aux', {})
+        name = 'dha'
+        atoms, total_energy, _, results = dha_with_observables
 
         # Check that energy components were extracted
         assert 'nn_energy' in results, "nn_energy not found in observables"
@@ -174,12 +178,14 @@ class TestObservablesExtraction:
 class TestConsistencyBetweenCalculators:
     """Test consistency between different calculator configurations."""
 
-    @pytest.mark.parametrize('name', ['dha'])
-    def test_energy_and_forces_same_with_and_without_observables(self, name: str, package_dir):
+    def test_energy_and_forces_same_with_and_without_observables(
+        self, package_dir, dha_with_observables
+    ):
         """
         Test that requesting observables, the atom embeddings 'x' included, changes
         neither the total energy nor the forces.
         """
+        name = 'dha'
         atoms = read(package_dir / f'tests/test_data/{name}.xyz')
 
         # Calculator without observables
@@ -191,31 +197,14 @@ class TestConsistencyBetweenCalculators:
             dtype=np.float64
         )
 
-        # Calculator with observables
-        calc_with_obs = AseCalculatorSparse.create_from_workdir(
-            workdir=MODEL_DIR,
-            lr_cutoff=12.,
-            dispersion_energy_cutoff_lr_damping=2.,
-            from_file=True,
-            dtype=np.float64,
-            has_aux=True,
-            observables=['nn_energy', 'electrostatic_energy', 'dispersion_energy', 'x']
-        )
-
         atoms_no_obs = atoms.copy()
         atoms_no_obs.calc = calc_no_obs
         atoms_no_obs.cell = None
         atoms_no_obs.pbc = False
 
-        atoms_with_obs = atoms.copy()
-        atoms_with_obs.calc = calc_with_obs
-        atoms_with_obs.cell = None
-        atoms_with_obs.pbc = False
-
         energy_no_obs = atoms_no_obs.get_potential_energy()
-        energy_with_obs = atoms_with_obs.get_potential_energy()
         forces_no_obs = atoms_no_obs.get_forces()
-        forces_with_obs = atoms_with_obs.get_forces()
+        _, energy_with_obs, forces_with_obs, _ = dha_with_observables
 
         print(f"\nMolecule: {name}")
         print(f"Energy without observables: {energy_no_obs:.6f} eV")

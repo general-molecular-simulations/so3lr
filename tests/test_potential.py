@@ -149,9 +149,11 @@ def test_add_energy_shift_exact_lookup_and_missing_z_gives_nan(x64, monkeypatch)
             theory_mask=jnp.eye(16, dtype=jnp.float64)[5].reshape(1, -1),
         )
 
+    pot_no_jit = jax.jit(pot_no)
+    pot_yes_jit = jax.jit(pot_yes)
     g_h2o = _graph([8, 1, 1])
     np.testing.assert_allclose(
-        np.asarray(pot_yes(g_h2o) - pot_no(g_h2o)),
+        np.asarray(pot_yes_jit(g_h2o) - pot_no_jit(g_h2o)),
         np.array([-50.0, -10.0, -10.0]),
         rtol=1e-12,
         atol=1e-12,
@@ -159,7 +161,7 @@ def test_add_energy_shift_exact_lookup_and_missing_z_gives_nan(x64, monkeypatch)
 
     # Missing Z inside [0, max_z] (Z=6) and Z above max_z (Z=9) must yield NaN, not 0 or shift[8].
     for bad_z in (6, 9):
-        out = np.asarray(pot_yes(_graph([bad_z, 1, 1])))
+        out = np.asarray(pot_yes_jit(_graph([bad_z, 1, 1])))
         assert np.isnan(out[0]), f'Expected NaN for unshifted Z={bad_z}, got {out}'
         assert np.all(np.isfinite(out[1:]))
 

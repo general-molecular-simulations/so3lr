@@ -33,23 +33,23 @@ jobs:
             # The TFDS data-loader tests skip when TensorFlow is absent.
             # Install the tfds extra so this lane exercises them in CI.
             sync_extra: "--extra tfds"
-            run_short: "uv run --no-sync pytest tests/mlff_tests/ -v --tb=short"
-            run_full: "uv run --no-sync pytest tests/mlff_tests/ -v --tb=short --full"
+            run_short: "uv run --no-sync pytest tests/mlff_tests/ -n 2 --dist loadfile -v --tb=short"
+            run_full: "uv run --no-sync pytest tests/mlff_tests/ -n 2 --dist loadfile -v --tb=short --full"
           - group: 2
             name: "so3lr-cli"
             sync_extra: ""
-            run_short: "uv run --no-sync pytest tests/test_cli_eval.py tests/test_eval_kspace.py tests/test_eval_output.py tests/test_tune_ewald_error_bounds.py tests/test_cli_train.py tests/test_cli_finetune.py tests/test_finetuning_strategies.py tests/test_periodic_training.py tests/test_cli.py tests/test_security_defaults.py tests/test_cli_formatting.py tests/test_cli_presentation.py tests/test_cli_setup.py tests/test_md_presentation.py tests/test_monitor.py tests/test_overview.py tests/test_presentation.py tests/test_setup_physics.py tests/test_telemetry.py tests/test_theme.py tests/test_structure_info.py tests/test_start_tasks.py tests/test_cli_noninteractive.py -v --tb=short"
-            run_full: "uv run --no-sync pytest tests/test_cli_eval.py tests/test_eval_kspace.py tests/test_eval_output.py tests/test_tune_ewald_error_bounds.py tests/test_cli_train.py tests/test_cli_finetune.py tests/test_finetuning_strategies.py tests/test_periodic_training.py tests/test_cli.py tests/test_security_defaults.py tests/test_cli_formatting.py tests/test_cli_presentation.py tests/test_cli_setup.py tests/test_md_presentation.py tests/test_monitor.py tests/test_overview.py tests/test_presentation.py tests/test_setup_physics.py tests/test_telemetry.py tests/test_theme.py tests/test_structure_info.py tests/test_start_tasks.py tests/test_cli_noninteractive.py -v --tb=short --full"
+            run_short: "uv run --no-sync pytest tests/test_cli_eval.py tests/test_eval_kspace.py tests/test_eval_output.py tests/test_tune_ewald_error_bounds.py tests/test_cli_train.py tests/test_cli_finetune.py tests/test_finetuning_strategies.py tests/test_periodic_training.py tests/test_cli.py tests/test_security_defaults.py tests/test_cli_formatting.py tests/test_cli_presentation.py tests/test_cli_setup.py tests/test_md_presentation.py tests/test_monitor.py tests/test_overview.py tests/test_presentation.py tests/test_setup_physics.py tests/test_telemetry.py tests/test_theme.py tests/test_structure_info.py tests/test_start_tasks.py tests/test_cli_noninteractive.py -n 2 --dist loadfile -v --tb=short"
+            run_full: "uv run --no-sync pytest tests/test_cli_eval.py tests/test_eval_kspace.py tests/test_eval_output.py tests/test_tune_ewald_error_bounds.py tests/test_cli_train.py tests/test_cli_finetune.py tests/test_finetuning_strategies.py tests/test_periodic_training.py tests/test_cli.py tests/test_security_defaults.py tests/test_cli_formatting.py tests/test_cli_presentation.py tests/test_cli_setup.py tests/test_md_presentation.py tests/test_monitor.py tests/test_overview.py tests/test_presentation.py tests/test_setup_physics.py tests/test_telemetry.py tests/test_theme.py tests/test_structure_info.py tests/test_start_tasks.py tests/test_cli_noninteractive.py -n 2 --dist loadfile -v --tb=short --full"
           - group: 3
             name: "integration"
             sync_extra: ""
-            run_short: "uv run --no-sync pytest tests/test_integration.py -v --tb=short"
-            run_full: "uv run --no-sync pytest tests/test_integration.py -v --tb=short --full"
+            run_short: "uv run --no-sync pytest tests/test_integration.py -n 2 -v --tb=short"
+            run_full: "uv run --no-sync pytest tests/test_integration.py -n 2 -v --tb=short --full"
           - group: 4
             name: "so3lr-other"
             sync_extra: ""
-            run_short: "uv run --no-sync pytest tests/test_potential.py tests/test_ase.py tests/test_jaxmd.py tests/test_observables.py tests/test_model_invariance.py tests/test_observable_gradients.py tests/test_pme.py tests/test_charge_embed_override.py tests/test_pbc_validation.py tests/test_ase_small_cell.py tests/test_engine.py tests/test_glp_cell_list_overflow.py tests/test_prepare_dimer.py -v --tb=short"
-            run_full: "uv run --no-sync pytest tests/test_potential.py tests/test_ase.py tests/test_jaxmd.py tests/test_observables.py tests/test_model_invariance.py tests/test_observable_gradients.py tests/test_pme.py tests/test_charge_embed_override.py tests/test_pbc_validation.py tests/test_ase_small_cell.py tests/test_engine.py tests/test_glp_cell_list_overflow.py tests/test_prepare_dimer.py tests/test_hessian.py -v --tb=short --full"
+            run_short: "uv run --no-sync pytest tests/test_potential.py tests/test_ase.py tests/test_jaxmd.py tests/test_observables.py tests/test_model_invariance.py tests/test_observable_gradients.py tests/test_pme.py tests/test_charge_embed_override.py tests/test_pbc_validation.py tests/test_ase_small_cell.py tests/test_engine.py tests/test_glp_cell_list_overflow.py tests/test_prepare_dimer.py -n 2 --dist loadfile -v --tb=short"
+            run_full: "uv run --no-sync pytest tests/test_potential.py tests/test_ase.py tests/test_jaxmd.py tests/test_observables.py tests/test_model_invariance.py tests/test_observable_gradients.py tests/test_pme.py tests/test_charge_embed_override.py tests/test_pbc_validation.py tests/test_ase_small_cell.py tests/test_engine.py tests/test_glp_cell_list_overflow.py tests/test_prepare_dimer.py tests/test_hessian.py -n 2 --dist loadfile -v --tb=short --full"
           - group: 5
             name: "pysages"
             sync_extra: "--extra pysages"
@@ -74,19 +74,19 @@ jobs:
             # test_flash.py's PySAGES tests (marked @pytest.mark.pysages) need
             # the pysages extra, so they run here in their own pytest call;
             # "md-regressions" deselects them via -m "not pysages".
-            run_short: "uv run --no-sync pytest tests/test_pysages_interface.py tests/test_restart_coordinates.py tests/test_pysages_cli.py tests/test_cylinder_restraint.py --deselect tests/test_cylinder_restraint.py::test_restraint_force_in_md -v --tb=short --full || s=$?; uv run --no-sync pytest tests/test_flash.py -m pysages -v --tb=short || s=$?; exit ${s:-0}"
-            run_full: "uv run --no-sync pytest tests/test_pysages_interface.py tests/test_restart_coordinates.py tests/test_pysages_cli.py tests/test_cylinder_restraint.py tests/test_pysages_cylinder.py tests/test_pysages_doublewell.py -v --tb=short --full || s=$?; uv run --no-sync pytest tests/test_flash.py -m pysages -v --tb=short || s=$?; exit ${s:-0}"
+            run_short: "uv run --no-sync pytest tests/test_pysages_interface.py tests/test_restart_coordinates.py tests/test_pysages_cli.py tests/test_cylinder_restraint.py --deselect tests/test_cylinder_restraint.py::test_restraint_force_in_md -n 2 --dist loadfile -v --tb=short --full || s=$?; uv run --no-sync pytest tests/test_flash.py -m pysages -n 2 -v --tb=short || s=$?; exit ${s:-0}"
+            run_full: "uv run --no-sync pytest tests/test_pysages_interface.py tests/test_restart_coordinates.py tests/test_pysages_cli.py tests/test_cylinder_restraint.py tests/test_pysages_cylinder.py tests/test_pysages_doublewell.py -n 2 --dist loadfile -v --tb=short --full || s=$?; uv run --no-sync pytest tests/test_flash.py -m pysages -n 2 -v --tb=short || s=$?; exit ${s:-0}"
           - group: 6
             name: "md-regressions"
             sync_extra: ""
             # Plus the drift file's one short case (float32 NVE, about half a minute),
             # in its own process like every drift case; it runs even when the first
             # command fails, and the step fails if either did.
-            run_short: "uv run --no-sync pytest tests/test_cli_errors.py tests/test_md_observables.py tests/test_md_output_integrity.py tests/test_model_registry.py tests/test_md_state_precision.py tests/test_min_kspace_dispersion.py tests/test_kspace_net_force.py tests/test_ci_lanes.py tests/test_legacy_model_autodetect.py tests/test_npt_flex.py tests/test_npt_coupling_safety.py tests/test_flash.py -m 'not pysages' -v --tb=short || s=$?; uv run --no-sync pytest tests/test_integrator_drift.py -v --tb=short || s=$?; exit ${s:-0}"
+            run_short: "uv run --no-sync pytest tests/test_cli_errors.py tests/test_md_observables.py tests/test_md_output_integrity.py tests/test_model_registry.py tests/test_md_state_precision.py tests/test_min_kspace_dispersion.py tests/test_kspace_net_force.py tests/test_ci_lanes.py tests/test_legacy_model_autodetect.py tests/test_npt_flex.py tests/test_npt_coupling_safety.py tests/test_flash.py -m 'not pysages' -n 2 --dist loadfile -v --tb=short || s=$?; uv run --no-sync pytest tests/test_integrator_drift.py -v --tb=short || s=$?; exit ${s:-0}"
             # Each drift parameter still runs, but in its own interpreter: on
             # large CPU nodes, repeated XLA compilations in one process can
             # exhaust native compiler resources before later ensembles start.
-            run_full: "uv run --no-sync pytest tests/test_cli_errors.py tests/test_md_observables.py tests/test_md_output_integrity.py tests/test_model_registry.py tests/test_md_state_precision.py tests/test_min_kspace_dispersion.py tests/test_kspace_net_force.py tests/test_ci_lanes.py tests/test_legacy_model_autodetect.py tests/test_npt_flex.py tests/test_npt_coupling_safety.py tests/test_flash.py -m 'not pysages' -v --tb=short --full && tests/run_integrator_drift_tests.sh .venv/bin/python"
+            run_full: "uv run --no-sync pytest tests/test_cli_errors.py tests/test_md_observables.py tests/test_md_output_integrity.py tests/test_model_registry.py tests/test_md_state_precision.py tests/test_min_kspace_dispersion.py tests/test_kspace_net_force.py tests/test_ci_lanes.py tests/test_legacy_model_autodetect.py tests/test_npt_flex.py tests/test_npt_coupling_safety.py tests/test_flash.py -m 'not pysages' -n 2 --dist loadfile -v --tb=short --full && tests/run_integrator_drift_tests.sh .venv/bin/python"
           - group: 7
             name: "cpu-engine"
             sync_extra: ""

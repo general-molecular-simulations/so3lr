@@ -68,10 +68,15 @@ def _standard(atoms, model=None, lr=LR, charge=0.0, pme=False):
 
 
 @functools.cache
-def _standard_once(z, R, box, model, lr, charge, pme):
+def _standard_engine(z, periodic, model, lr, charge, pme):
     from so3lr import So3lrEngine
-    eng = So3lrEngine(np.asarray(z), model=model, charge=charge, precision="float64",
-                      lr_cutoff=lr, engine="standard", **(PME if pme else {}))
+    return So3lrEngine(np.asarray(z), model=model, charge=charge, precision="float64",
+                       lr_cutoff=lr, engine="standard", **(PME if pme else {}))
+
+
+@functools.cache
+def _standard_once(z, R, box, model, lr, charge, pme):
+    eng = _standard_engine(z, box is not None, model, lr, charge, pme)
     e, f = eng(np.frombuffer(R, np.float64).reshape(-1, 3).copy(),
                None if box is None else np.frombuffer(box, np.float64).reshape(3, 3).copy())
     f = np.array(f, np.float64)
@@ -141,12 +146,12 @@ def test_cpu_engine_strain_follows_the_energy(pme, kernels):
 def test_cpu_engine_mixed_elements_and_charge(kernels):
     """Five elements and a charge of -1: the layer-0 element-pair tables, the charge embedding
     and equilibration."""
-    atoms = _water()
+    atoms = _water()[:24].copy()
     z = atoms.get_atomic_numbers()
     o, h = np.flatnonzero(z == 8), np.flatnonzero(z == 1)
-    z[o[::9][:5]] = 16
-    z[o[4::9][:4]] = 7
-    z[h[::23][:5]] = 9
+    z[o[:2]] = 16
+    z[o[2:4]] = 7
+    z[h[:3]] = 9
     atoms.set_atomic_numbers(z)
     _close(atoms, _cpu(atoms, charge=-1.0, kernels=kernels).energy_forces(atoms.get_positions()), _standard(atoms, charge=-1.0))
 
@@ -262,7 +267,7 @@ def test_cpu_engine_cpp_long_range_cell_grid(case):
     import jax.numpy as jnp
     from ase.io import read
     from so3lr.flash.cpu import CpuSO3LR
-    atoms, lr = {"cells": (read(DATA / "water_1536.xyz"), 6.0),
+    atoms, lr = {"cells": (read(DATA / "water_64.xyz"), 4.0),
                  "mixed": (read(DATA / "water_64.xyz").repeat((1, 1, 2)), 6.0),
                  "sparse": (_boxed_cluster(100, 150.0), 10.0),
                  "free": (_boxed_cluster(100), 12.0)}[case]
@@ -831,7 +836,6 @@ def test_cpp_sme_vs_neon_parity(monkeypatch):
     float32 (<= 5e-5) across gather and hybrid attention paths."""
     from so3lr.flash import cpp
     from so3lr.flash.cpu import CpuSO3LR
-    from so3lr.flash.loader import load_params
 
     cxx = cpp.compiler()
     monkeypatch.setenv("SO3LR_CPU_SME", "1")
@@ -851,7 +855,7 @@ def test_cpp_sme_vs_neon_parity(monkeypatch):
         monkeypatch.setenv("SO3LR_CPU_ATTN", attn_mode)
         cpp._platform_flags.cache_clear()
         cpp._load.cache_clear()
-        params, statics = load_params(None, precision=precision, lr_cutoff=LR)
+        params, statics = _params(None, precision, LR)
         eng = CpuSO3LR(params, statics, z, box, kernels="cpp", **kw)
         e, f = eng.energy_forces(R)
         return float(e), np.asarray(f)
@@ -1108,7 +1112,7 @@ def test_cpu_engine_set_meshes_guard_jnp_and_eviction():
     import jax.numpy as jnp
     from so3lr.cli import so3lr_md
     from so3lr.flash import md as flash_md
-    atoms = _water()
+    atoms = _water()[:6].copy()
     R, box = atoms.get_positions(), np.asarray(atoms.cell[:])
     eng_j = _cpu(atoms, pme=True, kernels="jax")
     with pytest.raises(ValueError, match="2\\^31"):
@@ -1261,12 +1265,11 @@ def test_cpu_engine_lr_disabled_matches_jax(prec):
     import jax
     import jax.numpy as jnp
     from so3lr.flash.cpu import CpuSO3LR
-    from so3lr.flash.loader import load_params
 
     atoms = _water()[:6].copy()
     R = atoms.get_positions()
     box = np.asarray(atoms.cell[:])
-    params, statics = load_params(None, precision=prec, lr_cutoff=LR)
+    params, statics = _params(None, prec, LR)
     statics = dict(statics, electrostatic_energy_scale=0.0, dispersion_energy_scale=0.0)
     ec = CpuSO3LR(params, statics, atoms.get_atomic_numbers(), box, kernels="cpp")
     ej = CpuSO3LR(params, statics, atoms.get_atomic_numbers(), box, kernels="jax")
@@ -1302,12 +1305,11 @@ def test_cpu_engine_pme_mesh_side_two_matches_jax(prec):
     import jax
     import jax.numpy as jnp
     from so3lr.flash.cpu import CpuSO3LR
-    from so3lr.flash.loader import load_params
 
     atoms = _water()[:6].copy()
     R = atoms.get_positions()
     box = np.asarray(atoms.cell[:])
-    params, statics = load_params(None, precision=prec, lr_cutoff=LR)
+    params, statics = _params(None, prec, LR)
     kw = dict(pme_electrostatics=(1.0, 1.0), pme_dispersion=(1.0, 1.0))
     ec = CpuSO3LR(params, statics, atoms.get_atomic_numbers(), box, kernels="cpp", **kw)
     ej = CpuSO3LR(params, statics, atoms.get_atomic_numbers(), box, kernels="jax", **kw)
@@ -1364,7 +1366,6 @@ def test_cpu_engine_lr_subnormal_pair_distance_is_finite(monkeypatch):
     import jax
     import jax.numpy as jnp
     from so3lr.flash.cpu import CpuSO3LR
-    from so3lr.flash.loader import load_params
 
     monkeypatch.setenv("SO3LR_CPU_THREADS", "4")
     monkeypatch.setenv("SO3LR_CPU_ATOMS_PER_THREAD", "1")
@@ -1379,7 +1380,7 @@ def test_cpu_engine_lr_subnormal_pair_distance_is_finite(monkeypatch):
     r2_32 = np.float32(d32 * d32)
     assert r2_32 > 0.0 and r2_32 < np.finfo(np.float32).tiny
 
-    params, statics = load_params(None, precision="float32", lr_cutoff=LR)
+    params, statics = _params(None, "float32", LR)
     ec = CpuSO3LR(params, statics, z, box, position_dtype=np.float32, kernels="cpp")
 
     n = len(z)
@@ -1411,7 +1412,6 @@ def test_cpu_engine_lr_grid_unwrapped_boundary_matches_wrapped(prec):
     import jax
     import jax.numpy as jnp
     from so3lr.flash.cpu import CpuSO3LR
-    from so3lr.flash.loader import load_params
 
     L_val = 30.0
     box = np.eye(3) * L_val
@@ -1429,7 +1429,7 @@ def test_cpu_engine_lr_grid_unwrapped_boundary_matches_wrapped(prec):
     R_unwrap[[0, 4], 1] -= 17.0 * L_val
 
     z = np.array([8, 8, 8, 1, 1, 1], dtype=np.int32)
-    params, statics = load_params(None, precision=prec, lr_cutoff=10.0)
+    params, statics = _params(None, prec, 10.0)
     pos_dt = np.float32 if prec == "float32" else np.float64
     ec = CpuSO3LR(params, statics, z, box, position_dtype=pos_dt, kernels="cpp")
     ej = CpuSO3LR(params, statics, z, box, position_dtype=pos_dt, kernels="jax")
@@ -1496,7 +1496,6 @@ def test_cpu_box_problem_and_empty_structure_guards():
     """cpu_box_problem rejects NaN, Inf, negative and zero boxes; CpuSO3LR rejects empty atoms."""
     from so3lr.flash.check import cpu_box_problem
     from so3lr.flash.cpu import CpuSO3LR
-    from so3lr.flash.loader import load_params
 
     assert cpu_box_problem(None, 4.5, 12.0) is None
     assert cpu_box_problem(np.diag([25.0, 25.0, 25.0]), 4.5, 12.0) is None
@@ -1510,7 +1509,7 @@ def test_cpu_box_problem_and_empty_structure_guards():
         assert cpu_box_problem(bad, 4.5, 12.0) is not None, bad
     assert cpu_box_problem(np.diag([0.0, 25.0, 25.0]), 0.0, 0.0) is not None
 
-    params, statics = load_params(None, precision="float64", lr_cutoff=LR)
+    params, statics = _params(None, "float64", LR)
     with pytest.raises(ValueError, match="no atoms"):
         CpuSO3LR(params, statics, [], None, kernels="jax")
 

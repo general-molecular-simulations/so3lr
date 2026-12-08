@@ -76,14 +76,14 @@ def test_water(x64):
         minimum_cell_size_multiplier_sr=minimum_cell_size_multiplier_sr
     )
 
-    energy_fn = jax.jit(energy_fn)
-    force_fn = jax.jit(quantity.force(energy_fn))
-
     nbrs = neighbor_fn.allocate(R0, box=box)
     nbrs_lr = neighbor_fn_lr.allocate(R0, box=box)
 
-    energy = energy_fn(R0, neighbor=nbrs.idx, neighbor_lr=nbrs_lr.idx, box=box)
-    forces = force_fn(R0, neighbor=nbrs.idx, neighbor_lr=nbrs_lr.idx, box=box)
+    # One compile for both: jax_md.space.transform's custom JVP passes the
+    # gradient through unscaled, so -grad in fractional coordinates is Cartesian force.
+    energy, grad = jax.jit(jax.value_and_grad(energy_fn))(
+        R0, neighbor=nbrs.idx, neighbor_lr=nbrs_lr.idx, box=box)
+    forces = -grad
 
     npt.assert_allclose(
         target_predictions['energy'],
@@ -194,14 +194,13 @@ def test_with_solar_potential(name: str, x64):
         disable_cell_list=True
     )
 
-    energy_fn = jax.jit(energy_fn)
-    force_fn = jax.jit(quantity.force(energy_fn))
-
     nbrs = neighbor_fn.allocate(R0, box=box)
     nbrs_lr = neighbor_fn_lr.allocate(R0, box=box)
 
-    energy = energy_fn(R0, neighbor=nbrs.idx, neighbor_lr=nbrs_lr.idx, box=box)
-    forces = force_fn(R0, neighbor=nbrs.idx, neighbor_lr=nbrs_lr.idx, box=box)
+    # One compile for both: free space, so the gradient is already Cartesian.
+    energy, grad = jax.jit(jax.value_and_grad(energy_fn))(
+        R0, neighbor=nbrs.idx, neighbor_lr=nbrs_lr.idx, box=box)
+    forces = -grad
 
     npt.assert_allclose(
         target_predictions['energy'],

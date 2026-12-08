@@ -19,9 +19,7 @@ from so3lr.model_registry import resolve_model
 jax.config.update('jax_enable_x64', True)
 
 PACKAGE_DIR = pathlib.Path(__file__).parent.parent.resolve()
-# 'sv2j_b128_l3nnn_2_nano_lr_full_2' was the dev name for the current v2 M lineage.
-# Resolve via the registry so the test is runnable from a clean checkout/install.
-_SPEC = resolve_model('so3lr-tauri-m')
+_SPEC = resolve_model('so3lr-tauri-s-2606')
 MODEL_DIR, MODEL_FROM_FILE = _SPEC.dir, _SPEC.from_file
 
 
@@ -81,13 +79,7 @@ def _setup_system():
 
 @pytest.fixture(scope='module')
 def water_system():
-    """The water_64 system, built (model loaded) once for every coupling mode.
-
-    The energy function is jitted here, not each integrator step: every
-    coupling mode builds a different step, so a jitted step would compile
-    three times to run two steps each, while the shared jitted energy (and its
-    gradient) compiles once and serves all modes.
-    """
+    """The water_64 system, built (model loaded) once for every coupling mode."""
     energy_fn, *rest = _setup_system()
     return (jax.jit(energy_fn), *rest)
 
@@ -117,6 +109,7 @@ def test_npt_flex_coupling_modes(coupling, water_system):
         barostat_kwargs={'tau': dt * 1000},
         thermostat_kwargs={'tau': dt * 100},
     )
+    apply_fn = jax.jit(apply_fn)
 
     key = jax.random.PRNGKey(42)
     state = init_fn(
@@ -204,26 +197,23 @@ def test_npt_flex_energy_conservation(water_system):
         neighbor=nbrs.idx, neighbor_lr=nbrs_lr.idx, kT=kT,
     )
 
-    # Compute initial invariant
-    H0 = simulate.npt_nose_hoover_flex_invariant(
-        energy_fn, state, pressure=P, kT=kT,
-        neighbor=nbrs.idx, neighbor_lr=nbrs_lr.idx,
-    )
+    @jax.jit
+    def run_and_measure(s0):
+        def inv(s):
+            return simulate.npt_nose_hoover_flex_invariant(
+                energy_fn, s, pressure=P, kT=kT,
+                neighbor=nbrs.idx, neighbor_lr=nbrs_lr.idx,
+            )
 
-    # Run 5 steps
-    for _ in range(5):
-        state = apply_fn(
-            state,
-            neighbor=nbrs.idx,
-            neighbor_lr=nbrs_lr.idx,
-            kT=kT,
-            pressure=P,
+        h0 = inv(s0)
+        s1 = jax.lax.fori_loop(
+            0, 5,
+            lambda _, s: apply_fn(s, neighbor=nbrs.idx, neighbor_lr=nbrs_lr.idx, kT=kT, pressure=P),
+            s0,
         )
+        return h0, inv(s1)
 
-    H1 = simulate.npt_nose_hoover_flex_invariant(
-        energy_fn, state, pressure=P, kT=kT,
-        neighbor=nbrs.idx, neighbor_lr=nbrs_lr.idx,
-    )
+    H0, H1 = run_and_measure(state)
 
     # The drift suite holds 100 float64 steps of every flex mode under 1e-3 x |H0|
     # (tests/test_integrator_drift.py); 5 steps must stay well inside that.

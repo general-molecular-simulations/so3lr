@@ -64,38 +64,64 @@ def _pretrained():
     return hyper, params
 
 
+@functools.lru_cache(maxsize=None)
 def _net(residual_widths=None, residual_inputs=None, intermediates=None):
     hyper, _ = _pretrained()
     cfg = config_dict.ConfigDict(json.loads(json.dumps(hyper)))
     override = config_dict.ConfigDict({
-        'energy_residual_mlp_widths': residual_widths,
+        'energy_residual_mlp_widths': list(residual_widths) if residual_widths is not None else None,
         'energy_residual_inputs': residual_inputs,
     })
     _apply_finetune_model_overrides(override, cfg.model)
-    return make_so3krates_sparse_from_config(cfg, output_intermediate_quantities=intermediates)
+    return make_so3krates_sparse_from_config(
+        cfg,
+        output_intermediate_quantities=list(intermediates) if intermediates is not None else None,
+    )
+
+
+@functools.lru_cache(maxsize=None)
+def _jitted_ef(residual_widths=None, residual_inputs=None, intermediates=None):
+    return jax.jit(get_energy_and_force_fn_sparse(_net(residual_widths, residual_inputs, intermediates)))
+
+
+@functools.lru_cache(maxsize=None)
+def _base_eval():
+    _, params = _pretrained()
+    return _jitted_ef()(params, **_water_inputs())
 
 
 def _with_residual(net):
     """Pretrained params plus the fresh residual readout, as run_fine_tuning builds them."""
     _, params = _pretrained()
-    fresh = net.init(jax.random.PRNGKey(0), _water_inputs())
+    fresh = jax.jit(net.init)(jax.random.PRNGKey(0), _water_inputs())
     return _fill_missing_params(params, fresh)
+
+
+def _with_residual_shapes(net):
+    """Pretrained params plus zero-cost arrays for the fresh residual readout."""
+    _, params = _pretrained()
+    fresh_shapes = jax.eval_shape(net.init, jax.random.PRNGKey(0), _water_inputs())
+    merged, filled = _fill_missing_params(params, fresh_shapes)
+    merged = jax.tree_util.tree_map(
+        lambda x: np.zeros(x.shape, dtype=x.dtype) if isinstance(x, jax.ShapeDtypeStruct) else x,
+        merged,
+    )
+    return merged, filled
 
 
 @pytest.mark.parametrize('residual_inputs', [None, 'all_layers'])
 def test_residual_readout_leaves_the_pretrained_model_unchanged(residual_inputs):
     """Zero last layer: energy and forces are the pretrained ones (up to the
     floating-point reassociation a different XLA fusion may bring)."""
-    base_net = _net()
-    _, params = _pretrained()
-    net = _net([32, 16], residual_inputs)
+    net = _net((32, 16), residual_inputs)
     merged, filled = _with_residual(net)
 
     assert filled and all('energy_residual' in p for p in filled), filled
-    base = get_energy_and_force_fn_sparse(base_net)(params, **_water_inputs())
-    new = get_energy_and_force_fn_sparse(net)(merged, **_water_inputs())
+    base = _base_eval()
+    ef_fn = _jitted_ef((32, 16), residual_inputs)
+    new = ef_fn(merged, **_water_inputs())
     np.testing.assert_allclose(np.asarray(new['energy']), np.asarray(base['energy']), rtol=1e-6)
-    # float32 GPU sums run in no fixed order: a few 1e-6 eV/A between the two programs
+    # float32 sums run in no fixed order: a few 1e-6 eV/A between the two programs
     np.testing.assert_allclose(np.asarray(new['forces']), np.asarray(base['forces']),
                                rtol=1e-5, atol=1e-5)
 
@@ -103,14 +129,14 @@ def test_residual_readout_leaves_the_pretrained_model_unchanged(residual_inputs)
     bumped = jax.tree_util.tree_map(lambda a: a, merged)
     final = bumped['params']['observables_0']['energy_residual_dense_final']
     final['kernel'] = jnp.ones_like(final['kernel'])
-    moved = get_energy_and_force_fn_sparse(net)(bumped, **_water_inputs())
+    moved = ef_fn(bumped, **_water_inputs())
     assert not np.allclose(np.asarray(moved['energy']), np.asarray(base['energy']))
 
 
 def test_all_layers_input_is_wider_than_the_last_layer():
     hyper, _ = _pretrained()
-    net = _net([16], 'all_layers')
-    merged, _ = _with_residual(net)
+    net = _net((16,), 'all_layers')
+    merged, _ = _with_residual_shapes(net)
     kernel = merged['params']['observables_0']['energy_residual_dense_0']['kernel']
     m = hyper['model']
     assert kernel.shape == ((m['num_layers'] + 1) * m['num_features'], 16)
@@ -118,8 +144,8 @@ def test_all_layers_input_is_wider_than_the_last_layer():
 
 def test_readout_only_trains_the_readouts_and_freezes_the_long_range_heads():
     hyper, _ = _pretrained()
-    net = _net([32, 16])
-    merged, _ = _with_residual(net)
+    net = _net((32, 16))
+    merged, _ = _with_residual_shapes(net)
     trainable_keys, frozen_keys = resolve_finetuning_strategy(
         'readout_only', hyper['model']['num_layers']
     )
@@ -161,17 +187,20 @@ def test_a_changed_residual_readout_is_refused():
 def test_anchor_targets_vanish_at_the_teacher_and_grow_away_from_it():
     """'anchor_<q>' scores the model's <q> against the label put into the batch;
     with the pretrained model's own prediction as label it is exactly zero."""
-    net = _net(intermediates=['partial_charges'])
+    net = _net(intermediates=('partial_charges',))
     _, params = _pretrained()
     keys = ['partial_charges', 'a0_ratios', 'c6_ratios', 'dipole_vec']
-    teacher = get_long_range_anchor_fn_sparse(net, keys)(params, **_water_inputs())
+    inputs = _water_inputs()
+    teacher = jax.jit(get_long_range_anchor_fn_sparse(net, keys))(params, **inputs)
     assert set(teacher) == set(keys)
 
     weights = {'forces': 1.0}
     weights.update({training_utils.ANCHOR_PREFIX + k: 1.0 for k in keys})
-    loss_fn = training_utils.make_loss_fn(get_energy_and_force_fn_sparse(net), weights=weights)
-    batch = dict(_water_inputs())
-    batch['forces'] = get_energy_and_force_fn_sparse(net)(params, **_water_inputs())['forces']
+    loss_fn = jax.jit(
+        training_utils.make_loss_fn(get_energy_and_force_fn_sparse(net), weights=weights)
+    )
+    batch = dict(inputs)
+    batch['forces'] = _jitted_ef(intermediates=('partial_charges',))(params, **inputs)['forces']
     batch.update({training_utils.ANCHOR_PREFIX + k: v for k, v in teacher.items()})
     _, metrics = loss_fn(params, batch)
     for k in keys:
@@ -186,11 +215,12 @@ def test_hirshfeld_spelling_anchors_the_a0_head():
     """The legacy name works for the current generation, as for ordinary targets."""
     net = _net()
     _, params = _pretrained()
-    out = get_long_range_anchor_fn_sparse(net, ['hirshfeld_ratios', 'a0_ratios'])(
-        params, **_water_inputs())
-    loss_fn = training_utils.make_loss_fn(
-        get_energy_and_force_fn_sparse(net), weights={'anchor_hirshfeld_ratios': 1.0})
-    batch = dict(_water_inputs(), anchor_hirshfeld_ratios=out['a0_ratios'])
+    inputs = _water_inputs()
+    out = jax.jit(get_long_range_anchor_fn_sparse(net, ['hirshfeld_ratios', 'a0_ratios']))(
+        params, **inputs)
+    loss_fn = jax.jit(training_utils.make_loss_fn(
+        get_energy_and_force_fn_sparse(net), weights={'anchor_hirshfeld_ratios': 1.0}))
+    batch = dict(inputs, anchor_hirshfeld_ratios=out['a0_ratios'])
     loss, _ = loss_fn(params, batch)
     assert float(loss) == pytest.approx(0.0, abs=1e-12)
 

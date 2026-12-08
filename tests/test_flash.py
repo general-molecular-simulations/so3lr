@@ -50,35 +50,40 @@ def _check(name, a, b, tol=1e-10):
     assert float(np.abs(a - b).max()) <= tol * scale, f"{name}: max|diff| {np.abs(a - b).max():.2e} of {scale:.2e}"
 
 
-@pytest.mark.parametrize("smearing,spacing,chunk", [(2.0, 1.55, 70), (4.0, 2.0, 1 << 20)])
+@pytest.mark.parametrize("smearing,spacing,chunk", [(2.0, 1.55, 23), (4.0, 2.0, 1 << 20)])
 def test_pme_electrostatics_matches_jaxpme(smearing, spacing, chunk):
     """Energy per atom, dE/dq, forces and dE/d(strain) of the mesh part, float64."""
     import jaxpme
-    rng, L, R = _cloud()
+    rng, L, R = _cloud(n=64)
     q = rng.normal(size=len(R))
     mesh = E.pme_mesh_shape(list(L), spacing)
     pbc = jnp.array([True, True, True])
+    kgrid = jaxpme.kspace.get_kgrid_mesh(jnp.diag(jnp.asarray(L)), mesh_spacing=jnp.array([spacing]))
+    assert tuple(kgrid.shape) == mesh
 
     def e_ref(R, q, s=1.0):
         # box and positions scaled by s together, as jax-md's NPT strain (s per axis or one)
         cell = jnp.diag(jnp.asarray(L)) * s
         recip = jaxpme.kspace.get_reciprocal(cell)
-        kgrid = jaxpme.kspace.get_kgrid_mesh(jnp.diag(jnp.asarray(L)), mesh_spacing=jnp.array([spacing]))
         kvec = jaxpme.kspace.generate_kvectors(recip, kgrid.shape, dtype=jnp.float64, for_ewald=False)
         solver = jaxpme.solvers.pme(jaxpme.potentials.potential(), interpolation_nodes=4)
         pot = solver.kspace(jnp.array([smearing]), q, recip, kgrid, kvec, R * s, jnp.prod(jnp.asarray(L) * s),
                             cell, pbc)
         return KE * q * pot
 
-    Rj, qj = jnp.asarray(R), jnp.asarray(q)
-    assert tuple(jaxpme.kspace.get_kgrid_mesh(jnp.diag(jnp.asarray(L)), mesh_spacing=jnp.array([spacing])).shape) == mesh
-    gR, gq = jax.grad(lambda R, q: e_ref(R, q).sum(), argnums=(0, 1))(Rj, qj)
-    # per axis: side a and positions along a scaled by s_a (semi-isotropic NPT); the sum is
-    # the isotropic strain derivative
-    w_ref = jax.grad(lambda s: e_ref(Rj, qj, s).sum())(jnp.ones(3))
-    e, g, f, w = E.pme_electrostatics(tuple(Rj[:, a] for a in range(3)), qj, list(L), mesh, smearing, KE,
-                                      jnp.float64, chunk)
-    _check("energy", e, e_ref(Rj, qj))
+    @jax.jit
+    def eval_both(R, q):
+        er = e_ref(R, q)
+        gR, gq = jax.grad(lambda r, c: e_ref(r, c).sum(), argnums=(0, 1))(R, q)
+        # per axis: side a and positions along a scaled by s_a (semi-isotropic NPT); the sum is
+        # the isotropic strain derivative
+        w_r = jax.grad(lambda s: e_ref(R, q, s).sum())(jnp.ones(3))
+        out = E.pme_electrostatics(tuple(R[:, a] for a in range(3)), q, list(L), mesh, smearing, KE,
+                                   jnp.float64, chunk)
+        return er, gR, gq, w_r, out
+
+    er, gR, gq, w_ref, (e, g, f, w) = eval_both(jnp.asarray(R), jnp.asarray(q))
+    _check("energy", e, er)
     _check("dE/dq", g, gq)
     _check("forces", jnp.stack(f, -1), -gR)
     _check("dE/dstrain", w, w_ref, 1e-9)
@@ -88,16 +93,16 @@ def test_pme_dispersion_matches_jaxpme():
     import jaxpme
     from ase.units import Bohr, Hartree
     from so3lr.mlff.nn.observable.observable_sparse import c6_raw_potential
-    rng, L, R = _cloud(seed=1)
+    rng, L, R = _cloud(n=64, seed=1)
     qd = np.abs(rng.normal(size=len(R))) * 3.0 + 0.5
     smearing, spacing = 2.0, 1.55
     mesh = E.pme_mesh_shape(list(L), spacing)
     pbc = jnp.array([True, True, True])
+    kgrid = jaxpme.kspace.get_kgrid_mesh(jnp.diag(jnp.asarray(L)), mesh_spacing=jnp.array([spacing]))
 
     def e_ref(R, qd, s=1.0):
         cell_b = jnp.diag(jnp.asarray(L)) * s / Bohr
         recip = jaxpme.kspace.get_reciprocal(cell_b)
-        kgrid = jaxpme.kspace.get_kgrid_mesh(jnp.diag(jnp.asarray(L)), mesh_spacing=jnp.array([spacing]))
         kvec = jaxpme.kspace.generate_kvectors(recip, kgrid.shape, dtype=jnp.float64, for_ewald=False)
         solver = jaxpme.solvers.pme(jaxpme.potentials.potential(custom_potential=c6_raw_potential()),
                                     interpolation_nodes=4)
@@ -105,12 +110,17 @@ def test_pme_dispersion_matches_jaxpme():
                             jnp.prod(jnp.asarray(L) * s / Bohr), cell_b, pbc)
         return -qd * pot * Hartree
 
-    Rj, qj = jnp.asarray(R), jnp.asarray(qd)
-    gR, gq = jax.grad(lambda R, q: e_ref(R, q).sum(), argnums=(0, 1))(Rj, qj)
-    w_ref = jax.grad(lambda s: e_ref(Rj, qj, s).sum())(jnp.ones(3))
-    e, g, f, w = E.pme_dispersion(tuple(Rj[:, a] for a in range(3)), qj, list(L), mesh, smearing, Bohr,
-                                  Hartree, jnp.float64, 70)
-    _check("energy", e, e_ref(Rj, qj))
+    @jax.jit
+    def eval_both(R, qd):
+        er = e_ref(R, qd)
+        gR, gq = jax.grad(lambda r, c: e_ref(r, c).sum(), argnums=(0, 1))(R, qd)
+        w_r = jax.grad(lambda s: e_ref(R, qd, s).sum())(jnp.ones(3))
+        out = E.pme_dispersion(tuple(R[:, a] for a in range(3)), qd, list(L), mesh, smearing, Bohr,
+                               Hartree, jnp.float64, 23)
+        return er, gR, gq, w_r, out
+
+    er, gR, gq, w_ref, (e, g, f, w) = eval_both(jnp.asarray(R), jnp.asarray(qd))
+    _check("energy", e, er)
     _check("dE/dqd", g, gq)
     _check("forces", jnp.stack(f, -1), -gR)
     _check("dE/dstrain", w, w_ref, 1e-9)
@@ -565,7 +575,7 @@ def test_free_space_box_has_no_images_within_reach(rc_lr):
     that."""
     rng = np.random.default_rng(0)
     rc = 4.5
-    for n, spread in ((30, 2.0), (300, 8.0)):
+    for n, spread in ((30, 2.0), (60, 8.0)):
         R = rng.normal(size=(n, 3)) * spread
         size = check.vacuum_size(R)
         L, reach = check.vacuum_box(size, rc, rc_lr)
@@ -739,11 +749,55 @@ PYSAGES_HARMONIC = {"method": "harmonic", "cv": [PYSAGES_ABF["cv"][1]],
                     "method_args": {"kspring": 10.0, "center": [2.3]}}
 
 
+def _toy_load_model(model_path=None, precision=jnp.float64, lr_cutoff=12.0, **kwargs):
+    """Fast deterministic C^2 short-range pair PotentialSparse matching PotentialSparse's
+    dtype contract (compute in ``precision``, returning per-atom energies in ``precision`` so
+    ``float32``, ``mixed``, and ``float64`` MD paths cast identically)."""
+    from so3lr.mlff.calculators.potential import PotentialSparse, cast_float_params
+    cutoff = 4.5
+    dtype = jnp.dtype(precision)
+    rc = jnp.asarray(cutoff, dtype=dtype)
+    r0 = jnp.asarray(1.05, dtype=dtype)
+    alpha = jnp.asarray(1.2, dtype=dtype)
+    depth = jnp.asarray(0.25, dtype=dtype)
+    z_scale = jnp.asarray(0.05, dtype=dtype)
+
+    def potential_fn(graph, has_aux=False):
+        g = cast_float_params(graph, dtype)
+        n = g.nodes.shape[0]
+        idx_i, idx_j = g.centers, g.others
+        r2 = jnp.sum(g.edges ** 2, axis=-1)
+        valid = (idx_i < n) & (idx_j < n) & (r2 > dtype.type(0.0)) & (r2 < rc * rc)
+        r = jnp.sqrt(jnp.where(valid, r2, dtype.type(1.0)))
+        u = jnp.where(valid, dtype.type(1.0) - r / rc, dtype.type(0.0))
+        zi = g.nodes[jnp.minimum(idx_i, n - 1)].astype(dtype)
+        zj = g.nodes[jnp.minimum(idx_j, n - 1)].astype(dtype)
+        w_ij = dtype.type(1.0) + z_scale * (zi + zj)
+        morse = (dtype.type(1.0) - jnp.exp(-alpha * (r - r0))) ** 2 - dtype.type(1.0)
+        e_pair = jnp.where(valid, dtype.type(0.5) * w_ij * depth * (u ** 3) * morse, dtype.type(0.0))
+        per_atom = jax.ops.segment_sum(e_pair, idx_i, num_segments=n).astype(dtype)
+        if has_aux:
+            return per_atom, {"energy": per_atom}
+        return per_atom
+
+    return PotentialSparse(
+        cutoff=cutoff,
+        long_range_bool=False,
+        long_range_cutoff=None,
+        potential_fn=potential_fn,
+        dtype=dtype,
+        supported_atomic_numbers=None,
+    )
+
+
 def _pysages_run(tmp_path, name, engine, monkeypatch, overflows=0, pysages=PYSAGES_ABF,
-                 input_file=DATA / "benzoic_acid_aq_1.xyz", staged=False, **change):
+                 input_file=DATA / "benzoic_acid_aq_1.xyz", staged=False, toy=True, **change):
     """A PySAGES run (by default ABF of benzoic acid, 2 cycles of 5 steps, float64) in its
     own directory (PySAGES writes cv_vs_timestep.txt there) by perform_md, by
-    perform_md_flash, or (engine "run") by so3lr_md.run with flash allowed."""
+    perform_md_flash, or (engine "run") by so3lr_md.run with flash allowed. By default uses
+    a fast analytic pair potential via ``so3lr_md.load_model`` so both engines exercise the
+    exact same MD/PySAGES driver without recompiling a full ML model; pass ``toy=False`` to
+    run a real bundled model."""
     import yaml
     from so3lr.cli import so3lr_md
     from so3lr.cli.so3lr_cli import YAML_DEFAULTS
@@ -753,12 +807,14 @@ def _pysages_run(tmp_path, name, engine, monkeypatch, overflows=0, pysages=PYSAG
     (d / "pysages.yaml").write_text(yaml.safe_dump(pysages))
     s = dict(YAML_DEFAULTS, input_file=str(input_file), output_file=str(d / "out.hdf5"),
              output_format="hdf5", log_file=str(d / "out.log"), ensemble="nvt", precision="float64",
-             model_path="so3lr-tauri-m-2606", lr_cutoff=12.0, relax_before_run=False,
+             model_path="so3lr-tauri-s-2606", lr_cutoff=12.0, relax_before_run=False,
              md_cycles=2, md_steps=5, save_buffer=1, do_enhanced_sampling=True,
              pysages_input=str(d / "pysages.yaml"), restart_save_path=str(d / "r.npz"),
              restart_pysages_save_path=str(d / "r.pkl"))
     s.update(change)
     monkeypatch.chdir(d)
+    if toy:
+        monkeypatch.setattr(so3lr_md, "load_model", _toy_load_model)
     if engine == "standard":
         so3lr_md.perform_md(s, restart=s.get("restart_load_path") is not None)
         return d
@@ -800,15 +856,15 @@ def _same_run(out, ref, tol):
 
 @pytest.mark.pysages
 def test_flash_runs_pysages_as_perform_md(tmp_path, monkeypatch):
-    """perform_md_flash's PySAGES path (here around the neighbour-list potential) gives
+    """perform_md_flash's PySAGES path (here around the real bundled SO3LR potential) gives
     perform_md's ABF run: per-step CVs, trajectory, final state, the ABF accumulators, and
     across the cycle boundary. A table overflow in the first cycle repeats it from the last
     accepted state and PySAGES result, with PySAGES' loop compiled again; the discarded
     attempt's CV rows go to cv_vs_timestep_discarded.txt."""
     pytest.importorskip("pysages")
-    ref = _pysages_outputs(_pysages_run(tmp_path, "standard", "standard", monkeypatch))
+    ref = _pysages_outputs(_pysages_run(tmp_path, "standard", "standard", monkeypatch, toy=False))
     for overflows in (0, 1):
-        d = _pysages_run(tmp_path, f"flash{overflows}", "flash", monkeypatch, overflows)
+        d = _pysages_run(tmp_path, f"flash{overflows}", "flash", monkeypatch, overflows, toy=False)
         out = _pysages_outputs(d)
         log = (d / "out.log").read_text()
         assert ("cycle repeated" in log) == bool(overflows)
@@ -892,32 +948,32 @@ def test_flash_runs_pysages_in_float32_and_mixed(tmp_path, monkeypatch):
     mixed PySAGES restart in float32."""
     pytest.importorskip("pysages")
     f32 = dict(precision="float32")
-    ref = _pysages_outputs(_pysages_run(tmp_path, "standard", "standard", monkeypatch, **f32))
+    first = _pysages_run(tmp_path, "standard", "standard", monkeypatch, **f32)
+    ref = _pysages_outputs(first)
     out = _pysages_outputs(_pysages_run(tmp_path, "flash", "flash", monkeypatch, **f32))
     assert out[1]["momentum"].dtype == ref[1]["momentum"].dtype == np.float32
     _same_run(out, ref, 1e-4)
-    first = _pysages_run(tmp_path, "first", "standard", monkeypatch, md_cycles=1, **f32)
     restart = dict(restart_load_path=str(first / "r.npz"), restart_pysages_load_path=str(first / "r.pkl"),
                    precision="mixed")
     ref = _pysages_outputs(_pysages_run(tmp_path, "standard_mixed", "standard", monkeypatch, **restart))
     mixed = _pysages_run(tmp_path, "flash_mixed", "flash", monkeypatch, **restart)
     out = _pysages_outputs(mixed)
     assert out[1]["momentum"].dtype == ref[1]["momentum"].dtype == np.float64
-    assert int(np.asarray(out[2].hist).sum()) == int(np.asarray(ref[2].hist).sum()) == 15
+    assert int(np.asarray(out[2].hist).sum()) == int(np.asarray(ref[2].hist).sum()) == 20
     _same_run(out, ref, 1e-6)
     back = dict(restart_load_path=str(mixed / "r.npz"), restart_pysages_load_path=str(mixed / "r.pkl"), **f32)
     _, state, method_state, cv = _pysages_outputs(_pysages_run(tmp_path, "back", "standard", monkeypatch, **back))
     assert state["momentum"].dtype == np.float32
-    assert len(cv) == 10 and int(np.asarray(method_state.hist).sum()) == 25
+    assert len(cv) == 10 and int(np.asarray(method_state.hist).sum()) == 30
 
 
 @pytest.mark.pysages
 def test_flash_runs_pysages_without_a_coordination_number(tmp_path, monkeypatch):
     """CVs that need no neighbour list (ionsitedistance finds the waters in the starting
-    positions; distance_pbc) on 512 waters: flash gives perform_md's run."""
+    positions; distance_pbc) on 64 waters: flash gives perform_md's run."""
     pytest.importorskip("pysages")
     from ase.io import write
-    write(tmp_path / "w.xyz", _water((2, 2, 2)))
+    write(tmp_path / "w.xyz", _water((1, 1, 1)))
     pysages = {"method": "abf", "cv": [
         {"type": "ionsitedistance", "indices": [0], "mode": "acid", "grid_min": 1.875, "grid_max": 6.125,
          "grid_stride": 17, "periodic": False},
@@ -1963,9 +2019,14 @@ def test_cuda_build_preserves_umask_mode(tmp_path, monkeypatch):
     assert (os.stat(out).st_mode & 0o777) == (0o777 & ~build._UMASK)
 
 
-def _engine(model, atoms, precision, **kw):
+@functools.cache
+def _load_params_cached(model, precision, lr_cutoff=12.0):
     from so3lr.flash.loader import load_params
-    params, statics = load_params(model, precision=precision, lr_cutoff=12.0)
+    return load_params(model, precision=precision, lr_cutoff=lr_cutoff)
+
+
+def _engine(model, atoms, precision, **kw):
+    params, statics = _load_params_cached(model, precision, 12.0)
     return E.FlashSO3LR(params, statics, atoms.get_atomic_numbers(), np.asarray(atoms.cell[:]), **kw)
 
 

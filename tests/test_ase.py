@@ -1,3 +1,4 @@
+import functools
 import numpy as np
 import numpy.testing as npt
 import pathlib
@@ -16,16 +17,30 @@ pytestmark = pytest.mark.usefixtures('x64')
 MODEL_DIR = resolve_model('so3lr').dir
 
 
+@functools.cache
+def _cached_calc(model: str, lr_cutoff: float = 12.0, calculate_stress: bool = False):
+    from so3lr import So3lrCalculator
+    return So3lrCalculator(
+        model=model,
+        lr_cutoff=lr_cutoff,
+        dtype=np.float64,
+        calculate_stress=calculate_stress,
+    )
+
+
+def _get_calc(model: str, lr_cutoff: float = 12.0, calculate_stress: bool = False):
+    calc = _cached_calc(model, lr_cutoff, calculate_stress)
+    calc.reset()
+    return calc
+
+
 def test_bounding_cell_does_not_change_free_molecule():
     """A pbc=False molecule with a tight bounding cell is still free."""
     package_dir = pathlib.Path(__file__).parent.parent.resolve()
     atoms = read(package_dir / 'tests/test_data/dha.xyz')
     atoms.cell = None
     atoms.pbc = False
-    atoms.calc = AseCalculatorSparse.create_from_workdir(
-        workdir=MODEL_DIR, lr_cutoff=12., dispersion_energy_cutoff_lr_damping=2.,
-        from_file=True, dtype=np.float64,
-    )
+    atoms.calc = _get_calc('so3lr')
     energy, forces = atoms.get_potential_energy(), atoms.get_forces()
 
     boxed = atoms.copy()
@@ -104,8 +119,6 @@ def test_water():
 
 @pytest.mark.parametrize('name', ['dha'])
 def test_so3lr_ase_calculator(name: str):
-    from so3lr import So3lrCalculator
-
     package_dir = pathlib.Path(__file__).parent.parent.resolve()
 
     target_predictions = np.load(package_dir / f'tests/test_data/{name}_ase.npz')
@@ -115,10 +128,7 @@ def test_so3lr_ase_calculator(name: str):
     # Reference predictions were generated with the legacy (v1) model, so pin to
     # it explicitly; the no-arg default is so3lr-tauri-m-2606 (see
     # tests/test_model_registry.py::test_defaults).
-    calc = So3lrCalculator(
-        model="so3lr",
-        dtype=np.float64
-    )
+    calc = _get_calc("so3lr")
 
     atoms.calc = calc
 
@@ -157,21 +167,19 @@ def test_so3lr_ase_calculator(name: str):
 
 @pytest.mark.parametrize('calculate_stress', [True, False])
 def test_so3lr_ase_calculator_stress(calculate_stress: bool):
-    """Stress only when asked for. A contract test, so the 192-atom cell suffices:
-    below twice the cutoff the calculator uses explicit images, and stress values
-    are checked against finite differences in test_ase_small_cell.py."""
-    from so3lr import So3lrCalculator
-
+    """Stress only when asked for. A contract test using a small periodic water cell
+    with minimum-image cutoff (stress values are checked against finite differences in
+    test_ase_small_cell.py)."""
     package_dir = pathlib.Path(__file__).parent.parent.resolve()
 
     atoms = read(
-        package_dir / f'tests/test_data/water_64.xyz'
-    )
+        package_dir / 'tests/test_data/water_64.xyz'
+    )[:24].copy()
 
-    calc = So3lrCalculator(
-        model="so3lr",
-        dtype=np.float64,
-        calculate_stress=calculate_stress
+    calc = _get_calc(
+        model="so3lr-tauri-s-2606",
+        lr_cutoff=6.0,
+        calculate_stress=calculate_stress,
     )
 
     atoms.calc = calc
@@ -252,16 +260,13 @@ def test_v2_ase_calculator(model: str):
     atoms = read(package_dir / 'tests/test_data/dha.xyz')
     atoms.cell = None
     atoms.pbc = False
-    # Energy and forces from the plain calculator users run; c6_ratios, a head of
-    # the v2 models, from a second one that returns it as an observable.
-    atoms.calc = So3lrCalculator(model=model, dtype=np.float64)
+    # Energy, forces and c6_ratios from one evaluation (requesting observables
+    # does not change energy or forces, see test_observables.py).
+    atoms.calc = So3lrCalculator(model=model, dtype=np.float64, has_aux=True,
+                                 observables=['c6_ratios'])
     energy = atoms.get_potential_energy()
     forces = atoms.get_forces()
-    atoms_obs = atoms.copy()
-    atoms_obs.calc = So3lrCalculator(model=model, dtype=np.float64, has_aux=True,
-                                     observables=['c6_ratios'])
-    atoms_obs.get_potential_energy()
-    c6_ratios = np.asarray(atoms_obs.calc.results['aux']['c6_ratios'])
+    c6_ratios = np.asarray(atoms.calc.results['aux']['c6_ratios'])
 
     for key, value in (('energy', energy), ('forces', forces), ('c6_ratios', c6_ratios)):
         npt.assert_allclose(value, target[key], rtol=0, atol=TOLERANCES[key],
@@ -283,7 +288,7 @@ def test_calculate_hessian_is_forwarded_by_make_ase_calculator():
     water = Atoms('OHH',
                   positions=[[0., 0., 0.], [0.96, 0., 0.], [-0.24, 0.93, 0.]],
                   pbc=False)
-    water.calc = make_ase_calculator(calculate_hessian=True, dtype=np.float64)
+    water.calc = make_ase_calculator(model='so3lr-tauri-s-2606', calculate_hessian=True, dtype=np.float64)
     _ = water.get_potential_energy()
 
     assert 'hessian' in water.calc.results, (
@@ -298,9 +303,8 @@ def test_ase_calculator_metadata_cache_invalidation_spin_and_free_energy(caplog)
     passing negative unpaired counts, handles charge=None, and populates free_energy."""
     import logging
     from ase.build import molecule
-    from so3lr import So3lrCalculator
 
-    calc = So3lrCalculator(model='so3lr-tauri-s-2606', precision='float64')
+    calc = _get_calc('so3lr-tauri-s-2606')
 
     o2 = molecule('O2')
     o2.calc = calc
@@ -354,9 +358,8 @@ def test_ase_calculator_reused_across_varying_atom_counts():
     """Reusing one calculator across structures with different atom counts reallocates
     its neighbour list cleanly instead of failing with a shape mismatch."""
     from ase.build import molecule
-    from so3lr import So3lrCalculator
 
-    calc = So3lrCalculator(model='so3lr-tauri-s-2606', precision='float64')
+    calc = _get_calc('so3lr-tauri-s-2606')
     h2o = molecule('H2O')
     ch4 = molecule('CH4')
 
@@ -374,11 +377,10 @@ def test_ase_calculator_reused_across_varying_atom_counts():
 def test_ase_calculator_rejects_stress_on_non_periodic_atoms():
     """Requesting calculate_stress=True on a non-periodic structure raises ValueError."""
     from ase.build import molecule
-    from so3lr import So3lrCalculator
 
     atoms = molecule('H2O')
     atoms.set_pbc(False)
-    atoms.calc = So3lrCalculator(model='so3lr-tauri-s-2606', precision='float64', calculate_stress=True)
+    atoms.calc = _get_calc('so3lr-tauri-s-2606', lr_cutoff=6.0, calculate_stress=True)
     with pytest.raises(ValueError, match='non-periodic'):
         atoms.get_potential_energy()
 

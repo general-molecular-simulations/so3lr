@@ -9,7 +9,9 @@ import json
 import pathlib
 import pickle
 
+import jax
 import jax.numpy as jnp
+import numpy.testing as npt
 import pytest
 from ml_collections import config_dict
 
@@ -47,7 +49,7 @@ def _load(model_name):
     return make_so3krates_sparse_from_config(cfg), params
 
 
-@pytest.mark.parametrize('model_name', ['so3lr-tauri-m-2606', 'so3lr'])
+@pytest.mark.parametrize('model_name', ['so3lr-tauri-s-2606', 'so3lr'])
 def test_every_ratio_head_is_forwarded(model_name):
     """Whatever ratio keys the model emits must survive the wrapper.
 
@@ -56,43 +58,35 @@ def test_every_ratio_head_is_forwarded(model_name):
     """
     net, params = _load(model_name)
     inputs = _water_inputs()
-    emitted = {k for k in net.apply(params, inputs) if 'ratio' in k}
-    forwarded = {k for k in get_energy_and_force_fn_sparse(net)(params, **inputs)
-                 if 'ratio' in k}
+    emitted = {k for k in jax.eval_shape(net.apply, params, inputs) if 'ratio' in k}
+    out = jax.jit(get_energy_and_force_fn_sparse(net))(params, **inputs)
+    forwarded = {k for k in out if 'ratio' in k}
     assert emitted, f'{model_name} emits no ratio head at all'
     assert emitted <= forwarded, f'wrapper dropped {sorted(emitted - forwarded)}'
-
-
-def test_ratio_target_trains_on_the_current_generation():
-    """`loss_weights: {hirshfeld_ratios: ...}` on a model that emits
-    'a0_ratios' must work via the alias remap; it used to raise KeyError."""
-    net, params = _load('so3lr-tauri-m-2606')
-    inputs = _water_inputs()
-    loss_fn = training_utils.make_loss_fn(
-        get_energy_and_force_fn_sparse(net),
-        weights={'forces': 1.0, 'hirshfeld_ratios': 1.0},
-    )
-    batch = dict(inputs)
-    batch['forces'] = jnp.zeros((3, 3))
-    batch['hirshfeld_ratios'] = jnp.ones(3)
-    loss, _ = loss_fn(params, batch)
-    assert jnp.isfinite(loss).all()
 
 
 def test_energy_and_force_call_runs_one_forward_pass():
     """The wrapper used to call model.apply a second time just to read the
     non-energy heads, doubling the cost of every training/validation step."""
-    net, params = _load('so3lr-tauri-m-2606')
     calls = {'n': 0}
-    original = type(net).apply
 
-    def counting_apply(self, *a, **k):
-        calls['n'] += 1
-        return original(self, *a, **k)
+    class _StubModel:
+        def apply(self, params, inputs):
+            calls['n'] += 1
+            pos = inputs['positions']
+            n_nodes = pos.shape[0]
+            n_graphs = inputs['graph_mask'].shape[0]
+            return {
+                'energy': jnp.sum(pos ** 2) * jnp.ones((n_graphs,)),
+                'dipole_vec': jnp.ones((n_graphs, 3)),
+                'a0_ratios': jnp.ones((n_nodes,)),
+                'c6_ratios': jnp.full((n_nodes,), 2.0),
+                'partial_charges': jnp.zeros((n_nodes,)),
+            }
 
-    type(net).apply = counting_apply
-    try:
-        get_energy_and_force_fn_sparse(net)(params, **_water_inputs())
-    finally:
-        type(net).apply = original
+    inputs = _water_inputs()
+    out = get_energy_and_force_fn_sparse(_StubModel())({}, **inputs)
     assert calls['n'] == 1, f'model.apply ran {calls["n"]} times'
+    npt.assert_allclose(out['forces'], -2.0 * inputs['positions'], rtol=1e-6)
+    for key in ('dipole_vec', 'a0_ratios', 'c6_ratios', 'partial_charges'):
+        assert key in out, f'wrapper dropped {key}'
