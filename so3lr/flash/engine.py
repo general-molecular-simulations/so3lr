@@ -1566,6 +1566,10 @@ def _unsorted(f, perm):
     return f if perm is None else jnp.zeros_like(f).at[perm].set(f, unique_indices=True)
 
 
+class SkinLayoutError(ValueError):
+    """Raised when the current box or CUDA kernel layout cannot support a Verlet neighbor-list skin."""
+
+
 class FlashSO3LR:
     """Energy and forces of SO3LR (params, statics from ``loader.load_params``) for atoms
     ``z`` in an orthorhombic periodic ``box``, or in free space (box None, laid out for
@@ -2675,17 +2679,17 @@ class FlashSO3LR:
 
     def _skin_layout(self, skin):
         if self.cuda_kernels is None or self.P > 1 or self.cuda_kernels.chunk is not None:
-            raise ValueError("Verlet neighbor-list skin requires single-GPU non-chunked CUDA kernels")
+            raise SkinLayoutError("Verlet neighbor-list skin requires single-GPU non-chunked CUDA kernels")
         if self.ks > 0:
-            raise ValueError("Verlet neighbor-list skin requires minimum-image boxes (ks == 0)")
+            raise SkinLayoutError("Verlet neighbor-list skin requires minimum-image boxes (ks == 0)")
         rc_skin = float(self.rc) + float(skin)
         box_lo = self.L_lo
         if min(box_lo) < 3.0 * rc_skin:
-            raise ValueError(f"box min side {min(box_lo):.2f} A < 3 * (rc + skin) = {3.0 * rc_skin:.2f} A")
+            raise SkinLayoutError(f"box min side {min(box_lo):.2f} A < 3 * (rc + skin) = {3.0 * rc_skin:.2f} A")
         nc_skin = tuple(max(3, int(math.floor(v / rc_skin))) for v in box_lo)
         K_skin = max(self.K, ((int(math.ceil(self.K * ((rc_skin / self.rc) ** 3) * 1.15)) + 31) // 32) * 32)
         if K_skin > 512:
-            raise ValueError(f"K_skin={K_skin} exceeds EllSort 512 SMEM limit; reduce skin")
+            raise SkinLayoutError(f"K_skin={K_skin} exceeds EllSort 512 SMEM limit; reduce skin")
         return rc_skin, K_skin, nc_skin
 
     def verlet_init(self, R, L=None, skin=0.8):

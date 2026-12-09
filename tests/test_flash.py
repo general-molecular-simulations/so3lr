@@ -1995,6 +1995,9 @@ def test_cuda_fast_tiles_smem_budget(monkeypatch, limits, var, expect_fit, expec
     assert t["bwd"].split is expect_split
     flags = build.kernel_flags(var, precision="fast")
     assert ("-DUSE_BWD_V4" in flags["bwd"][1]) is expect_v4
+    if expect_v4:
+        want_du16 = 0 if limits in (SMEM_227K, SMEM_163K) else 1
+        assert f"-DBWD_DU16={want_du16}" in flags["bwd"][1]
     assert f"-DSMEM={t['bwd'].smem}" in flags["bwd"][1]
     assert f"-DSMEM={t['fwd'].smem}" in flags["fwd"][1]
 
@@ -2636,7 +2639,7 @@ def test_cuda_fast_precision(model, monkeypatch):
     _check("dE/d(strain) per axis", w, w_ref, 2e-2)
     f_rms = float(np.sqrt(np.mean((np.asarray(f, np.float64) - np.asarray(f_ref, np.float64)) ** 2)))
     max_rms = {"so3lr-tauri-s-2606": 2.0e-3, "so3lr-tauri-m-2606": 1.0e-3,
-               "so3lr-tauri-l-2606": 0.8e-3, "so3lr": 0.9e-3}[model]
+               "so3lr-tauri-l-2606": 0.8e-3, "so3lr": 0.6e-3}[model]
     assert f_rms <= max_rms, f"CUDA fast RMS force error {f_rms:.4e} eV/A > {max_rms:.1e}"
     e2, f2, w2 = eng.energy_forces_strain_staged(jnp.asarray(R, jnp.float32), diag=True)
     _check("staged energy", e2, e, 1e-5)
