@@ -31,8 +31,8 @@ exists), and tiled execution (the per-atom work runs over fixed-size atom tiles)
   dispersion (``pme_electrostatics=(smearing, spacing)``, ``pme_dispersion=...``: the
   mesh as jaxpme builds it for ``--kspace-electrostatics pme`` /
   ``kspace_dispersion: pme``). The mesh is fixed in space, so its forces leave a small
-  net force; with ``remove_net_force`` (MD and opt: ``md.build_engine``) the forces are
-  returned minus their mean (as AMBER's netfrc), which keeps an MD box from drifting as a whole.
+  net force; with ``remove_net_force`` (MD and opt: ``md.build_engine``) the net force is
+  subtracted (mass-weighted when ``masses`` are given, else uniform), which keeps an MD box from drifting as a whole.
 * ``energy_forces_strain`` also returns dE/d(strain) (the isotropic virial, box and
   positions scaled together, as jax-md's NPT takes it; ``diag=True``: per axis, for
   semi-isotropic NPT); the box is an argument of the compiled programs (``set_box``), so a
@@ -57,7 +57,9 @@ neighbour-list potential.
 from __future__ import annotations
 
 import contextlib
+import logging
 import math
+import os
 from functools import partial, reduce
 
 import numpy as np
@@ -73,14 +75,14 @@ from so3lr.flash import blocks
 from so3lr.flash.check import KERNELS, box_problem, grid_problem, is_rocm, layout as grid_layout, vacuum_box, vacuum_fits, vacuum_size
 from so3lr.mlff.nn.embed.embed_sparse import PAIR_FLOOR_WIDTH, nlh_reference_distance
 from so3lr.mlff.nn.observable.observable_sparse import c6_raw_potential
-from so3lr.mlff.utils.kspace_utils import kspace_grid_shape
+from so3lr.mlff.utils.kspace_utils import kspace_grid_shape, net_force_weights, remove_net_force_array
 
+logger = logging.getLogger("SO3LR")
 BE = 16              # edges per chunk in the pair kernels
 NUM_WARPS = 2
 # The attention kernels' launch, (edges per chunk, warps), by the width of the spherical
-# filters' hidden layer (so3lr-tauri-s/m 32, so3lr-tauri-l 64): the fastest on an H200 for 12,288
-# waters. so3lr-tauri-l takes 4 warps: a float32 dot lowered to FMAs keeps its whole reduction
-# in each thread's registers, and at 2 warps its kernels spill.
+# filters' hidden layer (so3lr-tauri-s/m 32, so3lr-tauri-l 64). On float32 sh<=32, bwd_degrees
+# uses BE=16 (same register budget as bwd_heads); float64 stays at BE=8 to avoid spills.
 ATT_LAUNCH = {
     32: {"fwd": (16, 2), "bwd_heads": (16, 2), "bwd_degrees": (8, 2)},
     64: {"fwd": (16, 4), "bwd_heads": (32, 4), "bwd_degrees": (16, 4)},
@@ -88,6 +90,56 @@ ATT_LAUNCH = {
 BL = 64              # candidates per chunk in the long-range kernel
 NFW = 6              # per-atom sums the pair kernels add to: force (x, y, z), per-axis virial (x, y, z)
 AXIS = "atoms"       # the device axis of the several-GPU mesh
+PRECISIONS = ("strict", "fast")
+
+# Multi-GPU slab-halo and distributed PME tuning thresholds (tuned on high-bandwidth
+# multi-GPU nodes; kept as module constants so every policy site shares one definition).
+_HALO_MARGIN = 1.25                 # safety factor on geometric slab-boundary atom count
+_HALO_MIN_PAD = 256.0               # minimum extra halo rows for density fluctuations
+_HALO_MAX_FRAC = 0.85               # upper bound on (nl + 2*H) / n (keeps nl + 2*H < n)
+_HALO_A2A_P8_MIN_H = 8192           # P=8 halo width above which 1 all_to_all beats 2 ppermutes
+_PME_SLAB_MIN_ELEMS = 256 ** 3      # minimum mesh size to slab-shard PME across P//2 ranks
+_PME_WIN_AUTO_MIN_ELEMS = 512 ** 3  # auto threshold for local+ghost PME gather window
+_PME_WIN_MIN_GHOST = 16             # minimum ghost x-planes per side in PmeGather2Win
+_PME_SHARD_MIN_ATOMS_CUDA = 2_000_000    # general-path CUDA PME all-reduce crossover
+_PME_SHARD_MIN_ATOMS_FALLBACK = 250_000  # general-path non-CUDA PME all-reduce crossover
+_PME_BARRIER_MIN_BYTES = 128 << 20       # minimum mesh bytes to serialize el/disp PME stages
+
+
+def _env_enabled(name, default="1"):
+    return os.environ.get(name, default).strip().lower() not in ("0", "false", "no", "off")
+
+
+def _parse_precision(val, source):
+    p = str(val).strip().lower()
+    if p not in PRECISIONS:
+        raise ValueError(f"{source} must be one of {', '.join(PRECISIONS)} (received {val!r})")
+    return p
+
+
+def resolve_kernel_precision(requested=None, dtype=jnp.float32, default="strict"):
+    """Resolve ``(cuda_precision, pallas_precision)`` in ``{'strict', 'fast'}``.
+
+    ``float64`` always runs ``strict``. An explicit ``requested`` (``'fast'`` or ``'strict'``)
+    applies to both backends. Otherwise ``default`` (``'strict'`` for direct library calls,
+    ``nve``, ``opt``, ``eval``; ``'fast'`` for thermostatted MD) is overridden by
+    ``$SO3LR_FLASH_PRECISION`` (both backends) and/or ``$SO3LR_CUDA_PRECISION`` /
+    ``$SO3LR_PALLAS_PRECISION`` (each backend independently, without altering the other's default).
+    """
+    if jnp.dtype(dtype) != jnp.float32:
+        return "strict", "strict"
+    if requested is not None and requested != "auto":
+        p = _parse_precision(requested, "kernel_precision")
+        return p, p
+    base = _parse_precision(default, "default_precision")
+    env_flash = os.environ.get("SO3LR_FLASH_PRECISION")
+    if env_flash:
+        base = _parse_precision(env_flash, "SO3LR_FLASH_PRECISION")
+    env_cuda = os.environ.get("SO3LR_CUDA_PRECISION")
+    env_pallas = os.environ.get("SO3LR_PALLAS_PRECISION")
+    cuda_p = _parse_precision(env_cuda, "SO3LR_CUDA_PRECISION") if env_cuda else base
+    pallas_p = _parse_precision(env_pallas, "SO3LR_PALLAS_PRECISION") if env_pallas else base
+    return cuda_p, pallas_p
 
 
 def _warps(n):
@@ -96,29 +148,36 @@ def _warps(n):
     return max(1, n // 2) if is_rocm() else n
 
 
-def _att_launch(width):
+def _att_launch(width, dtype=None):
     """ATT_LAUNCH for this filter width (the nearest wider tabulated), warps for this platform."""
-    launch = ATT_LAUNCH[min((w for w in ATT_LAUNCH if w >= width), default=max(ATT_LAUNCH))]
-    return {k: (be, _warps(w)) for k, (be, w) in launch.items()}
+    wkey = min((w for w in ATT_LAUNCH if w >= width), default=max(ATT_LAUNCH))
+    out = {k: (be, _warps(w)) for k, (be, w) in ATT_LAUNCH[wkey].items()}
+    if dtype == jnp.float32 and width <= 32:
+        out["bwd_degrees"] = (16, out["bwd_degrees"][1])
+    return out
 
 
 def _cp(num_warps):
     return plgpu.CompilerParams(num_warps=num_warps, num_stages=1)
 
 
-def _mm(a, b, x3=False):
-    """A float32 dot: FMAs (the forward), or x3: on tensor cores as three TF32 products (the
+def _mm(a, b, x3=False, fast_mm=False):
+    """A float32 dot: FP16 matrix/tensor cores in fast mode (portable NVIDIA + AMD ROCm),
+    otherwise FMAs (the forward), or x3: on tensor cores as three TF32 products (the
     backward), whose float32 energies and forces are as close to float64."""
-    # no TF32 on ROCm
-    precision = lax.DotAlgorithmPreset.TF32_TF32_F32_X3 if x3 and not is_rocm() else lax.Precision.HIGHEST
+    if a.dtype == jnp.float32 and fast_mm:
+        return jnp.dot(a.astype(jnp.float16), b.astype(jnp.float16), preferred_element_type=jnp.float32)
+    # TF32x3 only on NVIDIA GPUs (not ROCm or CPU)
+    use_x3 = x3 and jax.default_backend() == "gpu" and not is_rocm()
+    precision = lax.DotAlgorithmPreset.TF32_TF32_F32_X3 if use_x3 else lax.Precision.HIGHEST
     return jnp.dot(a, b, precision=precision, preferred_element_type=a.dtype)
 
 
-def _filter_mm(hz, wb, c0, G, x3=False):
+def _filter_mm(hz, wb, c0, G, x3=False, fast_mm=False):
     """hz [BE, SH] @ wb[:, c0:c0+G]. Pallas-Triton has no float64 dot, so float64 sums
     over the SH hidden units (weight rows read from the ref: values cannot be sliced)."""
     if hz.dtype != jnp.float64:
-        return _mm(hz, wb[:, pl.ds(c0, G)], x3)
+        return _mm(hz, wb[:, pl.ds(c0, G)], x3, fast_mm=fast_mm)
     sh = jnp.arange(hz.shape[1])
     out = jnp.zeros((hz.shape[0], G), hz.dtype)
     for k in range(hz.shape[1]):
@@ -127,10 +186,10 @@ def _filter_mm(hz, wb, c0, G, x3=False):
     return out
 
 
-def _filter_mm_t(gw, wb, c0, G):
+def _filter_mm_t(gw, wb, c0, G, fast_mm=False):
     """gw [BE, G] @ wb[:, c0:c0+G].T -> [BE, SH] (float64 likewise; the backward's: TF32x3)."""
     if gw.dtype != jnp.float64:
-        return _mm(gw, wb[:, pl.ds(c0, G)].T, x3=True)
+        return _mm(gw, wb[:, pl.ds(c0, G)].T, x3=True, fast_mm=fast_mm)
     nsh = wb.shape[0]
     sh = jnp.arange(nsh)
     out = jnp.zeros((gw.shape[0], nsh), gw.dtype)
@@ -166,8 +225,10 @@ def _min_image(d, L):
 
 
 def _wrap(x, L):
-    """x in [0, L) (up to rounding): the coordinate the cell grid bins (build_grid)."""
-    return x - L * jnp.floor(x / L)
+    """x wrapped strictly into [0, L): the canonical coordinate used by _pos3 and build_grid."""
+    w = x - L * jnp.floor(x / L)
+    w = jnp.where(w < 0.0, w + L, w)
+    return jnp.where(w >= L, w - L, w)
 
 
 def _pack(sh, K):
@@ -206,8 +267,8 @@ def _switch(x, on, off):
     p = 1.0 - c
     sa = jnp.where(p > 0.0, jnp.exp(-1.0 / jnp.where(p > 0.0, p, 1.0)), 0.0)
     sb = jnp.where(c > 0.0, jnp.exp(-1.0 / jnp.where(c > 0.0, c, 1.0)), 0.0)
-    da = jnp.where(p > 0.0, -sa / jnp.where(p > 0.0, p * p, 1.0), 0.0) / (off - on)
-    db = jnp.where(c > 0.0, sb / jnp.where(c > 0.0, c * c, 1.0), 0.0) / (off - on)
+    da = jnp.where(sa > 0.0, -sa / jnp.where(sa > 0.0, p * p, 1.0), 0.0) / (off - on)
+    db = jnp.where(sb > 0.0, sb / jnp.where(sb > 0.0, c * c, 1.0), 0.0) / (off - on)
     den = sa + sb
     ok = den > 0.0
     ds = jnp.where(ok, den, 1.0)
@@ -220,6 +281,19 @@ def _far_field(r, rc, switch=True):
     inv, fc = 1.0 / r, -1.0 / (rc * rc)
     f, df = _switch(r, 0.45 * rc, rc) if switch else (1.0, 0.0)
     return inv - 1.0 / rc - (1.0 - f) * fc * (r - rc), -inv * inv - (1.0 - f) * fc + df * fc * (r - rc)
+
+
+def _cutoff(r, rc):
+    """Quintic polynomial cutoff y^3 (1 + 3x + 6x^2) and its derivative -30 x^2 y^2 / rc with
+    x = r / rc and y = (rc - r) / rc (Sterbenz-exact near rc, avoiding float32 cancellation and
+    ensuring y > 0 even under approximate divides)."""
+    x = r / rc
+    y = (rc - r) / rc
+    y2 = y * y
+    inside = r < rc
+    cut = jnp.where(inside, (y2 * y) * (1.0 + x * (3.0 + 6.0 * x)), 0.0)
+    dcut = jnp.where(inside, (-30.0 * x * x * y2) / rc, 0.0)
+    return cut, dcut
 
 
 def _geometry(px, py, pz, jj, emask, ax, ay, az, Lx, Ly, Lz, rc, sh=None):
@@ -241,10 +315,7 @@ def _geometry(px, py, pz, jj, emask, ax, ay, az, Lx, Ly, Lz, rc, sh=None):
     ux = jnp.where(ok, dx * inv, 1.0)
     uy = jnp.where(ok, dy * inv, 0.0)
     uz = jnp.where(ok, dz * inv, 0.0)
-    x = r / rc
-    inside = r < rc
-    cut = jnp.where(inside, 1.0 - 6.0 * x ** 5 + 15.0 * x ** 4 - 10.0 * x ** 3, 0.0)
-    dcut = jnp.where(inside, (-30.0 * x ** 4 + 60.0 * x ** 3 - 30.0 * x ** 2) / rc, 0.0)
+    cut, dcut = _cutoff(r, rc)
     return ux, uy, uz, r, cut, dcut
 
 
@@ -275,10 +346,14 @@ def _rows(ref, rows, co, mask, dtype):
 
 
 def _radial(tv, td, i0, u, spacing, co, emask, with_derivative=False):
-    f0 = _rows(tv, i0, co, emask, u.dtype)
-    f1 = _rows(tv, i0 + 1, co, emask, u.dtype)
-    d0 = _rows(td, i0, co, emask, u.dtype)
-    d1 = _rows(td, i0 + 1, co, emask, u.dtype)
+    return _hermite(_rows(tv, i0, co, emask, u.dtype), _rows(tv, i0 + 1, co, emask, u.dtype),
+                    _rows(td, i0, co, emask, u.dtype), _rows(td, i0 + 1, co, emask, u.dtype),
+                    u, spacing, with_derivative)
+
+
+def _hermite(f0, f1, d0, d1, u, spacing, with_derivative=False):
+    """The cubic Hermite interpolant between nodes (f0, d0) and (f1, d1) at fraction u of the
+    interval (and its derivative in r)."""
     u2 = u * u
     u3 = u2 * u
     w = ((2.0 * u3 - 3.0 * u2 + 1.0) * f0 + (3.0 * u2 - 2.0 * u3) * f1
@@ -368,37 +443,67 @@ def _ylm(x, y, z, yc, MP):
     return t
 
 
-def _ylm_vjp(x, y, z, g, yc):
-    """sum over columns c of g[:, c] dY_yc[c]/d(x, y, z)."""
+def _ylm_derivs(x, y, z):
+    """Per-component dY_m/d(x, y, z) for the 24 real spherical harmonics of degrees 1-4 (None where 0)."""
     k = _consts(x.dtype)
-    col = [jnp.sum(jnp.where(yc[None, :] == m, g, 0.0), axis=1) for m in range(24)]
     q5 = 5.0 * z * z - 1.0
     q7 = 7.0 * z * z - 1.0
-    c3 = 7.0 * z ** 3 - 3.0 * z
+    c3 = 7.0 * z * z * z - 3.0 * z
     dc3 = 21.0 * z * z - 3.0
-    gx = (k["c1"] * col[2] + k["a2"] * (col[3] * y + col[6] * z) + 2.0 * k["c2"] * col[7] * x
-          + 6.0 * k["d0"] * col[8] * x * y + k["d1"] * col[9] * y * z + k["d2"] * col[12] * q5
-          + 2.0 * k["d5"] * col[13] * x * z + k["d0"] * col[14] * (3.0 * x * x - 3.0 * y * y)
-          + k["e0"] * col[15] * (3.0 * x * x * y - y ** 3) + 6.0 * k["e1"] * col[16] * x * y * z
-          + k["e2"] * col[17] * y * q7 + k["e3"] * col[20] * c3 + 2.0 * k["e6"] * col[21] * x * q7
-          + k["e1"] * col[22] * (3.0 * x * x * z - 3.0 * y * y * z)
-          + k["e8"] * col[23] * (4.0 * x ** 3 - 12.0 * x * y * y))
-    gy = (k["c1"] * col[0] + k["a2"] * (col[3] * x + col[4] * z) - 2.0 * k["c2"] * col[7] * y
-          + k["d0"] * col[8] * (3.0 * x * x - 3.0 * y * y) + k["d1"] * col[9] * x * z
-          + k["d2"] * col[10] * q5 - 2.0 * k["d5"] * col[13] * y * z - 6.0 * k["d0"] * col[14] * x * y
-          + k["e0"] * col[15] * (x ** 3 - 3.0 * x * y * y)
-          + k["e1"] * col[16] * (3.0 * x * x * z - 3.0 * y * y * z) + k["e2"] * col[17] * x * q7
-          + k["e3"] * col[18] * c3 - 2.0 * k["e6"] * col[21] * y * q7 - 6.0 * k["e1"] * col[22] * x * y * z
-          + k["e8"] * col[23] * (4.0 * y ** 3 - 12.0 * x * x * y))
-    gz = (k["c1"] * col[1] + k["a2"] * (col[4] * y + col[6] * x) + 6.0 * k["b2"] * col[5] * z
-          + k["d1"] * col[9] * x * y + 10.0 * k["d2"] * col[10] * y * z
-          + k["d3"] * col[11] * (15.0 * z * z - 3.0) + 10.0 * k["d2"] * col[12] * x * z
-          + k["d5"] * col[13] * (x * x - y * y)
-          + k["e1"] * col[16] * (3.0 * x * x * y - y ** 3) + 14.0 * k["e2"] * col[17] * x * y * z
-          + k["e3"] * col[18] * y * dc3 + k["e4"] * col[19] * (140.0 * z ** 3 - 60.0 * z)
-          + k["e3"] * col[20] * x * dc3 + 14.0 * k["e6"] * col[21] * z * (x * x - y * y)
-          + k["e1"] * col[22] * (x ** 3 - 3.0 * x * y * y))
-    return gx, gy, gz
+    x2, y2, z2 = x * x, y * y, z * z
+    c1 = jnp.zeros_like(x) + k["c1"]
+    dx = (
+        None, None, c1,
+        k["a2"] * y, None, None, k["a2"] * z, 2.0 * k["c2"] * x,
+        6.0 * k["d0"] * x * y, k["d1"] * y * z, None, None, k["d2"] * q5, 2.0 * k["d5"] * x * z,
+        k["d0"] * (3.0 * x2 - 3.0 * y2),
+        k["e0"] * (3.0 * x2 * y - y2 * y), 6.0 * k["e1"] * x * y * z, k["e2"] * y * q7, None, None,
+        k["e3"] * c3, 2.0 * k["e6"] * x * q7, k["e1"] * (3.0 * x2 * z - 3.0 * y2 * z),
+        k["e8"] * (4.0 * x2 * x - 12.0 * x * y2),
+    )
+    dy = (
+        c1, None, None,
+        k["a2"] * x, k["a2"] * z, None, None, -2.0 * k["c2"] * y,
+        k["d0"] * (3.0 * x2 - 3.0 * y2), k["d1"] * x * z, k["d2"] * q5, None, None, -2.0 * k["d5"] * y * z,
+        -6.0 * k["d0"] * x * y,
+        k["e0"] * (x2 * x - 3.0 * x * y2), k["e1"] * (3.0 * x2 * z - 3.0 * y2 * z), k["e2"] * x * q7,
+        k["e3"] * c3, None, None, -2.0 * k["e6"] * y * q7, -6.0 * k["e1"] * x * y * z,
+        k["e8"] * (4.0 * y2 * y - 12.0 * x2 * y),
+    )
+    dz = (
+        None, c1, None,
+        None, k["a2"] * y, 6.0 * k["b2"] * z, k["a2"] * x, None,
+        None, k["d1"] * x * y, 10.0 * k["d2"] * y * z, k["d3"] * (15.0 * z2 - 3.0),
+        10.0 * k["d2"] * x * z, k["d5"] * (x2 - y2), None,
+        None, k["e1"] * (3.0 * x2 * y - y2 * y), 14.0 * k["e2"] * x * y * z, k["e3"] * y * dc3,
+        k["e4"] * (140.0 * z2 * z - 60.0 * z), k["e3"] * x * dc3, 14.0 * k["e6"] * z * (x2 - y2),
+        k["e1"] * (x2 * x - 3.0 * x * y2), None,
+    )
+    return dx, dy, dz
+
+
+def _ylm_vjp(x, y, z, g, yc):
+    """sum over columns c of g[:, c] dY_yc[c]/d(x, y, z), using 3 reductions instead of 24."""
+    MP = g.shape[1]
+
+    def reduce_axis(dlist):
+        t = jnp.zeros((x.shape[0], MP), x.dtype)
+        for m, v in enumerate(dlist):
+            if v is not None:
+                t = jnp.where(yc[None, :] == m, v[:, None], t)
+        return jnp.sum(g * t, axis=1)
+    return tuple(reduce_axis(d) for d in _ylm_derivs(x, y, z))
+
+
+def _ylm_vjp_cols(x, y, z, col):
+    """sum over the 24 harmonic components m of col[m] dY_m/d(x, y, z) (col[m] per edge)."""
+    def dot_axis(dlist):
+        acc = jnp.zeros_like(x)
+        for m, v in enumerate(dlist):
+            if v is not None:
+                acc = acc + col[m] * v
+        return acc
+    return tuple(dot_axis(d) for d in _ylm_derivs(x, y, z))
 
 
 def _put_row(acc, h, part):
@@ -500,7 +605,7 @@ def _ell_kernel(px, py, pz, order, cell_start, cell_of, geo, boxl, rows, nbr, co
 def _att_fwd_kernel(q1, k1, v1, q2, k2, ev, px, py, pz, nbr, cnt, z, rmin,
                     t1v, t1d, t2v, t2d, wa1, ba1, wb1, bb1, wa2, ba2, wb2, bb2, mdeg, cdeg, scal,
                     x_in, ev_in, boxl, rows, x_out, ev_out, *, G, ND, MP, ZMAX, YS, CH=0, BE=BE, H0=0, NH=4, N,
-                    APP, KS=0):
+                    APP, KS=0, FAST_MM=False):
     # CH 0: both channels; 1: heads only (x_out); 2: degrees only (ev_out). The outputs
     # alias the inputs, so a channel not run leaves its output as it was.
     def atom(a):
@@ -531,7 +636,7 @@ def _att_fwd_kernel(q1, k1, v1, q2, k2, ev, px, py, pz, nbr, cnt, z, rmin,
                 h = H0 + j
                 co = h * G + jnp.arange(G)
                 cp = j * G + jnp.arange(G)
-                w = (_filter_mm(hz, wb1, h * G, G) + bb1[pl.ds(h * G, G)][None, :]
+                w = (_filter_mm(hz, wb1, h * G, G, fast_mm=FAST_MM) + bb1[pl.ds(h * G, G)][None, :]
                      + _radial(t1v, t1d, i0, u, spacing, co, emask))
                 s = jnp.sum(q1[a, pl.ds(j * G, G)].astype(dt)[None, :] * w * _rows(k1, jj, cp, emask, dt), axis=1)
                 al = jnp.where(nz, ce * s * inv_nc, 0.0)
@@ -546,7 +651,7 @@ def _att_fwd_kernel(q1, k1, v1, q2, k2, ev, px, py, pz, nbr, cnt, z, rmin,
                 d = H0 + j
                 co = d * G + jnp.arange(G)
                 cp = j * G + jnp.arange(G)
-                w = (_filter_mm(hz, wb2, d * G, G) + bb2[pl.ds(d * G, G)][None, :]
+                w = (_filter_mm(hz, wb2, d * G, G, fast_mm=FAST_MM) + bb2[pl.ds(d * G, G)][None, :]
                      + _radial(t2v, t2d, i0, u, spacing, co, emask))
                 s = jnp.sum(q2[a, pl.ds(j * G, G)].astype(dt)[None, :] * w * _rows(k2, jj, cp, emask, dt), axis=1)
                 return a_m + jnp.where(md[None, :] == d, jnp.where(nz, ce * s * inv_nc, 0.0)[:, None], 0.0)
@@ -573,7 +678,7 @@ def _att_fwd_kernel(q1, k1, v1, q2, k2, ev, px, py, pz, nbr, cnt, z, rmin,
 # =========================================================================== #
 def _att_bwd_heads_kernel(q1, k1, v1, ev, px, py, pz, nbr, cnt, z, rmin, tv, td, wa, ba, wb, bb,
                           mdeg, cdeg, gdx, scal, a0, gev_in, fw_in, boxl, gq, gk, gv, gev, fw_o, *, G, ND, MP,
-                          ZMAX, BE=BE, H0=0, NH=4, KS=0):
+                          ZMAX, BE=BE, H0=0, NH=4, KS=0, FAST_MM=False):
     t = _i32(pl.program_id(0))
     a = a0[0] + t
 
@@ -608,7 +713,7 @@ def _att_bwd_heads_kernel(q1, k1, v1, ev, px, py, pz, nbr, cnt, z, rmin, tv, td,
                 co = h * G + jnp.arange(G)
                 cp = j * G + jnp.arange(G)
                 wr, dwr = _radial(tv, td, i0, u, spacing, co, emask, True)
-                w = _filter_mm(hz, wb, h * G, G, x3=True) + bb[pl.ds(h * G, G)][None, :] + wr
+                w = _filter_mm(hz, wb, h * G, G, x3=True, fast_mm=FAST_MM) + bb[pl.ds(h * G, G)][None, :] + wr
                 qa = q1[a, pl.ds(j * G, G)].astype(dt)[None, :]
                 ka = k1[a, pl.ds(j * G, G)].astype(dt)[None, :]
                 va = v1[a, pl.ds(j * G, G)].astype(dt)[None, :]
@@ -628,7 +733,7 @@ def _att_bwd_heads_kernel(q1, k1, v1, ev, px, py, pz, nbr, cnt, z, rmin, tv, td,
                 gw = gs * qa * kb + gsr * qb * ka
                 gc = gc + jnp.where(emask, (ga * s + gar * sr) * inv_nc, 0.0)
                 grr = grr + jnp.sum(gw * dwr, axis=1)
-                gz = gz + _filter_mm_t(gw, wb, h * G, G)
+                gz = gz + _filter_mm_t(gw, wb, h * G, G, fast_mm=FAST_MM)
                 return agq, agk, agv, gz, gc, grr
             z0 = jnp.zeros((BE,), dt)
             agq, agk, agv, gz, gc, grr = lax.fori_loop(
@@ -653,7 +758,7 @@ def _att_bwd_heads_kernel(q1, k1, v1, ev, px, py, pz, nbr, cnt, z, rmin, tv, td,
 
 def _att_bwd_degrees_kernel(q2, k2, ev, px, py, pz, nbr, cnt, z, rmin, tv, td, wa, ba, wb, bb,
                             mdeg, cdeg, par, gdev, scal, a0, gev_in, fw_in, boxl, gq, gk, gev, fw_o, *, G, ND,
-                            MP, ZMAX, YS, BE=BE, H0=0, NH=4, KS=0):
+                            MP, ZMAX, YS, BE=BE, H0=0, NH=4, KS=0, FAST_MM=False):
     t = _i32(pl.program_id(0))
     a = a0[0] + t
 
@@ -686,17 +791,18 @@ def _att_bwd_degrees_kernel(q2, k2, ev, px, py, pz, nbr, cnt, z, rmin, tv, td, w
             hz, dz = _silu_and_derivative(_spherical_z(diff, md, wa, ba, cdeg, ND))
             m2 = emask[:, None] & valid[None, :]
             y = _ylm(ux, uy, uz, yc, MP)
-            gdev_b = plgpu.load(gdev.at[jj[:, None], mo[None, :]], mask=m2, other=0.0)
+            gdev_b_par = plgpu.load(gdev.at[jj[:, None], mo[None, :]], mask=m2, other=0.0) * par_m
             gy = gdev_a * y
-            gyr = gdev_b * y * par_m
+            gyr = gdev_b_par * y
+            c_sc = jnp.where(nz, ce * inv_nc, 0.0)
 
             def degree(j, c2):
                 d = H0 + j
-                agq, agk, gz, a_m, a_mr, gc, grr = c2
+                agq, agk, gz, ag, gc, grr = c2
                 co = d * G + jnp.arange(G)
                 cp = j * G + jnp.arange(G)
                 wr, dwr = _radial(tv, td, i0, u, spacing, co, emask, True)
-                w = _filter_mm(hz, wb, d * G, G, x3=True) + bb[pl.ds(d * G, G)][None, :] + wr
+                w = _filter_mm(hz, wb, d * G, G, x3=True, fast_mm=FAST_MM) + bb[pl.ds(d * G, G)][None, :] + wr
                 qa = q2[a, pl.ds(j * G, G)].astype(dt)[None, :]
                 ka = k2[a, pl.ds(j * G, G)].astype(dt)[None, :]
                 qb = _rows(q2, jj, cp, emask, dt)
@@ -704,25 +810,24 @@ def _att_bwd_degrees_kernel(q2, k2, ev, px, py, pz, nbr, cnt, z, rmin, tv, td, w
                 s = jnp.sum(qa * w * kb, axis=1)
                 sr = jnp.sum(qb * w * ka, axis=1)
                 on_d = md[None, :] == d
-                a_m = a_m + jnp.where(on_d, jnp.where(nz, ce * s * inv_nc, 0.0)[:, None], 0.0)
-                a_mr = a_mr + jnp.where(on_d, jnp.where(nz, ce * sr * inv_nc, 0.0)[:, None], 0.0)
+                ag = ag + jnp.where(on_d, (c_sc * s)[:, None] * gdev_a + (c_sc * sr)[:, None] * gdev_b_par, 0.0)
                 ga = jnp.sum(jnp.where(on_d, gy, 0.0), axis=1)
                 gar = jnp.sum(jnp.where(on_d, gyr, 0.0), axis=1)
-                gs = jnp.where(nz, ga * ce * inv_nc, 0.0)[:, None]
-                gsr = jnp.where(nz, gar * ce * inv_nc, 0.0)[:, None]
+                gs = (ga * c_sc)[:, None]
+                gsr = (gar * c_sc)[:, None]
                 agq = _put_row(agq, j, jnp.sum(gs * w * kb, axis=0))
                 agk = _put_row(agk, j, jnp.sum(gsr * w * qb, axis=0))
                 gw = gs * qa * kb + gsr * qb * ka
                 gc = gc + jnp.where(emask, (ga * s + gar * sr) * inv_nc, 0.0)
                 grr = grr + jnp.sum(gw * dwr, axis=1)
-                gz = gz + _filter_mm_t(gw, wb, d * G, G)
-                return agq, agk, gz, a_m, a_mr, gc, grr
+                gz = gz + _filter_mm_t(gw, wb, d * G, G, fast_mm=FAST_MM)
+                return agq, agk, gz, ag, gc, grr
             z0 = jnp.zeros((BE,), dt)
             zt = jnp.zeros((BE, MP), dt)
-            agq, agk, gz, a_m, a_mr, gc, grr = lax.fori_loop(
-                0, NH, degree, (agq, agk, jnp.zeros((BE, wa.shape[1]), dt), zt, zt, z0, z0))
+            agq, agk, gz, ag, gc, grr = lax.fori_loop(
+                0, NH, degree, (agq, agk, jnp.zeros((BE, wa.shape[1]), dt), zt, z0, z0))
             gev_a = gev_a - jnp.sum(_spherical_grad(diff, gz * dz, md, wa, cdeg, ND), axis=0)
-            gx, gy_, gz_ = _ylm_vjp(ux, uy, uz, jnp.where(m2, a_m * gdev_a + par_m * a_mr * gdev_b, 0.0), yc)
+            gx, gy_, gz_ = _ylm_vjp(ux, uy, uz, jnp.where(m2, ag, 0.0), yc)
             inv_r = jnp.where(emask, 1.0 / r, 0.0)
             proj = gx * ux + gy_ * uy + gz_ * uz
             fr = jnp.where(emask, grr * drt + gc * dce, 0.0)
@@ -835,9 +940,9 @@ def _lr_kernel(px, py, pz, z, q, a0r, c6r, alphas, c6tab, order, cell_start, cel
         cx = _rem(c, NX)
         cy = _rem(_div(c, NX), NY)
         cz = _div(c, NX * NY)
-        ox = jnp.clip(ax - Lx * jnp.floor(ax / Lx) - cx.astype(ax.dtype) * sxd, 0.0, sxd).astype(dt)
-        oy = jnp.clip(ay - Ly * jnp.floor(ay / Ly) - cy.astype(ay.dtype) * syd, 0.0, syd).astype(dt)
-        oz = jnp.clip(az - Lz * jnp.floor(az / Lz) - cz.astype(az.dtype) * szd, 0.0, szd).astype(dt)
+        ox = jnp.clip(_wrap(ax, Lx) - cx.astype(ax.dtype) * sxd, 0.0, sxd).astype(dt)
+        oy = jnp.clip(_wrap(ay, Ly) - cy.astype(ay.dtype) * syd, 0.0, syd).astype(dt)
+        oz = jnp.clip(_wrap(az, Lz) - cz.astype(az.dtype) * szd, 0.0, szd).astype(dt)
 
         def image_d(j, m, sh):
             """IMG: the displacement to atom j's image shifted by sh (boxes per axis; the
@@ -1014,11 +1119,11 @@ def _lr_kernel(px, py, pz, z, q, a0r, c6r, alphas, c6tab, order, cell_start, cel
                     # with dispersion PME the mesh adds sqrt(C6_a C6_b) lr(R) for every
                     # pair, so the real-space part is the residual (so3lr's split);
                     # lr is a table of r like phi
-                    c6g = jnp.sqrt(c6_a * c6_b)
+                    c6g = jnp.sqrt(jnp.maximum(c6_a * c6_b, 0.0))
                     lr6, dlr6 = hermite(c6lr_v, c6lr_d)
                     v = v + c6g * lr6
                     dvr = dvr + c6g * dlr6
-                    g6 = g6 + hw * lr6 * c6g / (2.0 * c6_a)
+                    g6 = g6 + jnp.where(c6_a > 0.0, hw * lr6 * c6g / jnp.where(c6_a > 0.0, 2.0 * c6_a, 1.0), 0.0)
                 e_a = e_a + 0.5 * jnp.sum(jnp.where(hit, hw * v, 0.0))
                 gal_a = gal_a + jnp.sum(jnp.where(hit, hw * (dv_c6 * dc6_dal + 0.5 * (dv_gam * dgam + dv_p * dp)), 0.0))
                 gc6_a = gc6_a + jnp.sum(jnp.where(hit, g6, 0.0))
@@ -1142,6 +1247,15 @@ def pme_mesh_shape(L, spacing):
     return kspace_grid_shape("pme", spacing, np.diag(np.asarray(L, np.float64)))
 
 
+def check_pme_meshes(meshes):
+    """Validate PME mesh shapes (each < 2^31 points) and return them as a 2-tuple."""
+    el, disp = meshes
+    for m in (el, disp):
+        if m and math.prod(m) >= 2 ** 31:
+            raise ValueError(f"PME mesh {m} has 2^31 points or more: a larger spacing")
+    return (None if el is None else tuple(el), None if disp is None else tuple(disp))
+
+
 def _pme_potential(kind):
     """jaxpme's potential (lr, with k = 0 masked) and raw potential (the self and
     background corrections) for Coulomb or so3lr's C6 dispersion."""
@@ -1164,10 +1278,62 @@ def _lagrange4(u, n, dt):
     return idx, w, dw
 
 
-def _pme_mesh(pos3, w, L, shape, Lk, kernel, dt, chunk, at=None):
+def _k2_axes(shape, Lk, dt):
+    """Squared wavevector axes (kx^2, ky^2, kz^2) on the half spectrum of a PME mesh."""
+    n0, n1, n2 = shape
+
+    def freq(nn, lk, half=False):
+        m = (np.fft.rfftfreq(nn) if half else np.fft.fftfreq(nn)) * nn
+        return jnp.asarray(2.0 * np.pi * m, dt) / jnp.asarray(lk, dt)
+    kx, ky, kz = freq(n0, Lk[0]), freq(n1, Lk[1]), freq(n2, Lk[2], half=True)
+    return kx[:, None, None] ** 2, ky[None, :, None] ** 2, kz[None, None, :] ** 2
+
+
+def _bspline4_weights(t):
+    """4-node cardinal cubic B-spline weights and d/dt at offset t = u - round(u) in [-0.5, 0.5)."""
+    t2 = t * t
+    t3 = t2 * t
+    inv48 = jnp.asarray(1.0 / 48.0, t.dtype)
+    w = (
+        (1.0 - 6.0 * t + 12.0 * t2 - 8.0 * t3) * inv48,
+        (23.0 - 30.0 * t - 12.0 * t2 + 24.0 * t3) * inv48,
+        (23.0 + 30.0 * t - 12.0 * t2 - 24.0 * t3) * inv48,
+        (1.0 + 6.0 * t + 12.0 * t2 + 8.0 * t3) * inv48,
+    )
+    dw = (
+        (-6.0 + 24.0 * t - 24.0 * t2) * inv48,
+        (-30.0 - 24.0 * t + 72.0 * t2) * inv48,
+        (30.0 - 24.0 * t - 72.0 * t2) * inv48,
+        (6.0 + 24.0 * t + 24.0 * t2) * inv48,
+    )
+    return w, dw
+
+
+def _bspline4(u, n, dt):
+    """jaxpme's 4-node cardinal cubic B-spline interpolation (C^2 smooth P3M) along one axis at
+    mesh coordinates u: mesh indices [4, m], weights and their d/du [4, m]."""
+    m = jnp.floor(u + 0.5)
+    w, dw = _bspline4_weights((u - m).astype(dt))
+    idx = jnp.remainder(m.astype(jnp.int32)[None, :] + jnp.arange(-2, 2, dtype=jnp.int32)[:, None], n)
+    return idx, jnp.stack(w), jnp.stack(dw)
+
+
+def _p3m_influence(shape, dt):
+    """Separable 4-node cardinal B-spline P3M influence factor prod_a sinc(m_a / N_a)^{-8} on
+    the half-spectrum mesh (matching jaxpme.solvers.p3m(interpolation_nodes=4)). Independent of
+    box lengths L, so d(inf)/d(strain) = 0."""
+    def ax(nn, half=False):
+        f = np.fft.rfftfreq(nn) if half else np.fft.fftfreq(nn)
+        return jnp.asarray(np.sinc(f) ** (-8), dt)
+    return ax(shape[0])[:, None, None] * ax(shape[1])[None, :, None] * ax(shape[2], half=True)[None, None, :]
+
+
+def _pme_mesh(pos3, w, L, shape, Lk, kernel, dt, chunk, at=None, spread_fn=None, gather_fn=None,
+              bspline=False, reduce_rho=None, rho_pre=None):
     """At every atom i, phi_i = sum_m W_i(m) (K * rho)(m) / V and d phi_i / d r_i (three
     arrays; W_j alone moves with r_j): rho = sum_j w_j W_j on the mesh, K = kernel(k2)
-    applied by FFT -- jaxpme's pme kspace without the corrections and the 1/2. Positions
+    applied by FFT -- jaxpme's pme (bspline=False) or p3m (bspline=True, C^2 cubic B-spline)
+    kspace without the corrections and the 1/2. Positions
     and L in one unit, Lk (k-vectors, V) in the kernel's; L and Lk may be traced (a box
     that changes). Atoms a chunk at a time, so what is held per atom and mesh point is
     one chunk's. Also d/de of sum_i w_i phi_i with box and positions scaled by 1 + e
@@ -1180,33 +1346,46 @@ def _pme_mesh(pos3, w, L, shape, Lk, kernel, dt, chunk, at=None):
     C = min(int(chunk), n)
     nch = -(-n // C)
     scale = [shape[a] / L[a] for a in range(3)]
+    interp = _bspline4 if bspline else _lagrange4
 
     def coords(start, p3=pos3, C=C):
-        out = [_lagrange4(lax.dynamic_slice_in_dim(p3[a], start, C) * scale[a], shape[a], dt)
+        out = [interp(lax.dynamic_slice_in_dim(p3[a], start, C) * scale[a], shape[a], dt)
                for a in range(3)]
         (ix, wx, dx), (iy, wy, dy), (iz, wz, dz) = out
         flat = (ix[:, None, None] * n1 + iy[None, :, None]) * n2 + iz[None, None, :]
         return flat, (wx, wy, wz), (dx, dy, dz)
 
-    def spread(c, rho):
-        # the last chunk is shifted back to end at n; its rows already spread add nothing
-        start = jnp.minimum(c * C, n - C)
-        flat, (wx, wy, wz), _ = coords(start)
-        wc = lax.dynamic_slice_in_dim(w, start, C)
-        wc = jnp.where(start + jnp.arange(C) >= c * C, wc, 0.0)
-        vals = wc * wx[:, None, None] * wy[None, :, None] * wz[None, None, :]
-        return rho.at[flat.reshape(-1)].add(vals.reshape(-1))
-    rho = lax.fori_loop(0, nch, spread, jnp.zeros((n0 * n1 * n2,), dt))
+    if rho_pre is not None:
+        rho, w_tot = rho_pre
+    else:
+        if spread_fn is not None:
+            rho = spread_fn(pos3, w, L, shape, bspline=bspline)
+        else:
+            def spread(c, rho):
+                # the last chunk is shifted back to end at n; its rows already spread add nothing
+                start = jnp.minimum(c * C, n - C)
+                flat, (wx, wy, wz), _ = coords(start)
+                wc = lax.dynamic_slice_in_dim(w, start, C)
+                wc = jnp.where(start + jnp.arange(C) >= c * C, wc, 0.0)
+                vals = wc * wx[:, None, None] * wy[None, :, None] * wz[None, None, :]
+                return rho.at[flat.reshape(-1)].add(vals.reshape(-1))
+            rho = lax.fori_loop(0, nch, spread, jnp.zeros((n0 * n1 * n2,), dt))
+        acc = jnp.promote_types(w.dtype, pos3[0].dtype)
+        w_loc = w.astype(acc).sum().astype(dt)
+        if reduce_rho is not None:
+            packed = reduce_rho(jnp.concatenate([rho, w_loc[None]]))
+            rho, w_tot = packed[:-1], packed[-1]
+        else:
+            w_tot = w_loc
 
-    def freq(nn, lk, half=False):
-        m = (np.fft.rfftfreq(nn) if half else np.fft.fftfreq(nn)) * nn
-        return jnp.asarray(2.0 * np.pi * m, dt) / jnp.asarray(lk, dt)
-    kx, ky, kz = freq(n0, Lk[0]), freq(n1, Lk[1]), freq(n2, Lk[2], half=True)
-    k2a = (kx[:, None, None] ** 2, ky[None, :, None] ** 2, kz[None, None, :] ** 2)
+    k2a = _k2_axes(shape, Lk, dt)
     k2 = k2a[0] + k2a[1] + k2a[2]
     rho_hat = jnp.fft.rfftn(rho.reshape(shape))
     del rho
     K, dK = jax.jvp(kernel, (k2,), (jnp.ones_like(k2),))
+    if bspline:
+        inf = _p3m_influence(shape, dt)
+        K, dK = K * inf, dK * inf
     inv_v = (1.0 / (jnp.asarray(Lk[0]) * Lk[1] * Lk[2])).astype(dt)
     # the half spectrum: the planes kz = 0 and n2/2 once, the others twice
     wz = jnp.asarray(np.where((np.arange(n2 // 2 + 1) == 0) | (np.arange(n2 // 2 + 1) * 2 == n2), 1.0, 2.0), dt)
@@ -1216,6 +1395,9 @@ def _pme_mesh(pos3, w, L, shape, Lk, kernel, dt, chunk, at=None):
     at = pos3 if at is None else at
     m = at[0].shape[0]
     Cm = min(int(chunk), m)
+
+    if gather_fn is not None:
+        return gather_fn(at, pot, L, shape, inv_v, bspline=bspline) + (vir, w_tot)
 
     def gather(c, out):
         start = jnp.minimum(c * Cm, m - Cm)
@@ -1230,22 +1412,24 @@ def _pme_mesh(pos3, w, L, shape, Lk, kernel, dt, chunk, at=None):
                 contract(wx, dy, wz, f[1]), contract(wx, wy, dz, f[2])]
         return tuple(lax.dynamic_update_slice_in_dim(o, v, start, 0) for o, v in zip(out, cols))
     zero = jnp.zeros((m,), dt)
-    return lax.fori_loop(0, -(-m // Cm), gather, (zero, zero + 0.0, zero + 0.0, zero + 0.0)) + (vir,)
+    return lax.fori_loop(0, -(-m // Cm), gather, (zero, zero + 0.0, zero + 0.0, zero + 0.0)) + (vir, w_tot)
 
 
-def _pme_part(pos3, w, L, mesh, Lk, smearing, kind, sign, dt, chunk, at=None, w_at=None):
-    """The mesh part of PME as so3lr adds it (jaxpme's pme kspace with its self and
+def _pme_part(pos3, w, L, mesh, Lk, smearing, kind, sign, dt, chunk, at=None, w_at=None,
+              spread_fn=None, gather_fn=None, bspline=False, reduce_rho=None, rho_pre=None):
+    """The mesh part of PME/P3M as so3lr adds it (jaxpme's pme/p3m kspace with its self and
     background corrections) for weights w (charges, or sqrt(C6)), smearing and Lk in the
     potential's unit: E = sign sum_i w_i pot_i, pot = (phi + c) / 2,
     c = -w self - 2 bg sum(w) / V. The per-atom energy, dE/dw, forces (three arrays) and
     dE/d(strain), to which the background energy -sign bg W^2 / V adds as 1/V. The
     per-atom terms at positions ``at`` with weights ``w_at`` (a device's own atoms) if
-    given: every device spreads all atoms."""
+    given; with ``reduce_rho`` each device spreads its own unique atoms and sums the mesh."""
     pot, raw = _pme_potential(kind)
-    phi, gx, gy, gz, vir = _pme_mesh(pos3, w, L, mesh, Lk, partial(pot.lr, smearing), dt, chunk, at)
+    phi, gx, gy, gz, vir, W = _pme_mesh(pos3, w, L, mesh, Lk, partial(pot.lr, smearing), dt, chunk, at,
+                                        spread_fn=spread_fn, gather_fn=gather_fn, bspline=bspline,
+                                        reduce_rho=reduce_rho, rho_pre=rho_pre)
     bg = raw.correction_background(smearing)
     inv_v = (1.0 / (jnp.asarray(Lk[0]) * Lk[1] * Lk[2])).astype(dt)
-    W = w.sum()
     w = w if w_at is None else w_at
     pot2 = phi - raw.correction_self(smearing) * w - 2.0 * bg * W * inv_v
     dstrain = 0.5 * sign * vir + sign * bg * W * W * inv_v       # per axis (three)
@@ -1376,14 +1560,22 @@ class FlashSO3LR:
     back in the input's order, so the rows a device or a chunk of the CUDA kernels takes,
     and the neighbours' rows every kernel reads, stay local whatever that order is. staged:
     the caller runs the staged path (energy_forces_strain_staged), which the CUDA kernels
-    plan their memory for."""
+    plan their memory for. layer0_tables: layer 0's attention on element-pair tables
+    (``layer0.py``: the same energy and forces, a third to a half less attention work);
+    None: on NVIDIA GPUs (not yet measured on ROCm) where the system's elements allow.
+    elements: (atomic numbers, counts) the embedding is made for, sorted, a superset of z's
+    (domains.py: each domain's engine embeds the whole system's); default z's own.
+    layout: build the GPU cell-grid layout, GPU kernels and jitted programs (False: keep only
+    the model tables, per-atom functions and PME mesh shapes, used by CpuSO3LR)."""
 
     def __init__(self, params, statics, z, box, *, total_charge=0.0, total_spin=0.0,
                  equilibration_charge=None, tile=1 << 17, max_neighbours=None, lr_scratch=1024,
                  keep_layer_inputs=True, keep_attention=False, split_channels=False,
-                 split_blocks=False, pme_electrostatics=None, pme_dispersion=None, box_margin=0.0,
-                 devices=1, atoms_per_program=None, size=None, kernels=None, sort_atoms=True,
-                 staged=False, remove_net_force=False):
+                 split_blocks=False, pme_electrostatics=None, pme_dispersion=None, pme_bspline=False,
+                 box_margin=0.0, devices=1, atoms_per_program=None, size=None, kernels=None,
+                 kernel_precision=None, _default_precision="strict", sort_atoms=True, staged=False,
+                 remove_net_force=False, masses=None, layer0_tables=None, elements=None,
+                 table_intervals=TABLE_INTERVALS, pair_intervals=PAIR_INTERVALS, layout=True):
         degrees = [int(d) for d in statics["degrees"]]
         self.nh = int(statics["num_heads"])
         # one head per degree entry, each on its own block of G features (so3lr-tauri-s/m: 4 x 32,
@@ -1398,10 +1590,12 @@ class FlashSO3LR:
         # free space: a periodic box with room for the atoms and the cutoffs, laid out again
         # if they outgrow it (_fit)
         self.vacuum = box is None
-        if self.vacuum and size is None:
+        if self.vacuum and layout and size is None:
             raise ValueError("free space (box None) needs the atoms' size")
         if not self.vacuum:
             box = np.asarray(box, np.float64).reshape(3, 3)
+            if not np.isfinite(box).all():
+                raise ValueError("box has non-finite entries")
             if np.abs(box - np.diag(np.diag(box))).max() > 0:
                 raise ValueError("needs an orthorhombic box")
         self.rc = float(statics["cutoff"])
@@ -1447,19 +1641,51 @@ class FlashSO3LR:
         starts = np.cumsum([0] + [2 * d + 1 for d in degrees])[:-1]
         self.ys = tuple((int(c), d * d - 1) for c, d in zip(starts, degrees))
         self.cdeg = jnp.asarray([(2 * d + 1) ** -0.5 for d in degrees], dt)
+        # Precomputed indicator matrices + identity-folded exchange weights for zero-scatter _post
+        nd = len(degrees)
+        m_rep = np.zeros((nd, self.M), np.float64)
+        m_l0 = np.zeros((self.M, nd), np.float64)
+        for col_m, deg_i in enumerate(mdeg):
+            m_rep[deg_i, col_m] = 1.0
+            m_l0[col_m, deg_i] = (2 * degrees[deg_i] + 1) ** -0.5
+        self._M_rep = jnp.asarray(m_rep, dt)
+        self._M_l0 = jnp.asarray(m_l0, dt)
+        self._ex_folded = []
+        for li in range(statics["num_layers"]):
+            ex_p = params[f"layers_{li}"]["exchange_block"]["mlp_layer_2"]
+            w_ex = np.asarray(ex_p["kernel"], np.float64)
+            w_s = w_ex[:self.F, :].copy()
+            # Fold the scalar residual (x + x @ W_s) into W_s + I; evaluated in TF32x3 on NVIDIA
+            # and FP32 on ROCm so the residual keeps full float32 precision.
+            w_s[np.arange(self.F), np.arange(self.F)] += 1.0
+            w_e = w_ex[self.F:, :]
+            b_ex = np.asarray(ex_p["bias"], np.float64) if ("bias" in ex_p and ex_p["bias"] is not None) else None
+            self._ex_folded.append((
+                jnp.asarray(w_s, dt),
+                jnp.asarray(w_e, dt),
+                None if b_ex is None else jnp.asarray(b_ex, dt),
+            ))
         # the attention kernels' launch for this width of the spherical filters' hidden
         # layer: the nearest wider one tabulated (the widest if none is)
-        self.launch = _att_launch(self.sh)
+        self.launch = _att_launch(self.sh, self.dtype)
         self.par = jnp.asarray([(-1.0) ** d for d in degrees], dt)
         self.z = jnp.asarray(z)
         # x0 depends on the element only: one row per element present
-        zu, inv = np.unique(z, return_inverse=True)
-        counts = jnp.asarray(np.bincount(inv), dt)
+        if elements is None:
+            zu, inv = np.unique(z, return_inverse=True)
+            counts = np.bincount(inv)
+        else:
+            zu, counts = (np.asarray(a) for a in elements)
+            inv = np.searchsorted(zu, z)
+            if np.any(np.diff(zu) <= 0) or not np.isin(z, zu).all():
+                raise ValueError("elements: sorted atomic numbers, every one of z's among them")
         self.elem = jnp.asarray(inv.astype(np.int32))
-        self.x0_table = self._embed_table(jnp.asarray(zu), counts, total_charge, total_spin)
+        self.x0_table = self._embed_table(jnp.asarray(zu), jnp.asarray(counts, dt), total_charge, total_spin)
         # radial tables per layer, both filters
+        ti = int(table_intervals)
+        pi = int(pair_intervals)
         r_max = 1.05 * self.rc
-        grid = np.linspace(0.0, r_max, TABLE_INTERVALS + 1)
+        self.table_grid = grid = np.linspace(0.0, r_max, ti + 1)
         self.tables = []
         for li in range(statics["num_layers"]):
             p = params[f"layers_{li}"]["attention_block"]
@@ -1468,8 +1694,8 @@ class FlashSO3LR:
                 v, d = _radial_table(p, (f + "_layer_1", f + "_layer_2"), statics["num_radial_basis_fn"], grid)
                 t += [jnp.asarray(v, dt), jnp.asarray(d, dt)]
             self.tables.append(t)
-        self.scal = jnp.asarray([1.0 / statics["avg_num_neighbors"], r_max / TABLE_INTERVALS,
-                                 TABLE_INTERVALS, self.rc], dt)
+        self.scal = jnp.asarray([1.0 / statics["avg_num_neighbors"], r_max / ti,
+                                 ti, self.rc], dt)
         self.sr_scal = self.scal.at[0].set(ASE_UNITS["ke"])
         self.geo = jnp.asarray([self.rc ** 2], dt)
         self.rep_a = jnp.asarray(params["repulsion_a"], dt).reshape(-1)
@@ -1481,30 +1707,36 @@ class FlashSO3LR:
         sig = float(statics["electrostatic_energy_scale"])
         self.elec = sig != 0.0
         self.disp = float(statics["dispersion_energy_scale"]) != 0.0
-        # particle-mesh Ewald, (smearing, spacing) in A each: the real-space pair terms
-        # lose what the mesh adds back (_pme_terms)
+        # particle-mesh Ewald / P3M, (smearing, spacing) in A each: the real-space pair terms
+        # lose what the mesh adds back (_pme_terms). pme_bspline selects 4-node cardinal cubic
+        # B-spline P3M interpolation instead of 4-point Lagrange PME for electrostatics.
         self.pme_el = tuple(float(v) for v in pme_electrostatics) if pme_electrostatics and self.elec else None
         self.pme_disp = tuple(float(v) for v in pme_dispersion) if pme_dispersion and self.disp else None
+        self.pme_bspline = bool(pme_bspline) and bool(self.pme_el)
         if self.vacuum and (self.pme_el or self.pme_disp):
             raise ValueError("PME needs a box")
         # the mesh's net force taken out of the forces (the rest of the model has none)
         self.net_free = bool(remove_net_force) and bool(self.pme_el or self.pme_disp)
+        self._net_weights = None if masses is None else net_force_weights(n, masses)
         # the pair tables' end: 8 sigma, past which phi is in closed form (_far_field); with
         # PME the cutoff (the dispersion mesh's table shares the grid)
         self.r_tab = self.rc_lr if self.pme_el or self.pme_disp or not self.elec else min(self.rc_lr, 8.0 * sig)
-        phi, dphi, phs = _phi_table(self.rc_lr, sig if self.elec else 1.0, PAIR_INTERVALS,
+        phi, dphi, phs = _phi_table(self.rc_lr, sig if self.elec else 1.0, pi,
                                     smearing=self.pme_el[0] if self.pme_el else None, end=self.r_tab)
         self.phi_v, self.phi_d = jnp.asarray(phi, dt), jnp.asarray(dphi, dt)
         if self.pme_disp:
-            lr6, dlr6 = _c6_lr_table(self.rc_lr, self.pme_disp[0] / ASE_UNITS["bohr"], PAIR_INTERVALS,
+            lr6, dlr6 = _c6_lr_table(self.rc_lr, self.pme_disp[0] / ASE_UNITS["bohr"], pi,
                                      ASE_UNITS["bohr"])
             self.c6lr_v, self.c6lr_d = jnp.asarray(lr6, dt), jnp.asarray(dlr6, dt)
         else:
             self.c6lr_v = self.c6lr_d = jnp.zeros((2,), dt)
-        self.lrs = jnp.asarray([self.rc_lr, phs, PAIR_INTERVALS, ASE_UNITS["ke"],
-                                self.rc_lr - statics["dispersion_energy_cutoff_lr_damping"],
-                                statics["dispersion_energy_scale"], float(statics["fine_structure"]) ** (-4.0 / 21.0),
-                                ASE_UNITS["hartree"], ASE_UNITS["bohr"], self.reach, self.r_tab], dt)
+        self.lr_params = dict(
+            rc_lr=self.rc_lr, phs=phs, pi=pi, ke=ASE_UNITS["ke"],
+            dstart=self.rc_lr - statics["dispersion_energy_cutoff_lr_damping"],
+            gsc=statics["dispersion_energy_scale"], fs=float(statics["fine_structure"]) ** (-4.0 / 21.0),
+            hartree=ASE_UNITS["hartree"], bohr=ASE_UNITS["bohr"], reach=self.reach, r_tab=self.r_tab)
+        self.lrs = jnp.asarray([self.lr_params[k] for k in (
+            "rc_lr", "phs", "pi", "ke", "dstart", "gsc", "fs", "hartree", "bohr", "reach", "r_tab")], dt)
         self.alphas = jnp.asarray(statics["dispersion_alphas"], dt)
         self.c6tab = jnp.asarray(statics["dispersion_c6"], dt)
         self.lr_programs = lr_programs()
@@ -1512,19 +1744,98 @@ class FlashSO3LR:
         self.maxh = min(self.lr_scratch, n)        # long-range scratch per atom; the layout adjusts it
         self.builds = 0
         self.atoms_per_program = atoms_per_program
-        if self.vacuum:
-            self._fit(size)
+        self._fused_heads = self._build_fused_heads()
+        # Pre-concatenate QKV projection weights per layer when heads and degree entries share
+        # the same (nh, G, G) block layout (1 batched GEMM instead of 5 in _project, also reused
+        # by CudaKernels and layout=False CpuSO3LR).
+        qkv_names = ("Wq1", "Wk1", "Wv1", "Wq2", "Wk2")
+        if self.nh == nd and all(
+            len({params[f"layers_{li}"]["attention_block"][w].shape for w in qkv_names}) == 1
+            for li in range(statics["num_layers"])
+        ):
+            self._W_qkv = [
+                jnp.concatenate([params[f"layers_{li}"]["attention_block"][w] for w in qkv_names], axis=1)
+                for li in range(statics["num_layers"])
+            ]
         else:
-            self._layout([float(v) for v in np.diag(box)])
+            self._W_qkv = None
         # kernels: auto (the CUDA kernels where they serve this engine, else Pallas), pallas, cuda
         self.kernels = kernels or "auto"
         if self.kernels not in KERNELS:
             raise ValueError(f"kernels must be one of {', '.join(KERNELS)} (received {self.kernels!r})")
+        self._in_spmd = (self.P > 1)
+        self._pmax_scale = 1.0
         self.cuda_kernels = None
+        self._l0 = None
+        self._env_cuda_halo = _env_enabled("SO3LR_CUDA_HALO", "1")
+        self._env_pme_slab = _env_enabled("SO3LR_PME_SLAB", "1")
+        self._env_pme_win = os.environ.get("SO3LR_PME_WIN", "auto").strip().lower()
+        self.halo_axis, self.halo_H, self._halo_H_min, self._no_halo = -1, 0, 0, False
+        self._no_pme_win = False
+        self._layout_built = bool(layout)
+        if not layout:
+            self.mesh_el, self.mesh_disp = (None, None) if self.vacuum else check_pme_meshes(
+                self._meshes([float(v) for v in np.diag(box)]))
+            return
+        if self.vacuum:
+            self._fit(size)
+        else:
+            self._layout([float(v) for v in np.diag(box)])
+        # layer 0 on element-pair tables (before attach: the CUDA kernels build theirs with the others)
+        if layer0_tables or (layer0_tables is None and not is_rocm()):
+            from . import layer0
+            why = layer0.problem(self)
+            if why is None:
+                self._l0 = layer0.Layer0Tables(self)
+            elif layer0_tables:
+                raise ValueError(f"layer0_tables: {why}")
+            else:
+                logger.info("Flash: layer 0 not on tables (%s)", why)
+        # kernel_precision: "strict" (default for direct library calls, nve, opt, eval, float64)
+        # or "fast" (default for thermostatted MD nvt/nvt-langevin/npt via build_engine).
+        cuda_prec, pallas_prec = resolve_kernel_precision(kernel_precision, self.dtype, default=_default_precision)
+        self._pallas_fast_mode = (self.dtype == jnp.float32 and pallas_prec == "fast")
         if self.kernels != "pallas":
             from .cuda import attach
-            attach(self, strict=self.kernels == "cuda")   # the instance's methods on the CUDA kernels
+            attach(self, strict=self.kernels == "cuda", precision=cuda_prec)
+        self.kernel_precision = self.cuda_kernels.precision if self.cuda_kernels is not None else pallas_prec
+        # Portable Pallas-Triton optimizations (NVIDIA + AMD ROCm):
+        # - float32 uses TABLE_SUB=8 (513 nodes, L2-resident, exact to ~3e-5); float64 keeps full 4096.
+        # - Pair-tiled Wst+Gather Pallas activates automatically for float32 non-staged single-GPU when it fits.
+        if self.dtype == jnp.float32:
+            self._scal_pallas = self.scal.at[1].multiply(8).at[2].divide(8)
+            self._tables_pallas = [[t[::8] for t in ts] for ts in self.tables]
+        else:
+            self._scal_pallas = self.scal
+            self._tables_pallas = self.tables
+        self._pallas_pair = None
+        self._pair_avail = 0
+        if self.cuda_kernels is None:
+            from . import pallas_pair
+            self._pair_avail = pallas_pair._available_bytes()
+            if self.dtype == jnp.float32:
+                self._pme_spread = pallas_pair.pme_spread_pallas
+                self._pme_gather = pallas_pair.pme_gather_pallas
         self._build_jit()
+
+    def _build_fused_heads(self):
+        """Pre-fuse the 4 first-layer head GEMMs (energy, charge, a0, c6) for non-legacy models."""
+        if self.statics["legacy"]:
+            return None
+        ep = self.params["observables_0"]
+        pc = ep["electrostatic_energy"]["partial_charges"]
+        h_layers = [
+            ep["energy_dense_regression"],
+            pc["charge_dense_regression_vec"],
+            self.params["observables_2"]["hirshfeld_ratios_dense_regression"],
+            self.params["observables_3"]["c6_ratios_dense_regression"],
+        ]
+        if all("kernel" in l and "bias" in l and l["bias"] is not None for l in h_layers):
+            ws = [l["kernel"] for l in h_layers]
+            bs = [l["bias"] for l in h_layers]
+            splits = np.cumsum([w.shape[1] for w in ws[:-1]]).tolist()
+            return (jnp.concatenate(ws, axis=1), jnp.concatenate(bs, axis=0), tuple(splits))
+        return None
 
     def _layout(self, L):
         """What depends on the box beyond its value: the cell grid's cells per side and
@@ -1548,10 +1859,47 @@ class FlashSO3LR:
         # images as many as the density gives within the reach (more than n - 1 in a box
         # smaller than the reach)
         self.maxh = max(self.maxh, self.lr_scratch) if self.images else min(self.maxh, self.n)
-        self.mesh_el, self.mesh_disp = self._meshes(L)
-        for m in (self.mesh_el, self.mesh_disp):
-            if m and math.prod(m) >= 2 ** 31:
-                raise ValueError(f"PME mesh {m} has 2^31 points or more: a larger spacing")
+        self.mesh_el, self.mesh_disp = check_pme_meshes(self._meshes(L))
+        if self.cuda_kernels is not None:
+            self._plan_halo()
+            self.cuda_kernels.replan()
+
+    def _compute_halo_plan(self):
+        """Compute (halo_axis, halo_H) from box/partition geometry, or (-1, 0)."""
+        if not (self.P >= 2 and self.sort_atoms and self.ks == 0
+                and not self.vacuum and not self._no_halo and self._env_cuda_halo):
+            return -1, 0
+        # Prefer Z > Y > X on ties so 1D slabs align with BuildGridFast's (cz, cy, cx) cell ordering;
+        # size for L_lo (box shrunk by box_margin) so NPT volume fluctuations stay inside the halo.
+        ax = 2 - int(np.argmax(self.L_lo[::-1]))
+        slab_w = self.L_lo[ax] / self.P
+        if slab_w < self.rc + 2.0:
+            return -1, 0
+        extra = self.P * self.nl - self.n
+        H_min = int(math.ceil((self.nl * (self.rc / slab_w) * _HALO_MARGIN + _HALO_MIN_PAD) / 128.0)) * 128
+        H = max(H_min, self._halo_H_min)
+        if H + extra <= self.nl and self.nl + 2 * H < int(_HALO_MAX_FRAC * self.n):
+            return ax, H
+        return -1, 0
+
+    def _halo_H_for_plan(self):
+        """Halo width for CUDA memory planning (before or after cuda.attach)."""
+        if self.cuda_kernels is not None:
+            return self.halo_H
+        if not (self.kernels != "pallas" and self.keep_attention and self.dtype == jnp.float32):
+            return 0
+        return self._compute_halo_plan()[1]
+
+    def _plan_halo(self):
+        """Plan 1D-slab ring halo exchange for multi-GPU kept CUDA mode."""
+        self.halo_axis, self.halo_H = -1, 0
+        ck = self.cuda_kernels
+        if ck is None or ck.chunk is not None:
+            return
+        # Layer-0 fallback (when layer-0 CUDA kernels failed to build) indexes globally over n rows.
+        if self._l0 is not None and ck.l0_prefix is None:
+            return
+        self.halo_axis, self.halo_H = self._compute_halo_plan()
 
     def _meshes(self, L):
         """The PME meshes (electrostatics, dispersion) for a box of sides L, None where off."""
@@ -1576,18 +1924,46 @@ class FlashSO3LR:
 
     def _recover(self, R, over):
         """After a call at positions R with overflow code over (1: a table, 2: the atoms
-        outgrew free space's box, 3: both): wider tables and/or the box laid out again for
-        R, and True; False if nothing overflowed, or R is not finite (the caller gets the
-        non-finite result)."""
+        outgrew free space's box, 4: slab halo too narrow, 8: PME local window too narrow,
+        16: pair capacity too small, or combinations): widen/replan and return True; False
+        if nothing overflowed, or R is not finite (the caller gets the non-finite result)."""
         if not over or not bool(jnp.isfinite(jnp.asarray(R)).all()):
             return False
         if over & 2:
             self._fit(vacuum_size(np.asarray(R, np.float64)))
+        if over & 4 and self.halo_H > 0:
+            self._halo_H_min = int(math.ceil(self.halo_H * 1.5 / 128.0)) * 128
+            self._plan_halo()
+            if self.halo_H == 0:
+                self._no_halo = True
+        if over & 8:
+            self._no_pme_win = True
+        if over & 16:
+            if self.halo_H > 0 and self._pmax_scale < 2.0:
+                self._pmax_scale = min(2.0, self._pmax_scale * 1.25)
+            else:
+                over |= 1
         if over & 1:
             self.widen()
         else:
+            if (over & (4 | 16)) and self.cuda_kernels is not None:
+                self.cuda_kernels.replan()
             self._build_jit()
         return True
+
+    def recover_unknown_overflow(self):
+        """Conservative recovery when an earlier step in a jitted cycle overflowed and its
+        exact overflow bit is unavailable (e.g. PySAGES batched trajectory retry)."""
+        if self.halo_H > 0:
+            self._halo_H_min = int(math.ceil(self.halo_H * 1.5 / 128.0)) * 128
+            self._plan_halo()
+            if self.halo_H == 0:
+                self._no_halo = True
+        if self.P >= 4 and not self._no_pme_win:
+            self._no_pme_win = True
+        if self.halo_H > 0 and self._pmax_scale < 2.0:
+            self._pmax_scale = min(2.0, self._pmax_scale * 1.25)
+        self.widen()
 
     # ---- the embedding, per element -----------------------------------------
     def _embed_table(self, zu, counts, total_charge, total_spin):
@@ -1615,20 +1991,29 @@ class FlashSO3LR:
         return self.params["resid_lambdas"][li] * (x0 if x_tile is None else x_tile) + \
             self.params["x0_lambdas"][li] * x0
 
+    def _mlp_prec_ctx(self):
+        if (self.cuda_kernels is None and self.dtype == jnp.float32
+                and jax.default_backend() == "gpu" and not is_rocm()):
+            return jax.default_matmul_precision("TF32_TF32_F32_X3" if not self._in_spmd else "highest")
+        return contextlib.nullcontext()
+
     def _project(self, li, x_in):
-        p = self.params[f"layers_{li}"]["attention_block"]
-        n = x_in.shape[0]
-        nh = self.statics["num_heads"]
-        nd = len(self.statics["degrees"])
-        x1 = x_in.reshape(n, nh, -1)
-        x2 = x_in.reshape(n, nd, -1)
-        out = [jnp.einsum("hij,nhj->nhi", p["Wq1"], x1), jnp.einsum("hij,nhj->nhi", p["Wk1"], x1),
-               jnp.einsum("hij,nhj->nhi", p["Wv1"], x1), jnp.einsum("hij,nhj->nhi", p["Wq2"], x2),
-               jnp.einsum("hij,nhj->nhi", p["Wk2"], x2)]
-        if self.statics["qk_norm"]:
-            for i in (0, 1, 3, 4):
-                out[i] = blocks.functional_rms_norm(out[i])
-        return [o.reshape(n, -1) for o in out]
+        with self._mlp_prec_ctx():
+            n = x_in.shape[0]
+            if self._W_qkv is not None:
+                y = jnp.einsum("hki,nhi->nhk", self._W_qkv[li], x_in.reshape(n, self.nh, -1))
+                out = list(jnp.split(y, 5, axis=2))
+            else:
+                p = self.params[f"layers_{li}"]["attention_block"]
+                x1 = x_in.reshape(n, self.nh, -1)
+                x2 = x_in.reshape(n, len(self.statics["degrees"]), -1)
+                out = [jnp.einsum("hij,nhj->nhi", p["Wq1"], x1), jnp.einsum("hij,nhj->nhi", p["Wk1"], x1),
+                       jnp.einsum("hij,nhj->nhi", p["Wv1"], x1), jnp.einsum("hij,nhj->nhi", p["Wq2"], x2),
+                       jnp.einsum("hij,nhj->nhi", p["Wk2"], x2)]
+            if self.statics["qk_norm"]:
+                for i in (0, 1, 3, 4):
+                    out[i] = blocks.functional_rms_norm(out[i])
+            return [o.reshape(n, -1) for o in out]
 
     def _project_block(self, li, xb, b):
         """Block b of q1, k1, v1, q2, k2 from block b of the layer input: the projections
@@ -1645,21 +2030,46 @@ class FlashSO3LR:
         return blocks.functional_rms_norm(x) if self.statics["rms_norm"] else blocks.layer_norm(p, x)
 
     def _post(self, li, x1, ev1):
-        p = self.params[f"layers_{li}"]
-        x = self._norm(p.get("layer_normalization_1"), x1) if self.statics["ln1"] else x1
-        x = x + blocks.mlp(p, ("res_mlp_1_layer_1", "res_mlp_1_layer_2"), jax.nn.silu(x))
-        su, eu = blocks.scalar_equivariant_exchange(p["exchange_block"], x, ev1, degrees=self.statics["degrees"])
-        x = x + su
-        ev = ev1 + eu
-        if self.statics["ln2"]:
-            x = self._norm(p.get("layer_normalization_2"), x)
-        return x, ev
+        with self._mlp_prec_ctx():
+            p = self.params[f"layers_{li}"]
+            x = self._norm(p.get("layer_normalization_1"), x1) if self.statics["ln1"] else x1
+            x = x + blocks.mlp(p, ("res_mlp_1_layer_1", "res_mlp_1_layer_2"), jax.nn.silu(x))
+            w_s, w_e, b_ex = self._ex_folded[li]
+            l0 = (ev1 * ev1) @ self._M_l0
+            updates = x @ w_s + l0 @ w_e
+            if b_ex is not None:
+                updates = updates + b_ex
+            x, eu = updates[:, :self.F], updates[:, self.F:]
+            ev = ev1 * (1.0 + eu @ self._M_rep)
+            if self.statics["ln2"]:
+                x = self._norm(p.get("layer_normalization_2"), x)
+            return x, ev
 
     def _heads(self, x, z):
+        if x.shape[0] == self.n:
+            x = self._mine(x)
+        if z.shape[0] == self.n:
+            z = self._mine(z)
+        with self._mlp_prec_ctx():
+            return self._heads_inner(x, z)
+
+    def _heads_inner(self, x, z):
         p = self.params
         ep = p["observables_0"]
-        e_loc = blocks.local_node_energy(ep, x, z, head_index=self.statics["head_index"])
         pc = ep["electrostatic_energy"]["partial_charges"]
+        if self._fused_heads is not None:
+            W1, b1, splits = self._fused_heads
+            h_all = jax.nn.silu(x @ W1 + b1)
+            he, hq, ha, hc = jnp.split(h_all, splits, axis=-1)
+            ae = blocks.linear(ep["energy_dense_final"], he)
+            e_loc = (ae * ep["atomic_scales"][z] + ep["energy_offset"][z])[:, self.statics["head_index"]]
+            raw_q = blocks.linear(pc["charge_dense_final_vec"], hq).squeeze(-1) + pc["Embed_0"]["embedding"][z].squeeze(-1)
+            a0 = jnp.abs(blocks.linear(p["observables_2"]["hirshfeld_ratios_dense_final"], ha).squeeze(-1)
+                         + p["observables_2"]["Embed_0"]["embedding"][z].squeeze(-1))
+            c6 = jnp.abs(blocks.linear(p["observables_3"]["c6_ratios_dense_final"], hc).squeeze(-1)
+                         + p["observables_3"]["Embed_0"]["embedding"][z].squeeze(-1))
+            return e_loc, raw_q, a0, c6
+        e_loc = blocks.local_node_energy(ep, x, z, head_index=self.statics["head_index"])
         raw_q = (blocks.mlp(pc, ("charge_dense_regression_vec", "charge_dense_final_vec"), x).squeeze(-1)
                  + pc["Embed_0"]["embedding"][z].squeeze(-1))
         if self.statics["legacy"]:
@@ -1704,14 +2114,19 @@ class FlashSO3LR:
             max(1, -(-self.nl // ((2 ** 32 - 1) // (warps * 64) - 1))) if is_rocm() else 1)
         return -(-self.nl // app), app
 
+    def _is_local(self, a):
+        """Whether a holds only this device's nl rows (P > 1) rather than all n."""
+        return self.P > 1 and a.shape[0] == self.nl
+
     def _mine(self, a):
-        """This device's rows of a (all of a on one device)."""
-        return a if self.P == 1 else lax.dynamic_slice_in_dim(a, self._r0, self.nl)
+        """This device's rows of a (all of a on one device, or already-local nl arrays;
+        with halo_H > 0, _plan_halo guarantees nl < nl + 2*halo_H < n)."""
+        return a if self.P == 1 or self._is_local(a) else lax.dynamic_slice_in_dim(a, self._r0, self.nl)
 
     def _add_mine(self, a, v):
-        """a with v added to this device's rows."""
-        if self.P == 1:
-            return a + v
+        """a with v added to this device's rows (same nl vs n invariant as _mine)."""
+        if self.P == 1 or self._is_local(a):
+            return a + v.astype(a.dtype)
         return lax.dynamic_update_slice_in_dim(a, (self._mine(a) + v).astype(a.dtype), self._r0, 0)
 
     def _counted(self, v):
@@ -1723,17 +2138,86 @@ class FlashSO3LR:
         return jnp.where((i >= lax.axis_index(AXIS) * self.nl).reshape((-1,) + (1,) * (v.ndim - 1)), v, 0)
 
     def _gather_rows(self, *rows):
-        """Full arrays from each device's rows (all-gather)."""
+        """Full arrays from each device's rows (all-gather; packs same-dtype tuples into one collective)."""
         if self.P == 1:
             return rows
         extra = self.P * self.nl - self.n            # rows the last device shares
         cut = (self.P - 1) * self.nl
+        if len(rows) > 1 and all(v.dtype == rows[0].dtype and v.ndim in (1, 2) for v in rows):
+            widths = [1 if v.ndim == 1 else v.shape[1] for v in rows]
+            packed = jnp.concatenate([v[:, None] if v.ndim == 1 else v for v in rows], axis=1)
+            g = lax.all_gather(packed, AXIS, axis=0, tiled=True)
+            if extra:
+                g = jnp.concatenate([g[:cut], g[cut + extra:]], 0)
+            parts = jnp.split(g, np.cumsum(widths[:-1]).tolist(), axis=1)
+            return tuple(p[:, 0] if v.ndim == 1 else p for p, v in zip(parts, rows))
         out = []
         for v in rows:
             g = lax.all_gather(v, AXIS, axis=0, tiled=True)
             if extra:
                 g = jnp.concatenate([g[:cut], g[cut + extra:]], 0)
             out.append(g)
+        return tuple(out)
+
+    def _halo_exchange(self, *rows):
+        """Build compact (nl + 2*H, ...) local+halo windows via ring communication on 1D slabs,
+        or fall back to full all-gather when slab halo mode is off."""
+        if self.P == 1:
+            return rows
+        H = self.halo_H
+        if not H:
+            return self._gather_rows(*rows)
+        nl, P, extra = self.nl, self.P, self.P * self.nl - self.n
+        r = lax.axis_index(AXIS)
+        sr0 = jnp.where(r == P - 2, nl - extra - H, nl - H) if extra else nl - H
+        sl0 = jnp.where(r == P - 1, extra, 0) if extra else 0
+        perm_r = [(i, (i + 1) % P) for i in range(P)]
+        perm_l = [(i, (i - 1) % P) for i in range(P)]
+
+        use_a2a = (P == 4) or (P == 8 and H >= _HALO_A2A_P8_MIN_H)
+
+        def _send_lr(pkt_r, pkt_l):
+            if P == 2:
+                # Both ring neighbors are the same partner (0 <-> 1): coalesce into 1 ppermute!
+                recv = lax.ppermute(jnp.concatenate([pkt_r, pkt_l], axis=0), AXIS, perm_r)
+                return recv[:pkt_r.shape[0]], recv[pkt_r.shape[0]:]
+            if use_a2a and pkt_r.ndim == 1:
+                # 1 simultaneous bidirectional all_to_all beats 2 serial ppermutes on NVSwitch.
+                buf = jnp.zeros((P, pkt_r.shape[0]), pkt_r.dtype)
+                buf = buf.at[(r + 1) % P].set(pkt_r).at[(r - 1) % P].set(pkt_l)
+                rec = lax.all_to_all(buf, AXIS, split_axis=0, concat_axis=0, tiled=False)
+                return rec[(r - 1) % P], rec[(r + 1) % P]
+            return lax.ppermute(pkt_r, AXIS, perm_r), lax.ppermute(pkt_l, AXIS, perm_l)
+
+        # Fast fused exchange path for same-dtype 2D (x, ev) pair
+        if len(rows) == 2 and rows[0].ndim == 2 and rows[1].ndim == 2 and rows[0].dtype == rows[1].dtype:
+            a, b = rows
+            sa_r = lax.dynamic_slice_in_dim(a, sr0, H, axis=0)
+            sb_r = lax.dynamic_slice_in_dim(b, sr0, H, axis=0)
+            sa_l = lax.dynamic_slice_in_dim(a, sl0, H, axis=0)
+            sb_l = lax.dynamic_slice_in_dim(b, sl0, H, axis=0)
+            ca, cb = a.shape[1], b.shape[1]
+            if use_a2a:
+                e_a = H * ca
+                pr = jnp.concatenate([sa_r.reshape(-1), sb_r.reshape(-1)])
+                pl = jnp.concatenate([sa_l.reshape(-1), sb_l.reshape(-1)])
+                lh, rh = _send_lr(pr, pl)
+                return (jnp.concatenate([lh[:e_a].reshape(H, ca), a, rh[:e_a].reshape(H, ca)], axis=0),
+                        jnp.concatenate([lh[e_a:].reshape(H, cb), b, rh[e_a:].reshape(H, cb)], axis=0))
+            lh, rh = _send_lr(jnp.concatenate([sa_r, sb_r], axis=1), jnp.concatenate([sa_l, sb_l], axis=1))
+            return (jnp.concatenate([lh[:, :ca], a, rh[:, :ca]], axis=0),
+                    jnp.concatenate([lh[:, ca:], b, rh[:, ca:]], axis=0))
+
+        out = []
+        for v in rows:
+            sr = lax.dynamic_slice_in_dim(v, sr0, H, axis=0)
+            sl = lax.dynamic_slice_in_dim(v, sl0, H, axis=0)
+            if use_a2a:
+                lh, rh = _send_lr(sr.reshape(-1), sl.reshape(-1))
+                lh, rh = lh.reshape(sr.shape), rh.reshape(sl.shape)
+            else:
+                lh, rh = _send_lr(sr, sl)
+            out.append(jnp.concatenate([lh, v, rh], axis=0))
         return tuple(out)
 
     def _gather(self, *arrays):
@@ -1749,20 +2233,25 @@ class FlashSO3LR:
 
     def _map_rows(self, fn, arrays, outs):
         """outs[i][rows] = fn(*arrays[rows])[i] for every tile (new rows only). An input
-        that is also an output is read from the loop carry, so the update is in place."""
+        that is also an output is read from the loop carry, so the update is in place.
+        Arrays with local shape[0] == self.nl (< self.n) are indexed relative to self._r0."""
         T = self.tile
         alias = [next((k for k, o in enumerate(outs) if o is a), None) for a in arrays]
 
+        def row_of(a, start):
+            return start - self._r0 if self._is_local(a) else start
+
         def body(start, first_new, outs):
             src = [outs[k] if k is not None else a for a, k in zip(arrays, alias)]
-            tiles = [lax.dynamic_slice_in_dim(a, start, T) if a is not None else None for a in src]
+            tiles = [lax.dynamic_slice_in_dim(a, row_of(a, start), T) if a is not None else None for a in src]
             res = fn(start, *tiles)
             keep = self._rows_mask(start, first_new)
             new = []
             for o, r in zip(outs, res):
-                old = lax.dynamic_slice_in_dim(o, start, T)
+                idx = row_of(o, start)
+                old = lax.dynamic_slice_in_dim(o, idx, T)
                 k = keep if o.ndim == 2 else keep[:, 0]
-                new.append(lax.dynamic_update_slice_in_dim(o, jnp.where(k, r.astype(o.dtype), old), start, 0))
+                new.append(lax.dynamic_update_slice_in_dim(o, jnp.where(k, r.astype(o.dtype), old), idx, 0))
             return tuple(new)
         return self._tile_loop(body, tuple(outs))
 
@@ -1791,11 +2280,15 @@ class FlashSO3LR:
             out = self._project_block(li, xi[:, block * G:(block + 1) * G], block)
         return [out[k] if k in which else None for k in range(5)]
 
-    def _attend(self, li, x_l, ev_l, pos3, nbr, cnt):
-        """(x_in + dx, ev + dev) for layer li."""
+    def _attend(self, li, x_l, ev_l, pos3, nbr, cnt, pair_pp=None):
+        """(x_in + dx, ev + dev) for layer li (plus saved pair tensors when pair_pp is set)."""
+        if li == 0 and self._l0 is not None:
+            return self._l0.forward(pos3, nbr, cnt)
+        if self._pallas_pair is not None and pair_pp is not None:
+            return self._pallas_pair.attend(li, x_l, ev_l, pos3, nbr, cnt, pair_pp)
         n, F, dt = self.n, self.F, self.dtype
         p = self.params[f"layers_{li}"]["attention_block"]
-        t1v, t1d, t2v, t2d = self.tables[li]
+        t1v, t1d, t2v, t2d = self._tables_pallas[li]
         sf = lambda name, k: p[f"{name}_layer_{k}"]
         px, py, pz = pos3
         x1, ev1 = None, ev_l + 0.0
@@ -1815,7 +2308,8 @@ class FlashSO3LR:
             be, warps = self.launch["fwd"]
             progs, app = self._row_grid(warps)
             kern = partial(_att_fwd_kernel, G=self.G, ND=self.nh, MP=self.MP, ZMAX=self.zmax, YS=self.ys,
-                           CH=ch, BE=be, H0=h0, NH=nh, N=self.nl, APP=app, KS=self.ks)
+                           CH=ch, BE=be, H0=h0, NH=nh, N=self.nl, APP=app, KS=self.ks,
+                           FAST_MM=self._pallas_fast_mode)
             x1, ev1 = pl.pallas_call(
                 kern, grid=(progs,), compiler_params=_cp(warps),
                 out_shape=(jax.ShapeDtypeStruct((n, F), dt), jax.ShapeDtypeStruct((n, self.M), dt)),
@@ -1826,23 +2320,31 @@ class FlashSO3LR:
               sf("spherical_filter1", 2)["kernel"], sf("spherical_filter1", 2)["bias"],
               sf("spherical_filter2", 1)["kernel"], sf("spherical_filter2", 1)["bias"],
               sf("spherical_filter2", 2)["kernel"], sf("spherical_filter2", 2)["bias"],
-              self.mdeg, self.cdeg, self.scal, x1, ev1, self._box(px), self._row_arg())
+              self.mdeg, self.cdeg, self._scal_pallas, x1, ev1, self._box(px), self._row_arg())
         return x1, ev1
 
-    def _attention_backward(self, li, x_l, ev, pos3, nbr, cnt, gdx, gdev, g_ev, f3):
+    def _attention_backward(self, li, x_l, ev, pos3, nbr, cnt, gdx, gdev, g_ev, f3, pair_pp=None, pair_wst=None):
         """(dE/dx_in, dE/dev, forces) after layer li's attention, a tile at a time; the
         projections are made here, one channel at a time if split."""
+        if (self._pallas_pair is not None and pair_pp is not None and pair_wst is not None
+                and not (li == 0 and self._l0 is not None)):
+            return self._pallas_pair.attention_backward(
+                li, x_l, ev, pos3, nbr, cnt, gdx, gdev, g_ev, f3, pair_pp, pair_wst)
         # dE/dx_in = gdx + the projections' part. Unsplit it overwrites x_l in place (each
         # tile reads its rows of x_l before writing them; nothing reads x_l after); split,
         # the second pass still projects from x_l, so it gets its own buffer. Layer 0's
         # input is the constant embedding: no projection gradient at all.
         carry = (self._g_xin_start(li, x_l, gdx), g_ev, *f3)
-        for pi in range(len(self._passes())):
+        for pi in range(self._num_passes(li)):
             # not before the previous pass is done (XLA would make both passes' arrays early)
             x_l, carry = lax.optimization_barrier((x_l, carry))
             carry = self._attention_backward_pass(li, pi, None if self._inplace(li) else x_l,
                                                   ev, pos3, nbr, cnt, gdx, gdev, carry)
         return carry
+
+    def _num_passes(self, li):
+        """The passes of layer li's attention backward: layer 0 on tables takes one."""
+        return 1 if li == 0 and self._l0 is not None else len(self._passes())
 
     def _inplace(self, li):
         """dE/dx_in overwrites x_l: unsplit (x_l is dead once projected) or a block at a time
@@ -1856,12 +2358,14 @@ class FlashSO3LR:
         """One pass (channel) of _attention_backward. carry = (dE/dx_in, dE/dev, then the NFW
         per-atom sums: force and per-axis virial); in place (x_l None), carry[0] holds x_l until
         each tile overwrites it."""
+        if li == 0 and self._l0 is not None:        # nothing below takes layer 0's dE/dx_in, dE/dev
+            return self._l0.backward_carry(gdx, gdev, carry, pos3, nbr, cnt)
         n, F, dt, T = self.n, self.F, self.dtype, self.tile
         p = self.params[f"layers_{li}"]["attention_block"]
-        t1v, t1d, t2v, t2d = self.tables[li]
+        t1v, t1d, t2v, t2d = self._tables_pallas[li]
         sf = lambda name, k: p[f"{name}_layer_{k}"]
         px, py, pz = pos3
-        meta = dict(G=self.G, ND=self.nh, MP=self.MP, ZMAX=self.zmax, KS=self.ks)
+        meta = dict(G=self.G, ND=self.nh, MP=self.MP, ZMAX=self.zmax, KS=self.ks, FAST_MM=self._pallas_fast_mode)
         shp = jax.ShapeDtypeStruct
         inplace = self._inplace(li)
         ch, which, h0, nh = self._passes()[pi]
@@ -1885,7 +2389,7 @@ class FlashSO3LR:
                 )(q1, k1, v1, ev, px, py, pz, nbr, cnt, self.z, self.rmin, t1v, t1d,
                   sf("spherical_filter1", 1)["kernel"], sf("spherical_filter1", 1)["bias"],
                   sf("spherical_filter1", 2)["kernel"], sf("spherical_filter1", 2)["bias"],
-                  self.mdeg, self.cdeg, gdx, self.scal, a0, g_ev, tuple(fw), self._box(px))
+                  self.mdeg, self.cdeg, gdx, self._scal_pallas, a0, g_ev, tuple(fw), self._box(px))
             if ch != 1:
                 be, warps = self.launch["bwd_degrees"]
                 g[3], g[4], g_ev, fw = pl.pallas_call(
@@ -1896,7 +2400,7 @@ class FlashSO3LR:
                 )(q2, k2, ev, px, py, pz, nbr, cnt, self.z, self.rmin, t2v, t2d,
                   sf("spherical_filter2", 1)["kernel"], sf("spherical_filter2", 1)["bias"],
                   sf("spherical_filter2", 2)["kernel"], sf("spherical_filter2", 2)["bias"],
-                  self.mdeg, self.cdeg, self.par, gdev, self.scal, a0, g_ev, tuple(fw), self._box(px))
+                  self.mdeg, self.cdeg, self.par, gdev, self._scal_pallas, a0, g_ev, tuple(fw), self._box(px))
             if li > 0:
                 rows = lax.dynamic_slice_in_dim(g_xin if inplace else x_l, start, T)
                 xt = self._x_in(li, rows, lax.dynamic_slice_in_dim(self.elem, start, T))[:, cols]
@@ -1922,9 +2426,8 @@ class FlashSO3LR:
         nx, ny, nz = self.nc
         px = pos3[0]
         L = self._box(px)
-        frac = jnp.stack(pos3, -1) / L
-        frac = frac - jnp.floor(frac)
-        cell = jnp.clip((frac * jnp.asarray(self.nc, self.dtype)).astype(jnp.int32), 0,
+        w = _wrap(jnp.stack(pos3, -1), L)
+        cell = jnp.clip(jnp.floor(w * (jnp.asarray(self.nc, px.dtype) / L)).astype(jnp.int32), 0,
                         jnp.asarray(self.nc, jnp.int32) - 1)
         cell_of = (cell[:, 2] * ny + cell[:, 1]) * nx + cell[:, 0]
         order = jnp.argsort(cell_of).astype(jnp.int32)
@@ -1954,11 +2457,9 @@ class FlashSO3LR:
         R = R if R.dtype == jnp.float64 else R.astype(self.dtype)
         if self.images:
             # over the periodic images each pair's shift is the image's in boxes, so every
-            # kernel takes the same positions wrapped into the box (an atom on the far face
-            # rounded onto it is at 0)
+            # kernel takes the same positions wrapped strictly into [0, L)
             L = self._box(R[:, 0])
             R = _wrap(R, L)
-            R = jnp.where(R >= L, R - L, R)
         return (R[:, 0], R[:, 1], R[:, 2])
 
     def _box(self, px):
@@ -1966,10 +2467,16 @@ class FlashSO3LR:
         (set_box) needs no compile."""
         return (self.box if self._Lt is None else self._Lt).astype(px.dtype)
 
-    def _layer_forward(self, li, x, ev, pos3, nbr, cnt):
-        """Layer li: (x', ev'), plus its attention output with keep_attention."""
-        x1, ev1 = self._attend(li, x, ev, pos3, nbr, cnt)
-        kept = (x1, ev1) if self.keep_attention else ()
+    def _layer_forward(self, li, x, ev, pos3, nbr, cnt, pair_pp=None):
+        """Layer li: (x', ev'), plus its attention output (and pair_wst if pair_pp) with keep_attention."""
+        att = (self._attend(li, x, ev, pos3, nbr, cnt, pair_pp=pair_pp)
+               if pair_pp is not None else self._attend(li, x, ev, pos3, nbr, cnt))
+        if len(att) == 3:
+            x1, ev1, pair_wst = att
+        else:
+            x1, ev1 = att
+            pair_wst = None
+        kept = ((x1, ev1, pair_wst) if pair_wst is not None else (x1, ev1)) if self.keep_attention else ()
 
         # per atom, in tiles, in place (same shapes in and out, so no fresh buffers):
         # whole-array, its norms and MLP hidden layers are live together
@@ -1989,16 +2496,22 @@ class FlashSO3LR:
         if self.pme_el or self.pme_disp:
             e_atom, gq, gc6, f3 = self._pme_terms(pos3, q, c6, e_atom, gq, gc6, f3)
         px = pos3[0]
+        acc = jnp.promote_types(e_atom.dtype, px.dtype)
         # summed in float64 with float64 positions (a float32 total of 10^7 atoms rounds to eV)
-        e_atom = self._counted(self._mine(e_atom))
-        energy = self._sum(e_atom.astype(jnp.promote_types(e_atom.dtype, px.dtype)).sum())
-        g_mean = self._sum(self._counted(self._mine(gq)).sum()) / self.n
+        e_loc_s = self._counted(self._mine(e_atom)).astype(acc).sum()
+        gq_loc_s = self._counted(self._mine(gq)).astype(acc).sum()
+        if self.P > 1:
+            totals = self._sum(jnp.stack([e_loc_s, gq_loc_s]))
+            energy, g_mean = totals[0], (totals[1] / self.n).astype(gq.dtype)
+        else:
+            energy, g_mean = e_loc_s, (gq_loc_s / self.n).astype(gq.dtype)
         g_x = self._head_backward(x, gq - g_mean, ga0, gc6)
         return energy, g_x, f3, most
 
     def _equilibrated(self, raw_q):
         """The charges from the heads' raw ones: their sum moved to the total charge."""
-        return raw_q + (self.total_charge - raw_q.sum()) / self.n
+        q_sum = raw_q.astype(jnp.float64).sum() if jax.config.jax_enable_x64 else raw_q.sum()
+        return raw_q + ((self.total_charge - q_sum) / self.n).astype(raw_q.dtype)
 
     def _head_local(self, x, pos3, nb):
         """Repulsion and heads: per-atom energy without the long range, raw charge, a0 and
@@ -2018,7 +2531,7 @@ class FlashSO3LR:
             input_output_aliases={9 + k: 1 + k for k in range(NFW)},
         )(px, py, pz, self.z, nbr, cnt, self.rep_a, self.rep_b, self.sr_scal, self._fw_zeros(), self._box(px),
           self._row_arg())
-        e_loc, raw_q, a0, c6 = self._heads(self._mine(x), self._mine(self.z))
+        e_loc, raw_q, a0, c6 = self._heads(x, self.z)
         raw_q, a0, c6 = self._gather_rows(raw_q, a0, c6)
         return self._add_mine(e_atom, e_loc), raw_q, a0, c6, fw
 
@@ -2030,6 +2543,14 @@ class FlashSO3LR:
         """Electrostatics and dispersion over the cell grid: e_atom and forces added to,
         dE/d(q, a0, c6) per atom, the most partners of any atom."""
         n, dt = self.n, self.dtype
+        if not (self.elec or self.disp):
+            z0 = jnp.zeros((n,), dt)
+            return e_atom, z0, z0, z0, f3, jnp.zeros((), jnp.int32)
+        if dt == jnp.float32 and self.P == 1 and not self.images:
+            from . import pallas_pair
+            out = pallas_pair.lr_newton(self, pos3, grid, q, a0, c6, e_atom, f3)
+            if out is not None:
+                return out
         order, cell_start, cell_of = grid
         px, py, pz = pos3
         shp = jax.ShapeDtypeStruct
@@ -2063,10 +2584,14 @@ class FlashSO3LR:
         f3 = list(f3)
         L = self._box(pos3[0])
         mine, add_mine = self._mine, self._add_mine
-        # on several devices each spreads every atom (the charges are everywhere: no mesh to
-        # sum) and takes the potential at its own
         rows = [mine(p) for p in pos3]
-        share = (lambda w: dict(at=rows, w_at=mine(w))) if self.P > 1 else (lambda w: {})
+        spread_fn = getattr(self, "_pme_spread", None)
+        gather_fn = getattr(self, "_pme_gather", None)
+        spread2_fn = getattr(self, "_pme_spread2", None)
+        gather2_fn = getattr(self, "_pme_gather2", None)
+        spread_slab_fn = getattr(self, "_pme_spread_slab", None)
+        gather2_win_fn = getattr(self, "_pme_gather2_win", None)
+        kspace_fn = getattr(self, "_pme_kspace_virial", None)
 
         def add(f3, f, w):
             # the mesh's dU/d(strain) is three numbers (per axis): on atom 0's row of the
@@ -2074,35 +2599,271 @@ class FlashSO3LR:
             # ends); atom 0 is the first device's
             return ([add_mine(a, b) for a, b in zip(f3[:3], f)]
                     + [f3[3 + k].at[0].add(2.0 * w[k].astype(dt)) for k in range(3)])
-        if self.pme_el:
-            e, g, f, w = pme_electrostatics(pos3, q, L, self.mesh_el, self.pme_el[0], ASE_UNITS["ke"], dt,
-                                            PME_CHUNK, **share(q))
-            e_atom, gq = add_mine(e_atom, e), add_mine(gq, g)
-            f3 = add(f3, f, w)
-            if self.pme_disp:
-                # the dispersion mesh after the electrostatic one is gone (XLA would run
-                # the two side by side, both meshes alive)
-                pos3, rows, c6, e_atom, gq, f3 = lax.optimization_barrier((pos3, rows, c6, e_atom, gq, f3))
-        if self.pme_disp:
-            # dispersion charges sqrt(C6_i), C6_i = C6_free(Z_i) c6_ratio_i (atomic units)
+        # Fast fused dual-mesh path when both electrostatics and dispersion PME/P3M share the mesh shape
+        # (standard power-of-2 meshes):
+        #   - Even P >= 2: even ranks solve electrostatics, odd ranks solve dispersion (1 spread + 1 FFT/rank!),
+        #     swap potentials via 1 symmetric pairwise lax.ppermute (r <-> r^1), then 1 fused PmeGather2!
+        #     On P >= 4 with mesh >= 256^3, each mesh is further slab-sharded across G = P // 2 ranks.
+        #   - P == 1 (or odd P): 1 fused PmeSpread2 + batched 3D rfftn/irfftn + 1 fused PmeGather2!
+        if (self.pme_el and self.pme_disp and self.mesh_el == self.mesh_disp
+                and spread_fn is not None and gather2_fn is not None):
+            assert kspace_fn is not None, "CUDA dual-mesh PME requires _pme_kspace_virial"
+            bspline = self.pme_bspline
+            acc = jnp.promote_types(q.dtype, pos3[0].dtype)
+            shape = self.mesh_el
+            n0, n1, n2 = shape
+            bohr, ke, hartree = ASE_UNITS["bohr"], ASE_UNITS["ke"], ASE_UNITS["hartree"]
+            _, raw_el = _pme_potential("coulomb")
+            _, raw_dp = _pme_potential("c6")
+            sm_el, sm_dp = self.pme_el[0], self.pme_disp[0] / bohr
             c6f = self.c6tab[self.z - 1]
             qd = jnp.sqrt(jnp.maximum(c6f * c6, 0.0))
-            e, g, f, w = pme_dispersion(pos3, qd, L, self.mesh_disp, self.pme_disp[0], ASE_UNITS["bohr"],
-                                        ASE_UNITS["hartree"], dt, PME_CHUNK, **share(qd))
+            inv_v_el = (1.0 / (jnp.asarray(L[0]) * L[1] * L[2])).astype(dt)
+            inv_v_dp = (1.0 / ((L[0] / bohr) * (L[1] / bohr) * (L[2] / bohr))).astype(dt)
+            mesh_scale = jnp.asarray(float(n0 * n1 * n2), dt)
+            inv_v_el_g, inv_v_dp_g = inv_v_el * mesh_scale, inv_v_dp * mesh_scale
+
+            def _mesh_solve(rho_3d, Lk, sm, is_disp):
+                rh = jnp.fft.rfftn(rho_3d)
+                del rho_3d
+                rh, vir = kspace_fn(rh, Lk, sm, shape, 0, is_disp, bspline=bspline)
+                return jnp.fft.irfftn(rh, s=shape, norm="backward").reshape(-1), vir
+
+            if self.P >= 2 and (self.P % 2 == 0):
+                rank = lax.axis_index(AXIS)
+                is_odd = (rank & 1) == 1
+                w_mine = jnp.where(is_odd, qd, q)
+                w_tot_mine = w_mine.astype(acc).sum().astype(dt)
+                Lk_m = jnp.where(is_odd, L / bohr, L)
+                sm_m = jnp.where(is_odd, sm_dp, sm_el)
+                pair_perm = [(i, i ^ 1) for i in range(self.P)]
+
+                def _swap_partner(vir_m):
+                    meta_m = jnp.concatenate([vir_m, w_tot_mine[None]])
+                    meta_o = lax.ppermute(meta_m, AXIS, pair_perm)
+                    return (
+                        jnp.where(is_odd, meta_o[:3], vir_m),
+                        jnp.where(is_odd, meta_o[3], w_tot_mine),
+                        jnp.where(is_odd, vir_m, meta_o[:3]),
+                        jnp.where(is_odd, w_tot_mine, meta_o[3]),
+                    )
+
+                G = self.P // 2
+                ax = self.halo_axis
+                perm = (ax, (ax + 1) % 3, (ax + 2) % 3) if (ax >= 0 and self.halo_H > 0) else (0, 1, 2)
+                shape_p = (shape[perm[0]], shape[perm[1]], shape[perm[2]])
+                if not ((shape_p[0] % G == 0) and (shape_p[1] % G == 0)):
+                    perm, shape_p = (0, 1, 2), shape
+                m0, m1, m2 = shape_p
+                use_slab_pme = (
+                    self.P >= 4 and spread_slab_fn is not None
+                    and math.prod(shape) >= _PME_SLAB_MIN_ELEMS
+                    and (m0 % G == 0) and (m1 % G == 0)
+                    and self._env_pme_slab
+                )
+                if use_slab_pme:
+                    # Distributed 3D PME across G = P // 2 ranks per mesh (even=el, odd=disp),
+                    # aligned with halo_axis so each (2g, 2g+1) pair owns slab g and gathers from a
+                    # compact local+ghost window (eliminating full-mesh all_gather).
+                    ns, n1s = m0 // G, m1 // G
+                    g = rank >> 1
+                    rg = [[2 * i for i in range(G)], [2 * i + 1 for i in range(G)]]
+                    inv_perm = [perm.index(k) for k in range(3)]
+                    pos3_p = [pos3[k] for k in perm]
+                    rows_p = [rows[k] for k in perm]
+                    L_p = jnp.stack([L[k] for k in perm])
+                    Lk_p = jnp.where(is_odd, L_p / bohr, L_p)
+
+                    rho_slab = spread_slab_fn(
+                        pos3_p, w_mine, L_p, shape_p, g * ns, ns, bspline=(~is_odd) & bspline
+                    ).reshape(ns, m1, m2)
+                    rh_yz = jnp.fft.rfftn(rho_slab, axes=(1, 2))
+                    del rho_slab
+                    # Keep axis 0 innermost across all_to_all -> fft(axis=-1) -> PmeKspaceVirial
+                    # -> ifft(axis=-1) -> all_to_all to avoid 4 full-volume 3D transposes.
+                    rh_x = lax.all_to_all(
+                        jnp.transpose(rh_yz, (1, 2, 0)), AXIS,
+                        split_axis=0, concat_axis=2, axis_index_groups=rg, tiled=True,
+                    )
+                    del rh_yz
+                    rho_hat = jnp.fft.fft(rh_x, axis=-1)
+                    del rh_x
+                    rho_hat, vir_loc_p = kspace_fn(
+                        rho_hat, Lk_p, sm_m, shape_p, g * n1s, is_odd, xlast=True, bspline=bspline)
+                    vir_m_p = lax.psum(vir_loc_p, AXIS, axis_index_groups=rg)
+                    pk_x = jnp.fft.ifft(rho_hat, axis=-1, norm="backward")
+                    del rho_hat
+                    pk_yz = jnp.transpose(
+                        lax.all_to_all(
+                            pk_x, AXIS, split_axis=2, concat_axis=0, axis_index_groups=rg, tiled=True,
+                        ),
+                        (2, 0, 1),
+                    )
+                    del pk_x
+                    pot_slab = jnp.fft.irfftn(pk_yz, s=(m1, m2), axes=(1, 2), norm="backward")
+                    del pk_yz
+                    vir_m = jnp.stack([vir_m_p[k] for k in inv_perm])
+                    vir_el, W_el, vir_dp, W_dp = _swap_partner(vir_m)
+
+                    win_on = (math.prod(shape) >= _PME_WIN_AUTO_MIN_ELEMS) if self._env_pme_win in ("", "auto") else (
+                        self._env_pme_win not in ("0", "false", "no", "off"))
+                    use_win = (
+                        ax >= 0 and self.halo_H > 0 and perm[0] == ax
+                        and gather2_win_fn is not None and not self._no_pme_win and ns >= 32
+                        and win_on
+                    )
+                    if use_win:
+                        B = min(ns // 2, max(_PME_WIN_MIN_GHOST, (ns + 7) // 8))
+                        perm_gr = [(i, (i + 2) % self.P) for i in range(self.P)]
+                        perm_gl = [(i, (i - 2) % self.P) for i in range(self.P)]
+                        if G == 2:
+                            recv = lax.ppermute(
+                                jnp.concatenate([pot_slab[ns - B:], pot_slab[:B]], axis=0), AXIS, perm_gr)
+                            lh, rh = recv[:B], recv[B:]
+                        elif G == 4:
+                            buf_g = jnp.zeros((4, B, m1, m2), pot_slab.dtype)
+                            buf_g = buf_g.at[(g + 1) & 3].set(pot_slab[ns - B:]).at[(g - 1) & 3].set(pot_slab[:B])
+                            rec_g = lax.all_to_all(
+                                buf_g, AXIS, split_axis=0, concat_axis=0, axis_index_groups=rg, tiled=False)
+                            lh, rh = rec_g[(g - 1) & 3], rec_g[(g + 1) & 3]
+                        else:
+                            lh = lax.ppermute(pot_slab[ns - B:], AXIS, perm_gr)
+                            rh = lax.ppermute(pot_slab[:B], AXIS, perm_gl)
+                        pot_win = jnp.concatenate([lh, pot_slab, rh], axis=0).reshape(-1)
+                        del pot_slab, lh, rh
+                        pot_other = lax.ppermute(pot_win, AXIS, pair_perm)
+                        gp = gather2_win_fn(
+                            rows_p, pot_win, pot_other, L_p, shape_p, inv_v_el_g, inv_v_dp_g,
+                            is_odd, g * ns, ns, B, bspline=bspline)
+                    else:
+                        pot_all = lax.all_gather(pot_slab, AXIS).reshape(-1)
+                        del pot_slab
+                        gp = gather2_fn(
+                            rows_p, pot_all, pot_all, L_p, shape_p, inv_v_el_g, inv_v_dp_g, False,
+                            slab_ns=ns, bspline=bspline)
+                    ge_p = (gp[1], gp[2], gp[3])
+                    gd_p = (gp[5], gp[6], gp[7])
+                    g_out = (gp[0], ge_p[inv_perm[0]], ge_p[inv_perm[1]], ge_p[inv_perm[2]],
+                             gp[4], gd_p[inv_perm[0]], gd_p[inv_perm[1]], gd_p[inv_perm[2]])
+                else:
+                    if bspline and spread_slab_fn is not None:
+                        rho_mine = spread_slab_fn(pos3, w_mine, L, shape, 0, n0, bspline=(~is_odd))
+                    else:
+                        rho_mine = spread_fn(pos3, w_mine, L, shape)
+                    pot_m, vir_m = _mesh_solve(rho_mine.reshape(shape), Lk_m, sm_m, is_odd)
+                    del rho_mine
+                    pack_m = jnp.concatenate([pot_m, vir_m, w_tot_mine[None]])
+                    pack_o = lax.ppermute(pack_m, AXIS, pair_perm)
+                    vir_el = jnp.where(is_odd, pack_o[-4:-1], vir_m)
+                    W_el = jnp.where(is_odd, pack_o[-1], w_tot_mine)
+                    vir_dp = jnp.where(is_odd, vir_m, pack_o[-4:-1])
+                    W_dp = jnp.where(is_odd, w_tot_mine, pack_o[-1])
+                    g_out = gather2_fn(
+                        rows, pack_m[:-4], pack_o[:-4], L, shape, inv_v_el_g, inv_v_dp_g, is_odd, bspline=bspline)
+            else:
+                assert spread2_fn is not None, "CUDA dual-mesh PME requires _pme_spread2"
+                rho_el, rho_dp = spread2_fn(pos3, q, qd, L, shape, bspline=bspline)
+                W_el, W_dp = q.astype(acc).sum().astype(dt), qd.astype(acc).sum().astype(dt)
+                pot_el, vir_el = _mesh_solve(rho_el.reshape(shape), L, sm_el, False)
+                del rho_el
+                pot_dp, vir_dp = _mesh_solve(rho_dp.reshape(shape), L / bohr, sm_dp, True)
+                del rho_dp
+                g_out = gather2_fn(rows, pot_el, pot_dp, L, shape, inv_v_el_g, inv_v_dp_g, False, bspline=bspline)
+
+            ql, c6f_l, qd_l = mine(q), mine(c6f), mine(qd)
+            phi_e, gxe, gye, gze, phi_d, gxd, gyd, gzd = g_out
+            bg_el, bg_dp = raw_el.correction_background(sm_el), raw_dp.correction_background(sm_dp)
+            pot2_el = phi_e - raw_el.correction_self(sm_el) * ql - 2.0 * bg_el * W_el * inv_v_el
+            dstrain_el = 0.5 * ke * vir_el + ke * bg_el * W_el * W_el * inv_v_el
+            pot2_dp = phi_d - raw_dp.correction_self(sm_dp) * qd_l - 2.0 * bg_dp * W_dp * inv_v_dp
+            dstrain_dp = -0.5 * hartree * vir_dp - hartree * bg_dp * W_dp * W_dp * inv_v_dp
+            e_both = 0.5 * ke * ql * pot2_el - 0.5 * hartree * qd_l * pot2_dp
+            dq_l = jnp.where(qd_l > 0.0, c6f_l / (2.0 * jnp.where(qd_l > 0.0, qd_l, 1.0)), 0.0)
+            f_both = (
+                -ke * ql * gxe + hartree * qd_l * gxd,
+                -ke * ql * gye + hartree * qd_l * gyd,
+                -ke * ql * gze + hartree * qd_l * gzd,
+            )
+            e_atom = add_mine(e_atom, e_both)
+            gq = add_mine(gq, ke * pot2_el)
+            gc6 = add_mine(gc6, (-hartree * pot2_dp) * dq_l)
+            f3 = add(f3, f_both, dstrain_el + dstrain_dp)
+            return e_atom, gq, gc6, tuple(f3)
+
+        # General fallback (single PME term, mismatched mesh shapes, or non-CUDA):
+        # CUDA spread is faster unsharded up to ~2M atoms (L2-resident mesh beats all-reduce).
+        shard_pme = (self.P > 1) and (self.n >= (_PME_SHARD_MIN_ATOMS_CUDA if spread_fn is not None
+                                                 else _PME_SHARD_MIN_ATOMS_FALLBACK))
+        pme_kw = dict(spread_fn=spread_fn, gather_fn=gather_fn)
+        if shard_pme:
+            pme_kw["reduce_rho"] = self._sum
+
+        rho_el_pre = rho_disp_pre = None
+        ql = qd_l = c6f_l = None
+        if shard_pme and self.pme_el and self.pme_disp and spread_fn is not None:
+            ql = mine(q)
+            q_cnt = self._counted(ql)
+            c6f_l = self.c6tab[mine(self.z) - 1]
+            qd_l = jnp.sqrt(jnp.maximum(c6f_l * mine(c6), 0.0))
+            qd_cnt = self._counted(qd_l)
+            rho_el = spread_fn(rows, q_cnt, L, self.mesh_el, bspline=self.pme_bspline)
+            rho_dp = spread_fn(rows, qd_cnt, L, self.mesh_disp, bspline=False)
+            n_el = rho_el.shape[0]
+            acc_w = jnp.promote_types(q.dtype, pos3[0].dtype)
+            packed = self._sum(jnp.concatenate([
+                rho_el, q_cnt.astype(acc_w).sum().astype(dt)[None],
+                rho_dp, qd_cnt.astype(acc_w).sum().astype(dt)[None]]))
+            rho_el_pre = (packed[:n_el], packed[n_el])
+            rho_disp_pre = (packed[n_el + 1:-1], packed[-1])
+            pme_kw = dict(spread_fn=spread_fn, gather_fn=gather_fn)
+
+        if self.pme_el:
+            if shard_pme:
+                if ql is None:
+                    ql = mine(q)
+                e, g, f, w = pme_electrostatics(rows, self._counted(ql), L, self.mesh_el, self.pme_el[0],
+                                                ASE_UNITS["ke"], dt, PME_CHUNK, bspline=self.pme_bspline,
+                                                at=rows, w_at=ql, rho_pre=rho_el_pre, **pme_kw)
+            else:
+                share = dict(at=rows, w_at=mine(q)) if self.P > 1 else {}
+                e, g, f, w = pme_electrostatics(pos3, q, L, self.mesh_el, self.pme_el[0], ASE_UNITS["ke"], dt,
+                                                PME_CHUNK, bspline=self.pme_bspline, **share, **pme_kw)
+            e_atom, gq = add_mine(e_atom, e), add_mine(gq, g)
+            f3 = add(f3, f, w)
+            if self.pme_disp and (math.prod(self.mesh_el) + math.prod(self.mesh_disp)) * jnp.dtype(dt).itemsize >= _PME_BARRIER_MIN_BYTES:
+                pos3, rows, c6, e_atom, gq, f3 = lax.optimization_barrier((pos3, rows, c6, e_atom, gq, f3))
+        if self.pme_disp:
+            if shard_pme:
+                if c6f_l is None:
+                    c6f_l = self.c6tab[mine(self.z) - 1]
+                    qd_l = jnp.sqrt(jnp.maximum(c6f_l * mine(c6), 0.0))
+                e, g, f, w = pme_dispersion(rows, self._counted(qd_l), L, self.mesh_disp, self.pme_disp[0],
+                                            ASE_UNITS["bohr"], ASE_UNITS["hartree"], dt, PME_CHUNK,
+                                            at=rows, w_at=qd_l, rho_pre=rho_disp_pre, **pme_kw)
+                dq = jnp.where(qd_l > 0.0, c6f_l / (2.0 * jnp.where(qd_l > 0.0, qd_l, 1.0)), 0.0)
+                gc6 = add_mine(gc6, g * dq)
+            else:
+                c6f = self.c6tab[self.z - 1]
+                qd = jnp.sqrt(jnp.maximum(c6f * c6, 0.0))
+                share = dict(at=rows, w_at=mine(qd)) if self.P > 1 else {}
+                e, g, f, w = pme_dispersion(pos3, qd, L, self.mesh_disp, self.pme_disp[0], ASE_UNITS["bohr"],
+                                            ASE_UNITS["hartree"], dt, PME_CHUNK, **share, **pme_kw)
+                dq = jnp.where(qd > 0.0, c6f / (2.0 * jnp.where(qd > 0.0, qd, 1.0)), 0.0)
+                gc6 = add_mine(gc6, g * mine(dq))
             e_atom = add_mine(e_atom, e)
-            dq = jnp.where(qd > 0.0, c6f / (2.0 * jnp.where(qd > 0.0, qd, 1.0)), 0.0)
-            gc6 = add_mine(gc6, g * mine(dq))
             f3 = add(f3, f, w)
         return e_atom, gq, gc6, tuple(f3)
 
-    def _head_backward(self, x, g_raw, ga0, gc6, w_e=None):
+    def _head_backward(self, x, g_raw, ga0, gc6, w_e=None, heads_fn=None):
         """dE/dx of sum_i w_e[i] e_local[i] + g_raw[i] raw_q[i] + ga0[i] a0[i] + gc6[i] c6[i]
         (w_e 1 if None), written over x (dead after)."""
+        hfn = self._heads if heads_fn is None else heads_fn
+
         def heads_bwd(start, x_t, gr_t, ga_t, gc_t, w_t):
             zt = lax.dynamic_slice_in_dim(self.z, start, self.tile)
 
             def f(xx):
-                e_l, rq, a, c = self._heads(xx, zt)
+                e_l, rq, a, c = hfn(xx, zt)
                 s = (e_l if w_t is None else w_t * e_l).sum() + (gr_t * rq).sum()
                 if self.disp:
                     s = s + (ga_t * a).sum() + (gc_t * c).sum()
@@ -2120,40 +2881,54 @@ class FlashSO3LR:
             return vjp((gx_t, ge_t))
         return self._map_rows(post_bwd, [x1, ev1, g_x, g_ev], [g_x, g_ev])
 
-    def _layer_backward(self, li, x_l, ev_l, kept, g_x, g_ev, f3, pos3, nbr, cnt):
+    def _layer_backward(self, li, x_l, ev_l, kept, g_x, g_ev, f3, pos3, nbr, cnt, pair_pp=None):
         """Layer li's backward: dE/d(its input x, ev) and the forces added into f3."""
-        g_x, g_ev = self._post_backward(li, x_l, ev_l, kept, g_x, g_ev, pos3, nbr, cnt)
+        pair_wst = kept[2] if len(kept) == 3 else None
+        post_kept = kept[:2] if len(kept) >= 2 else kept
+        g_x, g_ev = self._post_backward(li, x_l, ev_l, post_kept, g_x, g_ev, pos3, nbr, cnt)
         g_x, g_ev = self._gather(g_x, g_ev)          # the attention backward reads the neighbours'
         # the projections are made again inside, once x1, ev1 are dead
         x_l, ev_l, g_x, g_ev = lax.optimization_barrier((x_l, ev_l, g_x, g_ev))
         g_xin, g_ev, *f3 = self._attention_backward(
-            li, x_l, ev_l, pos3, nbr, cnt, g_x, g_ev, g_ev + 0.0, f3)
+            li, x_l, ev_l, pos3, nbr, cnt, g_x, g_ev, g_ev + 0.0, f3, pair_pp=pair_pp, pair_wst=pair_wst)
         return self._g_x_below(li, g_xin), g_ev, tuple(f3)
 
     def _g_x_below(self, li, g_xin):
         return g_xin * self.params["resid_lambdas"][li] if li > 0 else None
 
     # ---- one jitted program (usable inside jax-md's jitted steps) --------------------
-    def _energy_forces(self, R, L=None):
+    def _energy_forces(self, R, L=None, perm=None):
         """(energy, forces, overflow, dE/d(strain)) in the box L (default the engine's; an
-        argument of the jitted program), the atoms in a spatial order inside (sort_atoms) and
+        argument of the jitted program), the atoms in a spatial order inside (sort_atoms, or
+        a caller-supplied permutation ``perm`` reused across a cycle of MD steps) and
         the forces in R's; on several devices one program per device (shard_map), each
         computing its own rows, R and the results the same on all."""
         L = self.box if L is None else L
-        perm, Rs, z, elem = None, R, self.z, self.elem
-        if self.sort_atoms:
-            perm, Rs, z, elem = _sorted(R, L.astype(R.dtype), z, elem)
+        use_perm = (perm is not None) and (self.halo_H == 0)
 
-        def rows(R, L, z, elem):
-            with self._atoms(z, elem, L):
-                return self._energy_forces_rows(R)
+        def rows(R, L, z, elem, p_in):
+            p, Rs, zs, els = None, R, z, elem
+            if p_in is not None:
+                p, Rs, zs, els = p_in, R[p_in], z[p_in], elem[p_in]
+            elif self.sort_atoms:
+                if self.cuda_kernels is not None:
+                    p, Rs, zs, els = self.cuda_kernels.slab_sort(R, L, z, elem)
+                else:
+                    p, Rs, zs, els = _sorted(R, L.astype(R.dtype), z, elem)
+            with self._atoms(zs, els, L):
+                return self._energy_forces_rows(Rs, perm=p)
         if self.P > 1:
             from jax.sharding import PartitionSpec
             rep = PartitionSpec()
-            rows = jax.shard_map(rows, mesh=self.device_mesh, in_specs=(rep,) * 4, out_specs=(rep,) * 4,
-                                 check_vma=False)
-        e, f, over, w = rows(Rs, L, z, elem)
-        return e, self._net_free(_unsorted(f, perm)), over, w
+            if use_perm:
+                fn = jax.shard_map(rows, mesh=self.device_mesh, in_specs=(rep,) * 5, out_specs=(rep,) * 4,
+                                   check_vma=False)
+                return fn(R, L, self.z, self.elem, perm)
+            fn = jax.shard_map(lambda R, L, z, elem: rows(R, L, z, elem, None),
+                               mesh=self.device_mesh, in_specs=(rep,) * 4, out_specs=(rep,) * 4,
+                               check_vma=False)
+            return fn(R, L, self.z, self.elem)
+        return rows(R, L, self.z, self.elem, perm if use_perm else None)
 
     @contextlib.contextmanager
     def _atoms(self, z, elem, L=None):
@@ -2167,54 +2942,114 @@ class FlashSO3LR:
             self.z, self.elem, self._Lt = keep
 
     def _net_free(self, forces):
-        """The forces minus their mean with PME (``remove_net_force``)."""
-        return forces - jnp.mean(forces, axis=0, keepdims=True) if self.net_free else forces
+        """The forces with PME's net force removed (``remove_net_force``; mass-weighted when ``masses`` given)."""
+        return remove_net_force_array(forces, self._net_weights) if self.net_free else forces
 
-    def _energy_forces_rows(self, R):
+    def _energy_forces_rows(self, R, perm=None):
         n, dt, M = self.n, self.dtype, self.M
+        ck = self.cuda_kernels
+        kept_mgpu = (self.P > 1) and (ck is not None) and (ck.chunk is None)
         pos3 = self._pos3(R)
         nb = self.build(pos3)
         nbr, cnt = nb[3], nb[4]
+        pair_pp = self._pallas_pair.prep(pos3, nbr, cnt) if self._pallas_pair is not None else None
         bar = lax.optimization_barrier
+        n_ev0 = (self.nl + 2 * self.halo_H) if (kept_mgpu and self.halo_H) else n
 
         def run_layers(upto, saved, pos3=pos3):
-            x, ev = None, jnp.zeros((n, M), dt)
+            x, ev = None, jnp.zeros((n_ev0, M), dt)
             for li in range(upto):
-                out = self._layer_forward(li, x, ev, pos3, nbr, cnt)
+                if self._pallas_pair is not None:
+                    out = self._layer_forward(li, x, ev, pos3, nbr, cnt, pair_pp=pair_pp)
+                else:
+                    out = self._layer_forward(li, x, ev, pos3, nbr, cnt)
                 if saved is not None:
                     saved.append((x, ev) + tuple(out[2:]))
                 x, ev = out[:2]
             return x, ev
-        saved = [] if self.keep else None
-        x, _ = run_layers(self.statics["num_layers"], saved)
-        energy, g_x, f3, most = self._head(x, pos3, nb)
+        try:
+            saved = [] if self.keep else None
+            x, _ = run_layers(self.statics["num_layers"], saved)
+            energy, g_x, f3, most = self._head(x, pos3, nb)
 
-        # Everything a layer's backward computes from saved or recomputed inputs (the
-        # recompute, the attention forward, the projections) goes through an
-        # optimization_barrier with the gradients it follows. Without that XLA runs it as
-        # soon as its inputs exist -- every layer's projections at the start of the
-        # backward -- and they are all live at once.
-        g_ev = jnp.zeros((n, M), dt)
-        for li in reversed(range(self.statics["num_layers"])):
-            if self.keep:
-                (x_l, ev_l, *kept), (g_x, g_ev) = bar((saved[li], (g_x, g_ev)))
+            # Everything a layer's backward computes from saved or recomputed inputs (the
+            # recompute, the attention forward, the projections) goes through an
+            # optimization_barrier with the gradients it follows. Without that XLA runs it as
+            # soon as its inputs exist -- every layer's projections at the start of the
+            # backward -- and they are all live at once.
+            g_ev = jnp.zeros((self.nl if kept_mgpu else n, M), dt)
+            for li in reversed(range(self.statics["num_layers"])):
+                if self.keep:
+                    (x_l, ev_l, *kept), (g_x, g_ev) = bar((saved[li], (g_x, g_ev)))
+                else:
+                    pos3_l, (g_x, g_ev) = bar((pos3, (g_x, g_ev)))
+                    (x_l, ev_l), kept = run_layers(li, None, pos3_l), None
+                if self._pallas_pair is not None:
+                    g_x, g_ev, f3 = self._layer_backward(
+                        li, x_l, ev_l, tuple(kept or ()), g_x, g_ev, f3, pos3, nbr, cnt, pair_pp=pair_pp)
+                else:
+                    g_x, g_ev, f3 = self._layer_backward(
+                        li, x_l, ev_l, tuple(kept or ()), g_x, g_ev, f3, pos3, nbr, cnt)
+            # the overflow code (_recover): 1 a table, 2 free-space box, 4 slab halo,
+            # 8 PME window, 16 pair capacity
+            tables = (jnp.max(self._mine(cnt)) > self.K) | (most > self.maxh)
+            halo_ov = jnp.zeros((), jnp.int32)
+            pme_ov = jnp.zeros((), jnp.int32)
+            pair_ov = jnp.zeros((), bool)
+            if ck is not None:
+                if ck._halo_over is not None:
+                    halo_ov = ck._halo_over
+                if ck._pair_over is not None:
+                    pair_ov = ck._pair_over & (halo_ov == 0)
+                if ck._pme_over is not None:
+                    pme_ov = ck._pme_over
+
+            uniform_net = self.net_free and (self._net_weights is None)
+            acc = jnp.promote_types(f3[0].dtype, R.dtype)
+            acc_f = jnp.float64 if jax.config.jax_enable_x64 else acc
+            if self.P > 1:
+                f_loc = jnp.stack([self._mine(f) for f in f3[:3]], axis=-1)
+                w_loc = jnp.stack([0.5 * self._counted(self._mine(w)).astype(acc).sum() for w in f3[3:]])
+                f_sum_loc = (self._counted(f_loc).astype(acc_f).sum(axis=0)
+                             if uniform_net else jnp.zeros((3,), acc_f))
+                flags_loc = jnp.stack([tables.astype(acc_f), self._outgrown(R).astype(acc_f),
+                                       (halo_ov > 0).astype(acc_f), (pme_ov > 0).astype(acc_f),
+                                       pair_ov.astype(acc_f)])
+                red = self._sum(jnp.concatenate([flags_loc, w_loc.astype(acc_f), f_sum_loc]))
+                overflow = ((red[0] > 0).astype(jnp.int32) + 2 * (red[1] > 0).astype(jnp.int32)
+                            + 4 * (red[2] > 0).astype(jnp.int32) + 8 * (red[3] > 0).astype(jnp.int32)
+                            + 16 * (red[4] > 0).astype(jnp.int32))
+                w_tot = red[5:8].astype(acc)
+                mean_f = (red[8:11] / self.n).astype(f_loc.dtype)
+                f_full = self._gather_rows(f_loc)[0]
             else:
-                pos3_l, (g_x, g_ev) = bar((pos3, (g_x, g_ev)))
-                (x_l, ev_l), kept = run_layers(li, None, pos3_l), None
-            g_x, g_ev, f3 = self._layer_backward(li, x_l, ev_l, tuple(kept or ()), g_x, g_ev, f3,
-                                                 pos3, nbr, cnt)
-        # the overflow code (_recover): 1 a table, 2 the atoms outgrew free space's box
-        tables = (jnp.max(self._mine(cnt)) > self.K) | (most > self.maxh)
-        overflow = ((self._sum(tables.astype(jnp.int32)) > 0).astype(jnp.int32)
-                    + 2 * (self._sum(self._outgrown(R).astype(jnp.int32)) > 0).astype(jnp.int32))
-        f3 = self._gather(*f3)
-        return energy, jnp.stack(f3[:3], -1), overflow, self._strain(f3[3:], R)
+                overflow = (tables.astype(jnp.int32) + 2 * self._outgrown(R).astype(jnp.int32)
+                            + 16 * pair_ov.astype(jnp.int32))
+                f_full = jnp.stack(f3[:3], -1)
+                w_tot = self._strain(f3[3:], R)
+                mean_f = ((f_full.astype(acc_f).sum(axis=0) / self.n).astype(f_full.dtype)
+                          if uniform_net else jnp.zeros((3,), f_full.dtype))
+
+            if perm is not None and ck is not None:
+                f_out = ck.unsort_f3(f_full, perm, mean_f, sub_mean=uniform_net)
+                if self.net_free and not uniform_net:
+                    f_out = remove_net_force_array(f_out, self._net_weights)
+            else:
+                f_out = _unsorted(f_full, perm)
+                if self.net_free:
+                    f_out = ((f_out - mean_f[None, :]) if uniform_net
+                             else remove_net_force_array(f_out, self._net_weights))
+            return energy, f_out, overflow, w_tot
+        finally:
+            if ck is not None:
+                ck.clear()
 
     def _strain(self, w3, R):
         """dE/d(strain_aa) per axis (box side a and positions along a scaled by 1 + e_a),
         shape [3]: half the per-atom sums, which count every pair from both ends. Their sum
         is the isotropic dE/d(strain) (box and positions scaled together)."""
-        return jnp.stack([0.5 * w.astype(jnp.promote_types(w.dtype, R.dtype)).sum() for w in w3])
+        acc = jnp.promote_types(w3[0].dtype, R.dtype)
+        return self._sum(jnp.stack([0.5 * self._counted(self._mine(w)).astype(acc).sum() for w in w3]))
 
     # ---- separately jitted stages (the most atoms: nothing can be hoisted across) ---
     def _stage(self, fn, donate=()):
@@ -2232,16 +3067,24 @@ class FlashSO3LR:
             raise NotImplementedError("the staged memory modes run on one device; several run 'fast'")
         if getattr(self, "_stage_cache", None) is None:
             jit = lambda fn, donate_argnums=(): self._stage(fn, donate_argnums)  # noqa: E731
-            c = {"build": jit(lambda R: self.build(self._pos3(R)))}
             ck = self.cuda_kernels
+
+            def build_stage(R):
+                try:
+                    return self.build(self._pos3(R))
+                finally:
+                    if ck is not None:
+                        ck.clear()
+            c = {"build": jit(build_stage)}
             for li in range(self.statics["num_layers"]):
                 def fwd(x, ev, R, nb, li=li):
                     if ck is not None:
                         ck.use(nb)
-                    out = self._layer_forward(li, x, ev, self._pos3(R), nb[3], nb[4])
-                    if ck is not None:
-                        ck.forget(li)              # no backward follows in this program
-                    return out
+                    try:
+                        return self._layer_forward(li, x, ev, self._pos3(R), nb[3], nb[4])
+                    finally:
+                        if ck is not None:
+                            ck.clear()             # no backward follows in this program
                 # kept inputs must survive; otherwise the input is dead once read
                 c["fwd", li] = jit(fwd, donate_argnums=() if self.keep else ((0, 1) if li else (1,)))
 
@@ -2255,12 +3098,20 @@ class FlashSO3LR:
                 def post(x_l, ev_l, kept, g_x, g_ev, R, nb, li=li):
                     return self._post_backward(li, x_l, ev_l, kept, g_x, g_ev, self._pos3(R), nb[3], nb[4])
                 c["post", li] = jit(post, donate_argnums=(2, 3, 4))
-                for pi in range(len(self._passes())):
+                for pi in range(self._num_passes(li)):
                     def att(x_l, ev_l, gdx, gdev, carry, extra, R, nb, li=li, pi=pi):
                         return self._attention_backward_pass(li, pi, x_l, ev_l, self._pos3(R), nb[3], nb[4],
                                                              gdx, gdev, carry)
                     c["att", li, pi] = jit(att, donate_argnums=(4,))
-            c["head"] = jit(lambda x, R, nb: self._head(x, self._pos3(R), nb), donate_argnums=(0,))
+            def head_stage(x, R, nb):
+                if ck is not None:
+                    ck.use(nb)
+                try:
+                    return self._head(x, self._pos3(R), nb)
+                finally:
+                    if ck is not None:
+                        ck.clear()
+            c["head"] = jit(head_stage, donate_argnums=(0,))
             c["heads"] = jit(lambda x: self._heads(x, self.z)[1:])      # observables: raw q, a0, c6
             self._stage_cache = c
         return self._stage_cache
@@ -2313,7 +3164,7 @@ class FlashSO3LR:
             carry = (self._g_xin_start(li, x_l, g_x), g_ev + 0.0, *f3)
             if self._inplace(li):
                 x_l = None                         # lives on as carry[0]
-            for pi in range(len(self._passes())):
+            for pi in range(self._num_passes(li)):
                 carry = c["att", li, pi](x_l, ev_l, g_x, g_ev, carry, extra, R, nb)
             del x_l, ev_l
             g_xin, g_ev, *f3 = carry
@@ -2322,9 +3173,15 @@ class FlashSO3LR:
             del g_xin
         return energy, f3, most
 
+    def _require_layout(self):
+        if not self._layout_built:
+            raise RuntimeError(
+                "FlashSO3LR was initialized with layout=False; GPU layout and evaluation methods are unavailable")
+
     def energy_forces_strain_staged(self, R, diag=False):
         """energy_forces_staged and dE/d(strain) (box and positions scaled together; diag:
         per axis, shape [3], whose sum that is)."""
+        self._require_layout()
         def step(Rs):
             st = self._forward_staged(Rs)
             cnt = st["nb"][4]
@@ -2358,6 +3215,7 @@ class FlashSO3LR:
         """(charges, a0 ratios, c6 ratios) per atom, in R's order: the heads after the layers'
         forward, with no long range and no backward (so3lr tune-ewald's charges). The charges
         add up to the total charge, as the force call's do. One device (the staged forward)."""
+        self._require_layout()
         def step(Rs):
             st = self._forward_staged(Rs)
             overflowed = int(jnp.max(st["nb"][4])) > self.K
@@ -2369,6 +3227,7 @@ class FlashSO3LR:
 
     def widen(self):
         """Wider neighbour rows and long-range scratch after an overflow; recompiles."""
+        self._require_layout()
         self.K = int(math.ceil(self.K * 1.25 / 16) * 16)
         self.maxh = int(self.maxh * 1.5) if self.images else min(int(self.maxh * 1.5), self.n)
         if self.cuda_kernels is not None:
@@ -2376,6 +3235,15 @@ class FlashSO3LR:
         self._build_jit()
 
     def _build_jit(self):
+        if self.cuda_kernels is None:
+            from . import pallas_pair
+            if pallas_pair.should_use_pair(self, avail=self._pair_avail):
+                if self._pallas_pair is None:
+                    self._pallas_pair = pallas_pair.PallasPair(self)
+            else:
+                self._pallas_pair = None
+        else:
+            self._pallas_pair = None
         self._jit = jax.jit(self._energy_forces)
         self._stage_cache = None
         self.builds += 1                 # programs to compile at the next call
@@ -2388,6 +3256,7 @@ class FlashSO3LR:
         scaled together, or with diag per axis (dE/d(strain_aa), shape [3], for
         semi-isotropic NPT; their sum is the isotropic one). Rebuilds with wider tables if a
         row or scratch overflowed, in free space laid out again if the atoms outgrew it."""
+        self._require_layout()
         for _ in range(MAX_REBUILDS + 1):
             e, f, over, w = self._jit(R, self.box)
             if not self._recover(R, int(over)):
@@ -2404,6 +3273,7 @@ class FlashSO3LR:
         grid (and the PME mesh, as so3lr's re-tuning would) is laid out again for L.
         exact_mesh: also lay out again where L's PME mesh differs from the current one,
         so each box gets the mesh a single point of it builds (so3lr eval, ASE)."""
+        self._require_layout()
         L = [float(v) for v in np.asarray(L, np.float64).reshape(-1)[:3]]
         hi = 1.0 + self.box_margin
         same_mesh = not exact_mesh or self._meshes(L) == (self.mesh_el, self.mesh_disp)

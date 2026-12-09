@@ -30,6 +30,10 @@ from so3lr.model_registry import resolve_model
 # Original/legacy SO3LR model, resolved via the registry so the test is
 # decoupled from the on-disk layout (the model now lives under models/so3lr).
 MODEL_DIR = resolve_model('so3lr').dir
+# 2-layer v2 model used for cross-entry-point (ASE vs jax-md / CLI MD) parity
+# and shear-strain checks: exercises the exact same k-space and jax-md plumbing
+# as the 3-layer default model at much lower compile and run cost.
+PME_JAXMD_MODEL = 'so3lr-tauri-s-2606'
 import jax_md
 
 # Enable 64-bit precision
@@ -48,7 +52,11 @@ ASE_JAXMD_ENERGY_ATOL = 1e-8
 ASE_JAXMD_FORCES_ATOL = 1e-8
 
 
-DummySystem = namedtuple('DummySystem', ['R', 'k_grid', 'k_smearing'])
+DummySystem = namedtuple(
+    'DummySystem',
+    ['R', 'k_grid', 'k_smearing', 'cell', 'total_charge', 'num_unpaired_electrons'],
+    defaults=(None, None, None),
+)
 
 
 def make_stub_ase_calculator():
@@ -104,17 +112,41 @@ def pme_case(package_dir, full_test):
     return box, KSPACE_SMEARING, KSPACE_LR_CUTOFF
 
 
+@pytest.fixture
+def pme_jaxmd_case(package_dir, full_test):
+    """(atoms, smearing, lr_cutoff) for the ASE vs jax-md and CLI MD parity tests.
+
+    Default: 12 waters (36 atoms) in a 10.4 A cubic box with lr_cutoff=5.0 A
+    (minimum image holds: 10.4 A > 2 x 5.0 A, and > 2 x 4.5 A short-range cutoff).
+    --full: 2x2x2 water_64 (1536 atoms) at 12 A / 4 A.
+    """
+    box = read(package_dir / 'tests/test_data/water_64.xyz')
+    if full_test:
+        return box * [2, 2, 2], 4.0, 12.
+    box.wrap()
+    O = np.where(box.numbers == 8)[0]
+    keep = [int(o) for o in O if np.all((box.positions[o] >= 1.0) & (box.positions[o] < 9.4))][:12]
+    idx = [o + k for o in keep for k in range(3)]
+    small = box[idx].copy()
+    small.set_cell(np.eye(3) * 10.4)
+    small.pbc = True
+    small.wrap()
+    return small, KSPACE_SMEARING, 5.0
+
+
 @functools.cache
-def _jaxmd_potential(kspace_method, lr_cutoff):
-    """So3lrPotential for the default model, built once per (method, cutoff): the
-    ASE-agreement test (pme) and the shear test use the same one."""
-    return So3lrPotential(dtype=DTYPE, lr_cutoff=lr_cutoff, coulomb_kspace_method=kspace_method)
+def _jaxmd_potential(kspace_method, lr_cutoff, model=PME_JAXMD_MODEL):
+    """So3lrPotential for PME_JAXMD_MODEL, built once per (method, cutoff, model):
+    the ASE-agreement test (pme) and the shear test use the same one."""
+    return So3lrPotential(
+        model=model, dtype=DTYPE, lr_cutoff=lr_cutoff, coulomb_kspace_method=kspace_method
+    )
 
 
 @pytest.fixture(scope='module')
 def ase_calculator():
-    """``get(kspace_method, lr_cutoff, smearing, atoms)``: a So3lrCalculator for the
-    default model with those user-level k-space settings.
+    """``get(kspace_method, lr_cutoff, smearing, atoms)``: a So3lrCalculator for
+    PME_JAXMD_MODEL with those user-level k-space settings.
 
     Shared within this module: TestPMEJaxMD hands it a pre-built grid in
     atoms.info (which overrides the kwargs), TestCLIMDPotential lets it build its
@@ -129,6 +161,7 @@ def ase_calculator():
         key = (kspace_method, lr_cutoff, smearing, len(atoms), tuple(atoms.cell.array.ravel()))
         if key not in cache:
             cache[key] = So3lrCalculator(
+                model=PME_JAXMD_MODEL,
                 lr_cutoff=lr_cutoff,
                 dtype=np.float64,
                 kspace_electrostatics=kspace_method,
@@ -154,13 +187,14 @@ def _kgrid(cell, method, smearing):
     return setup_kspace_grid(method, smearing, _converged_spacing(method, smearing), cell)
 
 
-def _cli_md_settings(kspace_method, smearing, lr_cutoff):
+def _cli_md_settings(kspace_method, smearing, lr_cutoff, model_path=PME_JAXMD_MODEL):
     """The settings dict `so3lr --settings` hands perform_md for a float64 k-space
     run: YAML_DEFAULTS plus the keys a user would set."""
     from so3lr.cli.so3lr_cli import YAML_DEFAULTS
 
     settings = dict(YAML_DEFAULTS)
     settings.update(
+        model_path=model_path,
         precision='float64',
         lr_cutoff=lr_cutoff,
         kspace_electrostatics=kspace_method,
@@ -296,31 +330,11 @@ class TestPMEDirectComparison:
         cell = jnp.array(atoms.get_cell().array, dtype=DTYPE)
         positions = jnp.array(atoms.get_positions(), dtype=DTYPE)
 
-        k_grid, k_smearing = _kgrid(cell, kspace_method, smearing)
-
-        # Store k-space info in atoms
-        atoms.info['k_grid'] = np.array(k_grid)
-        atoms.info['k_smearing'] = np.array(k_smearing)
-
-        # Create SO3LR calculator with observables
-        calc = AseCalculatorSparse.create_from_workdir(
-            workdir=MODEL_DIR,
-            lr_cutoff=lr_cutoff,
-            dispersion_energy_cutoff_lr_damping=2.,
-            from_file=True,
-            dtype=np.float64,
-            has_aux=True,
-            observables=['partial_charges', 'electrostatic_energy_kspace'],
-            coulomb_kspace_method=kspace_method,
+        _, k_grid_np, k_smearing_np, results = _kspace_low_eval(
+            kspace_method, atoms, smearing, lr_cutoff
         )
-
-        atoms.calc = calc
-
-        # Get energy to trigger calculation
-        _ = atoms.get_potential_energy()
-
-        # Extract observables
-        results = calc.results.get('aux', {})
+        k_grid = jnp.array(k_grid_np, dtype=DTYPE)
+        k_smearing = jnp.array(k_smearing_np, dtype=DTYPE)
 
         assert 'partial_charges' in results, "partial_charges not found in observables"
         assert 'electrostatic_energy_kspace' in results, "electrostatic_energy_kspace not found in observables"
@@ -452,18 +466,18 @@ class TestPMEJaxMD:
     """Test PME with JAX-MD backend."""
 
     @pytest.mark.parametrize('kspace_method', ['ewald', 'pme', 'p3m'])
-    def test_jaxmd_matches_ase_calculator(self, kspace_method, package_dir, pme_case,
+    def test_jaxmd_matches_ase_calculator(self, kspace_method, package_dir, pme_jaxmd_case,
                                           ase_calculator):
         """The Python-API jax-md potential (So3lrPotential + to_jax_md) and the ASE
         calculator agree.
 
-        Same default model, k-space method and grid through both entry points:
+        Same model, k-space method and grid through both entry points:
         energy and Cartesian forces must match, though each builds its own
         neighbour lists and long-range inputs. The CLI MD path builds its
         long-range settings separately again (so3lr_md.load_model);
         TestCLIMDPotential compares that one.
         """
-        atoms, smearing, lr_cutoff = pme_case
+        atoms, smearing, lr_cutoff = pme_jaxmd_case
 
         cell_ase = np.array(atoms.get_cell().array, dtype=np.float64)
         k_grid, k_smearing = _kgrid(jnp.array(cell_ase), kspace_method, smearing)
@@ -535,7 +549,7 @@ class TestPMEJaxMD:
         npt.assert_allclose(float(energy), ase_energy, rtol=0, atol=ASE_JAXMD_ENERGY_ATOL)
         npt.assert_allclose(forces, ase_forces, rtol=0, atol=ASE_JAXMD_FORCES_ATOL)
 
-    def test_jaxmd_pme_shear_derivative_matches_finite_difference(self, pme_case):
+    def test_jaxmd_pme_shear_derivative_matches_finite_difference(self, pme_jaxmd_case):
         """The strain perturbation used for the NPT-flex stress deforms the lattice
         the model's PME sees in the right direction.
 
@@ -545,7 +559,7 @@ class TestPMEJaxMD:
         transposed deformation once the potential hands PME the lattice as rows,
         and the off-diagonal k-space stress comes out scaled by the wrong box length.
         """
-        atoms, smearing, lr_cutoff = pme_case
+        atoms, smearing, lr_cutoff = pme_jaxmd_case
         # Stretch one axis so the box is not cubic: a cubic box hides the error.
         atoms = atoms.copy()
         atoms.set_cell(np.diag(np.diag(atoms.get_cell().array) * [1.0, 1.25, 1.0]),
@@ -574,10 +588,13 @@ class TestPMEJaxMD:
 
         # d E / d eps_xy through the perturbation path (what quantity.stress uses)
         e01 = jnp.zeros((3, 3), dtype=DTYPE).at[0, 1].set(1.0)
-        analytic = jax.grad(lambda t: energy(box, perturbation=jnp.eye(3, dtype=DTYPE) + t * e01))(0.0)
+        analytic = jax.jit(
+            jax.grad(lambda t: energy(box, perturbation=jnp.eye(3, dtype=DTYPE) + t * e01))
+        )(0.0)
         # ... and by finite differences of the deformed box itself
         h = 1e-5
-        numeric = (energy((jnp.eye(3) + h * e01) @ box) - energy((jnp.eye(3) - h * e01) @ box)) / (2 * h)
+        energy_jit = jax.jit(lambda bx: energy(bx))
+        numeric = (energy_jit((jnp.eye(3) + h * e01) @ box) - energy_jit((jnp.eye(3) - h * e01) @ box)) / (2 * h)
         npt.assert_allclose(float(analytic), float(numeric), rtol=1e-4, atol=1e-6)
 
 
@@ -595,11 +612,11 @@ class TestCLIMDPotential:
     """
 
     @pytest.mark.parametrize('kspace_method', ['ewald', 'pme'])
-    def test_cli_md_potential_matches_ase_calculator(self, kspace_method, pme_case, monkeypatch,
+    def test_cli_md_potential_matches_ase_calculator(self, kspace_method, pme_jaxmd_case, monkeypatch,
                                                      ase_calculator):
         import jaxpme.kspace
 
-        atoms, smearing, lr_cutoff = pme_case
+        atoms, smearing, lr_cutoff = pme_jaxmd_case
         settings = _cli_md_settings(kspace_method, smearing, lr_cutoff)
 
         # Record every grid the method's builder makes: first the CLI side's, then
@@ -727,14 +744,62 @@ KSPACE_SMEARING = 2.0
 KSPACE_SPACING = {method: _converged_spacing(method, KSPACE_SMEARING)
                   for method in ('ewald', 'pme', 'p3m')}
 
-# Each energy costs a calculator build plus a JIT trace, and the two tests below
-# ask for overlapping ones. Compute each (path, method) pair at most once.
+# Each energy costs a calculator build plus a JIT trace, and the direct-comparison
+# and high-level-path tests ask for overlapping path='low' evaluations. Cache them
+# once per (method, lr_cutoff, smearing, atom count, cell).
 _KSPACE_ENERGY_CACHE = {}
+_KSPACE_LOW_CACHE = {}
 
 
 def _kspace_water_box(package_dir):
     """Periodic water box sized for KSPACE_LR_CUTOFF."""
     return read(package_dir / 'tests/test_data/water_64.xyz')
+
+
+def _kspace_low_eval(method, atoms, smearing, lr_cutoff):
+    """Low-level ASE k-space evaluation (pre-built k_grid in atoms.info +
+    coulomb_kspace_method), with partial_charges and electrostatic_energy_kspace
+    aux outputs, cached so TestPMEDirectComparison and TestKspaceHighLevelPathEnergies
+    share the exact same evaluation."""
+    cell_np = np.array(atoms.get_cell().array, dtype=np.float64)
+    key = (
+        method,
+        float(lr_cutoff),
+        float(smearing),
+        atoms.numbers.tobytes(),
+        np.asarray(atoms.get_positions(), dtype=np.float64).tobytes(),
+        tuple(cell_np.ravel()),
+    )
+    if key in _KSPACE_LOW_CACHE:
+        return _KSPACE_LOW_CACHE[key]
+
+    atoms = atoms.copy()
+    # Match calculate()'s cell convention (column vectors) so the grid is
+    # the same object the high-level path would have built.
+    k_grid, k_smearing = _kgrid(jnp.array(cell_np, dtype=DTYPE).T, method, smearing)
+    k_grid_np = np.array(k_grid)
+    k_smearing_np = np.array(k_smearing, dtype=np.float64)
+    atoms.info['k_grid'] = k_grid_np
+    atoms.info['k_smearing'] = k_smearing_np
+
+    calc = AseCalculatorSparse.create_from_workdir(
+        workdir=MODEL_DIR,
+        lr_cutoff=lr_cutoff,
+        dispersion_energy_cutoff_lr_damping=2.,
+        from_file=True,
+        dtype=np.float64,
+        has_aux=True,
+        observables=['partial_charges', 'electrostatic_energy_kspace'],
+        coulomb_kspace_method=method,
+    )
+    atoms.calc = calc
+    energy = float(atoms.get_potential_energy())
+    assert np.isfinite(energy), f"{method} via 'low' gave a non-finite energy"
+    results = calc.results.get('aux', {})
+    aux = {k: np.array(v) for k, v in results.items()}
+    entry = (energy, k_grid_np, k_smearing_np, aux)
+    _KSPACE_LOW_CACHE[key] = entry
+    return entry
 
 
 def _kspace_energy(package_dir, method, path):
@@ -750,36 +815,21 @@ def _kspace_energy(package_dir, method, path):
         return _KSPACE_ENERGY_CACHE[key]
 
     atoms = _kspace_water_box(package_dir)
-    calc_kwargs = dict(
+    if path == 'low':
+        energy = _kspace_low_eval(method, atoms, KSPACE_SMEARING, KSPACE_LR_CUTOFF)[0]
+        _KSPACE_ENERGY_CACHE[key] = energy
+        return energy
+
+    atoms.calc = AseCalculatorSparse.create_from_workdir(
         workdir=MODEL_DIR,
         lr_cutoff=KSPACE_LR_CUTOFF,
         dispersion_energy_cutoff_lr_damping=2.,
         from_file=True,
         dtype=np.float64,
+        kspace_electrostatics=method,
+        kspace_smearing=KSPACE_SMEARING,
+        kspace_spacing=KSPACE_SPACING[method],
     )
-
-    if path == 'high':
-        calc_kwargs.update(
-            kspace_electrostatics=method,
-            kspace_smearing=KSPACE_SMEARING,
-            kspace_spacing=KSPACE_SPACING[method],
-        )
-    else:
-        import jaxpme
-
-        # Match calculate()'s cell convention (column vectors) so the grid is
-        # the same object the high-level path would have built.
-        cell = jnp.array(np.array(atoms.get_cell()), dtype=DTYPE).T
-        spacing = jnp.array([KSPACE_SPACING[method]])
-        if method == 'ewald':
-            k_grid = jaxpme.kspace.get_kgrid_ewald(cell, lr_wavelength=spacing)
-        else:
-            k_grid = jaxpme.kspace.get_kgrid_mesh(cell, mesh_spacing=spacing)
-        atoms.info['k_grid'] = np.array(k_grid)
-        atoms.info['k_smearing'] = np.array([KSPACE_SMEARING], dtype=DTYPE)
-        calc_kwargs['coulomb_kspace_method'] = method
-
-    atoms.calc = AseCalculatorSparse.create_from_workdir(**calc_kwargs)
     energy = float(atoms.get_potential_energy())
     assert np.isfinite(energy), f"{method} via '{path}' gave a non-finite energy"
 
@@ -837,6 +887,103 @@ class TestKspaceHighLevelPathEnergies:
             "pme and p3m returned bitwise identical energies, which means both "
             "ran the same solver -- exactly the PR #22 failure mode."
         )
+
+
+class TestFlashP3MElectrostatics:
+    """Flash's 4-node cardinal cubic B-spline P3M electrostatics matches jaxpme.solvers.p3m
+    in float64 and stays C^1 force-smooth across both integer and half-integer mesh planes."""
+
+    @pytest.mark.parametrize('chunk', [7, 1 << 20])
+    def test_flash_p3m_electrostatics_matches_jaxpme(self, chunk, x64):
+        """Per-atom energy, dE/dq, forces and per-axis strain/virial match jaxpme.solvers.p3m."""
+        import jaxpme
+        from so3lr.flash.engine import ASE_UNITS, pme_electrostatics
+
+        rng = np.random.default_rng(7)
+        n = 32
+        L = np.array([15.2, 16.4, 14.8], dtype=np.float64)
+        R = rng.uniform(-0.2 * L, 1.2 * L, size=(n, 3))
+        q = rng.normal(size=(n,))
+        q -= q.mean()
+        mesh = (16, 16, 16)
+        smearing = 2.5
+
+        cell = jnp.diag(jnp.asarray(L, jnp.float64))
+        Rj = jnp.asarray(R, jnp.float64)
+        qj = jnp.asarray(q, jnp.float64)
+
+        raw = jaxpme.potentials.coulomb()
+        pot_fn = jaxpme.potentials.potential(custom_potential=raw)
+        solver = jaxpme.solvers.p3m(pot_fn, interpolation_nodes=4)
+        kgrid = jnp.ones(mesh, dtype=jnp.float64)
+        pbc = jnp.array([True, True, True])
+
+        def ref_e_atoms(pos, charges, eps):
+            c_s = cell * (1.0 + eps)[:, None]
+            p_s = pos * (1.0 + eps)[None, :]
+            rc = jaxpme.kspace.get_reciprocal(c_s)
+            kv = jaxpme.kspace.generate_kvectors(rc, mesh, for_ewald=False)
+            vol = jnp.linalg.det(c_s)
+            pot = solver.kspace(smearing, charges, rc, kgrid, kv, p_s, vol, c_s, pbc)
+            return ASE_UNITS['ke'] * charges * pot
+
+        eps0 = jnp.zeros(3, jnp.float64)
+        e_ref_atoms = ref_e_atoms(Rj, qj, eps0)
+        gR_ref, gq_ref, geps_ref = jax.grad(
+            lambda p, c, e: ref_e_atoms(p, c, e).sum(), argnums=(0, 1, 2)
+        )(Rj, qj, eps0)
+
+        pos3 = tuple(Rj[:, a] for a in range(3))
+        e_at, gq, f3, w_strain = pme_electrostatics(
+            pos3, qj, jnp.asarray(L, jnp.float64), mesh, smearing, ASE_UNITS['ke'],
+            jnp.float64, chunk=chunk, bspline=True,
+        )
+        npt.assert_allclose(np.asarray(e_at), np.asarray(e_ref_atoms), rtol=0, atol=1e-13)
+        npt.assert_allclose(float(e_at.sum()), float(e_ref_atoms.sum()), rtol=0, atol=1e-13)
+        npt.assert_allclose(np.asarray(gq), np.asarray(gq_ref), rtol=0, atol=1e-13)
+        npt.assert_allclose(np.asarray(jnp.stack(f3, axis=-1)), np.asarray(-gR_ref), rtol=0, atol=1e-13)
+        npt.assert_allclose(np.asarray(w_strain), np.asarray(geps_ref), rtol=0, atol=1e-12)
+
+    def test_p3m_smooth_across_integer_and_half_integer_mesh_planes(self, x64):
+        """Lagrange-4 kinks (>1e-3 eV/A) crossing an integer mesh plane (u=8.0), while
+        cubic B-spline4 P3M stays smooth across both u=8.0 and its own stencil switch at u=8.5."""
+        from so3lr.flash.engine import ASE_UNITS, pme_electrostatics
+
+        rng = np.random.default_rng(11)
+        L = np.array([16.0, 16.0, 16.0], dtype=np.float64)
+        mesh = (16, 16, 16)
+        R = rng.uniform(0.0, L, size=(16, 3))
+        q = rng.normal(size=(16,))
+        q -= q.mean()
+        q[0] = 0.8
+        q[1] -= 0.8
+        qj = jnp.asarray(q, jnp.float64)
+        Lj = jnp.asarray(L, jnp.float64)
+
+        def force_at(x0, bspline):
+            Rp = R.copy()
+            Rp[0, 0] = x0
+            pos3 = tuple(jnp.asarray(Rp[:, c], jnp.float64) for c in range(3))
+            _, _, f3, _ = pme_electrostatics(
+                pos3, qj, Lj, mesh, 2.0, ASE_UNITS['ke'], jnp.float64, bspline=bspline
+            )
+            return float(f3[0][0])
+
+        d1, d2 = 1e-6, 1e-7
+        # Integer mesh plane u = 8.0 (Lagrange-4 stencil boundary): C^0 kink vs C^1 smooth
+        jump_lag_d1 = abs(force_at(8.0 + d1, False) - force_at(8.0 - d1, False))
+        jump_lag_d2 = abs(force_at(8.0 + d2, False) - force_at(8.0 - d2, False))
+        assert jump_lag_d1 > 1e-3 and abs(jump_lag_d1 - jump_lag_d2) / jump_lag_d1 < 1e-3
+
+        for plane in (8.0, 8.5):
+            jump_bsp_d1 = abs(force_at(plane + d1, True) - force_at(plane - d1, True))
+            jump_bsp_d2 = abs(force_at(plane + d2, True) - force_at(plane - d2, True))
+            assert jump_bsp_d1 < 1e-5, f'u={plane}: expected smooth B-spline4 at d={d1}, got {jump_bsp_d1}'
+            assert jump_bsp_d2 < 1e-6, f'u={plane}: expected smooth B-spline4 at d={d2}, got {jump_bsp_d2}'
+            assert jump_bsp_d1 / max(jump_bsp_d2, 1e-15) > 5.0, (
+                f'u={plane}: B-spline4 force difference did not shrink linearly with delta '
+                f'({jump_bsp_d1:.3e} vs {jump_bsp_d2:.3e})'
+            )
 
 
 if __name__ == '__main__':

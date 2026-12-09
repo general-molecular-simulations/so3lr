@@ -4,8 +4,14 @@ import jax.numpy as jnp
 from functools import partial
 from jax_md import partition
 from jax_md.space import DisplacementOrMetricFn, Box, transform
+import numpy as np
 
 from so3lr.graph import Graph
+from so3lr.mlff.utils.kspace_utils import (
+    _net_force_dtype,
+    net_force_weights,
+    remove_net_force_array,
+)
 
 # Per-overflow neighbour-list headroom (extra_capacity), added at each reallocation in a
 # row and reset once a step runs (so3lr md and So3lrEngine).
@@ -20,26 +26,63 @@ def nbrs_cutoff(potential):
 
 
 @jax.custom_jvp
-def without_net_force(R):
-    """Identity on the positions whose derivative drops the mean over atoms.
+def _without_net_force_uniform(R):
+    return R
+
+
+@_without_net_force_uniform.defjvp
+def _without_net_force_uniform_jvp(primals, tangents):
+    R, = primals
+    dR, = tangents
+    acc_dt = _net_force_dtype(jnp.promote_types(dR.dtype, jnp.float64))
+    shift = jnp.sum(dR.astype(acc_dt), axis=0, keepdims=True) / dR.shape[0]
+    return R, dR - jnp.broadcast_to(shift, dR.shape).astype(dR.dtype)
+
+
+@jax.custom_jvp
+def _without_net_force_weighted(R, weights):
+    return R
+
+
+@_without_net_force_weighted.defjvp
+def _without_net_force_weighted_jvp(primals, tangents):
+    R, weights = primals
+    dR, _ = tangents
+    acc_dt = _net_force_dtype(jnp.promote_types(dR.dtype, jnp.float64))
+    w = jnp.asarray(weights, dtype=acc_dt)
+    # Forward tangent projects out COM displacement sum(w * dR); its transpose (VJP/grad)
+    # subtracts w * sum(g) from every atom's gradient, with broadcast before cast so reverse
+    # mode sums cotangents in acc_dt just like remove_net_force_array.
+    shift = jnp.sum(w * dR.astype(acc_dt), axis=0, keepdims=True)
+    return R, dR - jnp.broadcast_to(shift, dR.shape).astype(dR.dtype)
+
+
+def without_net_force(R, masses=None, *, weights=None):
+    """Identity on the positions whose derivative drops the net force over atoms.
 
     Smooth PME (and the dispersion PME) is not translation invariant: the charges
     are spread on a mesh fixed in space, so the analytic forces carry a small net
     force (~1e-3 of the atomic forces), and nothing else in the model cancels it.
     Over an MD run it accumulates into a drift of the whole box, which the MSD
-    then counts as diffusion. Passing the positions through this function gives
-    every atom's force minus the mean force, so the total force is zero (AMBER's
-    netfrc). The energy is unchanged, and so is its derivative with respect to the
-    box (the pressure): the box enters after the positions.
+    then counts as diffusion.
+
+    With ``masses`` (or precomputed ``weights`` of shape ``(n, 1)`` from
+    :func:`net_force_weights`), each atom's force loses ``(m_i / M_tot) * F_net``
+    so every atom receives the same acceleration shift ``-F_net / M_tot`` and zero
+    spurious internal work is done when ``P_COM = 0``. With ``masses=None`` and
+    ``weights=None``, every atom's force loses the uniform mean ``F_net / n``.
+    The energy is unchanged, and so is its derivative with respect to the box
+    (the pressure): the box enters after the positions.
     """
-    return R
-
-
-@without_net_force.defjvp
-def _without_net_force_jvp(primals, tangents):
-    R, = primals
-    dR, = tangents
-    return R, dR - jnp.mean(dR, axis=0, keepdims=True)
+    if weights is not None and masses is not None:
+        raise ValueError("Pass either masses or weights, not both")
+    if weights is None and masses is None:
+        return _without_net_force_uniform(R)
+    if weights is None:
+        weights = net_force_weights(R.shape[0], masses)
+    elif weights.shape != (R.shape[0], 1):
+        raise ValueError(f"weights must have shape ({R.shape[0]}, 1), got {weights.shape}")
+    return _without_net_force_weighted(R, weights)
 
 
 def neighbor_list_featurizer(
@@ -166,6 +209,7 @@ def to_jax_md(
         num_unpaired_electrons: float = 0.0,  # spin: number of unpaired electrons
         precision=None,  # the model's dtype; None leaves the graph in R.dtype (PotentialSparse casts it to its own)
         remove_net_force: bool = False,  # forces summing to zero (k-space): without_net_force
+        masses=None,  # optional atomic masses for mass-weighted net-force removal (uniform when None)
         **neighbor_kwargs
 ):
     """Build the (short-range, long-range) neighbor functions and a jax-md
@@ -231,6 +275,11 @@ def to_jax_md(
 
     from so3lr.mlff.calculators.potential import cast_float_params
 
+    net_weights = None
+    if remove_net_force and masses is not None:
+        n_masses = len(species) if species is not None else int(np.asarray(masses).reshape(-1).shape[0])
+        net_weights = net_force_weights(n_masses, masses)
+
     # create an energy_fn that is compatible with jax_md
     def energy_fn(
             R,
@@ -240,7 +289,7 @@ def to_jax_md(
             **energy_fn_kwargs
     ):
         if remove_net_force:
-            R = without_net_force(R)
+            R = without_net_force(R, weights=net_weights)
         graph = featurizer(R, neighbor, neighbor_lr, **energy_fn_kwargs)
         # back in the positions' dtype before the sum (a float64 MD state sums in float64)
         out = cast_float_params(potential(graph, has_aux=True) if has_aux else potential(graph), R.dtype)

@@ -258,6 +258,26 @@ class TestHessianConsistency:
             err_msg=f"Forces differ with Hessian calculation for {MOLECULE}"
         )
 
+    def test_hessian_with_has_aux_returns_array_and_aux_dict(self):
+        """calculate_hessian=True with has_aux=True computes the Hessian without aux
+        unpacking errors and returns both a pure ndarray Hessian and the aux dict."""
+        from ase.build import molecule
+        from so3lr import So3lrCalculator
+
+        h2o = molecule('H2O')
+        h2o.calc = So3lrCalculator(
+            model='so3lr-tauri-s-2606',
+            precision='float64',
+            calculate_hessian=True,
+            has_aux=True,
+        )
+        _ = h2o.get_potential_energy()
+        hess = h2o.calc.results['hessian']
+        assert isinstance(hess, np.ndarray)
+        assert hess.shape == (3, 3, 3, 3)
+        assert np.all(np.isfinite(hess))
+        assert isinstance(h2o.calc.results['aux'], dict)
+
 
 if __name__ == '__main__':
     pytest.main([__file__, '-v'])

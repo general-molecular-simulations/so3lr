@@ -289,7 +289,8 @@ def _report_step(reporter, step, start_step, epoch, num_epochs):
 # their units: training works in eV and Angstrom.
 _SHOWN_ERRORS = (('energy_mae', 'Energy MAE', 'eV'), ('forces_mae', 'Force MAE', 'eV/Å'),
                  ('stress_mae', 'Stress MAE', 'eV/Å³'), ('dipole_vec_mae', 'Dipole MAE', 'e·Å'),
-                 ('hirshfeld_ratios_mae', 'Hirshfeld ratio MAE', ''))
+                 ('hirshfeld_ratios_mae', 'Hirshfeld ratio MAE', ''),
+                 ('a0_ratios_mae', 'a0 ratio MAE', ''))
 
 
 def _report_validation(step, epoch, eval_metrics):
@@ -696,8 +697,8 @@ property_to_loss = {
 
 # Ratio-head alias: legacy SO3LR emits 'hirshfeld_ratios'; the new so3lr-tauri-s/m/l
 # models emit 'a0_ratios' (per-atom static-polarizability ratios). Loaded data
-# is always keyed 'hirshfeld_ratios'. We accept either spelling in loss_weights
-# and remap at the loss-fn entry point so users do not see a KeyError.
+# is always keyed 'hirshfeld_ratios'. We accept either spelling in loss_weights:
+# _split_batch resolves the label and _prediction_key the model output.
 _RATIO_ALIAS = {'hirshfeld_ratios': 'a0_ratios', 'a0_ratios': 'hirshfeld_ratios'}
 
 # Anchor targets ('anchor_<quantity>'): <quantity> as predicted by the model being
@@ -719,6 +720,18 @@ def _prediction_key(target: str, outputs_predict: Dict) -> str:
     if key not in outputs_predict and _RATIO_ALIAS.get(key) in outputs_predict:
         key = _RATIO_ALIAS[key]
     return key
+
+
+def _split_batch(batch: Dict[str, jnp.ndarray], targets: list[str]):
+    """(model inputs, labels keyed by target): a target missing from the batch takes its
+    _RATIO_ALIAS partner's label, which is then kept out of the inputs (trace-time only)."""
+    label_keys = {t: t if t in batch else _RATIO_ALIAS.get(t, t) for t in targets}
+    if len(set(label_keys.values())) < len(label_keys):
+        raise ValueError(f'loss_weights {targets} name both spellings of one ratio label.')
+    inputs = {k: v for k, v in batch.items() if k not in label_keys.values()}
+    outputs_true = {t: batch[k] for t, k in label_keys.items() if k in batch}
+    return inputs, outputs_true
+
 
 def make_loss_fn(
     obs_fn: Callable, weights: Dict, scales: Dict = None,
@@ -746,31 +759,20 @@ def make_loss_fn(
     _scales = {k: jnp.ones(1) for k in targets} if scales is None else scales
     target_to_idx = {t: i for i, t in enumerate(targets)}
 
-    # One-time announcement if a ratio target is present; the actual rename
-    # happens at JIT-trace time inside loss_fn below.
+    # One-time announcement if a ratio target is present; the rename itself happens
+    # at trace time, in _split_batch (labels) and _prediction_key (predictions).
     for _t in targets:
         if _t in _RATIO_ALIAS:
             logger.info(
-                f"[loss] ratio target '{_t}' is alias-aware: model output "
-                f"'{_RATIO_ALIAS[_t]}' (if present) will be remapped to '{_t}'."
+                f"[loss] ratio target '{_t}' is alias-aware: a label or model output "
+                f"keyed '{_RATIO_ALIAS[_t]}' is scored as '{_t}'."
             )
             break
 
     @jax.jit
     def loss_fn(params, batch: Dict[str, jnp.ndarray]):
-        inputs = {k: v for k, v in batch.items() if k not in targets}
-        outputs_true = {k: v for k, v in batch.items() if k in targets}
+        inputs, outputs_true = _split_batch(batch, targets)
         outputs_predict = obs_fn(params, **inputs)
-
-        # Ratio-head alias ('a0_ratios' vs 'hirshfeld_ratios'): predictions are
-        # resolved per target by _prediction_key; labels are renamed here.
-        # Trace-time only: the dict keys are Python-level.
-        for _t in targets:
-            _alias = _RATIO_ALIAS.get(_t)
-            if _alias is None:
-                continue
-            if _t not in outputs_true and _alias in outputs_true:
-                outputs_true[_t] = outputs_true.pop(_alias)
 
         # Extract adaptive robust loss parameters if enabled
         adaptive_alphas = None
@@ -867,17 +869,8 @@ def make_val_fn(
 
     @jax.jit
     def val_fn(params, batch: Dict[str, jnp.ndarray]):
-        inputs = {k: v for k, v in batch.items() if k not in targets}
-        outputs_true = {k: v for k, v in batch.items() if k in targets}
+        inputs, outputs_true = _split_batch(batch, targets)
         outputs_predict = obs_fn(params, **inputs)
-
-        # Mirror the ratio-head label rename used in make_loss_fn.
-        for _t in targets:
-            _alias = _RATIO_ALIAS.get(_t)
-            if _alias is None:
-                continue
-            if _t not in outputs_true and _alias in outputs_true:
-                outputs_true[_t] = outputs_true.pop(_alias)
 
         metrics = {}
 

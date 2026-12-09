@@ -78,7 +78,7 @@ def _observables_at(atoms, calc, positions):
     return copy.deepcopy(calc.results['aux'])
 
 
-@pytest.mark.parametrize('name', ['dha'])
+@pytest.mark.parametrize('name', ['acetone'])
 def test_gradients_and_jacobians_match_finite_differences(name: str, package_dir):
     """Every derivative observable, for every selected atom, against central differences.
 
@@ -139,6 +139,120 @@ def test_gradients_and_jacobians_match_finite_differences(name: str, package_dir
                 atol=ATOL,
                 err_msg=f"{key} mismatch for {name}, atom {idx}"
             )
+
+
+def test_coulomb_kernels_have_finite_zero_value_and_gradients_at_zero_distance():
+    """All six pairwise coulomb_* kernels return 0.0 and finite zero gradients at rij == 0."""
+    import jax.numpy as jnp
+    from so3lr.mlff.nn.observable.observable_sparse import (
+        coulomb_bare,
+        coulomb_erf,
+        coulomb_erf_shifted_force_smooth,
+        coulomb_erf_shifted_force_smooth_nosigma,
+        coulomb_erf_shifted_force_smooth_pme,
+        coulomb_erf_shifted_force_smooth_pme_nosigma,
+    )
+
+    q = jnp.array([0.5, -0.5, 0.25], dtype=jnp.float64)
+    rij = jnp.array([0.0, 2.0, 0.0], dtype=jnp.float64)
+    idx_i = jnp.array([0, 0, 2], dtype=jnp.int32)
+    idx_j = jnp.array([1, 1, 2], dtype=jnp.int32)
+    ke = 14.399645351950548
+
+    cases = [
+        ('bare', lambda q_, r_: coulomb_bare(q_, r_, idx_i, idx_j, ke=ke)),
+        ('erf_nocut', lambda q_, r_: coulomb_erf(q_, r_, idx_i, idx_j, ke=ke, sigma=4.0)),
+        ('erf_cut', lambda q_, r_: coulomb_erf(q_, r_, idx_i, idx_j, ke=ke, sigma=4.0, cutoff=2.0)),
+        ('pme', lambda q_, r_: coulomb_erf_shifted_force_smooth_pme(
+            q_, r_, idx_i, idx_j, ke=ke, sigma=4.0, cutoff=10.0, cuton=4.5, smearing=2.0)),
+        ('pme_nosigma', lambda q_, r_: coulomb_erf_shifted_force_smooth_pme_nosigma(
+            q_, r_, idx_i, idx_j, ke=ke, sigma=4.0, cutoff=10.0, cuton=4.5, smearing=2.0)),
+        ('smooth', lambda q_, r_: coulomb_erf_shifted_force_smooth(
+            q_, r_, idx_i, idx_j, ke=ke, sigma=4.0, cutoff=10.0, cuton=4.5)),
+        ('smooth_nosigma', lambda q_, r_: coulomb_erf_shifted_force_smooth_nosigma(
+            q_, r_, idx_i, idx_j, ke=ke, sigma=4.0, cutoff=10.0, cuton=4.5)),
+    ]
+
+    for name, fn in cases:
+        vals = fn(q, rij)
+        assert np.all(np.isfinite(vals)), f'{name} produced non-finite values: {vals}'
+        assert float(vals[0]) == 0.0 and float(vals[2]) == 0.0, f'{name} non-zero at r=0: {vals}'
+
+        dq, dr = jax.grad(lambda q_, r_: jnp.sum(fn(q_, r_)), argnums=(0, 1))(q, rij)
+        assert np.all(np.isfinite(dq)), f'{name} produced non-finite dq: {dq}'
+        assert np.all(np.isfinite(dr)), f'{name} produced non-finite dr: {dr}'
+        assert float(dr[0]) == 0.0 and float(dr[2]) == 0.0, f'{name} non-zero dr at r=0: {dr}'
+
+
+def test_dispersion_pme_lr_r_float32_accuracy_and_lr_k2_at_zero():
+    """Dispersion PME lr_r avoids float32 cancellation at small r, lr_k2 has finite
+    value and gradient at k2 == 0, and DispersionEnergySparse keeps accurate float32
+    gradients at short range."""
+    import jax.numpy as jnp
+    from so3lr.mlff.nn.observable.observable_sparse import DispersionEnergySparse, c6_raw_potential
+
+    pot = c6_raw_potential()
+    sm64, sm32 = jnp.float64(2.0), jnp.float32(2.0)
+
+    rs = (0.0, 0.2, 0.3, 0.5, 1.0, 3.0)
+    lr_r_vg64 = jax.jit(jax.vmap(jax.value_and_grad(lambda d: pot.lr_r(sm64, d))))
+    lr_r_vg32 = jax.jit(jax.vmap(jax.value_and_grad(lambda d: pot.lr_r(sm32, d))))
+    vs64, gs64 = lr_r_vg64(jnp.asarray(rs, dtype=jnp.float64))
+    vs32, gs32 = lr_r_vg32(jnp.asarray(rs, dtype=jnp.float32))
+
+    for r, v64, g64, v32, g32 in zip(
+        rs, np.asarray(vs64), np.asarray(gs64), np.asarray(vs32), np.asarray(gs32)
+    ):
+        v64, g64, v32, g32 = float(v64), float(g64), float(v32), float(g32)
+        assert np.isfinite(v32) and np.isfinite(g32)
+        assert v32 == pytest.approx(v64, rel=1e-5, abs=1e-10)
+        if r == 0.0:
+            assert g32 == 0.0 and g64 == 0.0
+        else:
+            assert np.sign(g32) == np.sign(g64)
+            assert g32 == pytest.approx(g64, rel=1e-5, abs=1e-10)
+
+    lr_k2_vg64 = jax.jit(jax.vmap(jax.value_and_grad(lambda k: pot.lr_k2(sm64, k))))
+    lr_k2_vg32 = jax.jit(jax.value_and_grad(lambda k: pot.lr_k2(sm32, k)))
+    (v0_64, v_eps_64), (g0_64, g_eps_64) = lr_k2_vg64(jnp.array([0.0, 1e-12], dtype=jnp.float64))
+    v0_64, v_eps_64 = float(v0_64), float(v_eps_64)
+    g0_64, g_eps_64 = float(g0_64), float(g_eps_64)
+    assert np.isfinite(v0_64) and np.isfinite(g0_64)
+    assert v0_64 == pytest.approx(v_eps_64, rel=1e-10)
+    assert g0_64 == pytest.approx(g_eps_64, rel=1e-5)
+
+    v0_32, g0_32 = lr_k2_vg32(jnp.float32(0.0))
+    v0_32, g0_32 = float(v0_32), float(g0_32)
+    assert np.isfinite(v0_32) and np.isfinite(g0_32)
+    assert v0_32 == pytest.approx(v0_64, rel=1e-6)
+    assert g0_32 == pytest.approx(g0_64, rel=1e-6)
+
+    disp_mod = DispersionEnergySparse(
+        prop_keys=None,
+        hirshfeld_ratios=None,
+        cutoff_lr=10.0,
+        cutoff_lr_damping=2.0,
+        dispersion_energy_scale=1.0,
+        do_dispersion_kspace=True,
+        legacy=True,
+    )
+
+    def _disp_energy(r_val, dt):
+        inp = dict(
+            node_mask=jnp.array([True, True]),
+            idx_i_lr=jnp.array([0, 1], dtype=jnp.int32),
+            idx_j_lr=jnp.array([1, 0], dtype=jnp.int32),
+            d_ij_lr=jnp.array([r_val, r_val], dtype=dt),
+            atomic_numbers=jnp.array([6, 6], dtype=jnp.int32),
+            hirshfeld_ratios=jnp.array([1.0, 1.0], dtype=dt),
+            k_smearing_disp=jnp.asarray(2.0, dtype=dt),
+        )
+        return jnp.sum(disp_mod.apply({}, inp)['dispersion_energy'])
+
+    g_disp_64 = float(jax.jit(jax.grad(lambda d: _disp_energy(d, jnp.float64)))(jnp.float64(0.3)))
+    g_disp_32 = float(jax.jit(jax.grad(lambda d: _disp_energy(d, jnp.float32)))(jnp.float32(0.3)))
+    assert np.isfinite(g_disp_32) and np.sign(g_disp_32) == np.sign(g_disp_64)
+    assert g_disp_32 == pytest.approx(g_disp_64, rel=1e-4, abs=1e-7)
 
 
 if __name__ == '__main__':

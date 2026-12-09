@@ -1,34 +1,51 @@
 """SO3LR-Flash on CUDA kernels: the attention of so3lr-tauri-s/m/l and the legacy so3lr (32
-features per head, 4 or 8 heads of degrees 1-4) per unordered pair on tensor cores (TF32 x3:
-float32-level accuracy), gather-only message and gradient kernels, and the long range per
-atom, in place of the Pallas kernels of the fast memory mode. Deterministic: every sum is a
-gather in a fixed order. The kernels are built per model variant (``build.kernel_flags``); a
-model of 8 heads runs every head of a channel in one CTA.
+features per head, 4 or 8 heads of degrees 1-4) per unordered pair on tensor cores,
+gather-only message and gradient kernels, fused per-atom projections and post-attention
+blocks, layer-0 element-pair table kernels, and the long range per atom, in place of the
+Pallas kernels of the fast memory mode.
+
+Non-determinism: unlike the earlier pure-gather kernels, several hot paths now use
+floating-point atomics or atomic counting-sort slot assignment (``BuildGridFast`` in-cell
+order, short-range repulsion in ``PairPrepV2``, Newton's 3rd law ``LongRangeFast3``, and
+layer-0 reductions), so run-to-run energies and forces are not bitwise identical (differing
+at float32 rounding level).
+
+Precision modes (``kernel_precision`` / ``$SO3LR_CUDA_PRECISION`` / ``$SO3LR_FLASH_PRECISION``):
+- ``strict`` (default for direct library calls, ``nve``, ``opt``, ``eval``): TF32 x3
+  tensor-core attention and per-atom MLPs with float32 pair buffers (float32-level accuracy).
+- ``fast`` (default for thermostatted MD: ``nvt``, ``nvt-langevin``, ``npt``): FP16 tensor-core
+  attention with FP32 Q/K/V/gdx and pair scalars ``SC_pair``, FP16 head-major filters ``Wst``
+  (rank 32), plus fused 22-bit FP16x3 post-attention (``F=128``) and TF32x3 FP32-QKV projection
+  kernels where shared memory allows.
 
 ``attach(eng)`` replaces the engine's methods on the instance; the kernels are built with nvcc
-on first use (see ``build``). Per force call the neighbour rows are sorted, and each unordered
-pair's record (its atoms, its two directed slots, its geometry) is made once; every layer's
-forward keeps the filter per pair and the scores per slot for its backward (``kib_per_atom``).
-Where that does not fit, the kernels serve the engine's attention alone, a chunk of rows at a
-time: each chunk's per-pair data is made in the forward for the scores and again in the
-backward, at about 1.3x the time of keeping it, and the engine's memory mode decides what is
-kept per atom (``chunked_kib_per_atom``; the modes picked: ``MODES``). Where none fits, the
-engine keeps the Pallas kernels.
+on first use (see ``build``). Per force call the neighbour rows are sorted (``EllSort``) and
+each unordered pair's record (its atoms, geometry, short-range repulsion, and a 1-bit signed
+slot-to-pair index ``PIDX`` with no shadow slots) is made once (``PairPrepV2``); every layer's
+forward keeps the filter ``Wst`` and scores ``S_pair`` per unordered pair for its backward
+(``kib_per_atom``). Where that does not fit, the kernels serve the engine's attention alone, a
+chunk of rows at a time: each chunk's per-pair data is made in the forward for the scores and
+again in the backward, at about 1.3x the time of keeping it, and the engine's memory mode
+decides what is kept per atom (``chunked_kib_per_atom``; the modes picked: ``MODES``). Where
+none fits, the engine keeps the Pallas kernels.
 
 Numerics: radial filter tables are the engine's at every 8th node (512 intervals, cubic
 Hermite: the same accuracy, an 8x smaller table), the long-range pair tables at every 64th
 (256 intervals), where the float32 Hermite derivative is 70x more accurate than at 16384
 (the finite difference (f0 - f1) / h loses digits as h shrinks)."""
+import ctypes
 import functools
 import logging
+import math
 import types
 
 import jax
+from jax import lax
 import jax.numpy as jnp
 import numpy as np
 
 from . import build
-from .build import BuildError, bwd_copies, load_kernels, problem
+from .build import BuildError, bwd_copies, cuda_precision, load_kernels, problem
 
 logger = logging.getLogger("SO3LR")
 I32MAX = np.iinfo(np.int32).max
@@ -42,6 +59,12 @@ def _f64(pos3):
     return tuple(c if c.dtype == jnp.float64 else c.astype(jnp.float64) for c in pos3)
 
 
+def _wrap_order(pos3, order, box_d):
+    """Gather positions in cell ``order`` and wrap strictly into ``[0, L)``."""
+    from .. import engine as E
+    return tuple(E._wrap(x[order], box_d[k]) for k, x in enumerate(pos3))
+
+
 def _row_arg(start, first_new):
     """The kernels' row argument of a range of rows: its first row, and the first it writes
     (the rows before are another range's: a chunk shifted back to end at the last row)."""
@@ -53,29 +76,35 @@ def variant(eng):
     components, the spherical filters' hidden units, the entries' degrees as nibbles, the
     radial tables' rank), or None where the kernels are not written for it."""
     degrees = [int(d) for d in eng.statics["degrees"]]
-    if not (eng.G == 32 and eng.nh in (4, 8) and set(degrees) <= {1, 2, 3, 4} and eng.sh % 32 == 0):
+    if not (eng.G == 32 and eng.nh in (4, 8) and len(degrees) == eng.nh
+            and set(degrees) <= {1, 2, 3, 4} and eng.sh % 32 == 0):
         return None
     degs = sum(d << (4 * e) for e, d in enumerate(degrees))
     return (eng.F, eng.nh, eng.M, eng.sh, degs, 48 if eng.nh == 4 else 64)
 
 
-def kib_per_atom(eng):
+def kib_per_atom(eng, precision=None):
     """What the engine holds per atom at its peak on the kernels, every layer's per-pair data
-    kept for its backward, in KiB (an estimate, MARGIN aside; on water so3lr-tauri-s/m/l hold
-    95/136/406 KiB): the fast mode's arrays, per layer the filter per pair (K F floats), the
-    scores per slot, the projections and the post block's VJP inputs, the heads' VJP, and one
-    layer's backward temporaries per slot (its slot scalars, and per channel copy the force and
-    per-axis virial record and the ev gradient)."""
+    kept for its backward, in KiB (an estimate, MARGIN aside; on water in strict mode
+    so3lr-tauri-s/m/l hold ~80-95 / 120-136 / 360-406 KiB, less in fast mode with FP16 Wst):
+    the fast mode's arrays, per layer the filter per pair (K F floats in strict, half in
+    fast), the pair-indexed scores (2 K NH floats, no shadow slots), the projections and the
+    post block's VJP inputs, the heads' VJP, and one layer's pair-indexed backward temporaries
+    (``_slot_floats``)."""
     from ..engine import mode_kib
-    per_layer = eng.K * eng.F + 3 * eng.K * eng.nh + 3 * eng.F + 3 * eng.M     # floats
-    floats = eng.statics["num_layers"] * per_layer + 8 * eng.F + _slot_floats(eng)
+    prec = cuda_precision(precision)
+    w_scale = 0.5 if prec != "strict" else 1.0
+    per_layer = w_scale * eng.K * eng.F + 2 * eng.K * eng.nh + 3 * eng.F + 3 * eng.M     # floats
+    floats = eng.statics["num_layers"] * per_layer + 8 * eng.F + _slot_floats(eng, prec)
     return mode_kib("fast", eng.statics) + floats * 4 / 1024
 
 
-def _slot_floats(eng):
-    """One layer's backward temporaries per row, in floats: per slot its scalars, and per
-    channel copy the force and per-axis virial record and the ev gradient."""
-    return eng.K * (5 * eng.nh + bwd_copies(variant(eng)) * (8 + eng.M))
+def _slot_floats(eng, precision=None):
+    """One layer's backward temporaries per row, in floats (pair-indexed: K/2 unordered pairs
+    per row): per pair its 8 NH scalars (``SC_pair``), and per channel copy its padded force,
+    per-axis virial and ev-gradient record (``GFV_pair``)."""
+    gfv = ((eng.M + 6 + 31) // 32) * 32
+    return (eng.K // 2) * (8 * eng.nh + bwd_copies(variant(eng), precision) * gfv)
 
 
 def chunked_kib_per_atom(eng):
@@ -97,17 +126,20 @@ def chunked_kib_per_atom(eng):
     return floats * 4 / 1024
 
 
-def chunk_kib_per_row(eng):
+def chunk_kib_per_row(eng, precision=None):
     """A chunk's per-pair and per-slot buffers per row, in KiB: its pairs' filters (at most K a
-    row: a pair with a partner outside the chunk is the chunk's too), its slots' and shadow
-    slots' scores, the pair records and slot index, the backward's slot records, and its
-    rows' projections' gradients."""
+    row: a pair with a partner outside the chunk is the chunk's too), its pair-indexed scores
+    (4 NH floats per pair, no shadow slots), the pair records and slot index, the backward's
+    pair records, and its rows' projections' gradients."""
     K, F, NH = eng.K, eng.F, eng.nh
-    return (K * 2 * F + 2 * K * 2 * NH + K * 12 + 2 * K + _slot_floats(eng) + 5 * F) * 4 / 1024
+    return (K * 2 * F + K * 4 * NH + K * 12 + K + _slot_floats(eng, precision) + 5 * F) * 4 / 1024
 
 
 GIB = 1 << 30
 MARGIN = 1.05            # on the per-atom estimates
+_MGPU_KEPT_MARGIN = 1.12
+_MGPU_KEPT_OVERHEAD = 2 * GIB
+_MGPU_GLOBAL_BYTES_PER_ATOM = 1536
 MIN_CHUNK = 2 * GIB      # bytes for a chunk's buffers: fewer rows would spend more on duplicated pairs
 CHUNK_BUDGET = (24 * GIB, 64 * GIB)  # bytes for a chunk's buffers: at least (room allowing), at most
 # staged: a stage's temporaries are one allocation, which the GPU's memory, fragmented by what
@@ -133,7 +165,7 @@ def serves(mode):
     return not (kw.get("split_channels") or kw.get("split_blocks"))
 
 
-def unsupported(eng):
+def unsupported(eng, precision=None):
     """Why the CUDA kernels cannot serve this engine (None: they can, memory aside)."""
     why = problem()
     if why:
@@ -145,24 +177,73 @@ def unsupported(eng):
     var = variant(eng)
     if var is None:
         return "a model other than so3lr-tauri-s/m/l or so3lr (32 features per head, 4 or 8 heads of degrees 1-4)"
-    if build.tiles(var) is None:
+    prec = cuda_precision(precision)
+    t = build.tiles(var) if prec == "strict" else build.fast_tiles(var)
+    if t is None:
         return f"the model's kernels need more shared memory per block than this GPU's {build.smem()[0] // 1024} KiB"
     if eng.split or eng.blocks:
         return "a memory mode of the Pallas kernels' own (the attention in passes)"
     return None
 
 
-def kept_bytes(eng):
-    """The bytes the kernels need on this engine with every layer's per-pair data kept."""
-    return eng.n * kib_per_atom(eng) * 1024 * MARGIN + GIB
+def _pair_cap(eng, nl, halo_H):
+    """Maximum unordered pairs stored by PairPrepV2 for ``nl`` local rows (and ``halo_H``)."""
+    n, K = eng.n, eng.K
+    if halo_H:
+        scale = float(getattr(eng, "_pmax_scale", 1.0))
+        return min(n * K // 2, nl * K, int(math.ceil((nl + 2 * halo_H) * K * 0.5 * scale)))
+    return min(n * K // 2, nl * K)
 
 
-def plan(eng, free):
+def saved_state_bytes(n, K, statics, precision=None, has_l0=True):
+    """Exact GPU byte footprint of one single-device kept-mode CUDA forward state."""
+    L = int(statics["num_layers"])
+    F = int(statics["num_features"])
+    nh = int(statics["num_heads"])
+    M = sum(2 * int(d) + 1 for d in statics["degrees"])
+    L_att = max(0, L - (1 if has_l0 else 0))
+    pmax = n * K // 2
+    dt_w = 2 if cuda_precision(precision) != "strict" else 4
+    pp_nbr = pmax * 48 + n * (K * 4 + 32)
+    per_atom = L * n * 2 * (F + M) * 4
+    per_pair = L_att * pmax * (2 * F * dt_w + 4 * nh * 4)
+    return pp_nbr + per_atom + per_pair
+
+
+def kept_bytes(eng, precision=None):
+    """The bytes the kernels need per device with every layer's per-pair data kept."""
+    if eng.nl == eng.n:
+        return eng.n * kib_per_atom(eng, precision) * 1024 * MARGIN + GIB
+    from ..engine import mode_kib
+    prec = cuda_precision(precision)
+    n, nl, K, F, M, NH, L = eng.n, eng.nl, eng.K, eng.F, eng.M, eng.nh, eng.statics["num_layers"]
+    H = eng._halo_H_for_plan() if hasattr(eng, "_halo_H_for_plan") else getattr(eng, "halo_H", 0)
+    nw = (nl + 2 * H) if H else n
+    w_scale = 0.5 if prec != "strict" else 1.0
+    pmax = _pair_cap(eng, nl, H)
+    gfv = ((M + 6 + 31) // 32) * 32
+    if H:
+        # Compact window (nw = nl + 2*H) for x/ev/qkv (FP32 Q/K/V) + compact local (nl) for
+        # x1/ev1/nbr_w, cached projections (_proj), and F=128/256 FusedPost saved z1 states.
+        proj_bytes = (L - 1) * nw * (5 * F * 4 + 4 * NH * 4)
+        z1_bytes = L * nl * (F + 16) * 4 if (F in (128, 256) and prec != "strict") else 0
+        atom_bytes = (nw * (L * (F + M) + 8 * F) * 4
+                      + nl * (L * (2 * F + 2 * M) + K) * 4
+                      + n * _MGPU_GLOBAL_BYTES_PER_ATOM
+                      + proj_bytes + z1_bytes)
+    else:
+        atom_bytes = n * (mode_kib("fast", eng.statics) * 1024 + (L * (F + M) + 8 * F) * 4) + nl * (L * (2 * F + 2 * M) * 4)
+    pair_floats = L * (w_scale * 2 * F + 4 * NH) + 12 + (8 * NH + bwd_copies(variant(eng), prec) * gfv)
+    pair_bytes = (pmax * pair_floats + nl * K) * 4
+    return (atom_bytes + pair_bytes) * _MGPU_KEPT_MARGIN + _MGPU_KEPT_OVERHEAD
+
+
+def plan(eng, free, precision=None):
     """(bytes for a chunk's buffers, None) for the kernels on this engine in free bytes: None
     where every layer's per-pair data fits for its backward (in a mode keeping the attention
     outputs), else a chunk's (CHUNK_BUDGET) next to the per-atom arrays of the engine's mode;
     or (None, why) where neither fits."""
-    if eng.keep_attention and kept_bytes(eng) <= free:
+    if eng.keep_attention and kept_bytes(eng, precision) <= free:
         return None, None
     room = free - eng.n * chunked_kib_per_atom(eng) * 1024 * MARGIN - GIB
     # half the room, between the bounds: larger chunks make fewer pairs twice (at their edges)
@@ -170,14 +251,14 @@ def plan(eng, free):
     if eng.staged:
         stage = 4 * eng.n * (5 * eng.F + (0 if eng.keep_attention else eng.F + eng.M))
         budget = min(budget, STAGE_SHARE * free - stage)
-    if budget < min(MIN_CHUNK, eng.nl * chunk_kib_per_row(eng) * 1024):
+    if budget < min(MIN_CHUNK, eng.nl * chunk_kib_per_row(eng, precision) * 1024):
         need = eng.n * chunked_kib_per_atom(eng) * 1024 * MARGIN + GIB + MIN_CHUNK
         return None, (f"{eng.n} atoms need ~{need / GIB:.0f} GiB of the {free / GIB:.0f} free, a chunk of rows "
                       f"at a time, and a stage's temporaries in one piece")
     return budget, None
 
 
-def pick_mode(n, free, params, statics):
+def pick_mode(n, free, params, statics, precision=None):
     """(the fastest of MODES in which the kernels fit n atoms in free bytes (their per-pair
     data kept, or a chunk of rows at a time), None), or (None, why): they do not serve this
     model here, or it fits none (the Pallas kernels' modes go further)."""
@@ -187,14 +268,14 @@ def pick_mode(n, free, params, statics):
     eng = types.SimpleNamespace(n=n, nl=n, statics=statics, dtype=statics.get("dtype", jnp.float32), F=F, nh=nh,
                                 G=G, M=M, sh=sh, K=E.neighbour_rows(float(statics["cutoff"])), split=False,
                                 blocks=False, keep=True, keep_attention=True, staged=False)
-    why = unsupported(eng)
+    why = unsupported(eng, precision)
     if why:
         return None, why
     for name in MODES:
         kw, eng.staged = E.MODES[name][:2]
         eng.keep = kw.get("keep_layer_inputs", True)
         eng.keep_attention = kw.get("keep_attention", False) and eng.keep
-        why = plan(eng, free)[1]
+        why = plan(eng, free, precision)[1]
         if why is None:
             return name, None
     return None, why
@@ -210,44 +291,141 @@ def low_rank(T, D, rank, spacing=None):
     return jnp.asarray(T @ V, jnp.float32), jnp.asarray(D @ V, jnp.float32), jnp.asarray(V.T, jnp.float32)
 
 
-def ffi_prefix(var):
+def _var_tag(var):
+    """A variant and this GPU's architecture, for FFI target names."""
+    return "_".join(f"{v:x}" if i == 4 else str(v) for i, v in enumerate(var)) + f"_{build.arch()}"
+
+
+def _register_targets(prefix, targets):
+    for name, (lib, sym) in targets.items():
+        jax.ffi.register_ffi_target(f"{prefix}_{name}", jax.ffi.pycapsule(getattr(lib, sym)), platform="CUDA")
+
+
+def ffi_prefix(var, precision=None):
     """The FFI target names' prefix of a variant's kernels as built for this GPU (its
-    architecture and tiles), registered once per process. The names depend on these alone, so
-    the jitted programs hit the persistent compilation cache from one process to the next."""
-    t = build.tiles(var)
-    prefix = ("so3lr_flash_cuda_" + "_".join(f"{v:x}" if i == 4 else str(v) for i, v in enumerate(var))
-              + f"_{build.arch()}_" + "_".join(str(int(v)) for tile in t.values() for v in tile[:4]))
-    _register(prefix, var)
+    architecture, precision mode and tiles), registered once per process. The names depend on
+    these alone, so the jitted programs hit the persistent compilation cache from one process
+    to the next."""
+    prec = cuda_precision(precision)
+    t = build.tiles(var) if prec == "strict" else build.fast_tiles(var)
+    ptag = "" if prec == "strict" else f"_{prec}"
+    prefix = (f"so3lr_flash_cuda_{_var_tag(var)}{ptag}_"
+              + "_".join(str(int(v)) for tile in t.values() for v in tile))
+    _register(prefix, var, prec)
+    return prefix
+
+
+def layer0_prefix(var, elements):
+    """The FFI target names' prefix of layer 0's table kernels (``layer0.py``) of a variant for
+    up to ``elements`` elements (a power of two), registered once per process."""
+    prefix = f"so3lr_flash_cuda_l0_{_var_tag(var)}_t{elements}"
+    _register_layer0(prefix, var, elements)
     return prefix
 
 
 @functools.cache
-def _register(prefix, var):
-    libs = load_kernels(var)
-    for name, (lib, sym) in (("prep", (libs["fwd"], "PairPrep")), ("fwd", (libs["fwd"], "AttPair")),
-                             ("msg", (libs["fwd"], "AttMsg")), ("bwd", (libs["bwd"], "BwdPair7")),
-                             ("gather", (libs["bwd"], "BwdGather")), ("lr", (libs["lr"], "LongRange"))):
-        jax.ffi.register_ffi_target(f"{prefix}_{name}", jax.ffi.pycapsule(getattr(lib, sym)), platform="CUDA")
+def _register_layer0(prefix, var, elements):
+    lib = build.load_layer0(var, elements)
+    _register_targets(prefix, {
+        "fwd": (lib, "L0Fwd"),
+        "bwd": (lib, "L0Bwd"),
+        "fwd_pg": (lib, "L0FwdAtomPG"),
+        "bwd_pair": (lib, "L0BwdPair"),
+    })
+
+
+@functools.cache
+def _register(prefix, var, prec):
+    libs = load_kernels(var, prec)
+    _register_targets(prefix, {
+        "grid": (libs["geom"], "BuildGridFast"),
+        "ell": (libs["geom"], "EllSort"),
+        "prep": (libs["geom"], "PairPrepV2"),
+        "slab_sort": (libs["geom"], "SlabSort"),
+        "unsort_f3": (libs["geom"], "UnsortF3"),
+        "qk_pack_f32": (libs["geom"], "FusedQKNormPackF32"),
+        "qk_bwd": (libs["geom"], "FusedQKNormBwd"),
+        "post_fwd_fp16x3": (libs["post"], "FusedPostFwdFP16X3"),
+        "post_bwd_fp16x3": (libs["post"], "FusedPostBwdFP16X3"),
+        "post_fwd_fp16x3_saved": (libs["post"], "FusedPostFwdFP16X3Saved"),
+        "post_bwd_fp16x3_saved": (libs["post"], "FusedPostBwdFP16X3Saved"),
+        "post_fwd_256": (libs["post"], "FusedPostFwd256"),
+        "post_bwd_256": (libs["post"], "FusedPostBwd256"),
+        "heads_fwd_128": (libs["post"], "FusedHeadsFwd128"),
+        "heads_bwd_128": (libs["post"], "FusedHeadsBwd128"),
+        "heads_fwd_256": (libs["post"], "FusedHeadsFwd256"),
+        "heads_bwd_256": (libs["post"], "FusedHeadsBwd256"),
+        "proj_fwd_tf32x3_f32": (libs["post"], "FusedProjectFwdTF32X3_F32"),
+        "proj_bwd_tf32x3_f32": (libs["post"], "FusedProjectBwdTF32X3_F32"),
+        "fwd": (libs["fwd"], "AttPair"),
+        "msg": (libs["fwd"], "AttMsg"),
+        "bwd": (libs["bwd"], "BwdPair7"),
+        "gather": (libs["bwd"], "BwdGather"),
+        "lr": (libs["lr"], "LongRange"),
+        "lr_fast": (libs["lr"], "LongRangeFast3"),
+        "lr_fast_m": (libs["lr"], "LongRangeFast3M"),
+        "pme_spread": (libs["lr"], "PmeSpread"),
+        "pme_gather": (libs["lr"], "PmeGather"),
+        "pme_spread2": (libs["lr"], "PmeSpread2"),
+        "pme_gather2": (libs["lr"], "PmeGather2"),
+        "pme_spread_slab": (libs["lr"], "PmeSpreadSlab"),
+        "pme_gather2_win": (libs["lr"], "PmeGather2Win"),
+        "pme_kspace_virial": (libs["lr"], "PmeKspaceVirial"),
+    })
+    fn = libs["post"].PostSmemSizes
+    fn.argtypes = [ctypes.POINTER(ctypes.c_int)]
+    fn.restype = None
+    sizes = (ctypes.c_int * 5)()
+    fn(sizes)
+    return tuple(int(s) for s in sizes)
 
 
 class CudaKernels:
-    """The engine's CUDA methods: build (sorted rows + pair records), the layers' forward
-    and backward, the long range, and the heads with their VJP reused. In chunks (``chunk``
-    rows, or as many as ``budget`` bytes hold) the per-pair data is made a chunk of rows at a
-    time, in the forward for the scores and again in the backward, instead of kept for every
-    layer (for systems whose per-pair data does not fit), and the kernels serve the engine's
-    attention alone: a chunk's pairs are those of its rows, a pair with a partner outside the
-    chunk made by both chunks, as the devices do."""
+    """The engine's CUDA methods: build (grid counting sort, sorted neighbour rows, pair
+    records and short-range repulsion), the layers' forward and backward (pair-indexed
+    attention with packed Q/K, fused QKV projection and post-attention blocks in fast mode),
+    the long range (warp-tiled Newton's 3rd law with exact fallback for small boxes / multi-GPU),
+    PME spread/gather, and the heads with their VJP reused. In chunks (``chunk`` rows, or as
+    many as ``budget`` bytes hold) the per-pair data is made a chunk of rows at a time, in the
+    forward for the scores and again in the backward, instead of kept for every layer (for
+    systems whose per-pair data does not fit), and the kernels serve the engine's attention
+    alone: a chunk's pairs are those of its rows, a pair with a partner outside the chunk made
+    by both chunks, as the devices do."""
 
-    def __init__(self, eng, chunk=None, free=None):
+    def __init__(self, eng, chunk=None, free=None, precision=None):
         self.eng = eng
+        self.precision = cuda_precision(precision)
         self._chunk, self._free = chunk, free         # rows asked for, or the bytes planned in
-        self._budget = None if free is None else plan(eng, free)[0]     # a chunk's (None: kept)
+        self._budget = None if free is None else plan(eng, free, self.precision)[0]     # a chunk's (None: kept)
         self.variant = variant(eng)
-        NH, rank = self.variant[1], self.variant[5]
-        self.copies = bwd_copies(self.variant)      # of the per-slot forces and ev gradients
-        self.prefix = ffi_prefix(self.variant)
+        NH = self.variant[1]
+        self.rank = self.variant[5] if self.precision == "strict" else 32
+        self.is_fp16 = (self.precision != "strict")
+        self.copies = bwd_copies(self.variant, self.precision)      # of the per-pair forces and ev gradients
+        self.prefix = ffi_prefix(self.variant, self.precision)
+        req_proj, req_p128, req_p256, req_h128, req_h256 = _register(self.prefix, self.variant, self.precision)
+        self._post_prec_ov = None
+        self._heads_prec_ov = None
+        self._proj_prec_ov = None
+
+        # layer 0 on element-pair tables: its kernels for the system's elements, on the other
+        # layers' grid (every TABLE_SUB-th node: the float32 derivatives); where they do not
+        # build or load, layer 0 runs on the Pallas table kernels
+        self.l0_prefix = None
+        if eng._l0 is not None:
+            l0 = eng._l0
+            if l0.sub == TABLE_SUB:
+                self.l0_tab, self.l0_nodes = l0.tab, l0.nodes
+            else:
+                self.l0_tab = l0.tab.reshape(-1, l0.nodes, l0.tab.shape[1])[:, ::TABLE_SUB].reshape(-1, l0.tab.shape[1])
+                self.l0_nodes = -(-l0.nodes // TABLE_SUB)
+            try:
+                self.l0_prefix = layer0_prefix(self.variant, l0.TP)
+            except (BuildError, OSError) as e:
+                logger.warning("Flash: layer 0's CUDA kernels not built (%s); Pallas ones", str(e).splitlines()[0][:160])
+
         self.layers = []
+        self._W_qkv = eng._W_qkv
         for li in range(eng.statics["num_layers"]):
             p = eng.params[f"layers_{li}"]["attention_block"]
             sf = lambda name, k: p[f"{name}_layer_{k}"]
@@ -257,24 +435,189 @@ class CudaKernels:
                  sf("spherical_filter2", 2)["kernel"], sf("spherical_filter2", 2)["bias"]]
             t = [x[::TABLE_SUB] for x in eng.tables[li]]
             joint = None if NH == 4 else float(eng.scal[1]) * TABLE_SUB
-            u1v, u1d, v1 = low_rank(t[0], t[1], rank, joint)
-            u2v, u2d, v2 = low_rank(t[2], t[3], rank, joint)
+            u1v, u1d, v1 = low_rank(t[0], t[1], self.rank, joint)
+            u2v, u2d, v2 = low_rank(t[2], t[3], self.rank, joint)
             self.layers.append(dict(W=W, tabs=[u1v, u1d, u2v, u2d], V=[v1, v2]))
+
         self.scal = eng.scal.at[1].multiply(TABLE_SUB).at[2].divide(TABLE_SUB)
         self.pair_tables = (eng.phi_v[::PAIR_SUB], eng.phi_d[::PAIR_SUB], eng.c6lr_v[::PAIR_SUB], eng.c6lr_d[::PAIR_SUB])
-        self._orig_build, self._orig_heads, self._orig_head_backward = eng.build, eng._heads, eng._head_backward
+        self._orig_build = eng.build
+        self._orig_build_grid = eng.build_grid
+        self._orig_project = eng._project
+        self._orig_post = eng._post
+        self._orig_heads = eng._heads
+        self._orig_head_local = eng._head_local
+        self._orig_head_backward = eng._head_backward
         self._calls = {}                  # the FFI calls per layout of the rows and range (_sized)
         self._pp = None                   # the current trace's pair records (PI, PG, PIDX, off)
+        self._pord = None                 # optional pre-wrapped ordered positions from BuildGridFast
+        self._nbr_w = None                # compact window neighbour indices when halo_H > 0
+        self._elem_win = None             # window element indices when halo_H > 0
+        self._halo_over = None            # slab halo overflow flag when halo_H > 0
+        self._pair_over = None            # pair capacity overflow flag
+        self._pme_over = None             # PME local-window overflow flag
         self._post_vjp, self._proj, self._heads_vjp = {}, {}, None
+        self._heads_vjp_hits = 0
+        # Fused per-atom kernels: TF32x3 FP32-QKV _project (both strict and fast) and
+        # 22-bit FP16x3 _post (F=128/256) and _heads (F=128/256, fast mode only).
+        # Dynamic shared-memory requirements come directly from post.cu's PostSmemSizes().
+        st = eng.statics
+        is_f32 = (st["dtype"] == jnp.float32)
+        max_optin = build.smem()[0]
+        self._use_fused_proj = is_f32 and (eng.nh in (4, 8)) and (max_optin >= req_proj)
+        can_p128 = (eng.F == 128 and eng.nh == 4 and eng.M == 24 and max_optin >= req_p128)
+        can_p256 = (eng.F == 256 and eng.nh == 8 and eng.M == 48 and not st["ln2"] and max_optin >= req_p256)
+        self._fused_post_kind = (128 if can_p128 else 256) if (is_f32 and self.is_fp16 and (can_p128 or can_p256)) else None
+        self._post_args = []
+        if self._fused_post_kind is not None:
+            ones = jnp.ones((eng.F,), jnp.float32)
+            zeros = jnp.zeros((eng.F,), jnp.float32)
+            mdeg_m = eng.mdeg[:eng.M].astype(jnp.int32)
+            cdeg_f = eng.cdeg.astype(jnp.float32)
+            F = eng.F
+            nt = F // 16
+            for li in range(st["num_layers"]):
+                pl_ = eng.params[f"layers_{li}"]
+                W1 = np.asarray(pl_["res_mlp_1_layer_1"]["kernel"], np.float64)
+                b1 = jnp.asarray(pl_["res_mlp_1_layer_1"]["bias"], jnp.float32)
+                W2 = np.asarray(pl_["res_mlp_1_layer_2"]["kernel"], np.float64)
+                b2 = jnp.asarray(pl_["res_mlp_1_layer_2"]["bias"], jnp.float32)
+                ex_p = pl_["exchange_block"]["mlp_layer_2"]
+                Wex = jnp.asarray(ex_p["kernel"], jnp.float32)
+                Wxs = np.asarray(ex_p["kernel"][:F, :F], np.float64)
+                bex = jnp.asarray(ex_p["bias"] if ("bias" in ex_p and ex_p["bias"] is not None)
+                                  else jnp.zeros((F + eng.nh,), jnp.float32), jnp.float32)
+                w6 = np.stack([W1.T, W2.T, Wxs.T, W1, W2, Wxs], axis=0)
+                w6_hi = w6.astype(np.float16)
+                w6_lo = ((w6 - w6_hi.astype(np.float64)) * 2048.0).astype(np.float16)
+                w6_lo_p = (w6_lo.reshape(6, nt, 2, 8, nt, 2, 4, 2)
+                           .transpose(0, 4, 1, 3, 6, 2, 5, 7)
+                           .reshape(6, F, F))
+                W_hi = jnp.asarray(w6_hi[:3], jnp.float16)
+                W_lo = jnp.asarray(w6_lo_p, jnp.float16)
+                ln1_p = pl_.get("layer_normalization_1") or {}
+                ln2_p = pl_.get("layer_normalization_2") or {}
+                self._post_args.append((
+                    W_hi, W_lo, b1, b2, Wex, bex,
+                    jnp.asarray(ln1_p.get("scale", ones), jnp.float32),
+                    jnp.asarray(ln1_p.get("bias", zeros), jnp.float32),
+                    jnp.asarray(ln2_p.get("scale", ones), jnp.float32),
+                    jnp.asarray(ln2_p.get("bias", zeros), jnp.float32),
+                    mdeg_m, cdeg_f,
+                ))
+        self._fused_heads_kind = None
+        self._heads_args = None
+        req_heads = req_h128 if eng.F == 128 else req_h256
+        if (is_f32 and self.is_fp16 and not st["legacy"] and eng._fused_heads is not None
+                and eng.F in (128, 256) and max_optin >= req_heads):
+            W1_cat, b1_cat, splits = eng._fused_heads
+            if W1_cat.shape == (eng.F, 384) and splits == (128, 256, 320):
+                p = eng.params
+                ep = p["observables_0"]
+                pc = ep["electrostatic_energy"]["partial_charges"]
+                hi = int(st["head_index"])
+                we_l = ep["energy_dense_final"]
+                wq_l = pc["charge_dense_final_vec"]
+                wa_l = p["observables_2"]["hirshfeld_ratios_dense_final"]
+                wc_l = p["observables_3"]["c6_ratios_dense_final"]
+                z_arrs = [
+                    np.asarray(ep["atomic_scales"][:, hi], np.float32),
+                    np.asarray(ep["energy_offset"][:, hi], np.float32),
+                    np.asarray(pc["Embed_0"]["embedding"][:, 0], np.float32),
+                    np.asarray(p["observables_2"]["Embed_0"]["embedding"][:, 0], np.float32),
+                    np.asarray(p["observables_3"]["Embed_0"]["embedding"][:, 0], np.float32),
+                ]
+                if max(len(a) for a in z_arrs) <= 128:
+                    F = eng.F
+                    nf = F // 16
+                    W1_np = np.asarray(W1_cat, np.float64)
+                    w_t = np.stack([W1_np[:, c * 128:(c + 1) * 128].T for c in range(3)], axis=0)
+                    w_t_hi = w_t.astype(np.float16)
+                    w_t_lo = ((w_t - w_t_hi.astype(np.float64)) * 2048.0).astype(np.float16)
+                    w_lo_fwd = (w_t_lo.reshape(3, 8, 2, 8, nf, 2, 4, 2)
+                                .transpose(0, 4, 1, 3, 6, 2, 5, 7).reshape(-1))
+                    w_b = np.stack([W1_np[:, c * 128:(c + 1) * 128] for c in range(3)], axis=0)
+                    w_b_hi = w_b.astype(np.float16)
+                    w_b_lo = ((w_b - w_b_hi.astype(np.float64)) * 2048.0).astype(np.float16)
+                    w_lo_bwd = (w_b_lo.reshape(3, nf, 2, 8, 8, 2, 4, 2)
+                                .transpose(0, 4, 1, 3, 6, 2, 5, 7).reshape(-1))
+                    w2 = np.concatenate([
+                        np.asarray(we_l["kernel"][:, hi], np.float32),
+                        np.asarray(wq_l["kernel"][:, 0], np.float32),
+                        np.asarray(wa_l["kernel"][:, 0], np.float32),
+                        np.asarray(wc_l["kernel"][:, 0], np.float32),
+                    ])
+                    b2 = np.asarray([
+                        float(we_l["bias"][hi]) if ("bias" in we_l and we_l["bias"] is not None) else 0.0,
+                        float(wq_l["bias"][0]) if ("bias" in wq_l and wq_l["bias"] is not None) else 0.0,
+                        float(wa_l["bias"][0]) if ("bias" in wa_l and wa_l["bias"] is not None) else 0.0,
+                        float(wc_l["bias"][0]) if ("bias" in wc_l and wc_l["bias"] is not None) else 0.0,
+                    ], np.float32)
+                    ztab = np.zeros((5, 128), np.float32)
+                    for ri, arr in enumerate(z_arrs):
+                        ztab[ri, :len(arr)] = arr
+                    self._fused_heads_kind = F
+                    self._heads_args = (
+                        jnp.asarray(w_t_hi, jnp.float16),
+                        jnp.asarray(np.concatenate([w_lo_fwd, w_lo_bwd]), jnp.float16),
+                        jnp.asarray(b1_cat, jnp.float32),
+                        jnp.asarray(w2, jnp.float32),
+                        jnp.asarray(b2, jnp.float32),
+                        jnp.asarray(ztab, jnp.float32),
+                    )
+
+    @property
+    def _post_prec(self):
+        if self._post_prec_ov is not None:
+            return self._post_prec_ov
+        return "highest" if self.eng._in_spmd else "TF32_TF32_F32_X3"
+
+    @_post_prec.setter
+    def _post_prec(self, val):
+        self._post_prec_ov = val
+
+    @property
+    def _heads_prec(self):
+        if self._heads_prec_ov is not None:
+            return self._heads_prec_ov
+        return "highest" if self.eng._in_spmd else "TF32_TF32_F32_X3"
+
+    @_heads_prec.setter
+    def _heads_prec(self, val):
+        self._heads_prec_ov = val
+
+    @property
+    def _proj_prec(self):
+        if self._proj_prec_ov is not None:
+            return self._proj_prec_ov
+        return lax.Precision.HIGHEST if self.eng._in_spmd else lax.DotAlgorithmPreset.TF32_TF32_F32_X3
+
+    @_proj_prec.setter
+    def _proj_prec(self, val):
+        self._proj_prec_ov = val
 
     def wire(self):
         """The engine's methods on these kernels: with the per-pair data kept, the layers (with
-        what the forward keeps for the backward) and the heads; in chunks the attention alone,
-        in the engine's layers and modes."""
+        what the forward keeps for the backward), short-range repulsion and heads; in chunks
+        the attention alone, in the engine's layers and modes."""
         eng = self.eng
-        eng.build, eng._long_range = self.build, self.long_range
+        eng.build = self.build
+        eng.build_grid = self.build_grid
+        eng._long_range = self.long_range
+        eng._project = self.project
+        eng._post = self.post
+        eng._heads = self.heads
+        eng._head_backward = self.head_backward
+        if eng.statics["dtype"] == jnp.float32:
+            eng._pme_spread = self.pme_spread
+            eng._pme_gather = self.pme_gather
+            eng._pme_spread2 = self.pme_spread2
+            eng._pme_gather2 = self.pme_gather2
+            eng._pme_spread_slab = self.pme_spread_slab
+            eng._pme_gather2_win = self.pme_gather2_win
+            eng._pme_kspace_virial = self.pme_kspace_virial
         kept = dict(_layer_forward=self.layer_forward, _layer_backward=self.layer_backward,
-                    _heads=self.heads, _head_backward=self.head_backward)
+                    _head_local=self.head_local)
         chunked = dict(_attend=self.attend, _attention_backward_pass=self.attention_backward_pass)
         on, off = (kept, chunked) if self.chunk is None else (chunked, kept)
         for name in off:
@@ -283,12 +626,14 @@ class CudaKernels:
             setattr(eng, name, fn)
 
     def replan(self):
-        """After the neighbour rows widen, planned again in the memory the kernels were planned
-        in: the per-pair data kept while it fits, else a chunk of rows at a time (the chunks'
-        budget made again; the smallest chunks where the estimate finds room for none)."""
-        if self._chunk is not None:                   # rows asked for
+        """After the neighbour rows widen or halo layout changes, planned again in the memory
+        the kernels were planned in: the per-pair data kept while it fits, else a chunk of rows
+        at a time (the chunks' budget made again; the smallest chunks where the estimate finds
+        room for none)."""
+        self.clear()
+        if self._chunk is not None or self._free is None:  # rows asked for or no budget recorded
             return
-        budget, why = plan(self.eng, self._free)
+        budget, why = plan(self.eng, self._free, self.precision)
         if why:
             logger.warning("Flash: the neighbour rows widened (%d): %s; CUDA kernels in the smallest chunks",
                            self.eng.K, why)
@@ -298,6 +643,7 @@ class CudaKernels:
         was_kept = self._budget is None
         self._budget = budget                         # the FFI calls follow at the next trace (_sized)
         if was_kept:
+            self.eng.halo_axis, self.eng.halo_H = -1, 0
             self.wire()
             logger.info("Flash: the neighbour rows widened (%d): CUDA kernels in chunks of %d rows (~%.0f KiB/atom)",
                         self.eng.K, self.chunk, self.kib)
@@ -306,8 +652,8 @@ class CudaKernels:
     def kib(self):
         """What the engine holds per atom at its peak on these kernels, in KiB (the estimates)."""
         eng = self.eng
-        return (kib_per_atom(eng) if self.chunk is None
-                else chunked_kib_per_atom(eng) + chunk_kib_per_row(eng) * self.chunk / eng.n)
+        return (kib_per_atom(eng, self.precision) if self.chunk is None
+                else chunked_kib_per_atom(eng) + chunk_kib_per_row(eng, self.precision) * self.chunk / eng.n)
 
     @property
     def chunk(self):
@@ -318,7 +664,7 @@ class CudaKernels:
         if self._chunk is None and self._budget is None:
             return None
         nl = self.eng.nl
-        rows = self._chunk or self._budget // (chunk_kib_per_row(self.eng) * 1024)
+        rows = self._chunk or self._budget // (chunk_kib_per_row(self.eng, self.precision) * 1024)
         rows = max(1, min(int(rows), nl))
         return -(-nl // -(-nl // rows))
 
@@ -330,163 +676,439 @@ class CudaKernels:
         n, K = eng.n, eng.K
         nl = eng.nl if rows is None else rows
         KS = eng.ks                   # the rows' periodic images (engine._edge), set by the layout
-        if (K, nl, KS) not in self._calls:
+        local = self.chunk is not None
+        halo_H = 0 if (local or rows is not None) else getattr(eng, "halo_H", 0)
+        pmax = _pair_cap(eng, nl, halo_H)
+        key = (K, nl, KS, halo_H, pmax)
+        if key not in self._calls:
             F, NH, M = eng.F, eng.nh, eng.M
-            f32, i32, S = jnp.float32, jnp.int32, jax.ShapeDtypeStruct
-            # the per-slot and per-pair buffers hold this device's range of rows: its nl K
-            # directed slots, and its pairs (each once where the range is every row: n K / 2;
-            # else at most K a row, a pair with a partner outside the range being the range's
-            # too). A partner outside the range has no slot in its row: its reverse score goes
-            # to the pair's shadow slot (nl K + pair). The per-row kernels then write the
-            # range's rows into the input (aliased), the other rows keep the input's; a range
-            # of every row writes them all, so its outputs need not alias
-            pmax, slots = min(n * K // 2, nl * K), nl * K
+            f32, f16, i32, S = jnp.float32, jnp.float16, jnp.int32, jax.ShapeDtypeStruct
+            dt_w = f16 if self.is_fp16 else f32
+            dt_sc = f32
+            slots = nl * K
+            GFVS = ((M + 6 + 31) // 32) * 32
+            NSCP = 8 * NH
             al = lambda d: d if nl < n else None
 
             def call(name, out, aliases=None, **attrs):
                 """A kernel's FFI call, its attributes fixed."""
                 return functools.partial(jax.ffi.ffi_call(f"{self.prefix}_{name}", out, input_output_aliases=aliases),
                                          **{k: np.int64(v) for k, v in attrs.items()})
-            scores = S(((slots + pmax) * 2 * NH,), f32)
-            # in chunks the gather writes the projections' gradients of the chunk's rows only
-            # (local), into a carry of the dE/dev and force sums (aliased)
-            local = self.chunk is not None
-            self._calls[K, nl, KS] = dict(
-                pmax=pmax, tiles16=-(-pmax // 16),
-                # the pair records; PIDX from a zeroed input (a slot without a pair, while a row
-                # overflows, reads pair 0 rather than anything)
-                prep=call("prep", (S((pmax * 4,), i32), S((pmax * 8,), f32), S((slots,), i32)), {14: 2},
-                          zmax=eng.zmax, P=pmax, NL=nl, KS=KS),
-                # the scores per slot, with the filters per pair for the backward (fwd) or not
-                fwd=call("fwd", (scores, S((pmax * 2 * F,), f32)), P=pmax, keep_w=1),
-                scores=call("fwd", (scores, S((1,), f32)), P=pmax, keep_w=0),
-                msg=call("msg", (S((n, F), f32), S((n, M), f32)), al({8: 0, 9: 1}), NL=nl, KS=KS),
-                # the backward: slot scalars, and the forces and ev gradients per slot (a copy per
-                # channel where each channel's CTA writes its own)
-                bwd=call("bwd", (S((slots * 5 * NH,), f32), S((self.copies * slots * 8,), f32),   # 8 floats per slot (FVS)
-                                 S((self.copies * slots * M,), f32)), P=pmax),
-                gather=call("gather", tuple(S((nl if local else n, F), f32) for _ in range(5))
-                            + (S((n, M), f32), S((6, n), f32)), {9: 5, 10: 6} if local else al({9: 5, 10: 6}),
-                            NL=nl, local=int(local), KS=KS),
-                lr=call("lr", tuple(S((n,), f32) for _ in range(4)) + (S((6, n), f32),), al({18: 0, 19: 4})))
-        return self._calls[K, nl, KS]
 
-    # ---- once per force call: sorted rows and the pair records ---------------------------
+            scores = S((pmax * 4 * NH,), f32)
+            kept_mgpu = (not local) and (eng.P > 1)
+            local_g = local or (eng.P > 1)
+            msg_out = (S((nl, F), f32), S((nl, M), f32)) if kept_mgpu else (S((n, F), f32), S((n, M), f32))
+            msg_al = None if kept_mgpu else al({7: 0, 8: 1})
+            gather_ev = S((nl, M), f32) if kept_mgpu else S((n, M), f32)
+            gather_al = {6: 5, 7: 6} if local else ({7: 6} if kept_mgpu else al({6: 5, 7: 6}))
+            tiles16 = -(-pmax // 16)
+            nblks_nl = (nl + 255) // 256
+            self._calls[key] = dict(
+                pmax=pmax, tiles16=tiles16, halo_H=halo_H,
+                prep=call("prep", (S((pmax * 4,), i32), S((pmax * 8,), f32), S((slots,), i32),
+                                   S((nl + 1,), i32),
+                                   S((1 if local else n,), f32), S((1,), f32) if local else S((6, n), f32),
+                                   S((nl, K) if halo_H else (1,), i32), S((1,), i32),
+                                   S((nblks_nl + tiles16,), i32)),
+                          {12: 2}, zmax=eng.zmax, nk=eng.nk, P=pmax, NL=nl, KS=KS,
+                          do_sr=int(not local), halo_H=halo_H),
+                fwd=call("fwd", (scores, S((pmax * 2 * F,), dt_w)), P=pmax, keep_w=1),
+                scores=call("fwd", (scores, S((1,), dt_w)), P=pmax, keep_w=0),
+                msg=call("msg", msg_out, msg_al, NL=nl, KS=KS, halo_H=halo_H, local_out=int(kept_mgpu)),
+                bwd=call("bwd", (S((pmax * NSCP,), dt_sc), S((self.copies * pmax * GFVS,), f32)), P=pmax),
+                gather=call("gather", tuple(S((nl if local_g else n, F), f32) for _ in range(5))
+                            + (gather_ev, S((6, n), f32)),
+                            gather_al, P=pmax, NL=nl, local=int(local_g), KS=KS,
+                            halo_H=halo_H, local_ev=int(kept_mgpu)),
+                lr=call("lr", tuple(S((n,), f32) for _ in range(4)) + (S((6, n), f32),), al({18: 0, 19: 4})),
+                lr_fast=call("lr_fast", tuple(S((n,), f32) for _ in range(4))
+                             + (S((6, n), f32), S((18, n), f32)),
+                             al({18: 0, 19: 4})),
+                lr_fast_m=call("lr_fast_m", (S((n, 7), f32), S((3,), f32), S((15, n), f32)), nranks=eng.P),
+            )
+        return self._calls[key]
+
+    # ---- fused per-atom projections and precision-controlled post/heads ------------------
+    def project(self, li, x_in):
+        from .. import blocks as B
+        eng = self.eng
+        n_a = x_in.shape[0]
+        NH = eng.nh
+        y = jnp.einsum("hki,nhi->nhk", self._W_qkv[li], x_in.reshape(n_a, NH, 32), precision=self._proj_prec)
+        q1, k1, v1, q2, k2 = jnp.split(y, 5, axis=2)
+        if eng.statics["qk_norm"]:
+            q1 = B.functional_rms_norm(q1)
+            k1 = B.functional_rms_norm(k1)
+            q2 = B.functional_rms_norm(q2)
+            k2 = B.functional_rms_norm(k2)
+        return tuple(o.reshape(n_a, eng.F) for o in (q1, k1, v1, q2, k2))
+
+    def post(self, li, x1, ev1):
+        with jax.default_matmul_precision(self._post_prec):
+            return self._orig_post(li, x1, ev1)
+
+    def _pack_proj(self, proj):
+        q1, k1, v1, q2, k2 = proj
+        return (jnp.stack([q1, k1], axis=-1).astype(jnp.float32),
+                v1.astype(jnp.float32),
+                jnp.stack([q2, k2], axis=-1).astype(jnp.float32))
+
+    def _proj_and_pack(self, li, xt):
+        eng = self.eng
+        n_a, NH, F = xt.shape[0], eng.nh, eng.F
+        S = jax.ShapeDtypeStruct
+        if self._use_fused_proj:
+            qk1, v1, qk2, inv_rms = jax.ffi.ffi_call(
+                f"{self.prefix}_proj_fwd_tf32x3_f32",
+                (S((n_a, F, 2), jnp.float32), S((n_a, F), jnp.float32),
+                 S((n_a, F, 2), jnp.float32), S((n_a, NH, 4), jnp.float32)))(
+                xt, self._W_qkv[li], nh=np.int64(NH), do_norm=np.int64(int(eng.statics["qk_norm"])))
+            return (qk1, v1, qk2), ((qk1, qk2), inv_rms, True)
+        y = jnp.einsum("hki,nhi->nhk", self._W_qkv[li], xt.reshape(n_a, NH, 32), precision=self._proj_prec)
+        qk1, v1, qk2, inv_rms = jax.ffi.ffi_call(
+            f"{self.prefix}_qk_pack_f32",
+            (S((n_a, F, 2), jnp.float32), S((n_a, F), jnp.float32),
+             S((n_a, F, 2), jnp.float32), S((n_a, NH, 4), jnp.float32)))(
+            y, nh=np.int64(NH), do_norm=np.int64(int(eng.statics["qk_norm"])))
+        return (qk1, v1, qk2), (y, inv_rms, False)
+
+    def _local(self, a):
+        # _plan_halo guarantees nl < nl + 2*H < 0.85*n < n whenever H > 0, so the three
+        # leading-axis shapes (local nl, halo window nl + 2*H, global n) are strictly distinct.
+        eng = self.eng
+        if eng.P == 1 or a.shape[0] == eng.nl:
+            return a
+        H = getattr(eng, "halo_H", 0)
+        if H:
+            assert eng.nl + 2 * H < eng.n, f"halo window {eng.nl + 2 * H} must be < n ({eng.n})"
+            if a.shape[0] == eng.nl + 2 * H:
+                return a[H:H + eng.nl]
+        return eng._mine(a)
+
+    def _proj_bwd(self, li, saved, g):
+        eng = self.eng
+        first, inv_rms, fused = saved
+        n_a, NH, F = g[0].shape[0], eng.nh, eng.F
+        if n_a != inv_rms.shape[0]:
+            inv_rms = self._local(inv_rms)
+            first = tuple(self._local(a) for a in first) if fused else self._local(first)
+        if fused:
+            qk1, qk2 = first
+            return jax.ffi.ffi_call(f"{self.prefix}_proj_bwd_tf32x3_f32", jax.ShapeDtypeStruct((n_a, F), jnp.float32))(
+                qk1, qk2, inv_rms, *g, self._W_qkv[li], nh=np.int64(NH), do_norm=np.int64(int(eng.statics["qk_norm"])))
+        gy = jax.ffi.ffi_call(f"{self.prefix}_qk_bwd", jax.ShapeDtypeStruct((n_a, NH, 160), jnp.float32))(
+            first, inv_rms, *g, nh=np.int64(NH), do_norm=np.int64(int(eng.statics["qk_norm"])))
+        gx = jnp.einsum("hki,nhk->nhi", self._W_qkv[li], gy, precision=self._proj_prec)
+        return gx.reshape(n_a, F)
+
+    def slab_sort(self, R, L, z, elem):
+        """Deterministic CUDA 65536-bin spatial sort (1D-slab + 2D Morton on P>1 halo, else 3D Morton)."""
+        n = int(z.shape[0])
+        i32, f64, S = jnp.int32, jnp.float64, jax.ShapeDtypeStruct
+        R64 = R if R.dtype == f64 else R.astype(f64)
+        L64 = L.astype(f64)
+        ax = getattr(self.eng, "halo_axis", -1)
+        perm, Rs64, zs, els, _ = jax.ffi.ffi_call(
+            f"{self.prefix}_slab_sort",
+            (S((n,), i32), S((n, 3), f64), S((n,), i32), S((n,), i32), S((3 * 65536 + 257 + n,), i32)))(
+            R64, L64, z, elem, axis=np.int64(ax))
+        return perm, (Rs64 if R.dtype == f64 else Rs64.astype(R.dtype)), zs, els
+
+    def unsort_f3(self, f_in, perm, mean_f=None, sub_mean=False):
+        """Coalesced CUDA force unsort with optional fused net-force removal."""
+        n = int(perm.shape[0])
+        mf = jnp.zeros((3,), jnp.float32) if mean_f is None else mean_f.astype(jnp.float32)
+        return jax.ffi.ffi_call(
+            f"{self.prefix}_unsort_f3", jax.ShapeDtypeStruct((n, 3), jnp.float32))(
+            f_in.astype(jnp.float32), perm, mf, sub_mean=np.int64(int(bool(sub_mean))))
+
+    # ---- once per force call: CUDA grid + EllSort + PairPrepV2 ---------------------------
+    def build_grid(self, pos3):
+        eng = self.eng
+        NX, NY, NZ = eng.nc
+        ncells = NX * NY * NZ
+        pos3 = _f64(pos3)
+        px, py, pz = pos3
+        box_d = eng._box(px)
+        n = eng.n
+        nblks = (ncells + 255) // 256
+        i32, f64, S = jnp.int32, jnp.float64, jax.ShapeDtypeStruct
+        order, cell_start, cell_of, px_o, py_o, pz_o, _ = jax.ffi.ffi_call(
+            f"{self.prefix}_grid",
+            (S((n,), i32), S((ncells + 1,), i32), S((n,), i32),
+             S((n,), f64), S((n,), f64), S((n,), f64), S((2 * ncells + nblks,), i32)))(
+            px, py, pz, box_d, NX=np.int64(NX), NY=np.int64(NY), NZ=np.int64(NZ))
+        self._pord = (px_o, py_o, pz_o)
+        return order, cell_start, cell_of
+
     def build(self, pos3):
         """The engine's build, with the neighbour rows sorted and, appended to its tuple,
-        the pair records (PI, PG, PIDX, off) every layer reads (in chunks: none, each chunk
-        makes its own)."""
+        the pair records (PI, PG, PIDX, off) and short-range repulsion (e_sr, fw_sr) every
+        layer reads (in chunks: none, each chunk makes its own; in jitted non-chunked runs
+        with K <= 512, pre-wrapped ordered positions are also appended for long_range)."""
         eng = self.eng
         pos3 = _f64(pos3)                 # the kernels form every distance in float64
-        order, cell_start, cell_of, nbr, cnt = self._orig_build(pos3)
-        n, Kc = nbr.shape
-        cm = jnp.minimum(cnt, Kc)
-        ns = jnp.sort(jnp.where(jnp.arange(Kc)[None, :] < cm[:, None], nbr, I32MAX), axis=1)
-        if self.chunk is not None:
-            return order, cell_start, cell_of, ns, cnt
-        self._pp = self._records(pos3, ns, cnt, _row_arg(eng._r0, eng._r0), eng.nl)
-        return (order, cell_start, cell_of, ns, cnt) + self._pp
+        px, py, pz = pos3
+        box_d = eng._box(px)
+        n, K, nl, KS = eng.n, eng.K, eng.nl, eng.ks
+        NX, NY, NZ = eng.nc
+        ncells = NX * NY * NZ
+        i32, f64, S = jnp.int32, jnp.float64, jax.ShapeDtypeStruct
 
-    def _records(self, pos3, ns, cnt, row0, nl):
+        if K <= 512:
+            nblks = (ncells + 255) // 256
+            order, cell_start, cell_of, px_o, py_o, pz_o, _ = jax.ffi.ffi_call(
+                f"{self.prefix}_grid",
+                (S((n,), i32), S((ncells + 1,), i32), S((n,), i32),
+                 S((n,), f64), S((n,), f64), S((n,), f64), S((2 * ncells + nblks,), i32)))(
+                px, py, pz, box_d, NX=np.int64(NX), NY=np.int64(NY), NZ=np.int64(NZ))
+            r0 = _row_arg(eng._r0, eng._r0)
+            ns, cnt, lo, hi = jax.ffi.ffi_call(
+                f"{self.prefix}_ell", (S((n, K), i32), S((n,), i32), S((nl,), i32), S((nl,), i32)))(
+                px, py, pz, px_o, py_o, pz_o, box_d, order, cell_start, cell_of, r0,
+                rc2=float(eng.rc ** 2), NX=np.int64(NX), NY=np.int64(NY), NZ=np.int64(NZ),
+                K=np.int64(K), NL=np.int64(nl), KS=np.int64(KS))
+            if self.chunk is not None:
+                self._pp = None
+                self._pord = None
+                self._nbr_w = None
+                self._elem_win = None
+                self._halo_over = None
+                self._pair_over = None
+                return order, cell_start, cell_of, ns, cnt
+            rec = self._records(pos3, ns, cnt, r0, nl, with_sr=True, lo_hi=(lo, hi))
+            self._pp = rec[:4]
+            self._pord = None if eng.staged else (px_o, py_o, pz_o)
+            return (order, cell_start, cell_of, ns, cnt) + rec + (self._pord or ())
+
+        # Fallback for K > 512
+        self._pord = None
+        order, cell_start, cell_of, nbr, cnt = self._orig_build(pos3)
+        cm = jnp.minimum(cnt, K)
+        ns = jnp.sort(jnp.where(jnp.arange(K)[None, :] < cm[:, None], nbr, I32MAX), axis=1)
+        if self.chunk is not None:
+            self._pp = None
+            self._nbr_w = None
+            self._elem_win = None
+            self._halo_over = None
+            self._pair_over = None
+            return order, cell_start, cell_of, ns, cnt
+        rec = self._records(pos3, ns, cnt, _row_arg(eng._r0, eng._r0), eng.nl, with_sr=True)
+        self._pp = rec[:4]
+        return (order, cell_start, cell_of, ns, cnt) + rec
+
+    def _records(self, pos3, ns, cnt, row0, nl, with_sr=False, lo_hi=None):
         """The pair records (PI, PG, PIDX, off) of the rows [r0, r0 + nl) (r0 = row0[0]), with
         their per-row arrays: a row keeps its partners outside the range and the larger ones
         inside it (sorted: columns [0, lo) and [hi, cnt)). With the periodic images (KS) the
         entries compare packed (engine._edge): a row's own atom unshifted is a C + C0, so
         of an atom's pairs with its own images the shifts above C0 are kept."""
-        eng, c = self.eng, self._sized(nl)
-        C = (2 * eng.ks + 1) ** 3
+        eng = self.eng
+        c = self._sized(None if with_sr else nl)
         r0 = row0[0]
-        rows = jax.lax.dynamic_slice_in_dim(ns, r0, nl)
-        cm = jnp.minimum(jax.lax.dynamic_slice_in_dim(cnt, r0, nl), ns.shape[1])
-        lo = jnp.sum(rows < r0 * C, axis=1).astype(jnp.int32)
-        hi = jnp.sum(rows < ((r0 + jnp.arange(nl, dtype=jnp.int32)) * C + (C - 1) // 2)[:, None],
-                     axis=1).astype(jnp.int32)
-        off = jnp.concatenate([jnp.zeros((1,), jnp.int32), jnp.cumsum(cm - (hi - lo)).astype(jnp.int32)])
-        tile_atom = jnp.clip(jnp.searchsorted(off, 16 * jnp.arange(c["tiles16"], dtype=jnp.int32), side="right") - 1,
-                             0, nl - 1).astype(jnp.int32)
-        PI, PG, PIDX = c["prep"](*pos3, eng._box(pos3[0]), ns, cnt, eng.z, off, lo, hi, tile_atom, row0, eng.rmin,
-                                 self.scal, jnp.zeros((nl * ns.shape[1],), jnp.int32))
-        return PI, PG, PIDX, off
+        if lo_hi is None:
+            C = (2 * eng.ks + 1) ** 3
+            rows = jax.lax.dynamic_slice_in_dim(ns, r0, nl)
+            lo = jnp.sum(rows < r0 * C, axis=1).astype(jnp.int32)
+            hi = jnp.sum(rows < ((r0 + jnp.arange(nl, dtype=jnp.int32)) * C + (C - 1) // 2)[:, None],
+                         axis=1).astype(jnp.int32)
+        else:
+            lo, hi = lo_hi
+        PI, PG, PIDX, off, e_sr, fw_sr, nbr_w, halo_over, _ = c["prep"](
+            *pos3, eng._box(pos3[0]), ns, cnt, eng.z, lo, hi, row0, eng.rmin,
+            self.scal, jnp.zeros((nl * ns.shape[1],), jnp.int32), eng.rep_a, eng.rep_b, eng.sr_scal)
+        if with_sr:
+            H = c["halo_H"]
+            self._nbr_w = nbr_w if H else None
+            self._halo_over = halo_over[0] if H else None
+            self._pair_over = (off[nl] > c["pmax"])
+            if H:
+                widx = jnp.remainder(eng._r0 - H + jnp.arange(nl + 2 * H, dtype=jnp.int32), eng.n)
+                self._elem_win = eng.elem[widx]
+            else:
+                self._elem_win = None
+        return (PI, PG, PIDX, off, e_sr, fw_sr) if with_sr else (PI, PG, PIDX, off)
 
-    def _pairs(self, c, li, proj, ev, rec, keep_w=True):
-        """Layer li's scores per slot and (keep_w) filters per pair, for the pair records rec."""
+    def _pairs(self, c, li, pk, ev, rec, keep_w=True):
+        """Layer li's pair-indexed scores and (keep_w) head-major filters per pair, for rec."""
         L = self.layers[li]
-        q1, k1, _, q2, k2 = proj
-        return c["fwd" if keep_w else "scores"](q1, k1, q2, k2, ev, rec[0], rec[1], rec[3], *L["tabs"], *L["W"],
+        qk1, _, qk2 = pk
+        return c["fwd" if keep_w else "scores"](qk1, qk2, ev, rec[0], rec[1], rec[3], *L["tabs"], *L["W"],
                                                 *L["V"], self.eng.cdeg, self.scal)
 
-    def _pair_backward(self, c, li, proj, ev, gdx, gdev, rec, Wst, S):
-        """Layer li's backward per pair: (slot scalars, forces and virial records, ev gradients)."""
+    def _pair_backward(self, c, li, pk, ev, gdx_q, gdev, rec, S_pair):
+        """Layer li's backward per pair: (pair scalars SC_pair, padded force/virial/ev GFV_pair)."""
         L, W = self.layers[li], self.layers[li]["W"]
-        return c["bwd"](*proj, ev, gdx, gdev, rec[0], rec[1], rec[3], *L["tabs"], *W[:3], *W[4:7], *L["V"],
-                        self.eng.cdeg, self.scal, self.eng.par, Wst, S)
+        qk1, v1, qk2 = pk
+        return c["bwd"](qk1, v1, qk2, ev, gdx_q, gdev, rec[0], rec[1], rec[3], *L["tabs"], *W[:3], *W[4:7], *L["V"],
+                        self.eng.cdeg, self.scal, self.eng.par, S_pair)
 
     def use(self, nb):
-        """The pair records of a build tuple, for a program traced apart from the build."""
-        if len(nb) > 5:
-            self._pp = tuple(nb[5:9])
+        """The pair records (and pre-wrapped ordered positions, if present) of a build tuple,
+        for a program traced apart from the build."""
+        self._pp = tuple(nb[5:9]) if len(nb) >= 9 else None
+        self._pord = tuple(nb[11:14]) if len(nb) >= 14 else None
+
+    def clear(self):
+        """Drop trace-time state so no JAX tracers outlive a program trace."""
+        self._pp = None
+        self._pord = None
+        self._nbr_w = None
+        self._elem_win = None
+        self._halo_over = None
+        self._pair_over = None
+        self._pme_over = None
+        self._heads_vjp = None
+        self._post_vjp.clear()
+        self._proj.clear()
+
+    def _fused_post_fwd(self, li, x1, ev1):
+        eng = self.eng
+        st = eng.statics
+        n_a = x1.shape[0]
+        S, f32 = jax.ShapeDtypeStruct, jnp.float32
+        attrs = dict(ln1=np.int64(int(st["ln1"])), ln2=np.int64(int(st["ln2"])),
+                     rms_norm=np.int64(int(st["rms_norm"])))
+        if self._fused_post_kind == 256:
+            outs = (S((n_a, eng.F), f32), S((n_a, eng.M), f32),
+                    S((n_a, eng.F), f32), S((n_a, eng.F), f32),
+                    S((n_a, 16), f32), S((n_a, 2), f32))
+            y_x, y_ev, z1, _x_mlp, l0_eu, ln1_st = jax.ffi.ffi_call(f"{self.prefix}_post_fwd_256", outs)(
+                x1, ev1, *self._post_args[li], **attrs)
+            return y_x, y_ev, (z1, l0_eu, ln1_st)
+        if st["ln1"] and not st["ln2"] and st["rms_norm"]:
+            outs = (S((n_a, eng.F), f32), S((n_a, eng.M), f32),
+                    S((n_a, eng.F), f32), S((n_a, 4), f32), S((n_a,), f32))
+            y_x, y_ev, z1, eu, ln1_ir = jax.ffi.ffi_call(f"{self.prefix}_post_fwd_fp16x3_saved", outs)(
+                x1, ev1, *self._post_args[li], **attrs)
+            return y_x, y_ev, (z1, eu, ln1_ir)
+        outs = (S((n_a, eng.F), f32), S((n_a, eng.M), f32))
+        y_x, y_ev = jax.ffi.ffi_call(f"{self.prefix}_post_fwd_fp16x3", outs)(
+            x1, ev1, *self._post_args[li], **attrs)
+        return y_x, y_ev, None
+
+    def _fused_post_bwd(self, li, x1, ev1, gx, gev, saved=None):
+        eng = self.eng
+        st = eng.statics
+        n_a = x1.shape[0]
+        S, f32 = jax.ShapeDtypeStruct, jnp.float32
+        attrs = dict(ln1=np.int64(int(st["ln1"])), ln2=np.int64(int(st["ln2"])),
+                     rms_norm=np.int64(int(st["rms_norm"])))
+        if self._fused_post_kind == 256:
+            if saved is None:
+                _, _, saved = self._fused_post_fwd(li, x1, ev1)
+            z1, l0_eu, ln1_st = saved
+            outs = (S((n_a, eng.F), f32), S((n_a, eng.M), f32),
+                    S((n_a, eng.F), f32), S((n_a, eng.F), f32))
+            y_x, y_ev, _, _ = jax.ffi.ffi_call(f"{self.prefix}_post_bwd_256", outs)(
+                x1, ev1, gx, gev, z1, l0_eu, ln1_st, *self._post_args[li], **attrs)
+            return y_x, y_ev
+        if saved is not None and st["ln1"] and not st["ln2"] and st["rms_norm"]:
+            z1, eu, ln1_ir = saved
+            outs = (S((n_a, eng.F), f32), S((n_a, eng.M), f32))
+            return jax.ffi.ffi_call(f"{self.prefix}_post_bwd_fp16x3_saved", outs)(
+                x1, ev1, gx, gev, z1, eu, ln1_ir, *self._post_args[li], **attrs)
+        outs = (S((n_a, eng.F), f32), S((n_a, eng.M), f32))
+        return jax.ffi.ffi_call(f"{self.prefix}_post_bwd_fp16x3", outs)(
+            x1, ev1, gx, gev, *self._post_args[li], **attrs)
 
     # ---- layers, every layer's per-pair data kept ----------------------------------------
     def layer_forward(self, li, x, ev, pos3, nbr, cnt):
         eng, c = self.eng, self._sized()
         pos3 = _f64(pos3)
-        xt = eng._x_in(li, x, eng.elem)
-        proj, pvjp = jax.vjp(lambda xx: tuple(eng._project(li, xx)), xt)
-        S, Wst = self._pairs(c, li, proj, ev, self._pp)
-        x1, ev1 = c["msg"](proj[2], S, *pos3, eng._box(pos3[0]), nbr, cnt, xt, ev, eng.scal,
-                           _row_arg(eng._r0, eng._r0))
-        # the post block on this device's rows, gathered for the next layer's neighbours (the
+        if li == 0 and eng._l0 is not None:
+            # layer 0 on element-pair tables: nothing per pair kept for its backward
+            x1, ev1 = eng._l0.forward(pos3, nbr, cnt)
+            Wst = S = jnp.zeros((0,), jnp.float32)
+        else:
+            el_in = self._elem_win if c["halo_H"] else eng.elem
+            nbr_in = self._nbr_w if c["halo_H"] else nbr
+            xt = eng._x_in(li, x, el_in)
+            pk, psaved = self._proj_and_pack(li, xt)
+            S, Wst = self._pairs(c, li, pk, ev, self._pp)
+            x1, ev1 = c["msg"](pk[1], S, self._pp[1], nbr_in, cnt, self._pp[2], _row_arg(eng._r0, eng._r0), xt, ev)
+            self._proj[li] = (pk, psaved)
+        # the post block on this device's rows, exchanged for the next layer's neighbours (the
         # heads take the last layer's rows as they are)
-        (x2l, ev2l), post_vjp = jax.vjp(lambda a, b: eng._post(li, a, b), eng._mine(x1), eng._mine(ev1))
-        x2, ev2 = eng._gather_rows(x2l, ev2l) if li < eng.statics["num_layers"] - 1 else (x2l, ev2l)
-        # kept for the backward of the same program (the jitted force call runs both in one
-        # trace; the staged programs ask for fresh VJPs instead, see forget)
-        self._proj[li] = (proj, pvjp)
-        self._post_vjp[li] = post_vjp
+        if self._fused_post_kind is not None:
+            x2l, ev2l, post_saved = self._fused_post_fwd(li, self._local(x1), self._local(ev1))
+            self._post_vjp[li] = post_saved
+        else:
+            (x2l, ev2l), post_vjp = jax.vjp(lambda a, b: eng._post(li, a, b), self._local(x1), self._local(ev1))
+            # kept for the backward of the same program (the jitted force call runs both in one
+            # trace; the staged programs ask for fresh VJPs instead, see clear)
+            self._post_vjp[li] = post_vjp
+        x2, ev2 = eng._halo_exchange(x2l, ev2l) if li < eng.statics["num_layers"] - 1 else (x2l, ev2l)
         return (x2, ev2, x1, ev1, Wst, S)
 
-    def forget(self, li):
-        """Drop what layer_forward kept for a backward in the same program (a staged
-        program's forward has none)."""
-        self._proj.pop(li, None)
-        self._post_vjp.pop(li, None)
+    def _post_bwd_local(self, li, kept, g_x, g_ev, fresh=False):
+        eng = self.eng
+        x1, ev1 = kept[0], kept[1]
+        x1l, ev1l = self._local(x1), self._local(ev1)
+        gxl, gevl = self._local(g_x).astype(x1l.dtype), self._local(g_ev).astype(ev1l.dtype)
+        if self._fused_post_kind is not None:
+            saved = None if fresh else self._post_vjp.pop(li, None)
+            return self._fused_post_bwd(li, x1l, ev1l, gxl, gevl, saved=saved)
+        vjp = None if fresh else self._post_vjp.pop(li, None)
+        if vjp is None:
+            _, vjp = jax.vjp(lambda a, b: eng._post(li, a, b), x1l, ev1l)
+        return vjp((gxl, gevl))
 
     def post_backward(self, li, kept, g_x, g_ev, fresh=False):
         """dE/d(attention output) from dE/d(layer output): the forward's VJP in the same
         program, else (fresh: a program of its own) the post block's VJP again."""
-        eng = self.eng
-        x1, ev1 = kept[0], kept[1]
-        vjp = None if fresh else self._post_vjp.pop(li, None)
-        if vjp is None:
-            _, vjp = jax.vjp(lambda a, b: eng._post(li, a, b), eng._mine(x1), eng._mine(ev1))
-        gdxl, gdevl = vjp((eng._mine(g_x).astype(x1.dtype), eng._mine(g_ev).astype(ev1.dtype)))
-        return eng._gather_rows(gdxl, gdevl)       # the attention backward reads the neighbours' rows
+        gdxl, gdevl = self._post_bwd_local(li, kept, g_x, g_ev, fresh=fresh)
+        return self.eng._halo_exchange(gdxl, gdevl)
 
-    def attention_backward(self, li, x_l, ev_l, Wst, Sf, gdx, gdev, f3, nbr, cnt, fresh=False):
+    def attention_backward(self, li, x_l, ev_l, Wst, Sp, gdx, gdev, f3, pos3, nbr, cnt, fresh=False, gdxl=None):
         """(dE/dx_in, dE/dev, forces) of layer li from dE/d(its attention output), with the
-        forward's filters per pair (Wst) and scores per slot (Sf)."""
+        forward's filters per pair (Wst) and pair-indexed scores (Sp); pos3: layer 0 on tables
+        only."""
         eng, c = self.eng, self._sized()
+        if li == 0 and eng._l0 is not None:   # no layer below takes dE/dx_in or dE/dev
+            return gdx, gdev, eng._l0.backward(gdx, gdev, f3, pos3, nbr, cnt)
         cached = None if fresh else self._proj.pop(li, None)
         if cached is not None:
-            proj, vjp = cached
+            pk, psaved = cached
         else:
-            xt = eng._x_in(li, x_l, eng.elem)
-            proj, vjp = jax.vjp(lambda xx: tuple(eng._project(li, xx)), xt)
-        SC, FV, GEV = self._pair_backward(c, li, proj, ev_l, gdx, gdev, self._pp, Wst, Sf)
-        q1, k1, _, q2, k2 = proj
-        *g, gev, f = c["gather"](q1, k1, q2, k2, gdx, Wst, SC, FV, GEV, gdev, jnp.stack(f3).astype(jnp.float32),
-                                 nbr, cnt, self._pp[2], _row_arg(eng._r0, eng._r0))
+            el_in = self._elem_win if c["halo_H"] else eng.elem
+            xt = eng._x_in(li, x_l, el_in)
+            pk, psaved = self._proj_and_pack(li, xt)
+        SC, GFV = self._pair_backward(c, li, pk, ev_l, gdx, gdev, self._pp, Sp)
+        qk1, _, qk2 = pk
+        nbr_in = self._nbr_w if c["halo_H"] else nbr
+        *g, gev, f = c["gather"](qk1, qk2, gdx, Wst, SC, GFV, gdev, jnp.stack(f3).astype(jnp.float32),
+                                 nbr_in, cnt, self._pp[2], _row_arg(eng._r0, eng._r0))
         f = tuple(f)                          # forces and the per-axis virial
         if li == 0:                           # no layer below takes dE/dx_in (_g_x_below)
             return gdx, gev, f
-        (gx,) = vjp(tuple(g))
+        gx = self._proj_bwd(li, psaved, g)
+        if eng.P > 1:
+            return (gdxl if gdxl is not None else self._local(gdx)) + gx, gev, f
         return gdx + gx, gev, f
 
     def layer_backward(self, li, x_l, ev_l, kept, g_x, g_ev, f3, pos3, nbr, cnt):
         eng = self.eng
-        gdx, gdev = self.post_backward(li, kept, g_x, g_ev)
-        x_l, ev_l, gdx, gdev = jax.lax.optimization_barrier((x_l, ev_l, gdx, gdev))
-        g_xin, gev, f3 = self.attention_backward(li, x_l, ev_l, kept[2], kept[3], gdx, gdev, f3, nbr, cnt)
+        if li == 0 and eng._l0 is not None and eng.P > 1:
+            # Project gdxl (nl, F) -> Pl (nl, T*NH) BEFORE halo exchange: less NVLink traffic
+            # and nl instead of nl+2*H rows of einsum (bit-exact).
+            gdxl, gdevl = self._post_bwd_local(li, kept, g_x, g_ev)
+            Pl = eng._l0.project_gdx(gdxl)
+            P_win, gdev = eng._halo_exchange(Pl, gdevl)
+            P_win, gdev = jax.lax.optimization_barrier((P_win, gdev))
+            f3 = eng._l0.backward(P_win, gdev, f3, pos3, nbr, cnt, pre_projected=True)
+            return None, gdev, f3
+        if eng.P > 1 and li > 0:
+            gdxl, gdevl = self._post_bwd_local(li, kept, g_x, g_ev)
+            gdx, gdev = eng._halo_exchange(gdxl, gdevl)
+            x_l, ev_l, gdxl, gdx, gdev = jax.lax.optimization_barrier((x_l, ev_l, gdxl, gdx, gdev))
+            g_xin, gev, f3 = self.attention_backward(li, x_l, ev_l, kept[2], kept[3], gdx, gdev, f3, pos3, nbr, cnt,
+                                                     gdxl=gdxl)
+        else:
+            gdx, gdev = self.post_backward(li, kept, g_x, g_ev)
+            x_l, ev_l, gdx, gdev = jax.lax.optimization_barrier((x_l, ev_l, gdx, gdev))
+            g_xin, gev, f3 = self.attention_backward(li, x_l, ev_l, kept[2], kept[3], gdx, gdev, f3, pos3, nbr, cnt)
         return eng._g_x_below(li, g_xin), gev, f3
 
     # ---- in chunks: the engine's attention, a chunk of rows at a time ---------------------
@@ -494,15 +1116,18 @@ class CudaKernels:
         """The engine's _attend: (x_in + dx, ev + dev) of layer li, each chunk's pair records
         and scores made, its rows' messages added, and dropped."""
         eng, nc = self.eng, self.chunk
+        if li == 0 and eng._l0 is not None:        # layer 0 on element-pair tables: no chunks
+            return eng._l0.forward(pos3, nbr, cnt)
         c = self._sized(nc)
         pos3 = _f64(pos3)
-        box = eng._box(pos3[0])
         proj = eng._projections(li, x_l, range(5))
+        pk = self._pack_proj(proj)
 
         def chunk(start, first_new, carry):
             row = _row_arg(start, first_new)
-            S, _ = self._pairs(c, li, proj, ev_l, self._records(pos3, nbr, cnt, row, nc), keep_w=False)
-            return tuple(c["msg"](proj[2], S, *pos3, box, nbr, cnt, *carry, eng.scal, row))
+            rec = self._records(pos3, nbr, cnt, row, nc)
+            S, _ = self._pairs(c, li, pk, ev_l, rec, keep_w=False)
+            return tuple(c["msg"](pk[1], S, rec[1], nbr, cnt, rec[2], row, *carry))
         # the messages added into x_in (its own buffer) and a copy of ev, each row once
         return eng._tile_loop(chunk, (eng._x_in(li, x_l, eng.elem), ev_l + 0.0), nc)
 
@@ -513,19 +1138,22 @@ class CudaKernels:
         dE/dev, the per-atom force and virial sums); in place (x_l None), carry[0] holds the
         layer input until a chunk overwrites its rows."""
         eng, nc = self.eng, self.chunk
+        if li == 0 and eng._l0 is not None:        # layer 0 on element-pair tables: no chunks
+            return eng._l0.backward_carry(gdx, gdev, carry, pos3, nbr, cnt)
         c = self._sized(nc)
         pos3 = _f64(pos3)
         inplace = eng._inplace(li)
         proj = eng._projections(li, carry[0] if inplace else x_l, range(5))
-        q1, k1, _, q2, k2 = proj
+        pk = self._pack_proj(proj)
+        qk1, _, qk2 = pk
 
         def chunk(start, first_new, carry):
             g_xin, g_ev, f = carry
             row = _row_arg(start, first_new)
             rec = self._records(pos3, nbr, cnt, row, nc)
-            S, Wst = self._pairs(c, li, proj, ev, rec)
-            SC, FV, GEV = self._pair_backward(c, li, proj, ev, gdx, gdev, rec, Wst, S)
-            *g, g_ev, f = c["gather"](q1, k1, q2, k2, gdx, Wst, SC, FV, GEV, g_ev, f, nbr, cnt, rec[2], row)
+            S, Wst = self._pairs(c, li, pk, ev, rec)
+            SC, GFV = self._pair_backward(c, li, pk, ev, gdx, gdev, rec, S)
+            *g, g_ev, f = c["gather"](qk1, qk2, gdx, Wst, SC, GFV, g_ev, f, nbr, cnt, rec[2], row)
             if li > 0:                        # layer 0's input is the constant embedding
                 rows = jax.lax.dynamic_slice_in_dim(g_xin if inplace else x_l, start, nc)
                 xt = eng._x_in(li, rows, jax.lax.dynamic_slice_in_dim(eng.elem, start, nc))
@@ -552,18 +1180,93 @@ class CudaKernels:
 
         def post(x_l, ev_l, kept, g_x, g_ev, R, nb):
             self.use(nb)
-            return self.post_backward(li, kept, g_x, g_ev, fresh=True)
+            try:
+                return self.post_backward(li, kept, g_x, g_ev, fresh=True)
+            finally:
+                self.clear()
 
         def att(x_l, ev_l, gdx, gdev, carry, extra, R, nb):
             self.use(nb)
-            if x_l is None and eng._inplace(li):
-                x_l = carry[0]                     # in place: the layer input rides in the carry (layer 0: None)
-            g_xin, gev, f3 = self.attention_backward(li, x_l, ev_l, extra[0], extra[1], gdx, gdev, carry[2:],
-                                                     nb[3], nb[4], fresh=True)
-            return (g_xin, gev) + tuple(f3)
+            try:
+                if x_l is None and eng._inplace(li):
+                    x_l = carry[0]                     # in place: the layer input rides in the carry (layer 0: None)
+                g_xin, gev, f3 = self.attention_backward(li, x_l, ev_l, extra[0], extra[1], gdx, gdev, carry[2:],
+                                                         eng._pos3(R), nb[3], nb[4], fresh=True)
+                return (g_xin, gev) + tuple(f3)
+            finally:
+                self.clear()
         return post, att
 
-    # ---- the long range ---------------------------------------------------------------
+    # ---- short-range repulsion (fused in PairPrepV2) + heads ------------------------------
+    def head_local(self, x, pos3, nb):
+        if len(nb) < 11:
+            return self._orig_head_local(x, pos3, nb)
+        eng = self.eng
+        e_sr, fw_sr = nb[9], nb[10]
+        e_loc, raw_q, a0, c6 = eng._heads(self._local(x), eng._mine(eng.z))
+        raw_q, a0, c6 = eng._gather_rows(raw_q, a0, c6)
+        return eng._add_mine(e_sr, e_loc), raw_q, a0, c6, tuple(fw_sr)
+
+    def _heads_py(self, x, z):
+        with jax.default_matmul_precision(self._heads_prec):
+            return self._orig_heads(x, z)
+
+    def heads(self, x, z):
+        eng = self.eng
+        fused_kind = getattr(self, "_fused_heads_kind", None)
+        if fused_kind is not None:
+            xl = self._local(x) if x.shape[0] in (eng.nl, eng.n) else x
+            zl = eng._mine(z) if z.shape[0] == eng.n else z
+            m = xl.shape[0]
+            S, f32 = jax.ShapeDtypeStruct, jnp.float32
+            tgt = f"{self.prefix}_heads_fwd_{fused_kind}"
+            return jax.ffi.ffi_call(tgt, (S((m,), f32),) * 4)(
+                xl.astype(f32), zl.astype(jnp.int32), *self._heads_args)
+        if x.shape[0] != eng.n and x.shape[0] != eng.nl:
+            return self._heads_py(x, z)
+        xl, zl = self._local(x), eng._mine(z)
+        out, vjp = jax.vjp(lambda xx: self._heads_py(xx, zl), xl)
+        self._heads_vjp = (x, xl, vjp)
+        return out
+
+    def head_backward(self, x, g_raw, ga0, gc6, w_e=None):
+        cached, self._heads_vjp = self._heads_vjp, None
+        eng = self.eng
+        xl = self._local(x)
+        fused_kind = getattr(self, "_fused_heads_kind", None)
+        is_chunked = (getattr(self, "_chunk", None) is not None or getattr(self, "_budget", None) is not None)
+        if fused_kind is not None:
+            zl = eng._mine(eng.z) if eng.P > 1 else eng.z
+            if xl.shape[0] == zl.shape[0]:
+                f32 = jnp.float32
+                g_raw = self._local(g_raw).astype(f32)
+                ga0 = (self._local(ga0).astype(f32) if eng.disp else jnp.zeros_like(g_raw))
+                gc6 = (self._local(gc6).astype(f32) if eng.disp else jnp.zeros_like(g_raw))
+                ge = jnp.ones_like(g_raw) if w_e is None else self._local(w_e).astype(f32)
+                tgt = f"{self.prefix}_heads_bwd_{fused_kind}"
+                gxl = jax.ffi.ffi_call(tgt, jax.ShapeDtypeStruct(xl.shape, f32))(
+                    xl.astype(f32), zl.astype(jnp.int32), ge, g_raw, ga0, gc6, *self._heads_args)
+                if is_chunked and eng.P > 1 and x.shape[0] == eng.n:
+                    return jax.lax.dynamic_update_slice_in_dim(x.astype(f32), gxl, eng._r0, 0)
+                return gxl
+        use_cached = (cached is not None and (cached[0] is x or cached[1] is xl)
+                      and not (is_chunked and eng.P > 1))
+        if use_cached or (not is_chunked and eng.P > 1 and xl.shape[0] == eng.nl):
+            g_raw_l = self._local(g_raw)
+            ga0_l = self._local(ga0) if eng.disp else jnp.zeros_like(g_raw_l)
+            gc6_l = self._local(gc6) if eng.disp else jnp.zeros_like(g_raw_l)
+            e_l = jnp.ones_like(g_raw_l) if w_e is None else self._local(w_e)
+            if use_cached:
+                self._heads_vjp_hits += 1
+                vjp = cached[2]
+            else:
+                zl = eng._mine(eng.z)
+                _, vjp = jax.vjp(lambda xx: self._heads_py(xx, zl), xl)
+            return vjp((e_l.astype(g_raw_l.dtype), g_raw_l,
+                        ga0_l.astype(g_raw_l.dtype), gc6_l.astype(g_raw_l.dtype)))[0]
+        return self._orig_head_backward(x, g_raw, ga0, gc6, w_e, heads_fn=self._heads_py)
+
+    # ---- the long range (LongRangeFast3 / Fast3M + exact fallback) ------------------------
     def _lr_flags(self):
         """The long-range kernel's switches, from the engine as laid out now (its reach
         changes with free space's box, _fit)."""
@@ -575,53 +1278,177 @@ class CudaKernels:
 
     def long_range(self, pos3, grid, q, a0, c6, e_atom, f3):
         eng, c = self.eng, self._sized()
+        pord_cached, self._pord = self._pord, None
+        if not (eng.elec or eng.disp):
+            z0 = jnp.zeros((eng.n,), jnp.float32)
+            return e_atom, z0, z0, z0, f3, jnp.zeros((), jnp.int32)
         order, cell_start, cell_of = grid
         phi_v, phi_d, c6lr_v, c6lr_d = self.pair_tables
         pos3 = _f64(pos3)
+        box_d = eng._box(pos3[0])
         lrs = eng.lrs.at[1].multiply(PAIR_SUB).at[2].divide(PAIR_SUB)      # the tables at every PAIR_SUB-th node
-        e, gq, ga0, gc6, f = c["lr"](
-            *(x[order] for x in pos3), eng._box(pos3[0]), eng.z[order], order, cell_start, cell_of,
-            q.astype(jnp.float32)[order], a0[order], c6[order], eng.alphas, eng.c6tab, phi_v, phi_d, lrs,
+        q_f32 = q.astype(jnp.float32)
+        use_fast = not eng.images
+        if use_fast and eng.P > 1:
+            from ..engine import AXIS
+            pord = pord_cached if pord_cached is not None else _wrap_order(pos3, order, box_d)
+            rank_arg = jnp.reshape(jnp.asarray(lax.axis_index(AXIS), jnp.int32), (1,))
+            partial7, vir3, _ = c["lr_fast_m"](
+                *pord, box_d, eng.z, order, cell_start, cell_of,
+                q_f32, a0, c6, eng.alphas, eng.c6tab, phi_v, phi_d, lrs,
+                c6lr_v, c6lr_d, rank_arg,
+                NX=np.int64(eng.nc[0]), NY=np.int64(eng.nc[1]), NZ=np.int64(eng.nc[2]), KC=np.int64(eng.kc),
+                flags=np.int64(self._lr_flags()), NL=np.int64(eng.nl))
+            if eng.P * eng.nl == eng.n:
+                loc7 = lax.psum_scatter(partial7, AXIS, scatter_dimension=0, tiled=True)
+            else:
+                loc7 = eng._mine(lax.psum(partial7, AXIS))
+            e = eng._add_mine(e_atom, loc7[:, 0])
+            if self.chunk is None:
+                gq, ga0, gc6 = loc7[:, 1], loc7[:, 2], loc7[:, 3]
+            else:
+                r0 = eng._r0
+                z_n = jnp.zeros((eng.n,), jnp.float32)
+                gq = lax.dynamic_update_slice_in_dim(z_n, loc7[:, 1], r0, 0)
+                ga0 = lax.dynamic_update_slice_in_dim(z_n, loc7[:, 2], r0, 0)
+                gc6 = lax.dynamic_update_slice_in_dim(z_n, loc7[:, 3], r0, 0)
+            # Add each rank's partial virial directly into f3[3:] on a row uniquely owned by
+            # this rank under _counted(_mine(.)) (zero extra collectives for all realistic n);
+            # fall back to psum -> row 0 only when the last rank has no uniquely counted rows.
+            if (eng.P - 1) * eng.nl < eng.n:
+                vrow = eng._r0 + eng.nl - 1
+                f_vir = tuple(f3[3 + k].at[vrow].add(vir3[k].astype(f3[3 + k].dtype)) for k in range(3))
+            else:
+                vir3_tot = lax.psum(vir3, AXIS)
+                f_vir = tuple(f3[3 + k].at[0].add(vir3_tot[k].astype(f3[3 + k].dtype)) for k in range(3))
+            f_out = (
+                eng._add_mine(f3[0], loc7[:, 4]),
+                eng._add_mine(f3[1], loc7[:, 5]),
+                eng._add_mine(f3[2], loc7[:, 6]),
+                *f_vir,
+            )
+            return e, gq, ga0, gc6, f_out, jnp.zeros((), jnp.int32)
+        if use_fast:
+            pord = pord_cached if pord_cached is not None else _wrap_order(pos3, order, box_d)
+            z_arg, q_arg, a0_arg, c6_arg = eng.z, q_f32, a0, c6
+            fn = c["lr_fast"]
+        else:
+            pord = tuple(x[order] for x in pos3)
+            z_arg, q_arg, a0_arg, c6_arg = eng.z[order], q_f32[order], a0[order], c6[order]
+            fn = c["lr"]
+        res = fn(
+            *pord, box_d, z_arg, order, cell_start, cell_of,
+            q_arg, a0_arg, c6_arg, eng.alphas, eng.c6tab, phi_v, phi_d, lrs,
             c6lr_v, c6lr_d, e_atom, jnp.stack(f3), eng._row_arg(),
             NX=np.int64(eng.nc[0]), NY=np.int64(eng.nc[1]), NZ=np.int64(eng.nc[2]), KC=np.int64(eng.kc),
             flags=np.int64(self._lr_flags()), NL=np.int64(eng.nl))
+        e, gq, ga0, gc6, f = res[:5]
         return e, gq, ga0, gc6, tuple(f), jnp.zeros((), jnp.int32)
 
-    # ---- the heads, their VJP from the forward when the backward follows in the same program
-    def heads(self, x, z):
-        if x.shape[0] != self.eng.n:
-            return self._orig_heads(x, z)
-        out, vjp = jax.vjp(lambda xx: self._orig_heads(xx, z), x)
-        self._heads_vjp = (x, vjp)
-        return out
+    def pme_spread(self, pos3, w, L, shape, bspline=False):
+        n0, n1, n2 = (int(v) for v in shape)
+        box = jnp.stack([jnp.asarray(L[k], jnp.float64) for k in range(3)])
+        return jax.ffi.ffi_call(
+            f"{self.prefix}_pme_spread", jax.ShapeDtypeStruct((n0 * n1 * n2,), jnp.float32))(
+            *_f64(pos3), w.astype(jnp.float32), box,
+            n0=np.int64(n0), n1=np.int64(n1), n2=np.int64(n2), bspline=np.int64(int(bspline)))
 
-    def head_backward(self, x, g_raw, ga0, gc6, w_e=None):
-        cached, self._heads_vjp = self._heads_vjp, None
-        if cached is None or cached[0] is not x:
-            return self._orig_head_backward(x, g_raw, ga0, gc6, w_e)
-        e_l = jnp.ones_like(g_raw) if w_e is None else w_e
-        if not self.eng.disp:
-            ga0, gc6 = jnp.zeros_like(ga0), jnp.zeros_like(gc6)
-        return cached[1]((e_l.astype(g_raw.dtype), g_raw, ga0.astype(g_raw.dtype), gc6.astype(g_raw.dtype)))[0]
+    def pme_gather(self, at, pot, L, shape, inv_v, bspline=False):
+        n0, n1, n2 = (int(v) for v in shape)
+        m = at[0].shape[0]
+        box = jnp.stack([jnp.asarray(L[k], jnp.float64) for k in range(3)])
+        S = jax.ShapeDtypeStruct
+        return jax.ffi.ffi_call(
+            f"{self.prefix}_pme_gather", (S((m,), jnp.float32),) * 4)(
+            *_f64(at), pot.astype(jnp.float32), box, jnp.asarray(inv_v, jnp.float32).reshape(1),
+            n0=np.int64(n0), n1=np.int64(n1), n2=np.int64(n2), bspline=np.int64(int(bspline)))
+
+    def pme_spread2(self, pos3, w1, w2, L, shape, bspline=False):
+        n0, n1, n2 = (int(v) for v in shape)
+        box = jnp.stack([jnp.asarray(L[k], jnp.float64) for k in range(3)])
+        S = jax.ShapeDtypeStruct
+        return jax.ffi.ffi_call(
+            f"{self.prefix}_pme_spread2", (S((n0 * n1 * n2,), jnp.float32),) * 2)(
+            *_f64(pos3), w1.astype(jnp.float32), w2.astype(jnp.float32), box,
+            n0=np.int64(n0), n1=np.int64(n1), n2=np.int64(n2), bspline=np.int64(int(bool(bspline))))
+
+    def pme_spread_slab(self, pos3, w, L, shape, x0, ns, bspline=False):
+        n0, n1, n2 = (int(v) for v in shape)
+        ns = int(ns)
+        box = jnp.stack([jnp.asarray(L[k], jnp.float64) for k in range(3)])
+        x0_arg = jnp.asarray(x0, jnp.int32).reshape(1)
+        bs_arg = jnp.asarray(bspline, jnp.int32).reshape(1)
+        return jax.ffi.ffi_call(
+            f"{self.prefix}_pme_spread_slab", jax.ShapeDtypeStruct((ns * n1 * n2,), jnp.float32))(
+            *_f64(pos3), w.astype(jnp.float32), box, x0_arg, bs_arg,
+            n0=np.int64(n0), n1=np.int64(n1), n2=np.int64(n2), ns=np.int64(ns))
+
+    def pme_gather2(self, at, pot_a, pot_b, L, shape, inv_v1, inv_v2, swap=False, slab_ns=0, bspline=False):
+        n0, n1, n2 = (int(v) for v in shape)
+        m = at[0].shape[0]
+        box = jnp.stack([jnp.asarray(L[k], jnp.float64) for k in range(3)])
+        S = jax.ShapeDtypeStruct
+        sw = jnp.asarray(swap, jnp.int32).reshape(1)
+        return jax.ffi.ffi_call(
+            f"{self.prefix}_pme_gather2", (S((m,), jnp.float32),) * 8)(
+            *_f64(at), pot_a.astype(jnp.float32), pot_b.astype(jnp.float32), box,
+            jnp.asarray(inv_v1, jnp.float32).reshape(1), jnp.asarray(inv_v2, jnp.float32).reshape(1), sw,
+            n0=np.int64(n0), n1=np.int64(n1), n2=np.int64(n2), slab_ns=np.int64(slab_ns),
+            bspline=np.int64(int(bool(bspline))))
+
+    def pme_gather2_win(self, at, pot_a, pot_b, L, shape, inv_v1, inv_v2, swap, x0, ns, B, bspline=False):
+        n0, n1, n2 = (int(v) for v in shape)
+        m = at[0].shape[0]
+        box = jnp.stack([jnp.asarray(L[k], jnp.float64) for k in range(3)])
+        S = jax.ShapeDtypeStruct
+        sw = jnp.asarray(swap, jnp.int32).reshape(1)
+        x0_arg = jnp.asarray(x0, jnp.int32).reshape(1)
+        out = jax.ffi.ffi_call(
+            f"{self.prefix}_pme_gather2_win", (S((m,), jnp.float32),) * 8 + (S((1,), jnp.int32),))(
+            *_f64(at), pot_a.astype(jnp.float32), pot_b.astype(jnp.float32), box,
+            jnp.asarray(inv_v1, jnp.float32).reshape(1), jnp.asarray(inv_v2, jnp.float32).reshape(1),
+            sw, x0_arg,
+            n0=np.int64(n0), n1=np.int64(n1), n2=np.int64(n2), ns=np.int64(ns), B=np.int64(B),
+            bspline=np.int64(int(bool(bspline))))
+        self._pme_over = out[8][0]
+        return out[:8]
+
+    def pme_kspace_virial(self, rho_hat, Lk, smearing, shape, y0=0, is_disp=False, xlast=False, bspline=False):
+        n0, n1, n2 = (int(v) for v in shape)
+        n1s = int(rho_hat.shape[0] if xlast else rho_hat.shape[1])
+        Lk64 = jnp.stack([jnp.asarray(Lk[k], jnp.float64) for k in range(3)])
+        sm32 = jnp.asarray(smearing, jnp.float32).reshape(1)
+        y0_arg = jnp.asarray(y0, jnp.int32).reshape(1)
+        disp_arg = jnp.asarray(is_disp, jnp.int32).reshape(1)
+        S = jax.ShapeDtypeStruct
+        out = jax.ffi.ffi_call(
+            f"{self.prefix}_pme_kspace_virial",
+            (S(rho_hat.shape, jnp.complex64), S((3,), jnp.float32), S((2048 * 6,), jnp.int32)),
+            input_output_aliases={0: 0})(
+            rho_hat.astype(jnp.complex64), Lk64, sm32, y0_arg, disp_arg,
+            n0=np.int64(n0), n1=np.int64(n1), n2=np.int64(n2), n1s=np.int64(n1s),
+            xlast=np.int64(int(bool(xlast))), bspline=np.int64(int(bool(bspline))))
+        return out[:2]
 
 
-def attach(eng, strict=False, chunk=None):
+def attach(eng, strict=False, chunk=None, precision=None):
     """The engine's methods on the CUDA kernels (the instance only). Returns the kernels
     object, or None (with a log line) where they do not apply or cannot be built; strict
     (kernels="cuda" asked for explicitly) raises instead of falling back. chunk (rows): the
     per-pair data a chunk at a time whatever the memory (default: as plan finds room)."""
-    why, free = unsupported(eng), None
+    prec = cuda_precision(precision)
+    why, free = unsupported(eng, prec), None
     if why is None and chunk is None:
         from ..md import _free_bytes
         free = _free_bytes()
-        why = plan(eng, free)[1]
+        why = plan(eng, free, prec)[1]
     if why:
         if strict:
             raise RuntimeError(f"Flash: the CUDA kernels do not serve this engine ({why})")
         logger.info("Flash: CUDA kernels not used (%s); Pallas kernels", why)
         return None
     try:
-        ck = CudaKernels(eng, chunk, free)
+        ck = CudaKernels(eng, chunk, free, precision=prec)
     except (BuildError, OSError) as e:       # nvcc failed or unusable, a library does not load, no lock
         if strict:
             raise
@@ -629,6 +1456,13 @@ def attach(eng, strict=False, chunk=None):
         return None
     ck.wire()
     eng.cuda_kernels = ck
-    logger.info("Flash: CUDA kernels (TF32 x3 attention, gather-only messages and gradients; %s; ~%.0f KiB/atom)",
-                f"chunks of {ck.chunk} rows" if ck.chunk else "per-pair data kept", ck.kib)
+    eng._pallas_pair = None
+    eng.kernel_precision = ck.precision
+    eng._plan_halo()
+    if eng._l0 is not None and ck.l0_prefix is None and ck.chunk is None:
+        ck.replan()
+    if hasattr(eng, "_jit"):
+        eng._build_jit()
+    logger.info("Flash: CUDA kernels (%s; %s; ~%.0f KiB/atom)",
+                prec, f"chunks of {ck.chunk} rows" if ck.chunk else "per-pair data kept", ck.kib)
     return ck

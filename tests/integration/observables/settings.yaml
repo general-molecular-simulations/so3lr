@@ -16,7 +16,7 @@ md_T: 300.0
 md_dt: 0.5
 md_cycles: 2
 md_steps: 2
-relax_before_run: true
+relax_before_run: false
 
 # Thermostat settings
 nhc_chain_length: 3

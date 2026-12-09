@@ -65,21 +65,24 @@ def get_monomer_info(atoms):
         selection_b = str(selection_b)
     
     # Check if we have valid selections (both must be present and non-empty)
-    if selection_a and selection_b and str(selection_a).strip() and str(selection_b).strip():
-        # Parse existing selections
-        start_a, end_a = parse_selection_range(str(selection_a))
-        start_b, end_b = parse_selection_range(str(selection_b))
-        
-        if start_a is not None and end_a is not None:
-            monomer_a_indices = list(range(start_a, end_a + 1))
-        else:
-            monomer_a_indices = []
-            
-        if start_b is not None and end_b is not None:
-            monomer_b_indices = list(range(start_b, end_b + 1))
-        else:
-            monomer_b_indices = []
-    
+    if not (selection_a and selection_b and str(selection_a).strip() and str(selection_b).strip()):
+        raise ValueError(
+            f"selection_a/selection_b missing or empty: "
+            f"selection_a={selection_a!r}, selection_b={selection_b!r}"
+        )
+
+    # Parse existing selections
+    start_a, end_a = parse_selection_range(str(selection_a))
+    start_b, end_b = parse_selection_range(str(selection_b))
+    if start_a is None or end_a is None or start_b is None or end_b is None:
+        raise ValueError(
+            f"selection_a/selection_b could not be parsed: "
+            f"selection_a={selection_a!r}, selection_b={selection_b!r}"
+        )
+
+    monomer_a_indices = list(range(start_a, end_a + 1))
+    monomer_b_indices = list(range(start_b, end_b + 1))
+
     return monomer_a_indices, monomer_b_indices, charge_a, charge_b
 
 

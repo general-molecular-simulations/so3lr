@@ -17,6 +17,11 @@ on:
         options:
           - short
           - full
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   ci:
     strategy:
@@ -28,40 +33,24 @@ jobs:
             # The TFDS data-loader tests skip when TensorFlow is absent.
             # Install the tfds extra so this lane exercises them in CI.
             sync_extra: "--extra tfds"
-            run_short: "uv run --no-sync pytest tests/mlff_tests/ -v --tb=short"
-            run_full: "uv run --no-sync pytest tests/mlff_tests/ -v --tb=short --full"
+            run_short: "uv run --no-sync pytest tests/mlff_tests/ -n 2 --dist loadfile -v --tb=short"
+            run_full: "uv run --no-sync pytest tests/mlff_tests/ -n 2 --dist loadfile -v --tb=short --full"
           - group: 2
             name: "so3lr-cli"
             sync_extra: ""
-            run_short: "uv run --no-sync pytest tests/test_cli_eval.py tests/test_eval_kspace.py tests/test_eval_output.py tests/test_tune_ewald_error_bounds.py tests/test_cli_train.py tests/test_cli_finetune.py tests/test_finetuning_strategies.py tests/test_periodic_training.py tests/test_cli.py tests/test_security_defaults.py tests/test_cli_formatting.py tests/test_cli_presentation.py tests/test_cli_setup.py tests/test_md_presentation.py tests/test_monitor.py tests/test_overview.py tests/test_presentation.py tests/test_setup_physics.py tests/test_telemetry.py tests/test_theme.py tests/test_structure_info.py tests/test_start_tasks.py tests/test_cli_noninteractive.py -v --tb=short"
-            run_full: "uv run --no-sync pytest tests/test_cli_eval.py tests/test_eval_kspace.py tests/test_eval_output.py tests/test_tune_ewald_error_bounds.py tests/test_cli_train.py tests/test_cli_finetune.py tests/test_finetuning_strategies.py tests/test_periodic_training.py tests/test_cli.py tests/test_security_defaults.py tests/test_cli_formatting.py tests/test_cli_presentation.py tests/test_cli_setup.py tests/test_md_presentation.py tests/test_monitor.py tests/test_overview.py tests/test_presentation.py tests/test_setup_physics.py tests/test_telemetry.py tests/test_theme.py tests/test_structure_info.py tests/test_start_tasks.py tests/test_cli_noninteractive.py -v --tb=short --full"
-          # tests/test_integration.py ran ~31-41 min as a single job -- the
-          # critical path for the whole workflow, and long enough that runners
-          # were twice reclaimed mid-run (SIGTERM, exit 143, no test failure).
-          # --shard splits it into duration-balanced thirds using the timings in
-          # tests/conftest.py, so a newly added test case is distributed
-          # automatically rather than needing to be named here.
+            run_short: "uv run --no-sync pytest tests/test_cli_eval.py tests/test_eval_kspace.py tests/test_eval_output.py tests/test_tune_ewald_error_bounds.py tests/test_cli_train.py tests/test_cli_finetune.py tests/test_finetuning_strategies.py tests/test_periodic_training.py tests/test_cli.py tests/test_security_defaults.py tests/test_cli_formatting.py tests/test_cli_presentation.py tests/test_cli_setup.py tests/test_md_presentation.py tests/test_monitor.py tests/test_overview.py tests/test_presentation.py tests/test_setup_physics.py tests/test_telemetry.py tests/test_theme.py tests/test_structure_info.py tests/test_start_tasks.py tests/test_cli_noninteractive.py -n 2 --dist loadfile -v --tb=short"
+            run_full: "uv run --no-sync pytest tests/test_cli_eval.py tests/test_eval_kspace.py tests/test_eval_output.py tests/test_tune_ewald_error_bounds.py tests/test_cli_train.py tests/test_cli_finetune.py tests/test_finetuning_strategies.py tests/test_periodic_training.py tests/test_cli.py tests/test_security_defaults.py tests/test_cli_formatting.py tests/test_cli_presentation.py tests/test_cli_setup.py tests/test_md_presentation.py tests/test_monitor.py tests/test_overview.py tests/test_presentation.py tests/test_setup_physics.py tests/test_telemetry.py tests/test_theme.py tests/test_structure_info.py tests/test_start_tasks.py tests/test_cli_noninteractive.py -n 2 --dist loadfile -v --tb=short --full"
           - group: 3
-            name: "integration-1"
+            name: "integration"
             sync_extra: ""
-            run_short: "uv run --no-sync pytest tests/test_integration.py --shard 1/3 -v --tb=short"
-            run_full: "uv run --no-sync pytest tests/test_integration.py --shard 1/3 -v --tb=short --full"
+            run_short: "uv run --no-sync pytest tests/test_integration.py -n 2 -v --tb=short"
+            run_full: "uv run --no-sync pytest tests/test_integration.py -n 2 -v --tb=short --full"
           - group: 4
-            name: "integration-2"
-            sync_extra: ""
-            run_short: "uv run --no-sync pytest tests/test_integration.py --shard 2/3 -v --tb=short"
-            run_full: "uv run --no-sync pytest tests/test_integration.py --shard 2/3 -v --tb=short --full"
-          - group: 5
-            name: "integration-3"
-            sync_extra: ""
-            run_short: "uv run --no-sync pytest tests/test_integration.py --shard 3/3 -v --tb=short"
-            run_full: "uv run --no-sync pytest tests/test_integration.py --shard 3/3 -v --tb=short --full"
-          - group: 6
             name: "so3lr-other"
             sync_extra: ""
-            run_short: "uv run --no-sync pytest tests/test_potential.py tests/test_ase.py tests/test_jaxmd.py tests/test_observables.py tests/test_model_invariance.py tests/test_observable_gradients.py tests/test_pme.py tests/test_charge_embed_override.py tests/test_pbc_validation.py tests/test_ase_small_cell.py tests/test_engine.py tests/test_glp_cell_list_overflow.py tests/test_prepare_dimer.py -v --tb=short"
-            run_full: "uv run --no-sync pytest tests/test_potential.py tests/test_ase.py tests/test_jaxmd.py tests/test_observables.py tests/test_model_invariance.py tests/test_observable_gradients.py tests/test_pme.py tests/test_charge_embed_override.py tests/test_pbc_validation.py tests/test_ase_small_cell.py tests/test_engine.py tests/test_glp_cell_list_overflow.py tests/test_prepare_dimer.py tests/test_hessian.py -v --tb=short --full"
-          - group: 7
+            run_short: "uv run --no-sync pytest tests/test_potential.py tests/test_ase.py tests/test_jaxmd.py tests/test_observables.py tests/test_model_invariance.py tests/test_observable_gradients.py tests/test_pme.py tests/test_charge_embed_override.py tests/test_pbc_validation.py tests/test_ase_small_cell.py tests/test_engine.py tests/test_glp_cell_list_overflow.py tests/test_prepare_dimer.py -n 2 --dist loadfile -v --tb=short"
+            run_full: "uv run --no-sync pytest tests/test_potential.py tests/test_ase.py tests/test_jaxmd.py tests/test_observables.py tests/test_model_invariance.py tests/test_observable_gradients.py tests/test_pme.py tests/test_charge_embed_override.py tests/test_pbc_validation.py tests/test_ase_small_cell.py tests/test_engine.py tests/test_glp_cell_list_overflow.py tests/test_prepare_dimer.py tests/test_hessian.py -n 2 --dist loadfile -v --tb=short --full"
+          - group: 5
             name: "pysages"
             sync_extra: "--extra pysages"
             # All pysages-touching interface tests must run on every PR
@@ -82,24 +71,40 @@ jobs:
             # test_restraint_force_in_md (four float64 so3lr runs, each loading
             # the model) runs in full mode only.
             #
-            # test_flash.py's PySAGES tests (the flash driver around a CPU stand-in
-            # engine, and perform_md's repeated cycles) need the pysages extra, so
-            # they run here too, in their own pytest call (-k applies to every file
-            # of a call); "md-regressions" skips them.
-            run_short: "uv run --no-sync pytest tests/test_pysages_interface.py tests/test_restart_coordinates.py tests/test_pysages_cli.py tests/test_cylinder_restraint.py --deselect tests/test_cylinder_restraint.py::test_restraint_force_in_md -v --tb=short --full || s=$?; uv run --no-sync pytest tests/test_flash.py -k pysages -v --tb=short || s=$?; exit ${s:-0}"
-            run_full: "uv run --no-sync pytest tests/test_pysages_interface.py tests/test_restart_coordinates.py tests/test_pysages_cli.py tests/test_cylinder_restraint.py tests/test_pysages_cylinder.py tests/test_pysages_doublewell.py -v --tb=short --full || s=$?; uv run --no-sync pytest tests/test_flash.py -k pysages -v --tb=short || s=$?; exit ${s:-0}"
-          - group: 8
+            # test_flash.py's PySAGES tests (marked @pytest.mark.pysages) need
+            # the pysages extra, so they run here in their own pytest call;
+            # "md-regressions" deselects them via -m "not pysages".
+            run_short: "uv run --no-sync pytest tests/test_pysages_interface.py tests/test_restart_coordinates.py tests/test_pysages_cli.py tests/test_cylinder_restraint.py --deselect tests/test_cylinder_restraint.py::test_restraint_force_in_md -n 2 --dist loadfile -v --tb=short --full || s=$?; uv run --no-sync pytest tests/test_flash.py -m pysages -n 2 -v --tb=short || s=$?; exit ${s:-0}"
+            run_full: "uv run --no-sync pytest tests/test_pysages_interface.py tests/test_restart_coordinates.py tests/test_pysages_cli.py tests/test_cylinder_restraint.py tests/test_pysages_cylinder.py tests/test_pysages_doublewell.py -n 2 --dist loadfile -v --tb=short --full || s=$?; uv run --no-sync pytest tests/test_flash.py -m pysages -n 2 -v --tb=short || s=$?; exit ${s:-0}"
+          - group: 6
             name: "md-regressions"
             sync_extra: ""
             # Plus the drift file's one short case (float32 NVE, about half a minute),
             # in its own process like every drift case; it runs even when the first
             # command fails, and the step fails if either did.
-            run_short: "uv run --no-sync pytest tests/test_cli_errors.py tests/test_md_observables.py tests/test_md_output_integrity.py tests/test_model_registry.py tests/test_md_state_precision.py tests/test_min_kspace_dispersion.py tests/test_kspace_net_force.py tests/test_ci_lanes.py tests/test_legacy_model_autodetect.py tests/test_npt_flex.py tests/test_npt_coupling_safety.py tests/test_flash.py -v --tb=short || s=$?; uv run --no-sync pytest tests/test_integrator_drift.py -v --tb=short || s=$?; exit ${s:-0}"
+            run_short: "uv run --no-sync pytest tests/test_cli_errors.py tests/test_md_observables.py tests/test_md_output_integrity.py tests/test_model_registry.py tests/test_md_state_precision.py tests/test_min_kspace_dispersion.py tests/test_kspace_net_force.py tests/test_ci_lanes.py tests/test_legacy_model_autodetect.py tests/test_npt_flex.py tests/test_npt_coupling_safety.py tests/test_flash.py -m 'not pysages' -n 2 --dist loadfile -v --tb=short || s=$?; uv run --no-sync pytest tests/test_integrator_drift.py -v --tb=short || s=$?; exit ${s:-0}"
             # Each drift parameter still runs, but in its own interpreter: on
             # large CPU nodes, repeated XLA compilations in one process can
             # exhaust native compiler resources before later ensembles start.
-            run_full: "uv run --no-sync pytest tests/test_cli_errors.py tests/test_md_observables.py tests/test_md_output_integrity.py tests/test_model_registry.py tests/test_md_state_precision.py tests/test_min_kspace_dispersion.py tests/test_kspace_net_force.py tests/test_ci_lanes.py tests/test_legacy_model_autodetect.py tests/test_npt_flex.py tests/test_npt_coupling_safety.py tests/test_flash.py -v --tb=short --full && tests/run_integrator_drift_tests.sh .venv/bin/python"
-    runs-on: ubuntu-latest
+            run_full: "uv run --no-sync pytest tests/test_cli_errors.py tests/test_md_observables.py tests/test_md_output_integrity.py tests/test_model_registry.py tests/test_md_state_precision.py tests/test_min_kspace_dispersion.py tests/test_kspace_net_force.py tests/test_ci_lanes.py tests/test_legacy_model_autodetect.py tests/test_npt_flex.py tests/test_npt_coupling_safety.py tests/test_flash.py -m 'not pysages' -n 2 --dist loadfile -v --tb=short --full && tests/run_integrator_drift_tests.sh .venv/bin/python"
+          - group: 7
+            name: "cpu-engine"
+            sync_extra: ""
+            # The CPU engine (so3lr.flash.cpu, --engine cpu): its C++ kernels are built with the
+            # runner's compiler on first use (a library per model width, cached under ~/.cache),
+            # then checked against the neighbour-list potential.
+            run_short: "uv run --no-sync pytest tests/test_cpu_engine.py tests/test_cpu_cli.py -v --tb=short"
+            run_full: "uv run --no-sync pytest tests/test_cpu_engine.py tests/test_cpu_cli.py -v --tb=short --full"
+          - group: 8
+            name: "cpu-engine-arm64"
+            os: "ubuntu-24.04-arm"
+            sync_extra: ""
+            # Only architecture-specific C++ SIMD / threading / compiler tests
+            # run on ARM64 (and macOS below); pure-Python/JAX glue and CLI
+            # tests run on the Linux x86_64 cpu-engine lane above.
+            run_short: "uv run --no-sync pytest tests/test_cpu_engine.py -m cpu_arch -v --tb=short"
+            run_full: "uv run --no-sync pytest tests/test_cpu_engine.py -m cpu_arch -v --tb=short --full"
+    runs-on: ${{ matrix.os || 'ubuntu-latest' }}
     name: "${{ matrix.name }}"
     # The full md-regressions lane launches every drift case in a fresh Python
     # process. Jitting the drift loop cut those cases from about 61 minutes on
@@ -118,9 +123,21 @@ jobs:
       - name: Install the locked test environment
         run: uv sync --locked --group dev ${{ matrix.sync_extra }}
 
+      - name: Cache compiled CPU kernels
+        if: startsWith(matrix.name, 'cpu-engine')
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/so3lr/flash_cpu
+          key: flash-cpu-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('so3lr/flash/cpp/**', 'uv.lock') }}
+
       - name: Runner facts (for stalls that only reproduce here)
         run: |
-          nproc; free -g | head -2; lscpu | grep -E 'Model name|Flags' | cut -c1-200
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            sysctl -n machdep.cpu.brand_string hw.ncpu hw.perflevel0.physicalcpu 2>/dev/null || true
+            sysctl -n hw.optional.arm.FEAT_SME2 hw.optional.arm.FEAT_SME_F64F64 2>/dev/null || true
+          else
+            nproc; free -g | head -2; lscpu | grep -E 'Model name|Flags' | cut -c1-200
+          fi
       - name: Test with pytest
         # TEST_MODE / HEAD_COMMIT_MESSAGE are passed through the environment
         # rather than interpolated into the script body: a commit message
@@ -141,6 +158,92 @@ jobs:
           else
             echo "Running SHORT test suite"
             ${{ matrix.run_short }}
+          fi
+
+  # On pull_request, only queue the scarce macos-15 runner when the PR touches
+  # Flash/CPU-engine sources, its tests, dependencies, or this workflow.
+  # push to main and workflow_dispatch always run cpu-engine-macos.
+  macos-gate:
+    name: "macos-gate"
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read
+    outputs:
+      run_macos: ${{ steps.filter.outputs.run_macos }}
+    steps:
+      - name: Check if PR touches macOS-relevant paths
+        id: filter
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          files=$(gh api --paginate "repos/$REPO/pulls/$PR_NUMBER/files?per_page=100" --jq '.[].filename')
+          count=$(printf '%s\n' "$files" | grep -c . || true)
+          run_macos=false
+          reason="no macOS-relevant paths changed"
+          if [ "$count" -eq 0 ] || [ "$count" -ge 3000 ]; then
+            run_macos=true
+            reason="changed-file list empty or truncated ($count files)"
+          else
+            while IFS= read -r path; do
+              case "$path" in
+                so3lr/flash/*|tests/test_cpu_engine.py|tests/conftest.py|pyproject.toml|uv.lock|.github/workflows/CI.yml)
+                  run_macos=true
+                  reason="matched $path"
+                  break
+                  ;;
+              esac
+            done <<< "$files"
+          fi
+          echo "run_macos=$run_macos ($reason)"
+          echo "run_macos=$run_macos" >> "$GITHUB_OUTPUT"
+
+  cpu-engine-macos:
+    name: "cpu-engine-macos"
+    needs: macos-gate
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.macos-gate.result != 'success' || needs.macos-gate.outputs.run_macos == 'true') }}
+    runs-on: macos-15
+    timeout-minutes: ${{ (github.event.inputs.test_mode == 'full' || contains(github.event.head_commit.message, '[full tests]')) && 90 || 60 }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: astral-sh/setup-uv@d0d8abe699bfb85fec6de9f7adb5ae17292296ff # v6
+        with:
+          version: "0.11.26"
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+
+      - name: Install the locked test environment
+        run: uv sync --locked --group dev
+
+      - name: Cache compiled CPU kernels
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/so3lr/flash_cpu
+          key: flash-cpu-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('so3lr/flash/cpp/**', 'uv.lock') }}
+
+      - name: Runner facts (for stalls that only reproduce here)
+        run: |
+          sysctl -n machdep.cpu.brand_string hw.ncpu hw.perflevel0.physicalcpu 2>/dev/null || true
+          sysctl -n hw.optional.arm.FEAT_SME2 hw.optional.arm.FEAT_SME_F64F64 2>/dev/null || true
+
+      - name: Test with pytest
+        env:
+          TEST_MODE: ${{ github.event.inputs.test_mode }}
+          PYTEST_ADDOPTS: "-o faulthandler_timeout=900"
+          HEAD_COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
+        run: |
+          if [ "$TEST_MODE" = "full" ] || [[ "$HEAD_COMMIT_MESSAGE" == *"[full tests]"* ]]; then
+            echo "Running FULL test suite"
+            uv run --no-sync pytest tests/test_cpu_engine.py -m cpu_arch -v --tb=short --full
+          else
+            echo "Running SHORT test suite"
+            uv run --no-sync pytest tests/test_cpu_engine.py -m cpu_arch -v --tb=short
           fi
 
   package:

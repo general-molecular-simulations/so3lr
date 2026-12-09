@@ -103,7 +103,7 @@ def load_model_from_workdir(
         cutoff_lr = long_range_kwargs['cutoff_lr']
         neighborlist_format = long_range_kwargs['neighborlist_format_lr']
         if cutoff_lr is not None:
-            if cutoff_lr < 0:
+            if cutoff_lr <= 0:
                 raise ValueError(
                     f"For a potential with long range components the long range cutoff value must be greater "
                     f"than zero. received {cutoff_lr=}."
@@ -126,6 +126,12 @@ def load_model_from_workdir(
                         f"dispersion_energy_cutoff_lr_damping must not be None if dispersion_energy_bool is True and "
                         f"cutoff_lr has a finite value. received {dispersion_energy_bool=}, {cutoff_lr=} and "
                         f"{dispersion_energy_cutoff_lr_damping=}."
+                    )
+                if not (0 < dispersion_energy_cutoff_lr_damping <= cutoff_lr):
+                    raise ValueError(
+                        f"dispersion_energy_cutoff_lr_damping must satisfy "
+                        f"0 < dispersion_energy_cutoff_lr_damping <= cutoff_lr. "
+                        f"received {dispersion_energy_cutoff_lr_damping=} and {cutoff_lr=}."
                     )
             if cutoff_lr is None:
                 if dispersion_energy_cutoff_lr_damping is not None:
@@ -247,10 +253,20 @@ class PotentialSparse:
         cutoff = cfg.model.cutoff
 
         if add_shift:
-            shifts = {int(k): float(v) for k, v in dict(cfg.data.energy_shifts).items()}
+            shifts = {
+                int(k): float(v)
+                for k, v in dict(cfg.data.energy_shifts).items()
+                if int(k) >= 0
+            }
+            max_z = max(shifts, default=0)
+            keys = jnp.asarray(list(shifts.keys()), dtype=jnp.int32)
+            vals = jnp.asarray(list(shifts.values()), dtype=dtype)
+            shift_table = jnp.full(max_z + 1, jnp.nan, dtype=dtype).at[keys].set(vals)
 
             def shift(v, z):
-                return v + jnp.asarray(shifts, dtype=dtype)[z][:, None]
+                return v.reshape(-1) + shift_table.at[z].get(
+                    mode='fill', fill_value=jnp.nan, wrap_negative_indices=False
+                )
         else:
             def shift(v, z):
                 return v

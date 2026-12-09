@@ -444,3 +444,66 @@ def test_hardware_inspection_does_not_swallow_control_flow(monkeypatch, failure)
     with pytest.raises(type(failure)) as caught:
         app.get_hardware_info()
     assert caught.value is failure
+
+
+def test_log_simulation_settings_emits_valid_yaml_round_trip(tmp_path, caplog):
+    """The full merged settings block logged by log_simulation_settings parses back
+    cleanly through load_settings_yaml, and _format_yaml_value handles nested Paths,
+    numpy values, and unrepresentable objects without failing."""
+    import logging
+    from pathlib import Path
+    import numpy as np
+    import yaml
+    from so3lr.cli.so3lr_cli import YAML_DEFAULTS, _format_yaml_value, log_simulation_settings
+    from so3lr.md_settings_validation import load_settings_yaml
+
+    settings = dict(YAML_DEFAULTS)
+    settings.update({
+        'input_file': Path('water.xyz'),
+        'output_file': 'traj.hdf5',
+        'log_file': 'run.log',
+        'ensemble': 'nvt',
+        'model_path': None,
+        'md_dt': 0.0005,  # ps
+        'restart_load_path': None,
+        'restart_save_path': None,
+        'flash_mixed': None,
+        'relax_before_run': False,
+        'langevin_removecmmotion': True,
+        'observables': ('partial_charges', 'dipole_vec'),
+        'fixed_atom_indices': [np.int64(0), np.int64(1), np.int64(2)],
+    })
+
+    with caplog.at_level(logging.INFO, logger='SO3LR'):
+        log_simulation_settings(settings)
+
+    lines = [rec.getMessage() for rec in caplog.records]
+    start = next(i for i, line in enumerate(lines) if 'Full merged settings' in line) + 1
+    yaml_lines = []
+    for line in lines[start:]:
+        if line.startswith('===='):
+            break
+        yaml_lines.append(line.lstrip())
+
+    yaml_path = tmp_path / 'dumped.yaml'
+    yaml_path.write_text('\n'.join(yaml_lines) + '\n')
+
+    parsed = load_settings_yaml(str(yaml_path))
+    assert parsed['input_file'] == 'water.xyz'
+    assert parsed['restart_load_path'] is None
+    assert parsed['flash_mixed'] is None
+    assert parsed['relax_before_run'] is False
+    assert parsed['langevin_removecmmotion'] is True
+    assert parsed['observables'] == ['partial_charges', 'dipole_vec']
+    assert parsed['fixed_atom_indices'] == [0, 1, 2]
+    assert parsed['md_dt'] == pytest.approx(0.5)
+
+    nested = {'path': Path('a/b.xyz'), 'vals': (np.float64(1.5), np.array([1, 2]))}
+    assert yaml.safe_load(_format_yaml_value(nested)) == {'path': 'a/b.xyz', 'vals': [1.5, [1, 2]]}
+
+    class _Opaque:
+        def __repr__(self):
+            return 'opaque-setting'
+
+    opaque = {'custom': _Opaque()}
+    assert yaml.safe_load(_format_yaml_value(opaque)) == str(opaque)

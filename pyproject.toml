@@ -127,6 +127,9 @@ include = [
     # the SO3LR-Flash CUDA kernels, compiled by nvcc on first use
     { path = "so3lr/flash/cuda/*.cu", format = ["sdist", "wheel"] },
     { path = "so3lr/flash/cuda/*.cuh", format = ["sdist", "wheel"] },
+    # the CPU engine's C++ kernels, compiled by the system's C++ compiler on first use
+    { path = "so3lr/flash/cpp/*.cc", format = ["sdist", "wheel"] },
+    { path = "so3lr/flash/cpp/*.h", format = ["sdist", "wheel"] },
 ]
 
 [tool.uv]
