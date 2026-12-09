@@ -14,9 +14,10 @@ Precision modes (``kernel_precision`` / ``$SO3LR_CUDA_PRECISION`` / ``$SO3LR_FLA
 - ``strict`` (default for direct library calls, ``nve``, ``opt``, ``eval``): TF32 x3
   tensor-core attention and per-atom MLPs with float32 pair buffers (float32-level accuracy).
 - ``fast`` (default for thermostatted MD: ``nvt``, ``nvt-langevin``, ``npt``): FP16 tensor-core
-  attention with FP32 Q/K/V/gdx and pair scalars ``SC_pair``, FP16 head-major filters ``Wst``
-  (rank 32), plus fused 22-bit FP16x3 post-attention (``F=128``) and TF32x3 FP32-QKV projection
-  kernels where shared memory allows.
+  attention with FP16 packed Q/K (when ``qk_norm`` is enabled), FP16 V/gdx, FP16 head-major
+  filters ``Wst`` (rank 32), mixed FP32+FP16 radial monomial tables, FP32 pair scalars
+  ``SC_pair``, plus fused 22-bit FP16x3 post-attention (``F=128/256``), heads, and QKV
+  projection kernels where shared memory allows.
 
 ``attach(eng)`` replaces the engine's methods on the instance; the kernels are built with nvcc
 on first use (see ``build``). Per force call the neighbour rows are sorted (``EllSort``) and
@@ -101,10 +102,10 @@ def kib_per_atom(eng, precision=None):
 
 def _slot_floats(eng, precision=None):
     """One layer's backward temporaries per row, in floats (pair-indexed: K/2 unordered pairs
-    per row): per pair its 8 NH scalars (``SC_pair``), and per channel copy its padded force,
+    per row): per pair its 6 NH scalars (``SC_pair``), and per channel copy its padded force,
     per-axis virial and ev-gradient record (``GFV_pair``)."""
     gfv = ((eng.M + 6 + 31) // 32) * 32
-    return (eng.K // 2) * (8 * eng.nh + bwd_copies(variant(eng), precision) * gfv)
+    return (eng.K // 2) * (6 * eng.nh + bwd_copies(variant(eng), precision) * gfv)
 
 
 def chunked_kib_per_atom(eng):
@@ -281,14 +282,96 @@ def pick_mode(n, free, params, statics, precision=None):
     return None, why
 
 
-def low_rank(T, D, rank, spacing=None):
+def low_rank(T, D, rank, spacing=None, rmin_idx=0, rel_tol=None, d_tol=None, return_f64=False):
     """T, D [nodes, F] -> coefficients of T and D on the top ``rank`` right singular vectors
-    of T (spacing None) or of [T; spacing D] (the derivative scaled to the values, where the
-    wider tables need it), and those vectors [rank, F]."""
+    of T (spacing None) or of [T; spacing D] on physical rows ``>= rmin_idx``, those vectors
+    ``[rank, F]``, and the effective rank ``r_eff`` (multiple of 4) meeting ``rel_tol``/``d_tol``."""
     T, D = np.asarray(T, np.float64), np.asarray(D, np.float64)
-    basis = T if spacing is None else np.concatenate([T, spacing * D], axis=0)
+    Tp = T[rmin_idx:] if (rmin_idx > 0 and rmin_idx < T.shape[0] - 4) else T
+    Dp = D[rmin_idx:] if (rmin_idx > 0 and rmin_idx < D.shape[0] - 4) else D
+    basis = Tp if spacing is None else np.concatenate([Tp, spacing * Dp], axis=0)
     V = np.linalg.svd(basis, full_matrices=False)[2][:rank].T
-    return jnp.asarray(T @ V, jnp.float32), jnp.asarray(D @ V, jnp.float32), jnp.asarray(V.T, jnp.float32)
+    r_eff = rank
+    if rel_tol is not None:
+        tn, dn = float(np.linalg.norm(Tp)), float(np.linalg.norm(Dp))
+        if tn > 0.0:
+            for r in range(4, rank + 1, 4):
+                Vr = V[:, :r]
+                t_ok = float(np.linalg.norm(Tp - (Tp @ Vr) @ Vr.T)) / tn < rel_tol
+                d_ok = (d_tol is None or dn == 0.0
+                        or float(np.linalg.norm(Dp - (Dp @ Vr) @ Vr.T)) / dn < d_tol)
+                if t_ok and d_ok:
+                    r_eff = r
+                    break
+    if r_eff < rank:
+        V = V.copy()
+        V[:, r_eff:] = 0.0
+    if return_f64:
+        return T @ V, D @ V, jnp.asarray(V.T, jnp.float32), r_eff
+    return jnp.asarray(T @ V, jnp.float32), jnp.asarray(D @ V, jnp.float32), jnp.asarray(V.T, jnp.float32), r_eff
+
+
+def _system_rmin_idx(eng):
+    """Lowest radial-table node index covering all element pairs in the system (uses ``eng.zu``
+    so domain-decomposed engines with placeholder ``eng.z`` still include every species)."""
+    rm_n = int(round(int(eng.rmin.size) ** 0.5))
+    rm = np.asarray(eng.rmin, np.float64).reshape(rm_n, rm_n)
+    z_present = (np.asarray(eng.zu, np.int32) if hasattr(eng, "zu") else np.unique(np.asarray(eng.z))) - 1
+    rmin_sys = float(np.min(rm[np.ix_(z_present, z_present)])) if len(z_present) else 0.0
+    h_tab = float(eng.scal[1]) * TABLE_SUB
+    return max(0, int(np.floor(rmin_sys / h_tab)))
+
+
+def _monomial_cubic_tables(u_v, u_d, h, mixed_fp16=False):
+    """Precompute contiguous monomial cubic forward and derivative tables from float64
+    Hermite nodal values/derivatives.
+    mixed_fp16=False: FP32 coefficients for both value and derivative tables (strict mode).
+    mixed_fp16=True: mixed precision — FP32 leading terms (c0, d0) + FP16 higher-order terms
+    (c1..3, d1..2) packed into 128B cache-line aligned 16-column blocks (fast mode)."""
+    u_v = np.asarray(u_v, np.float64)
+    u_d = np.asarray(u_d, np.float64)
+    n_int, R = u_v.shape[0] - 1, u_v.shape[1]
+    f0, f1 = u_v[:-1], u_v[1:]
+    d0, d1 = u_d[:-1], u_d[1:]
+    c0 = f0
+    c1 = h * d0
+    c2 = 3.0 * (f1 - f0) - h * (2.0 * d0 + d1)
+    c3 = 2.0 * (f0 - f1) + h * (d0 + d1)
+    inv_h = 1.0 / h
+    dd0 = d0
+    dd1 = (2.0 * inv_h) * c2
+    dd2 = (3.0 * inv_h) * c3
+    rc = R // 16
+    if mixed_fp16:
+        c0_v = np.ascontiguousarray(c0.reshape(n_int, rc, 16), np.float32).view(np.float16)
+        c12 = (np.stack([c1, c2], axis=1)
+               .reshape(n_int, 2, rc, 4, 4)
+               .transpose(0, 2, 3, 1, 4)
+               .reshape(n_int, rc, 32)
+               .astype(np.float16))
+        c3_h = c3.reshape(n_int, rc, 16).astype(np.float16)
+        tf_out = jnp.asarray(np.ascontiguousarray(np.concatenate([c0_v, c12, c3_h], axis=2), np.float16))
+        d0_v = np.ascontiguousarray(dd0.reshape(n_int, rc, 16), np.float32).view(np.float16)
+        d12 = (np.stack([dd1, dd2], axis=1)
+               .reshape(n_int, 2, rc, 4, 4)
+               .transpose(0, 2, 3, 1, 4)
+               .reshape(n_int, rc, 32)
+               .astype(np.float16))
+        td_out = jnp.asarray(np.ascontiguousarray(np.concatenate([d0_v, d12], axis=2), np.float16))
+    else:
+        tab_f = np.stack([c0, c1, c2, c3], axis=1).reshape(n_int, 4, rc, 16).transpose(0, 2, 1, 3)
+        tf_out = jnp.asarray(np.ascontiguousarray(tab_f, np.float32))
+        tab_d = np.stack([dd0, dd1, dd2], axis=1).reshape(n_int, 3, rc, 16).transpose(0, 2, 1, 3)
+        td_out = jnp.asarray(np.ascontiguousarray(tab_d, np.float32))
+    return tf_out, td_out
+
+
+def _pack_qk_mma16(q, k, nh):
+    """Pack (n, F) Q, K into coalesced MMA-native [n, nh, 2(half), 4(tig), 2(q/k), 2(ntl&1), 2(sub2)] FP16."""
+    n = q.shape[0]
+    qf = q.reshape(n, nh, 2, 2, 4, 2)
+    kf = k.reshape(n, nh, 2, 2, 4, 2)
+    return jnp.stack([qf, kf], axis=4).transpose(0, 1, 2, 5, 4, 3, 6).reshape(n, nh * 32, 2).astype(jnp.float16)
 
 
 def _var_tag(var):
@@ -301,17 +384,18 @@ def _register_targets(prefix, targets):
         jax.ffi.register_ffi_target(f"{prefix}_{name}", jax.ffi.pycapsule(getattr(lib, sym)), platform="CUDA")
 
 
-def ffi_prefix(var, precision=None):
+def ffi_prefix(var, precision=None, qk16=None):
     """The FFI target names' prefix of a variant's kernels as built for this GPU (its
     architecture, precision mode and tiles), registered once per process. The names depend on
     these alone, so the jitted programs hit the persistent compilation cache from one process
     to the next."""
     prec = cuda_precision(precision)
+    is_qk16 = (prec != "strict") if qk16 is None else (bool(qk16) and prec != "strict")
     t = build.tiles(var) if prec == "strict" else build.fast_tiles(var)
-    ptag = "" if prec == "strict" else f"_{prec}"
-    prefix = (f"so3lr_flash_cuda_{_var_tag(var)}{ptag}_"
+    flags_tag = "" if prec == "strict" else f"_{prec}{'_qk16' if is_qk16 else ''}"
+    prefix = (f"so3lr_flash_cuda_{_var_tag(var)}{flags_tag}_"
               + "_".join(str(int(v)) for tile in t.values() for v in tile))
-    _register(prefix, var, prec)
+    _register(prefix, var, prec, is_qk16)
     return prefix
 
 
@@ -335,8 +419,8 @@ def _register_layer0(prefix, var, elements):
 
 
 @functools.cache
-def _register(prefix, var, prec):
-    libs = load_kernels(var, prec)
+def _register(prefix, var, prec, qk16=False):
+    libs = load_kernels(var, prec, qk16=qk16)
     _register_targets(prefix, {
         "grid": (libs["geom"], "BuildGridFast"),
         "ell": (libs["geom"], "EllSort"),
@@ -366,6 +450,7 @@ def _register(prefix, var, prec):
         "msg": (libs["fwd"], "AttMsg"),
         "bwd": (libs["bwd"], "BwdPair7"),
         "gather": (libs["bwd"], "BwdGather"),
+        "gather_proj": (libs["bwd"], "BwdGatherProj"),
         "lr": (libs["lr"], "LongRange"),
         "lr_fast": (libs["lr"], "LongRangeFast3"),
         "lr_fast_m": (libs["lr"], "LongRangeFast3M"),
@@ -409,9 +494,14 @@ class CudaKernels:
         NH = self.variant[1]
         self.rank = self.variant[5] if self.precision == "strict" else 32
         self.is_fp16 = (self.precision != "strict")
+        self.use_qk16 = (self.is_fp16 and bool(eng.statics["qk_norm"]))
+        self.use_v16 = self.is_fp16
+        self.use_g16 = self.is_fp16
+        self.rad16 = self.is_fp16
         self.copies = bwd_copies(self.variant, self.precision)      # of the per-pair forces and ev gradients
-        self.prefix = ffi_prefix(self.variant, self.precision)
-        req_proj, req_p128, req_p256, req_h128, req_h256 = _register(self.prefix, self.variant, self.precision)
+        self.prefix = ffi_prefix(self.variant, self.precision, qk16=self.use_qk16)
+        req_proj, req_p128, req_p256, req_h128, req_h256 = _register(
+            self.prefix, self.variant, self.precision, self.use_qk16)
         self._post_prec_ov = None
         self._heads_prec_ov = None
         self._proj_prec_ov = None
@@ -450,18 +540,56 @@ class CudaKernels:
 
         self.layers = []
         self._W_qkv = eng._W_qkv
+        self._W_qkv_bwd = []
+        h_tab = float(eng.scal[1]) * TABLE_SUB
+        rmin_idx = _system_rmin_idx(eng)
+        rad_tol = 1e-5 if self.is_fp16 else 1e-7
+        rad_dtol = 2e-5 if self.is_fp16 else 1e-6
+        dead_thr = 1e-5 if self.is_fp16 else 1e-6
         for li in range(eng.statics["num_layers"]):
             p = eng.params[f"layers_{li}"]["attention_block"]
             sf = lambda name, k: p[f"{name}_layer_{k}"]
-            W = [sf("spherical_filter1", 1)["kernel"], sf("spherical_filter1", 1)["bias"],
-                 sf("spherical_filter1", 2)["kernel"], sf("spherical_filter1", 2)["bias"],
-                 sf("spherical_filter2", 1)["kernel"], sf("spherical_filter2", 1)["bias"],
-                 sf("spherical_filter2", 2)["kernel"], sf("spherical_filter2", 2)["bias"]]
+            W = []
+            sh_effs = []
+            for ch_name in ("spherical_filter1", "spherical_filter2"):
+                w1 = np.asarray(sf(ch_name, 1)["kernel"], np.float32)
+                b1 = np.asarray(sf(ch_name, 1)["bias"], np.float32)
+                w2 = np.asarray(sf(ch_name, 2)["kernel"], np.float32)
+                b2 = np.asarray(sf(ch_name, 2)["bias"], np.float32)
+                rn = np.linalg.norm(w2.astype(np.float64), axis=1)
+                perm = np.argsort(-rn)
+                w1, b1, w2 = w1[:, perm].copy(), b1[perm].copy(), w2[perm, :].copy()
+                rn_s = rn[perm]
+                rmax = float(rn_s[0]) if len(rn_s) else 0.0
+                n_act = int(np.sum(rn_s > dead_thr * rmax)) if rmax > 0.0 else eng.sh
+                sh_e = min(eng.sh, max(4, ((n_act + 3) // 4) * 4))
+                if sh_e < eng.sh:
+                    w2[sh_e:, :] = 0.0
+                W.extend([jnp.asarray(w1), jnp.asarray(b1), jnp.asarray(w2), jnp.asarray(b2)])
+                sh_effs.append(sh_e)
             t = [x[::TABLE_SUB] for x in eng.tables[li]]
-            joint = None if NH == 4 else float(eng.scal[1]) * TABLE_SUB
-            u1v, u1d, v1 = low_rank(t[0], t[1], self.rank, joint)
-            u2v, u2d, v2 = low_rank(t[2], t[3], self.rank, joint)
-            self.layers.append(dict(W=W, tabs=[u1v, u1d, u2v, u2d], V=[v1, v2]))
+            u1v, u1d, v1, r1_e = low_rank(t[0], t[1], self.rank, h_tab, rmin_idx=rmin_idx,
+                                          rel_tol=rad_tol, d_tol=rad_dtol, return_f64=True)
+            u2v, u2d, v2, r2_e = low_rank(t[2], t[3], self.rank, h_tab, rmin_idx=rmin_idx,
+                                          rel_tol=rad_tol, d_tol=rad_dtol, return_f64=True)
+            tf1, td1 = _monomial_cubic_tables(u1v, u1d, h_tab, mixed_fp16=self.rad16)
+            tf2, td2 = _monomial_cubic_tables(u2v, u2d, h_tab, mixed_fp16=self.rad16)
+            self.layers.append(dict(W=W, tabs=[tf1, td1, tf2, td2], V=[v1, v2],
+                                    eff=(sh_effs[0], sh_effs[1], r1_e, r2_e)))
+            w_f64 = np.asarray(self._W_qkv[li], np.float64)
+            w_t = w_f64.reshape(NH, 5, 32, 32).transpose(0, 1, 3, 2)
+            w_hi = w_t.astype(np.float16)
+            w_lo = ((w_t - w_hi.astype(np.float64)) * 2048.0).astype(np.float16)
+            self._W_qkv_bwd.append((
+                jnp.asarray(np.ascontiguousarray(
+                    w_hi.reshape(NH, 5, 2, 2, 8, 2, 2, 4, 2)
+                        .transpose(0, 2, 1, 5, 4, 7, 3, 6, 8)
+                        .reshape(NH, 2, 5, 2, 32, 8)), jnp.float16),
+                jnp.asarray(np.ascontiguousarray(
+                    w_lo.reshape(NH, 5, 2, 2, 8, 2, 2, 4, 2)
+                        .transpose(0, 2, 1, 5, 4, 7, 3, 6, 8)
+                        .reshape(NH, 2, 5, 2, 32, 8)), jnp.float16),
+            ))
 
         self.scal = eng.scal.at[1].multiply(TABLE_SUB).at[2].divide(TABLE_SUB)
         self.pair_tables = (eng.phi_v[::PAIR_SUB], eng.phi_d[::PAIR_SUB], eng.c6lr_v[::PAIR_SUB], eng.c6lr_d[::PAIR_SUB])
@@ -493,6 +621,10 @@ class CudaKernels:
         max_optin = build.smem()[0]
         self._use_fused_proj = is_f32 and (eng.nh in (4, 8)) and (max_optin >= req_proj)
         self._use_proj_fp16x3 = self._use_fused_proj and self.is_fp16
+        self._use_gather_proj = (
+            is_f32 and self.is_fp16 and self.use_qk16
+            and eng.nh == 4 and self.copies == 1 and self._use_proj_fp16x3
+        )
         can_p128 = (eng.F == 128 and eng.nh == 4 and eng.M == 24 and max_optin >= req_p128)
         can_p256 = (eng.F == 256 and eng.nh == 8 and eng.M == 48 and not st["ln2"] and max_optin >= req_p256)
         self._fused_post_kind = (128 if can_p128 else 256) if (is_f32 and self.is_fp16 and (can_p128 or can_p256)) else None
@@ -777,16 +909,17 @@ class CudaKernels:
             F, NH, M = eng.F, eng.nh, eng.M
             f32, f16, i32, S = jnp.float32, jnp.float16, jnp.int32, jax.ShapeDtypeStruct
             dt_w = f16 if self.is_fp16 else f32
-            dt_sc = f32
+            pmax_w = ((pmax + 31) // 32) * 32 if self.use_qk16 else pmax
             slots = nl * K
             GFVS = ((M + 6 + 31) // 32) * 32
-            NSCP = 8 * NH
+            NSCP = 6 * NH
             al = lambda d: d if nl < n else None
 
             def call(name, out, aliases=None, **attrs):
                 """A kernel's FFI call, its attributes fixed."""
-                return functools.partial(jax.ffi.ffi_call(f"{self.prefix}_{name}", out, input_output_aliases=aliases),
-                                         **{k: np.int64(v) for k, v in attrs.items()})
+                fn = jax.ffi.ffi_call(f"{self.prefix}_{name}", out, input_output_aliases=aliases)
+                fixed = {k: np.int64(v) for k, v in attrs.items()}
+                return lambda *a, **kw: fn(*a, **fixed, **{k: np.int64(v) for k, v in kw.items()})
 
             scores = S((pmax * 4 * NH,), f32)
             kept_mgpu = (not local) and (eng.P > 1)
@@ -795,8 +928,16 @@ class CudaKernels:
             msg_out = (S((nl, F), f32), S((nl, M), f32)) if kept_mgpu else (S((n, F), f32), S((n, M), f32))
             msg_al = None if kept_mgpu else al({7: 0, 8: 1})
             gather_ev = S((nl, M), f32) if kept_mgpu else S((n, M), f32)
-            gather_al = {6: 5, 7: 6} if local else ({7: 6} if kept_mgpu else al({6: 5, 7: 6}))
+            if local or in_place:
+                gather_al = {6: 5, 7: 6}
+            elif kept_mgpu:
+                gather_al = {7: 6}
+            else:
+                gather_al = al({6: 5, 7: 6})
+            gp_alias = {6: 1, 7: 2} if in_place else None
             lr_alias = {18: 0, 19: 4} if in_place else al({18: 0, 19: 4})
+            fwd_out = (scores, S((pmax_w * 2 * F,), dt_w))
+            sc_out = (scores, S((1,), dt_w))
             tiles16 = -(-pmax // 16)
             nblks_nl = (nl + 255) // 256
             self._calls[key] = dict(
@@ -808,14 +949,16 @@ class CudaKernels:
                                    S((nblks_nl + tiles16,), i32)),
                           {12: 2}, zmax=eng.zmax, nk=eng.nk, P=pmax, NL=nl, KS=KS,
                           do_sr=int(not local), halo_H=halo_H),
-                fwd=call("fwd", (scores, S((pmax * 2 * F,), dt_w)), P=pmax, keep_w=1),
-                scores=call("fwd", (scores, S((1,), dt_w)), P=pmax, keep_w=0),
+                fwd=call("fwd", fwd_out, P=pmax, keep_w=1),
+                scores=call("fwd", sc_out, P=pmax, keep_w=0),
                 msg=call("msg", msg_out, msg_al, NL=nl, KS=KS, halo_H=halo_H, local_out=int(kept_mgpu)),
-                bwd=call("bwd", (S((pmax * NSCP,), dt_sc), S((self.copies * pmax * GFVS,), f32)), P=pmax),
+                bwd=call("bwd", (S((pmax * NSCP,), f32), S((self.copies * pmax * GFVS,), f32)), P=pmax),
                 gather=call("gather", tuple(S((nl if local_g else n, F), f32) for _ in range(5))
                             + (gather_ev, S((6, n), f32)),
                             gather_al, P=pmax, NL=nl, local=int(local_g), KS=KS,
                             halo_H=halo_H, local_ev=int(kept_mgpu)),
+                gather_proj=call("gather_proj", (S((n, F), f32), S((n, M), f32), S((6, n), f32)),
+                                 gp_alias, P=pmax, KS=KS, do_norm=int(eng.statics["qk_norm"])),
                 lr=call("lr", tuple(S((n,), f32) for _ in range(4)) + (S((6, n), f32),), lr_alias),
                 lr_fast=call("lr_fast", tuple(S((n,), f32) for _ in range(4))
                              + (S((6, n), f32), S((18, n), f32)),
@@ -845,8 +988,12 @@ class CudaKernels:
 
     def _pack_proj(self, proj):
         q1, k1, v1, q2, k2 = proj
+        dt_v = jnp.float16 if self.use_v16 else jnp.float32
+        if self.use_qk16:
+            NH = self.eng.nh
+            return (_pack_qk_mma16(q1, k1, NH), v1.astype(dt_v), _pack_qk_mma16(q2, k2, NH))
         return (jnp.stack([q1, k1], axis=-1).astype(jnp.float32),
-                v1.astype(jnp.float32),
+                v1.astype(dt_v),
                 jnp.stack([q2, k2], axis=-1).astype(jnp.float32))
 
     def _proj_and_pack(self, li, xt):
@@ -854,11 +1001,17 @@ class CudaKernels:
         n_a, NH, F = xt.shape[0], eng.nh, eng.F
         S = jax.ShapeDtypeStruct
         if self._use_fused_proj:
+            use_fast_proj = self.use_qk16 and self._use_proj_fp16x3
+            dt_qk = jnp.float16 if use_fast_proj else jnp.float32
+            dt_v = jnp.float16 if use_fast_proj else jnp.float32
+            tgt = f"{self.prefix}_proj_fwd_{'fp16x3_qk16_v16' if use_fast_proj else 'tf32x3_f32'}"
             qk1, v1, qk2, inv_rms = jax.ffi.ffi_call(
-                f"{self.prefix}_proj_fwd_tf32x3_f32",
-                (S((n_a, F, 2), jnp.float32), S((n_a, F), jnp.float32),
-                 S((n_a, F, 2), jnp.float32), S((n_a, NH, 4), jnp.float32)))(
+                tgt,
+                (S((n_a, F, 2), dt_qk), S((n_a, F), dt_v),
+                 S((n_a, F, 2), dt_qk), S((n_a, NH, 4), jnp.float32)))(
                 xt, self._W_qkv[li], nh=np.int64(NH), do_norm=np.int64(int(eng.statics["qk_norm"])))
+            if self.use_v16 and v1.dtype != jnp.float16:
+                v1 = v1.astype(jnp.float16)
             return (qk1, v1, qk2), ((qk1, qk2), inv_rms, True)
         y = jnp.einsum("hki,nhi->nhk", self._W_qkv[li], xt.reshape(n_a, NH, 32), precision=self._proj_prec)
         qk1, v1, qk2, inv_rms = jax.ffi.ffi_call(
@@ -866,6 +1019,11 @@ class CudaKernels:
             (S((n_a, F, 2), jnp.float32), S((n_a, F), jnp.float32),
              S((n_a, F, 2), jnp.float32), S((n_a, NH, 4), jnp.float32)))(
             y, nh=np.int64(NH), do_norm=np.int64(int(eng.statics["qk_norm"])))
+        if self.use_qk16:
+            qk1 = _pack_qk_mma16(qk1[..., 0], qk1[..., 1], NH)
+            qk2 = _pack_qk_mma16(qk2[..., 0], qk2[..., 1], NH)
+        if self.use_v16:
+            v1 = v1.astype(jnp.float16)
         return (qk1, v1, qk2), (y, inv_rms, False)
 
     def _local(self, a):
@@ -892,7 +1050,9 @@ class CudaKernels:
             gdx_add = jnp.zeros((n_a, F), jnp.float32)
         if fused:
             qk1, qk2 = first
-            return jax.ffi.ffi_call(f"{self.prefix}_proj_bwd_tf32x3_f32", jax.ShapeDtypeStruct((n_a, F), jnp.float32))(
+            use_fast_proj = self.use_qk16 and self._use_proj_fp16x3
+            tgt = f"{self.prefix}_proj_bwd_{'fp16x3_qk16' if use_fast_proj else 'tf32x3_f32'}"
+            return jax.ffi.ffi_call(tgt, jax.ShapeDtypeStruct((n_a, F), jnp.float32))(
                 qk1, qk2, inv_rms, *g, self._W_qkv[li], gdx_add, nh=np.int64(NH), do_norm=np.int64(int(eng.statics["qk_norm"])))
         gy = jax.ffi.ffi_call(f"{self.prefix}_qk_bwd", jax.ShapeDtypeStruct((n_a, NH, 160), jnp.float32))(
             first, inv_rms, *g, nh=np.int64(NH), do_norm=np.int64(int(eng.statics["qk_norm"])))
@@ -1034,16 +1194,20 @@ class CudaKernels:
     def _pairs(self, c, li, pk, ev, rec, keep_w=True):
         """Layer li's pair-indexed scores and (keep_w) head-major filters per pair, for rec."""
         L = self.layers[li]
+        sh0, sh1, r0, r1 = L["eff"]
         qk1, _, qk2 = pk
         return c["fwd" if keep_w else "scores"](qk1, qk2, ev, rec[0], rec[1], rec[3], *L["tabs"], *L["W"],
-                                                *L["V"], self.eng.cdeg, self.scal)
+                                               *L["V"], self.eng.cdeg, self.scal,
+                                               sh0=sh0, sh1=sh1, r0=r0, r1=r1)
 
     def _pair_backward(self, c, li, pk, ev, gdx_q, gdev, rec, S_pair):
         """Layer li's backward per pair: (pair scalars SC_pair, padded force/virial/ev GFV_pair)."""
         L, W = self.layers[li], self.layers[li]["W"]
+        sh0, sh1, r0, r1 = L["eff"]
         qk1, v1, qk2 = pk
         return c["bwd"](qk1, v1, qk2, ev, gdx_q, gdev, rec[0], rec[1], rec[3], *L["tabs"], *W[:3], *W[4:7], *L["V"],
-                        self.eng.cdeg, self.scal, self.eng.par, S_pair)
+                        self.eng.cdeg, self.scal, self.eng.par, S_pair,
+                        sh0=sh0, sh1=sh1, r0=r0, r1=r1)
 
     def use(self, nb):
         """The pair records (and pre-wrapped ordered positions, if present) of a build tuple,
@@ -1235,7 +1399,7 @@ class CudaKernels:
         gdxl, gdevl = self._post_bwd_local(li, kept, g_x, g_ev, fresh=fresh)
         return self.eng._halo_exchange(gdxl, gdevl)
 
-    def attention_backward(self, li, x_l, ev_l, Wst, Sp, gdx, gdev, f3, pos3, nbr, cnt, fresh=False, gdxl=None):
+    def attention_backward(self, li, x_l, ev_l, Wst, Sp, gdx, gdev, f3, pos3, nbr, cnt, fresh=False, gdxl=None, gdx_16=None):
         """(dE/dx_in, dE/dev, forces) of layer li from dE/d(its attention output), with the
         forward's filters per pair (Wst) and pair-indexed scores (Sp); pos3: layer 0 on tables
         only."""
@@ -1249,13 +1413,21 @@ class CudaKernels:
             el_in = self._elem_win if c["halo_H"] else eng.elem
             xt = eng._x_in(li, x_l, el_in)
             pk, psaved = self._proj_and_pack(li, xt)
-        SC, GFV = self._pair_backward(c, li, pk, ev_l, gdx, gdev, self._pp, Sp)
+        gdx_k = (gdx_16 if gdx_16 is not None else gdx.astype(jnp.float16)) if self.use_g16 else gdx
         qk1, _, qk2 = pk
+        row0 = _row_arg(eng._r0, eng._r0)
         is_tup = isinstance(f3, tuple)
         f_in = (jnp.stack(f3) if is_tup else f3).astype(jnp.float32)
+        SC, GFV = self._pair_backward(c, li, pk, ev_l, gdx_k, gdev, self._pp, Sp)
         nbr_in = self._nbr_w if c["halo_H"] else nbr
-        *g, gev, f = c["gather"](qk1, qk2, gdx, Wst, SC, GFV, gdev, f_in,
-                                 nbr_in, cnt, self._pp[2], _row_arg(eng._r0, eng._r0))
+        if (li > 0 and self._use_gather_proj and self.chunk is None and eng.P == 1
+                and eng.nl == eng.n and not c["halo_H"] and psaved[2]):
+            w_hi, w_lo = self._W_qkv_bwd[li]
+            gx, gev, f = c["gather_proj"](qk1, qk2, gdx_k, Wst, SC, GFV, gdev, f_in,
+                                          nbr_in, cnt, self._pp[2], psaved[1], w_hi, w_lo, gdx)
+            return gx, gev, (tuple(f) if is_tup else f)
+        *g, gev, f = c["gather"](qk1, qk2, gdx_k, Wst, SC, GFV, gdev, f_in,
+                                 nbr_in, cnt, self._pp[2], row0)
         f = tuple(f) if is_tup else f         # forces and the per-axis virial
         if li == 0:                           # no layer below takes dE/dx_in (_g_x_below)
             return gdx, gev, f
@@ -1280,9 +1452,19 @@ class CudaKernels:
             g_xin, gev, f3 = self.attention_backward(li, x_l, ev_l, kept[2], kept[3], gdx, gdev, f3, pos3, nbr, cnt,
                                                      gdxl=gdxl)
         else:
-            gdx, gdev = self.post_backward(li, kept, g_x, g_ev)
-            x_l, ev_l, gdx, gdev = jax.lax.optimization_barrier((x_l, ev_l, gdx, gdev))
-            g_xin, gev, f3 = self.attention_backward(li, x_l, ev_l, kept[2], kept[3], gdx, gdev, f3, pos3, nbr, cnt)
+            want_g16 = bool(self.use_g16 and (li > 0 or eng._l0 is None))
+            if want_g16:
+                gdx, gdev, gdx_16 = self.post_backward(li, kept, g_x, g_ev, want_g16=True)
+                if gdx_16 is not None:
+                    x_l, ev_l, gdx, gdx_16, gdev = jax.lax.optimization_barrier((x_l, ev_l, gdx, gdx_16, gdev))
+                else:
+                    x_l, ev_l, gdx, gdev = jax.lax.optimization_barrier((x_l, ev_l, gdx, gdev))
+            else:
+                gdx, gdev = self.post_backward(li, kept, g_x, g_ev)
+                gdx_16 = None
+                x_l, ev_l, gdx, gdev = jax.lax.optimization_barrier((x_l, ev_l, gdx, gdev))
+            g_xin, gev, f3 = self.attention_backward(li, x_l, ev_l, kept[2], kept[3], gdx, gdev, f3, pos3, nbr, cnt,
+                                                     gdx_16=gdx_16)
         if self._use_post_v2 and not self._staged_trace and li > 0:
             return g_xin, gev, f3
         return eng._g_x_below(li, g_xin), gev, f3
@@ -1322,14 +1504,15 @@ class CudaKernels:
         proj = eng._projections(li, carry[0] if inplace else x_l, range(5))
         pk = self._pack_proj(proj)
         qk1, _, qk2 = pk
+        gdx_k = gdx.astype(jnp.float16) if self.use_g16 else gdx
 
         def chunk(start, first_new, carry):
             g_xin, g_ev, f = carry
             row = _row_arg(start, first_new)
             rec = self._records(pos3, nbr, cnt, row, nc)
             S, Wst = self._pairs(c, li, pk, ev, rec)
-            SC, GFV = self._pair_backward(c, li, pk, ev, gdx, gdev, rec, S)
-            *g, g_ev, f = c["gather"](qk1, qk2, gdx, Wst, SC, GFV, g_ev, f, nbr, cnt, rec[2], row)
+            SC, GFV = self._pair_backward(c, li, pk, ev, gdx_k, gdev, rec, S)
+            *g, g_ev, f = c["gather"](qk1, qk2, gdx_k, Wst, SC, GFV, g_ev, f, nbr, cnt, rec[2], row)
             if li > 0:                        # layer 0's input is the constant embedding
                 rows = jax.lax.dynamic_slice_in_dim(g_xin if inplace else x_l, start, nc)
                 xt = eng._x_in(li, rows, jax.lax.dynamic_slice_in_dim(eng.elem, start, nc))
