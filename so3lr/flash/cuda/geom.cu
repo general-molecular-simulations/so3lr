@@ -176,7 +176,7 @@ struct EllSortParams {
   const int *order, *cell_start, *cell_of, *row0;
   int *nbr, *cnt, *lo, *hi;
   double rc2;
-  int n, nl, K, Kpow, NX, NY, NZ, KS;
+  int n, nl, K, Kpow, NX, NY, NZ, KS, local_out;
 };
 
 __device__ __forceinline__ int ell_unwrap(int c, int n, int KS, int& sh) {
@@ -388,7 +388,8 @@ __global__ void __launch_bounds__(ELL_WPB * 32, 4) ell_sort_kernel(EllSortParams
   const int lo_thr = r0 * C;
   const int hi_thr = a * C + (KS ? C0 : 0);
   int lo_c = 0, hi_c = 0;
-  int* dst = p.nbr + (size_t)a * K;
+  const int out_row = p.local_out ? al : a;
+  int* dst = p.nbr + (size_t)out_row * K;
   for (int i = lane; i < K; i += 32) {
     const int v = srow[i];
     dst[i] = v;
@@ -401,7 +402,7 @@ __global__ void __launch_bounds__(ELL_WPB * 32, 4) ell_sort_kernel(EllSortParams
     hi_c += __shfl_xor_sync(0xffffffff, hi_c, o);
   }
   if (lane == 0) {
-    p.cnt[a] = n_found;
+    p.cnt[out_row] = n_found;
     p.lo[al] = lo_c;
     p.hi[al] = hi_c;
   }
@@ -411,7 +412,8 @@ static ffi::Error EllSortImpl(cudaStream_t stream,
                               F64 px, F64 py, F64 pz, F64 px_o, F64 py_o, F64 pz_o, F32 pos_o, F64 box,
                               S32 order, S32 cell_start, S32 cell_of, S32 row0,
                               RS32 nbr, RS32 cnt, RS32 lo, RS32 hi,
-                              double rc2, int64_t NX, int64_t NY, int64_t NZ, int64_t K, int64_t NL, int64_t KS) {
+                              double rc2, int64_t NX, int64_t NY, int64_t NZ, int64_t K, int64_t NL, int64_t KS,
+                              int64_t local_out) {
   EllSortParams p{};
   p.px = px.typed_data(); p.py = py.typed_data(); p.pz = pz.typed_data();
   p.px_o = px_o.typed_data(); p.py_o = py_o.typed_data(); p.pz_o = pz_o.typed_data();
@@ -426,7 +428,8 @@ static ffi::Error EllSortImpl(cudaStream_t stream,
   while (kp < p.K) kp <<= 1;
   p.Kpow = kp;
   p.NX = (int)NX; p.NY = (int)NY; p.NZ = (int)NZ; p.KS = (int)KS;
-  if (p.nl < p.n) cudaMemsetAsync(p.cnt, 0, (size_t)p.n * sizeof(int), stream);
+  p.local_out = (int)local_out;
+  if (!p.local_out && p.nl < p.n) cudaMemsetAsync(p.cnt, 0, (size_t)p.n * sizeof(int), stream);
   const int grid = (p.nl + ELL_WPB - 1) / ELL_WPB;
   const size_t smem = (size_t)ELL_WPB * p.Kpow * sizeof(int);
   ell_sort_kernel<<<grid, ELL_WPB * 32, smem, stream>>>(p);
@@ -452,7 +455,7 @@ struct EllFilterParams {
   const int *nbr_skin, *cnt_skin, *row0;
   int *nbr, *cnt, *lo, *hi;
   double rc2;
-  int n, nl, K_skin, K;
+  int n, nl, K_skin, K, local_skin;
 };
 
 __global__ void __launch_bounds__(ELL_WPB * 32, 4) ell_filter_kernel(EllFilterParams p) {
@@ -471,9 +474,10 @@ __global__ void __launch_bounds__(ELL_WPB * 32, 4) ell_filter_kernel(EllFilterPa
   const double rc2 = p.rc2;
   const float rc2_lo = (float)(rc2 - 2e-2), rc2_hi = (float)(rc2 + 2e-2);
   const int K = p.K, K_skin = p.K_skin;
-  const int n_skin = min(p.cnt_skin[a], K_skin);
+  const int skin_row = p.local_skin ? al : a;
+  const int n_skin = min(p.cnt_skin[skin_row], K_skin);
 
-  const int* src = p.nbr_skin + (size_t)a * K_skin;
+  const int* src = p.nbr_skin + (size_t)skin_row * K_skin;
   int* dst = p.nbr + (size_t)a * K;
   int n_found = 0, lo_c = 0, hi_c = 0;
 
@@ -528,7 +532,7 @@ static ffi::Error EllFilterImpl(cudaStream_t stream,
                                 F64 px, F64 py, F64 pz, F64 box,
                                 S32 nbr_skin, S32 cnt_skin, S32 row0,
                                 RS32 nbr, RS32 cnt, RS32 lo, RS32 hi, RF32 pos_w,
-                                double rc2, int64_t K_skin, int64_t K, int64_t NL) {
+                                double rc2, int64_t K_skin, int64_t K, int64_t NL, int64_t local_skin) {
   EllFilterParams p{};
   p.px = px.typed_data(); p.py = py.typed_data(); p.pz = pz.typed_data(); p.box = box.typed_data();
   p.pos_w = reinterpret_cast<const float4*>(pos_w->typed_data());
@@ -536,7 +540,7 @@ static ffi::Error EllFilterImpl(cudaStream_t stream,
   p.nbr = nbr->typed_data(); p.cnt = cnt->typed_data(); p.lo = lo->typed_data(); p.hi = hi->typed_data();
   p.rc2 = rc2;
   p.n = (int)px.dimensions()[0]; p.nl = (int)NL;
-  p.K_skin = (int)K_skin; p.K = (int)K;
+  p.K_skin = (int)K_skin; p.K = (int)K; p.local_skin = (int)local_skin;
   if (p.n <= 0 || p.nl <= 0) return launch_status();
   ef_wrap_pos_f4<<<(p.n + 255) / 256, 256, 0, stream>>>(
       p.px, p.py, p.pz, p.box, reinterpret_cast<float4*>(pos_w->typed_data()), p.n);
@@ -930,7 +934,7 @@ SO3LR_FFI_HANDLER(EllSort, EllSortImpl,
         .Arg<S32>().Arg<S32>().Arg<S32>().Arg<S32>()
         .Ret<S32>().Ret<S32>().Ret<S32>().Ret<S32>()
         .Attr<double>("rc2").Attr<int64_t>("NX").Attr<int64_t>("NY").Attr<int64_t>("NZ")
-        .Attr<int64_t>("K").Attr<int64_t>("NL").Attr<int64_t>("KS"));
+        .Attr<int64_t>("K").Attr<int64_t>("NL").Attr<int64_t>("KS").Attr<int64_t>("local_out"));
 
 SO3LR_FFI_HANDLER(EllFilter, EllFilterImpl,
     ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>()
@@ -938,7 +942,7 @@ SO3LR_FFI_HANDLER(EllFilter, EllFilterImpl,
         .Arg<S32>().Arg<S32>().Arg<S32>()
         .Ret<S32>().Ret<S32>().Ret<S32>().Ret<S32>().Ret<F32>()
         .Attr<double>("rc2").Attr<int64_t>("K_skin").Attr<int64_t>("K")
-        .Attr<int64_t>("NL"));
+        .Attr<int64_t>("NL").Attr<int64_t>("local_skin"));
 
 SO3LR_FFI_HANDLER(PairPrepV2, PairPrepV2Impl,
     ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>()

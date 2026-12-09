@@ -5024,3 +5024,256 @@ def test_cuda_verlet_skin_exact_nvt_npt():
         eng_small.verlet_fn(skin=skin)
     with pytest.raises(ValueError):
         eng.verlet_fn(skin=10.0)
+
+
+@GPUS
+@CUDA
+def test_cuda_mgpu_slab_pme_mismatched_and_batched(monkeypatch):
+    """All-rank slab PME/P3M handles mismatched meshes (single-mesh slab), matched meshes
+    (batched 2-mesh slab on P >= 4), and dual-slab (slab_el + slab_dp), exercising both
+    windowed local+ghost gather (SO3LR_PME_WIN=auto) and full all_gather (SO3LR_PME_WIN=0)
+    without window overflow or rebuilds."""
+    ndev = len(jax.local_devices())
+    if ndev < 2:
+        pytest.skip("requires >= 2 GPUs")
+    atoms = _water((4, 4, 4))  # 12,288 atoms in uniform 49.6 A box -> halo on, no window overflow
+    R = jnp.asarray(atoms.get_positions(), jnp.float64)
+    monkeypatch.setattr(E, "_PME_SLAB_MIN_ELEMS", 64 ** 3)
+    P_test = 4 if ndev >= 4 else 2
+    cases = [
+        ("mismatched_p3m", (2.0, 1.55), (2.0, 3.0), True),    # 128^3 / 64^3: slab_el + non-slab dp
+        ("both_slab_pme",  (2.0, 0.7),  (2.0, 1.55), False),  # 256^3 / 128^3: slab_el + slab_dp
+    ]
+    if P_test >= 4:
+        cases.append(("matched_p3m", (2.0, 1.55), (2.0, 1.55), True))  # 128^3 / 128^3: batched 2-mesh slab
+    for label, pel, pdp, bs in cases:
+        pme_kw = dict(pme_electrostatics=pel, pme_dispersion=pdp,
+                      pme_bspline=bs, remove_net_force=True)
+        ref = _engine("so3lr-tauri-m-2606", atoms, "float32", devices=1, keep_attention=True,
+                      kernels="cuda", kernel_precision="strict", **pme_kw)
+        e_ref, f_ref, w_ref = ref.energy_forces_strain(R, diag=True)
+        for win_flag in ("auto", "0"):
+            monkeypatch.setenv("SO3LR_PME_WIN", win_flag)
+            eng = _engine("so3lr-tauri-m-2606", atoms, "float32", devices=P_test, keep_attention=True,
+                          kernels="cuda", kernel_precision="strict", **pme_kw)
+            assert eng.halo_H > 0, f"{label}: expected slab halo active"
+            builds_before = eng.builds
+            e, f, w = eng.energy_forces_strain(R, diag=True)
+            assert eng.builds == builds_before, f"{label} win={win_flag}: unexpected overflow rebuild"
+            if win_flag == "auto":
+                assert not eng._no_pme_win, f"{label}: windowed slab-PME gather overflowed"
+            _check(f"{label} win={win_flag} E", e, e_ref, 2e-6)
+            _check(f"{label} win={win_flag} F", f, f_ref, 5e-5)
+            _check(f"{label} win={win_flag} W", w, w_ref, 5e-5)
+
+
+@GPUS
+@CUDA
+def test_cuda_mgpu_fast_kernels_and_fp16_halo():
+    """Multi-GPU fast CUDA path with slab halo active enables FusedPostV2, FusedHeadsFolded,
+    BwdGatherProj, and FP16 backward gdx halo exchange (both F=128 tauri-m with odd N and
+    F=256 tauri-l), matching 1-GPU fast accuracy bounds."""
+    if len(jax.local_devices()) < 2:
+        pytest.skip("requires >= 2 GPUs")
+    pme_kw = dict(pme_electrostatics=(2.0, 1.55), pme_dispersion=(2.0, 3.0),
+                  pme_bspline=True, remove_net_force=True)
+    # Long axis 74.4 A ensures halo_H > 0 at P=2 for both tauri-m and tauri-l cutoffs; odd N.
+    atoms = _water((6, 3, 3))[:-3]
+    R = jnp.asarray(atoms.get_positions(), jnp.float64)
+    for model, expect_v2 in (("so3lr-tauri-m-2606", True), ("so3lr-tauri-l-2606", False)):
+        _skip_without_tiles(model)
+        ref = _engine(model, atoms, "float32", devices=1, keep_attention=True,
+                      kernels="cuda", kernel_precision="fast", **pme_kw)
+        e_ref, f_ref, w_ref = ref.energy_forces_strain(R, diag=True)
+        eng = _engine(model, atoms, "float32", devices=2, keep_attention=True,
+                      kernels="cuda", kernel_precision="fast", **pme_kw)
+        assert eng.halo_H > 0, f"{model}: expected slab halo active in fast P=2 test"
+        ck = eng.cuda_kernels
+        assert ck.use_g16 is True
+        assert ck._use_post_v2 is expect_v2
+        assert ck._use_folded_heads is expect_v2
+        assert ck._use_gather_proj is expect_v2
+        e, f, w = eng.energy_forces_strain(R, diag=True)
+        _check(f"{model} fast P=2 E", e, e_ref, 2e-5)
+        f_rms = float(np.sqrt(np.mean((np.asarray(f, np.float64) - np.asarray(f_ref, np.float64)) ** 2)))
+        assert f_rms < 5e-4, f"{model} fast P=2 dF_rms={f_rms:.2e}"
+        _check(f"{model} fast P=2 W", w, w_ref, 5e-4)
+
+
+@GPUS
+@CUDA
+def test_cuda_mgpu_verlet_skin_and_respa():
+    """Multi-GPU exact Verlet neighbor-list skin (compact P-sharded skin table, reuse +
+    rebuild + box scaling, halo active) and multi-GPU single-VJP symplectic r-RESPA-4 (both
+    strict and fast, odd N) match fresh-grid multi-GPU forces and exact single-VJP identities."""
+    ndev = len(jax.local_devices())
+    if ndev < 2:
+        pytest.skip("requires >= 2 GPUs")
+    P_test = 4 if ndev >= 4 else 2
+    atoms = _water((max(6, 2 * P_test), 3, 3))[:-5]  # odd N with halo active at P=2 and P=4
+    R0 = jnp.asarray(atoms.get_positions(), jnp.float64)
+    pme_kw = dict(pme_electrostatics=(2.0, 1.55), pme_dispersion=(2.0, 3.0),
+                  pme_bspline=True, remove_net_force=True)
+    rng = np.random.default_rng(19)
+    for prec in ("strict", "fast"):
+        eng = _engine("so3lr-tauri-m-2606", atoms, "float32", devices=P_test, keep_attention=True,
+                      kernels="cuda", kernel_precision=prec, box_margin=0.03, **pme_kw)
+        assert eng.halo_H > 0, "expected slab halo active in multi-GPU Verlet/r-RESPA test"
+        L0 = eng.box.astype(jnp.float64)
+        R_r, L_r = eng._rep(R0), eng._rep(L0)
+        vl = eng.verlet_init(R_r, L_r, skin=0.8)
+        assert eng.halo_H > 0
+        assert vl[4].addressable_shards[0].data.shape[0] == eng.nl
+        assert vl[5].addressable_shards[0].data.shape == (eng.nl,)
+        eval_vl = eng.verlet_fn(skin=0.8)
+
+        # Cache hit + box scale + forced rebuild
+        R_cur, L_cur = R0, L0
+        for amp, sc, want_reb in ((0.0, 1.0, False), (0.04, 1.004, False), (0.35, 1.0, True)):
+            if amp > 0:
+                R_cur = jnp.mod(R_cur + jnp.asarray(rng.uniform(-amp, amp, R0.shape), jnp.float64), L_cur)
+            if sc != 1.0:
+                R_cur, L_cur = R_cur * sc, L_cur * sc
+            Rr, Lr = eng._rep(R_cur), eng._rep(L_cur)
+            e_ref, f_ref, o_ref, _ = eng._jit(Rr, Lr)
+            e_vl, f_vl, o_vl, _, vl_new = eval_vl(Rr, Lr, vl)
+            assert int(o_ref) == 0 and int(o_vl) == 0
+            assert (not bool(jnp.array_equal(vl[0], vl_new[0]))) is want_reb
+            vl = vl_new
+            tol_rms = 2e-5 if prec == "strict" else 5e-4
+            f_rms = float(np.sqrt(np.mean((np.asarray(f_vl, np.float64) - np.asarray(f_ref, np.float64)) ** 2)))
+            assert f_rms < tol_rms, f"mgpu skin {prec} dF_rms={f_rms:.2e}"
+
+        # Multi-GPU single-VJP r-RESPA-4 identity (with Verlet skin)
+        mf = eng.respa_mean_field(R_r, L_r, move_self_bg=True)
+        e_ex, f_ex, _, _ = eng._jit(R_r, L_r)
+        vl0 = eng.verlet_init(R_r, L_r, skin=0.8)
+        ef, ec = eng.respa_verlet_fns(n_respa=4, skin=0.8, move_self_bg=True)
+        _, f_f, ov_f, _, vl1 = ef(R_r, L_r, mf, vl0)
+        e_c, f_c, ov_c, _, _ = ec(R_r, L_r, mf, vl1)
+        assert int(ov_f) == 0 and int(ov_c) == 0
+        _check(f"mgpu respa {prec} E", e_c, e_ex, 2e-6 if prec == "strict" else 5e-5)
+        f_exp = np.asarray(f_f, np.float64) + 4.0 * (np.asarray(f_ex, np.float64) - np.asarray(f_f, np.float64))
+        id_rms = float(np.sqrt(np.mean((np.asarray(f_c, np.float64) - f_exp) ** 2)))
+        assert id_rms < (5e-5 if prec == "strict" else 1e-3), f"mgpu respa {prec} id_rms={id_rms:.2e}"
+
+
+@GPUS
+@CUDA
+def test_domains_lean_shard_map_parity_and_budget(monkeypatch):
+    """FlashDomains lean recompute-in-Sweep-3 shard_map (forced via SO3LR_DOMAINS_LEAN=1,
+    auto-selected when k_dom saved states exceed memory budget while 1 domain fits, and
+    runtime OOM fallback from kept to lean) matches FlashSO3LR in both strict and fast modes."""
+    from so3lr.flash import domains as domains_mod
+    from so3lr.flash.domains import FlashDomains
+    if len(jax.local_devices()) < 2:
+        pytest.skip("requires >= 2 GPUs")
+    atoms = _water((6, 3, 3))
+    params, statics = _load_params_cached("so3lr-tauri-m-2606", "float32", 10.0)
+    args = (params, statics, atoms.get_atomic_numbers(), np.asarray(atoms.cell[:]))
+    R = jnp.asarray(atoms.get_positions(), jnp.float64)
+    ref_K, ref_l0 = 64, True
+    er_strict = fr_strict = None
+    for prec in ("strict", "fast"):
+        ref = E.FlashSO3LR(*args, keep_attention=True, kernel_precision=prec)
+        er, fr = ref.energy_forces(R)
+        if prec == "strict":
+            ref_K, ref_l0 = max(ref.K, 64), (ref._l0 is not None)
+            er_strict, fr_strict = er, fr
+        monkeypatch.setenv("SO3LR_DOMAINS_SHARD_MAP", "1")
+        monkeypatch.setenv("SO3LR_DOMAINS_LEAN", "1")
+        dom = FlashDomains(*args, splits=(4, 1, 1), devices=2, keep_attention=True, kernel_precision=prec)
+        try:
+            e, f = dom.energy_forces(R)
+            assert dom._sm is not None and dom._sm["mode"] == "lean"
+            _check(f"domains lean {prec} E", e, er, 2e-6 if prec == "strict" else 5e-5)
+            f_rms = float(np.sqrt(np.mean((np.asarray(f, np.float64) - np.asarray(fr, np.float64)) ** 2)))
+            assert f_rms < (5e-5 if prec == "strict" else 5e-4)
+        finally:
+            dom.close()
+
+    # Auto budget switch: k_dom=2 doesn't fit kept (2.33 * one_state) but fits lean (1.33 * one_state).
+    # Pin _free_bytes() to a fixed constant so the budget does not shift after eng1 is built.
+    monkeypatch.setenv("SO3LR_DOMAINS_LEAN", "auto")
+    from so3lr.flash.cuda import saved_state_bytes
+    from so3lr.flash import md as flash_md
+    fixed_free = flash_md._free_bytes()
+    monkeypatch.setattr(flash_md, "_free_bytes", lambda: fixed_free)
+    dom_auto = FlashDomains(*args, splits=(4, 1, 1), devices=2, keep_attention=True, kernel_precision="strict")
+    counts_loc, _ = dom_auto._measure_counts_on_dev0(R)
+    n_pad1 = domains_mod._pad(max(counts_loc))
+    one_s = saved_state_bytes(n_pad1, ref_K, statics, "strict", ref_l0)
+    monkeypatch.setattr(domains_mod, "_DOMAINS_STATE_MEM_FRAC", (1.8 * one_s) / fixed_free)
+    try:
+        e_a, f_a = dom_auto.energy_forces(R)
+        assert dom_auto._sm is not None and dom_auto._sm["mode"] == "lean"
+    finally:
+        dom_auto.close()
+
+    # Runtime OOM fallback: kept shard_map hitting RESOURCE_EXHAUSTED rebuilds in lean mode.
+    monkeypatch.setattr(domains_mod, "_DOMAINS_STATE_MEM_FRAC", 0.60)
+    dom_oom = FlashDomains(*args, splits=(4, 1, 1), devices=2, keep_attention=True, kernel_precision="strict")
+    try:
+        counts_loc, counts_lr = dom_oom._measure_counts_on_dev0(R)
+        sm0 = dom_oom._build_shard_map(R, counts_loc, counts_lr)
+        assert sm0 is not None and sm0["mode"] == "kept"
+
+        def _boom(*_a, **_kw):
+            raise RuntimeError("RESOURCE_EXHAUSTED: Out of memory")
+
+        dom_oom._sm["fn"] = _boom
+        e_o, f_o = dom_oom.energy_forces(R)
+        assert dom_oom._sm is not None and dom_oom._sm["mode"] == "lean"
+        _check("domains oom->lean E", e_o, er_strict, 2e-6)
+        f_rms = float(np.sqrt(np.mean((np.asarray(f_o, np.float64) - np.asarray(fr_strict, np.float64)) ** 2)))
+        assert f_rms < 5e-5
+    finally:
+        dom_oom.close()
+
+
+@GPUS
+@CUDA
+def test_mgpu_md_verlet_skin_and_respa_driver(tmp_path, monkeypatch):
+    """End-to-end perform_md_flash on flash_devices=2 with verlet_skin + respa_lr (NVT +
+    checkpoint restart) and NPT + verlet_skin compiles the cycle loop once (cache_size == 1)."""
+    from ase.io import write
+    from so3lr.cli.so3lr_cli import YAML_DEFAULTS
+    from so3lr.flash import md as fmd
+    atoms = _water((6, 3, 3))  # 74.4 A long axis keeps halo_H > 0 with rc + skin at P=2
+    inp = tmp_path / "water.xyz"
+    write(inp, atoms)
+    base = dict(
+        YAML_DEFAULTS,
+        input_file=str(inp), output_format="hdf5",
+        model_path="so3lr-tauri-m-2606", precision="mixed",
+        md_dt=0.0005, md_T=300.0, md_cycles=2, md_steps=4, save_buffer=2,
+        relax_before_run=False, flash_devices=2, flash_kernels="cuda",
+        kspace_electrostatics="p3m", kspace_dispersion="pme",
+        lr_cutoff=12.0, seed=3, overwrite=True,
+    )
+    # 1) NVT + verlet_skin + respa_lr=2 + checkpoint restart
+    ckpt = tmp_path / "respa_ckpt.npz"
+    captured = []
+    orig_build = fmd.build_engine
+    monkeypatch.setattr(fmd, "build_engine", lambda *a, **kw: (captured.append(orig_build(*a, **kw)[0]) or (captured[-1], False)))
+    fmd.perform_md_flash(dict(
+        base, ensemble="nvt", verlet_skin=0.8, respa_lr=2,
+        output_file=str(tmp_path / "nvt1.hdf5"), log_file=str(tmp_path / "nvt1.log"),
+        restart_save_path=str(ckpt),
+    ))
+    assert ckpt.exists() and len(captured) == 1
+    loop_key = (("respa", True), 2)
+    assert loop_key in captured[0].loops and captured[0].loops[loop_key]._cache_size() == 1
+    # Restart from checkpoint on flash_devices=2
+    fmd.perform_md_flash(dict(
+        base, ensemble="nvt", verlet_skin=0.8, respa_lr=2, md_cycles=1,
+        output_file=str(tmp_path / "nvt2.hdf5"), log_file=str(tmp_path / "nvt2.log"),
+        restart_load_path=str(ckpt),
+    ), restart=True)
+    # 2) NPT + verlet_skin=0.8 on flash_devices=2
+    fmd.perform_md_flash(dict(
+        base, ensemble="npt", md_P=1.0, verlet_skin=0.8,
+        output_file=str(tmp_path / "npt.hdf5"), log_file=str(tmp_path / "npt.log"),
+    ))
+    npt_key = (("npt", True), 4)
+    assert npt_key in captured[-1].loops and captured[-1].loops[npt_key]._cache_size() == 1

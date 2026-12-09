@@ -1175,7 +1175,7 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
     if respa_lr > 1:
         R_init, L_init = cartesian(state)
         if saved_respa_mf is not None:
-            respa_mf[0] = tuple(jnp.asarray(row) for row in saved_respa_mf)
+            respa_mf[0] = replicated(eng, tuple(jnp.asarray(row) for row in saved_respa_mf))
         else:
             respa_mf[0] = eng.respa_mean_field(R_init, None if vacuum else L_init, move_self_bg=True)
         _, F_comb0, _ = eval_comb_now(R_init, L_init, update_vl=True)

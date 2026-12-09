@@ -250,7 +250,9 @@ def test_verlet_skin_and_respa_settings_and_cli(tmp_path, monkeypatch):
     assert check.settings_problem(dict(base, verlet_skin=0.8)) is None
     assert check.settings_problem(dict(base, respa_lr=2)) is None
     assert "CUDA" in check.settings_problem(dict(base, verlet_skin=0.8, flash_kernels="pallas"))
-    assert "one GPU" in check.settings_problem(dict(base, verlet_skin=0.8, flash_devices=2))
+    assert check.settings_problem(dict(base, verlet_skin=0.8, flash_devices=2)) is None
+    assert check.settings_problem(dict(base, respa_lr=2, flash_devices=2)) is None
+    assert "CUDA" in check.settings_problem(dict(base, respa_lr=2, flash_devices=2, flash_kernels="pallas"))
     assert "enhanced sampling" in check.settings_problem(dict(base, verlet_skin=0.8, do_enhanced_sampling=True))
     assert "flash_mode fast" in check.settings_problem(dict(base, verlet_skin=0.8, flash_mode="lean"))
     assert "MTK" in check.settings_problem(dict(base, ensemble="npt", respa_lr=2))

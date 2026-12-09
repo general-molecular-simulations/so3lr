@@ -3172,12 +3172,12 @@ struct GatherProjParams {
   const __half *__restrict__ Wst;
   const float *__restrict__ SC_pair, *__restrict__ GFV_pair;
   const float *__restrict__ gev_in, *__restrict__ f_in;
-  const int *__restrict__ nbr, *__restrict__ cnt, *__restrict__ PIDX;
+  const int *__restrict__ nbr, *__restrict__ cnt, *__restrict__ PIDX, *__restrict__ row0;
   const float *__restrict__ inv_rms;
   const __half *__restrict__ W_bwd_hi, *__restrict__ W_bwd_lo;
   const float *__restrict__ gdx_add;
   float *__restrict__ gx_out, *__restrict__ gev_out, *__restrict__ f_out;
-  int n, K, pmax, KS, do_norm;
+  int n, K, nl, pmax, KS, halo_H, local_ev, local_out, do_norm;
 };
 
 constexpr int GP_STR_H = 40;
@@ -3227,10 +3227,13 @@ __global__ void __launch_bounds__(GW_BWD * 32, GMINBLK) bwd_gather_proj(GatherPr
   static_assert(F == 128 && GW_BWD == 8, "bwd_gather_proj targets NH=4 (F=128) with 8 warps/CTA");
   __shared__ BwdGatherProjSmem sm;
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-  const int a = (int)blockIdx.x * 8 + warp;
-  const bool live = (a < p.n);
+  const int r0 = p.row0[0];
+  const int al = (int)blockIdx.x * 8 + warp;
+  const int a = r0 + al;
+  const bool live = (al < p.nl && a < p.n);
   const int n_a = live ? min(p.cnt[a], p.K) : 0;
-  const size_t nrow = (size_t)a * p.K;
+  const size_t nrow = (size_t)(p.halo_H ? al : a) * p.K;
+  const size_t srow = (size_t)al * p.K;
   const int h = lane >> 3, sub8 = lane & 7, f_base = h * 32 + sub8 * 4;
   const int sc_off = h * SC_STR + sub8, sh_base = h * 8;
   const int wst_lane_off = (sub8 & 3) * 8 + (sub8 >> 2) * 4;
@@ -3257,9 +3260,9 @@ __global__ void __launch_bounds__(GW_BWD * 32, GMINBLK) bwd_gather_proj(GatherPr
     float sc_l[GUNROLL];
 #pragma unroll
     for (int u = 0; u < GUNROLL; ++u) {
-      const size_t slu = nrow + c + u;
-      b[u] = edge_atom(__ldg(p.nbr + slu), p.KS);
-      const int p_raw = __ldg(p.PIDX + slu);
+      const size_t nu = nrow + c + u;
+      b[u] = p.halo_H ? __ldg(p.nbr + nu) : edge_atom(__ldg(p.nbr + nu), p.KS);
+      const int p_raw = __ldg(p.PIDX + srow + c + u);
       rev[u] = (p_raw < 0); pq[u] = rev[u] ? ~p_raw : p_raw;
       sc_l[u] = (sub8 < 6) ? __ldg(p.SC_pair + (size_t)pq[u] * NSCP + sc_off) : 0.f;
     }
@@ -3328,9 +3331,8 @@ __global__ void __launch_bounds__(GW_BWD * 32, GMINBLK) bwd_gather_proj(GatherPr
   }
 #pragma unroll 1
   for (; c < n_a; ++c) {
-    const size_t slu = nrow + c;
-    const int b = edge_atom(__ldg(p.nbr + slu), p.KS);
-    const int p_raw = __ldg(p.PIDX + slu);
+    const int b = p.halo_H ? __ldg(p.nbr + nrow + c) : edge_atom(__ldg(p.nbr + nrow + c), p.KS);
+    const int p_raw = __ldg(p.PIDX + srow + c);
     const bool rev = (p_raw < 0);
     const int pq = rev ? ~p_raw : p_raw;
     const float sc_l = (sub8 < 6) ? __ldg(p.SC_pair + (size_t)pq * NSCP + sc_off) : 0.f;
@@ -3369,7 +3371,9 @@ __global__ void __launch_bounds__(GW_BWD * 32, GMINBLK) bwd_gather_proj(GatherPr
   }
 
   if (live) {
-    if (my_m < M) p.gev_out[(size_t)a * M + my_m] = p.gev_in[(size_t)a * M + my_m] + sv;
+    const int gev_in_row = p.halo_H ? (p.halo_H + al) : a;
+    const int gev_out_row = p.local_ev ? al : a;
+    if (my_m < M) p.gev_out[(size_t)gev_out_row * M + my_m] = p.gev_in[(size_t)gev_in_row * M + my_m] + sv;
     else if (my_m < M + NFW) p.f_out[(size_t)(my_m - M) * p.n + a] = p.f_in[(size_t)(my_m - M) * p.n + a] + sv;
   }
 
@@ -3418,17 +3422,18 @@ __global__ void __launch_bounds__(GW_BWD * 32, GMINBLK) bwd_gather_proj(GatherPr
     mma_m(m, g0, g1, g2, g3, c0_qk, c1_qk);
   };
 
+  const int a_w = p.halo_H ? (p.halo_H + al) : a;
   const float4 ir_v = (live && p.do_norm)
-      ? __ldg(reinterpret_cast<const float4*>(p.inv_rms + ((size_t)a * NH + h) * 4))
+      ? __ldg(reinterpret_cast<const float4*>(p.inv_rms + ((size_t)a_w * NH + h) * 4))
       : make_float4(1.f, 1.f, 1.f, 1.f);
   const uint4 qk1_a = (live && p.do_norm)
-      ? __ldg(reinterpret_cast<const uint4*>(p.qk1 + (size_t)a * (2 * F) + f_base * 2))
+      ? __ldg(reinterpret_cast<const uint4*>(p.qk1 + (size_t)a_w * (2 * F) + f_base * 2))
       : make_uint4(0u, 0u, 0u, 0u);
   run_qk_m(0, qk1_a.x, qk1_a.y, ir_v.x);
   run_qk_m(1, qk1_a.z, qk1_a.w, ir_v.y);
   mma_m(2, acc[2][0], acc[2][1], acc[2][2], acc[2][3], c0_v, c1_v);
   const uint4 qk2_a = (live && p.do_norm)
-      ? __ldg(reinterpret_cast<const uint4*>(p.qk2 + (size_t)a * (2 * F) + f_base * 2))
+      ? __ldg(reinterpret_cast<const uint4*>(p.qk2 + (size_t)a_w * (2 * F) + f_base * 2))
       : make_uint4(0u, 0u, 0u, 0u);
   run_qk_m(3, qk2_a.x, qk2_a.y, ir_v.z);
   run_qk_m(4, qk2_a.z, qk2_a.w, ir_v.w);
@@ -3442,7 +3447,8 @@ __global__ void __launch_bounds__(GW_BWD * 32, GMINBLK) bwd_gather_proj(GatherPr
 
   if (live) {
     const int c4 = lane << 2;
-    const size_t off = (size_t)a * F + c4;
+    const int out_row = p.local_out ? al : a;
+    const size_t off = (size_t)out_row * F + c4;
     const float4 s = *reinterpret_cast<const float4*>(&sm.out[warp][c4]);
     const float4 d = __ldg(reinterpret_cast<const float4*>(p.gdx_add + off));
     *reinterpret_cast<float4*>(p.gx_out + off) = make_float4(s.x + d.x, s.y + d.y, s.z + d.z, s.w + d.w);
@@ -3648,10 +3654,10 @@ static ffi::Error GatherProjImpl(
     cudaStream_t stream,
     ffi::Buffer<QK_FFI_T> qk1, ffi::Buffer<QK_FFI_T> qk2, ffi::Buffer<GX_FFI_T> gdx,
     ffi::Buffer<WST_FFI_T> Wst, F32 SC_pair, F32 GFV_pair,
-    F32 gev_in, F32 f_in, S32 nbr, S32 cnt, S32 PIDX,
+    F32 gev_in, F32 f_in, S32 nbr, S32 cnt, S32 PIDX, S32 row0,
     F32 inv_rms, ffi::Buffer<ffi::F16> W_bwd_hi, ffi::Buffer<ffi::F16> W_bwd_lo, F32 gdx_add,
     RF32 gx_out, RF32 gev_out, RF32 f_out,
-    int64_t P, int64_t KS, int64_t do_norm) {
+    int64_t P, int64_t NL, int64_t KS, int64_t halo_H, int64_t local_ev, int64_t local_out, int64_t do_norm) {
 #if VNH == 4 && QK16 && (WST_FMT == 1) && (GSPLIT == 1)
   auto d = nbr.dimensions();
   GatherProjParams p{reinterpret_cast<const __half*>(qk1.typed_data()),
@@ -3660,21 +3666,22 @@ static ffi::Error GatherProjImpl(
                      reinterpret_cast<const __half*>(Wst.typed_data()),
                      SC_pair.typed_data(), GFV_pair.typed_data(),
                      gev_in.typed_data(), f_in.typed_data(),
-                     nbr.typed_data(), cnt.typed_data(), PIDX.typed_data(),
+                     nbr.typed_data(), cnt.typed_data(), PIDX.typed_data(), row0.typed_data(),
                      inv_rms.typed_data(),
                      reinterpret_cast<const __half*>(W_bwd_hi.typed_data()),
                      reinterpret_cast<const __half*>(W_bwd_lo.typed_data()),
                      gdx_add.typed_data(),
                      gx_out->typed_data(), gev_out->typed_data(), f_out->typed_data(),
-                     (int)d[0], (int)d[1], (int)P, (int)KS, (int)do_norm};
+                     (int)cnt.dimensions()[0], (int)d[1], (int)NL, (int)P, (int)KS,
+                     (int)halo_H, (int)local_ev, (int)local_out, (int)do_norm};
   maybe_init_bwd_smem(stream);
-  bwd_gather_proj<<<(p.n + 7) / 8, GW_BWD * 32, 0, stream>>>(p);
+  bwd_gather_proj<<<(p.nl + 7) / 8, GW_BWD * 32, 0, stream>>>(p);
   return launch_status();
 #else
   (void)stream; (void)qk1; (void)qk2; (void)gdx; (void)Wst; (void)SC_pair; (void)GFV_pair;
-  (void)gev_in; (void)f_in; (void)nbr; (void)cnt; (void)PIDX; (void)inv_rms;
+  (void)gev_in; (void)f_in; (void)nbr; (void)cnt; (void)PIDX; (void)row0; (void)inv_rms;
   (void)W_bwd_hi; (void)W_bwd_lo; (void)gdx_add; (void)gx_out; (void)gev_out; (void)f_out;
-  (void)P; (void)KS; (void)do_norm;
+  (void)P; (void)NL; (void)KS; (void)halo_H; (void)local_ev; (void)local_out; (void)do_norm;
   return ffi::Error::InvalidArgument("BwdGatherProj requires NH=4, QK16=1, WST_FMT=1, GSPLIT=1");
 #endif
 }
@@ -3683,7 +3690,8 @@ SO3LR_FFI_HANDLER(BwdGatherProj, GatherProjImpl,
     ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>()
         .Arg<ffi::Buffer<QK_FFI_T>>().Arg<ffi::Buffer<QK_FFI_T>>().Arg<ffi::Buffer<GX_FFI_T>>()
         .Arg<ffi::Buffer<WST_FFI_T>>().Arg<F32>().Arg<F32>()
-        .Arg<F32>().Arg<F32>().Arg<S32>().Arg<S32>().Arg<S32>()
+        .Arg<F32>().Arg<F32>().Arg<S32>().Arg<S32>().Arg<S32>().Arg<S32>()
         .Arg<F32>().Arg<ffi::Buffer<ffi::F16>>().Arg<ffi::Buffer<ffi::F16>>().Arg<F32>()
         .Ret<F32>().Ret<F32>().Ret<F32>()
-        .Attr<int64_t>("P").Attr<int64_t>("KS").Attr<int64_t>("do_norm"));
+        .Attr<int64_t>("P").Attr<int64_t>("NL").Attr<int64_t>("KS").Attr<int64_t>("halo_H")
+        .Attr<int64_t>("local_ev").Attr<int64_t>("local_out").Attr<int64_t>("do_norm"));
