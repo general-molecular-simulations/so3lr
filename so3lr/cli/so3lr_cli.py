@@ -21,7 +21,8 @@ from .. import __version__
 from ..finetuning_strategies import FINETUNING_STRATEGY_NAMES, REMOVED_FINETUNING_STRATEGIES
 from ..md_observables import MD_OBSERVABLES
 from ..md_settings_validation import (
-    DEFAULT_PRECISION, DEFAULT_PRESSURE, PRECISIONS, load_settings_yaml, resolve_ensemble, validate_md_counts)
+    DEFAULT_PRECISION, DEFAULT_PRESSURE, PRECISIONS, load_settings_yaml, normalize_respa_lr,
+    normalize_verlet_skin, resolve_ensemble, validate_md_counts)
 from ..flash.check import ENGINES, FLASH_MODES, KERNELS, prepare_cpu_engine, reserve_gpu
 # Import-cheap (standard library only); the --model help is built from it so the
 # listed names and the default cannot go stale when a release lands.
@@ -388,6 +389,15 @@ def common_md_options(f: Callable) -> Callable:
                           'The names zbl_repulsion (legacy so3lr) and nlh_repulsion '
                           '(so3lr-tauri-s/m/l) are the same quantity under the two '
                           'model generations\' output keys. [default: none]')(f)
+    f = click.option('--verlet-skin', 'verlet_skin', default=None, type=click.FloatRange(min=0.0),
+                     help='Exact Verlet neighbor-list skin in Å (flash CUDA kernels, single GPU; e.g. 0.8): '
+                          'caches sorted short-range skin lists and rebuilds automatically on displacement or '
+                          'box drift (exact neighbor set; forces match a fresh build up to float rounding). '
+                          '0 or omitted: off. [default: off]')(f)
+    f = click.option('--respa-lr', 'respa_lr', default=None, type=click.IntRange(min=1),
+                     help='Single-VJP symplectic r-RESPA interval for long-range + PME forces (flash GPU engine, '
+                          'single GPU; e.g. 2, 3, 4; requires --md-steps divisible by --respa-lr; NVE/NVT/Langevin). '
+                          '1 or omitted: off. [default: 1]')(f)
     f = click.option('--help', '-h', is_flag=True, help='Show command help.')(f)
     return f
 
@@ -703,6 +713,7 @@ KNOWN_YAML_KEYS_EXTRA: set = {
     'force_convergence',
     # flash engine
     'engine', 'flash_mode', 'flash_mixed', 'flash_devices', 'flash_kernels',
+    'verlet_skin', 'respa_lr',
     # retired: a value raises with what replaced it (md_settings_validation.resolve_precision)
     'md_precision',
     # Eval keys (allowed in the same YAML even though `so3lr eval` does not use
@@ -1291,6 +1302,13 @@ def log_simulation_settings(s: Dict[str, Any], long_range_note: str = '') -> Non
         logger.info(f"Center of Mass Motion Removal: {s.get('langevin_removecmmotion', DEFAULT_LANGEVIN_REMOVECMMOTION)}")
         _gamma = 1.0 / (dt_ps * s.get('langevin_thermo', DEFAULT_LANGEVIN_THERMO))
         logger.info(f"Langevin friction (gamma): {_gamma:.4g} 1/ps")
+    verlet_skin = normalize_verlet_skin(s.get('verlet_skin'))
+    if verlet_skin is not None:
+        logger.info(f"Verlet skin:               {verlet_skin:g} Å (exact CUDA skin cache)")
+    respa_lr = normalize_respa_lr(s.get('respa_lr'))
+    if respa_lr > 1:
+        logger.info(f"r-RESPA long-range:        every {respa_lr} steps "
+                    f"(outer dt = {respa_lr * dt_fs:.4g} fs)")
     logger.info(f"Random seed:               {s.get('seed', DEFAULT_SEED)}")
     logger.info(f"Observables:               {s.get('observables', DEFAULT_OBSERVABLES)}")
     if s.get('restart_load_path'):
@@ -1392,6 +1410,9 @@ def run_md_simulation(
     flash_mixed: Optional[bool] = None,
     flash_devices: int = 1,
     flash_kernels: str = 'auto',
+    # flash exact Verlet skin and symplectic r-RESPA long-range splitting
+    verlet_skin: Optional[float] = None,
+    respa_lr: Optional[int] = None,
 ) -> None:
     """Shared runner for NVT, NVT-Langevin, NPT, and NVE MD simulations."""
     if _help_or_require_input(help, **{'--input': input_file}):
@@ -1483,6 +1504,11 @@ def run_md_simulation(
     if ensemble == 'nvt-langevin':
         settings['langevin_removecmmotion'] = langevin_removecmmotion
         settings['langevin_thermo'] = langevin_thermo
+
+    if verlet_skin is not None and verlet_skin > 0:
+        settings['verlet_skin'] = verlet_skin
+    if respa_lr is not None and respa_lr > 1:
+        settings['respa_lr'] = respa_lr
 
     _refuse_existing_outputs(settings)
     _execute_md(settings, long_range_note=_resolve_long_range(settings, settings['input_file']))

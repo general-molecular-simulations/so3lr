@@ -20,7 +20,7 @@ import os
 
 import numpy as np
 
-from so3lr.md_settings_validation import normalize_npt_coupling
+from so3lr.md_settings_validation import normalize_npt_coupling, normalize_respa_lr, normalize_verlet_skin
 
 # NPT: the cell grid is laid out for a box this much smaller, so the box moves without
 # a compile (and is laid out again if it leaves the margin)
@@ -69,6 +69,8 @@ HANDLED = {
     "engine", "flash_mode", "flash_mixed", "flash_devices", "flash_kernels", "md_precision",
     "do_enhanced_sampling", "pysages_input", "restart_pysages_load_path", "restart_pysages_save_path",
     "buffer_size_multiplier_sr", "buffer_sr",       # the coordinationnumber CV's neighbour list
+    "verlet_skin",         # exact Verlet neighbor-list skin on CUDA flash kernels (md.py / engine.py)
+    "respa_lr",            # single-VJP symplectic r-RESPA long-range/PME splitting (md.py / engine.py)
 }
 # settings that only concern the neighbour-list engine, other commands sharing a settings
 # file (eval, tune-ewald), or act only together with a declined setting below (the
@@ -259,6 +261,10 @@ def cpu_problem(settings, atoms, task="md"):
         return "it has no enhanced sampling (PySAGES runs inside the flash engine's jitted loop)"
     if int(settings.get("flash_devices") or 1) > 1:
         return "it runs on the CPUs of one node (flash_devices is the flash engine's)"
+    if task == "md" and normalize_verlet_skin(settings.get("verlet_skin")) is not None:
+        return "verlet_skin requires CUDA flash kernels, not the CPU engine"
+    if task == "md" and normalize_respa_lr(settings.get("respa_lr")) > 1:
+        return "respa_lr requires the GPU flash engine, not the CPU engine"
     if task == "ase":
         import jax
         if jax.default_backend() != "cpu":
@@ -344,6 +350,30 @@ def settings_problem(settings, task="md"):
             normalize_npt_coupling(s.get("npt_coupling") or "isotropic")    # isotropic or semi-isotropic
         except ValueError:
             return f"its NPT is isotropic or semi-isotropic, not {s.get('npt_coupling')}"
+    # exact Verlet neighbor-list skin (CUDA flash kernels, single-GPU jitted fast mode)
+    skin = normalize_verlet_skin(s.get("verlet_skin")) if task == "md" else None
+    if skin is not None:
+        if not _off(s.get("do_enhanced_sampling")):
+            return "its verlet_skin does not run with enhanced sampling"
+        if int(s.get("flash_devices") or 1) > 1:
+            return "its verlet_skin runs on one GPU (flash_devices 1)"
+        if (s.get("flash_kernels") or "auto") == "pallas":
+            return "its verlet_skin requires CUDA kernels (flash_kernels auto or cuda)"
+        if (s.get("flash_mode") or "auto") not in ("auto", "fast"):
+            return f"its verlet_skin runs flash_mode fast, not {s.get('flash_mode')}"
+    # single-VJP symplectic r-RESPA long-range/PME splitting (single-GPU jitted fast mode)
+    respa = normalize_respa_lr(s.get("respa_lr")) if task == "md" else 1
+    if respa > 1:
+        if not _off(s.get("do_enhanced_sampling")):
+            return "its respa_lr does not run with enhanced sampling"
+        if int(s.get("flash_devices") or 1) > 1:
+            return "its respa_lr runs on one GPU (flash_devices 1)"
+        if not _off(s.get("fixed_atom_indices")):
+            return "its respa_lr does not run with fixed atoms"
+        if (s.get("flash_mode") or "auto") not in ("auto", "fast"):
+            return f"its respa_lr runs flash_mode fast, not {s.get('flash_mode')}"
+        if ens == "npt":
+            return "its respa_lr does not run with MTK NPT (MTK needs the full virial every step)"
     for key, nodes, allowed in (("kspace_electrostatics", "kspace_interp_nodes", ("pme", "p3m")),
                                 ("kspace_dispersion", "kspace_dispersion_interp_nodes", ("pme",))):
         method = s.get(key)
@@ -592,7 +622,15 @@ def structure_problem(settings, atoms, rc):
     cell = np.asarray(atoms.cell[:])
     if np.abs(cell - np.diag(np.diag(cell))).max() > 1e-9:
         return "it needs an orthorhombic box"
-    return grid_problem([float(v) for v in np.diag(_run_box(settings, cell))], rc, rc_lr, n=len(atoms))
+    run_L = [float(v) for v in np.diag(_run_box(settings, cell))]
+    problem = grid_problem(run_L, rc, rc_lr, n=len(atoms))
+    if problem:
+        return problem
+    skin = normalize_verlet_skin(settings.get("verlet_skin"))
+    if skin is not None and settings.get("ensemble") is not None and min(run_L) < 3.0 * (rc + skin):
+        return (f"verlet_skin {skin:g} A needs box sides at least 3 * (rc + skin) = "
+                f"{3.0 * (rc + skin):.2f} A (min side with NPT margin: {min(run_L):.2f} A)")
+    return None
 
 
 @functools.cache
