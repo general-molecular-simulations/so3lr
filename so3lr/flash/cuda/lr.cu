@@ -2,6 +2,8 @@
 //   - LongRangeFast3: 32-atom warp-tiled Newton's 3rd law + spherical cell narrowing (1.89x faster, 0 spills!)
 //   - LongRange: exact atom-centric fallback for small periodic-image boxes (IMG=1) or multi-GPU (nl < n)
 #include <cstdint>
+#include <cstdlib>
+#include <type_traits>
 
 #include "ffi_common.cuh"
 
@@ -369,9 +371,11 @@ struct Lr3BlockConst {
   float hx, hy, hz, inv_hx;
 };
 
-template <int STATIC_FLAGS, bool NEWTON = true>
+template <int STATIC_FLAGS, bool NEWTON = true, bool USE_SMEM = false>
 __device__ __forceinline__ void lr3_pair_newton(
-    const Lr3Params& p, const Lr3Const& C, const Lr3AtomA& A,
+    const Lr3Params& p, const Lr3Const& C,
+    const float4* __restrict__ sm_phi, const float4* __restrict__ sm_c6, const float4* __restrict__ sm_sw,
+    const Lr3AtomA& A,
     float qb, float al_b, float c6_b, float isq_c6_b,
     float dx, float dy, float dz, float r2,
     Lr3Acc& acc_i, float& e_j, float& gq_j, float& gal_j, float& gc6_j, float& fx_j, float& fy_j, float& fz_j) {
@@ -397,10 +401,32 @@ __device__ __forceinline__ void lr3_pair_newton(
   if constexpr (NEWTON) { e_j = 0.f; gq_j = 0.f; gal_j = 0.f; gc6_j = 0.f; }
   if (ELEC) {
     float phi, dphi;
-    lr3_hermite(p.phi_v, p.phi_d, ti, tu, C.phs, C.inv_phs, phi, dphi);
+    if constexpr (USE_SMEM) {
+      const float4 q = sm_phi[ti];
+      phi = fmaf(fmaf(fmaf(q.w, tu, q.z), tu, q.y), tu, q.x);
+      dphi = fmaf(fmaf(3.f * q.w, tu, 2.f * q.z), tu, q.y) * C.inv_phs;
+    } else {
+      lr3_hermite(p.phi_v, p.phi_d, ti, tu, C.phs, C.inv_phs, phi, dphi);
+    }
     if (FAR && r > C.rtab) {
       float f = 1.f, df = 0.f;
-      if (EL_SWITCH) switching_fn(r, 0.45f * C.rc, C.inv_elspan, f, df);
+      if (EL_SWITCH) {
+        if constexpr (USE_SMEM) {
+          const float on = 0.45f * C.rc;
+          if (r <= on) { f = 1.f; df = 0.f; }
+          else if (r >= C.rc) { f = 0.f; df = 0.f; }
+          else {
+            const float st = (r - on) * C.inv_elspan * 128.f;
+            const float sfi = fminf(fmaxf(floorf(st), 0.f), 127.f);
+            const float su = st - sfi;
+            const float4 q = sm_sw[(int)sfi];
+            f = fmaf(fmaf(fmaf(q.w, su, q.z), su, q.y), su, q.x);
+            df = fmaf(fmaf(3.f * q.w, su, 2.f * q.z), su, q.y) * (128.f * C.inv_elspan);
+          }
+        } else {
+          switching_fn(r, 0.45f * C.rc, C.inv_elspan, f, df);
+        }
+      }
       const float rmrc = r - C.rc;
       phi = inv_r - C.inv_rc - (1.f - f) * C.fc * rmrc;
       dphi = -inv_r * inv_r - (1.f - f) * C.fc + df * C.fc * rmrc;
@@ -473,7 +499,22 @@ __device__ __forceinline__ void lr3_pair_newton(
     const float dv_p = pp * fmaf(p6 * p2, t10, fmaf(p6, t8, p4 * t6));
 
     float w = 1.f, dw = 0.f;
-    if (DISP_SWITCH) switching_fn(r, C.dstart, C.inv_dspan, w, dw);
+    if (DISP_SWITCH) {
+      if constexpr (USE_SMEM) {
+        if (r <= C.dstart) { w = 1.f; dw = 0.f; }
+        else if (r >= C.rc) { w = 0.f; dw = 0.f; }
+        else {
+          const float st = (r - C.dstart) * C.inv_dspan * 128.f;
+          const float sfi = fminf(fmaxf(floorf(st), 0.f), 127.f);
+          const float su = st - sfi;
+          const float4 q = sm_sw[(int)sfi];
+          w = fmaf(fmaf(fmaf(q.w, su, q.z), su, q.y), su, q.x);
+          dw = fmaf(fmaf(3.f * q.w, su, 2.f * q.z), su, q.y) * (128.f * C.inv_dspan);
+        }
+      } else {
+        switching_fn(r, C.dstart, C.inv_dspan, w, dw);
+      }
+    }
     const float hw = C.hartree * w;
     const float sym_gal = 0.5f * fmaf(dv_p, dp, dv_gam_dgam);
     float g6_a = hw * dv_c6 * dc6_dc6_a;
@@ -483,7 +524,13 @@ __device__ __forceinline__ void lr3_pair_newton(
       const float sq_b = c6_b * isq_c6_b;
       const float c6g = sq_a * sq_b;
       float lr6, dlr6;
-      lr3_hermite(p.c6lr_v, p.c6lr_d, ti, tu, C.phs, C.inv_phs, lr6, dlr6);
+      if constexpr (USE_SMEM) {
+        const float4 q = sm_c6[ti];
+        lr6 = fmaf(fmaf(fmaf(q.w, tu, q.z), tu, q.y), tu, q.x);
+        dlr6 = fmaf(fmaf(3.f * q.w, tu, 2.f * q.z), tu, q.y) * C.inv_phs;
+      } else {
+        lr3_hermite(p.c6lr_v, p.c6lr_d, ti, tu, C.phs, C.inv_phs, lr6, dlr6);
+      }
       v = fmaf(c6g, lr6, v);
       dvr = fmaf(c6g, dlr6, dvr);
       const float h_half = 0.5f * hw * lr6;
@@ -558,9 +605,21 @@ __constant__ int8_t kKC3Dz[25] = {
 __constant__ int8_t kKC3Dy[25] = {
     0, 1, 0,-1, 1,  2, 0,-2, 2,-1,  1,-2, 2, 3, 0, -3, 3,-1, 1,-3,  3,-2, 2,-3, 3};
 
-template <int STATIC_FLAGS>
+__device__ __forceinline__ void lr3_switch_exact_d(double c, double& f, double& df) {
+  if (c <= 0.015) { f = 1.0; df = 0.0; return; }
+  if (c >= 0.985) { f = 0.0; df = 0.0; return; }
+  const double pp = 1.0 - c;
+  const double icp = 1.0 / (c * pp);
+  const double fval = 1.0 / (1.0 + exp((2.0 * c - 1.0) * icp));
+  f = fval;
+  df = -fval * (1.0 - fval) * (c * c + pp * pp) * (icp * icp);
+}
+
+template <int STATIC_FLAGS, bool USE_SMEM = false>
 __device__ __forceinline__ void lr3_run_group(
-    const Lr3Params& p, const Lr3BlockConst& B, const Lr3AtomA& A, Lr3Acc& acc,
+    const Lr3Params& p, const Lr3BlockConst& B,
+    const float4* __restrict__ sm_phi, const float4* __restrict__ sm_c6, const float4* __restrict__ sm_sw,
+    const Lr3AtomA& A, Lr3Acc& acc,
     int g_cy, int g_cz, int c_min, int cx_lo, int cx_hi, int cx, int wi_lead, int wi,
     bool in_grp, float4 pr_i,
     float reach2, int lane, int slane, int sub_base, unsigned sub_mask) {
@@ -698,8 +757,9 @@ __device__ __forceinline__ void lr3_run_group(
 
           float e_b = 0.f, gq_b = 0.f, gal_b = 0.f, gc6_b = 0.f, fx_b = 0.f, fy_b = 0.f, fz_b = 0.f;
           if (hit) {
-            lr3_pair_newton<STATIC_FLAGS>(p, B.C, A, qb_k, al_bk, c6_bk, isq_k, dx, dy, dz, r2,
-                                          acc, e_b, gq_b, gal_b, gc6_b, fx_b, fy_b, fz_b);
+            lr3_pair_newton<STATIC_FLAGS, true, USE_SMEM>(
+                p, B.C, sm_phi, sm_c6, sm_sw, A, qb_k, al_bk, c6_bk, isq_k, dx, dy, dz, r2,
+                acc, e_b, gq_b, gal_b, gc6_b, fx_b, fy_b, fz_b);
           }
           // Single-hit fast bypass: skip 4/5-stage butterfly reduction when only 1 lane hit!
           if ((hmask & (hmask - 1u)) == 0u) {
@@ -741,8 +801,14 @@ __device__ __forceinline__ void lr3_run_group(
   }
 }
 
-template <int STATIC_FLAGS, bool MGPU = false, int LW_T = LW>
-__global__ void __launch_bounds__(LW_T * 32, MGPU ? (16 / LW_T) : LR_MIN_BLOCKS) lr3_tile_newton(Lr3Params p) {
+template <int STATIC_FLAGS, bool MGPU = false, int LW_T = LW, bool USE_SMEM = false>
+__global__ void __launch_bounds__(LW_T * 32, MGPU ? (16 / LW_T) : (LW_T == 4 ? 4 : 6))
+lr3_tile_newton(Lr3Params p, int phn = 0) {
+  extern __shared__ uint8_t sm_raw[];
+  float4* sm_phi = USE_SMEM ? reinterpret_cast<float4*>(sm_raw) : nullptr;
+  float4* sm_c6  = USE_SMEM ? (sm_phi + phn) : nullptr;
+  float4* sm_sw  = USE_SMEM ? (sm_c6 + phn) : nullptr;
+
   const float4* __restrict__ packed = p.packed;
   const float4* __restrict__ pos_c = p.pos_c;
   Lr3BlockConst B;
@@ -752,6 +818,43 @@ __global__ void __launch_bounds__(LW_T * 32, MGPU ? (16 / LW_T) : LR_MIN_BLOCKS)
   B.hz = (float)(p.box[2] / (double)p.NZ);
   B.inv_hx = (float)((double)p.NX / p.box[0]);
 
+  const bool ELEC = STATIC_FLAGS >= 0 ? ((STATIC_FLAGS & 1) != 0) : (p.ELEC != 0);
+  const bool DISP = STATIC_FLAGS >= 0 ? ((STATIC_FLAGS & 2) != 0) : (p.DISP != 0);
+  const bool DPME = STATIC_FLAGS >= 0 ? ((STATIC_FLAGS & 4) != 0) : (p.DPME != 0);
+  const bool NEED_SW = STATIC_FLAGS >= 0 ? ((STATIC_FLAGS & 48) != 0) : ((p.DISP_SWITCH != 0) || (p.EL_SWITCH != 0));
+  if constexpr (USE_SMEM) {
+    const int tid = threadIdx.x;
+    const float h_tab = B.C.phs;
+    for (int i = tid; i < phn; i += LW_T * 32) {
+      if (ELEC) {
+        const float f0 = p.phi_v[i], f1 = p.phi_v[i + 1];
+        const float d0 = p.phi_d[i], d1 = p.phi_d[i + 1];
+        sm_phi[i] = make_float4(f0, h_tab * d0,
+                                fmaf(3.f, f1 - f0, -h_tab * (2.f * d0 + d1)),
+                                fmaf(2.f, f0 - f1, h_tab * (d0 + d1)));
+      }
+      if (DISP && DPME) {
+        const float f0 = p.c6lr_v[i], f1 = p.c6lr_v[i + 1];
+        const float d0 = p.c6lr_d[i], d1 = p.c6lr_d[i + 1];
+        sm_c6[i] = make_float4(f0, h_tab * d0,
+                               fmaf(3.f, f1 - f0, -h_tab * (2.f * d0 + d1)),
+                               fmaf(2.f, f0 - f1, h_tab * (d0 + d1)));
+      }
+    }
+    if (NEED_SW) {
+      for (int i = tid; i < 128; i += LW_T * 32) {
+        constexpr double h = 1.0 / 128.0;
+        double f0, d0, f1, d1;
+        lr3_switch_exact_d(i * h, f0, d0);
+        lr3_switch_exact_d((i + 1) * h, f1, d1);
+        sm_sw[i] = make_float4((float)f0, (float)(h * d0),
+                               (float)(3.0 * (f1 - f0) - h * (2.0 * d0 + d1)),
+                               (float)(2.0 * (f0 - f1) + h * (d0 + d1)));
+      }
+    }
+    __syncthreads();
+  }
+
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
   const int sub_id = (LR_SUB == 32) ? 0 : (lane >> 4);
   const int slane = lane & (LR_SUB - 1);
@@ -759,8 +862,6 @@ __global__ void __launch_bounds__(LW_T * 32, MGPU ? (16 / LW_T) : LR_MIN_BLOCKS)
   const unsigned sub_mask = (LR_SUB == 32) ? 0xffffffffu : (sub_id ? 0xffff0000u : 0x0000ffffu);
   const int NX = p.NX, NY = p.NY, NZ = p.NZ;
   const float reach = p.lrs[9], reach2 = reach * reach;
-  const bool ELEC = STATIC_FLAGS >= 0 ? ((STATIC_FLAGS & 1) != 0) : (p.ELEC != 0);
-  const bool DISP = STATIC_FLAGS >= 0 ? ((STATIC_FLAGS & 2) != 0) : (p.DISP != 0);
 
   if constexpr (MGPU) {
     // Pencil-direct multi-GPU launch: ONLY launch blocks for this rank's X-pencils
@@ -799,8 +900,8 @@ __global__ void __launch_bounds__(LW_T * 32, MGPU ? (16 / LW_T) : LR_MIN_BLOCKS)
       const int c_min = __shfl_sync(sub_mask, c_i, lead_lane);
       const int cx_lo = __shfl_sync(sub_mask, cx, lead_lane);
       const int cx_hi = __shfl_sync(sub_mask, cx, tail_lane);
-      lr3_run_group<STATIC_FLAGS>(
-          p, B, A, acc, g_cy, g_cz, c_min, cx_lo, cx_hi, cx, wi0, wi, active_i,
+      lr3_run_group<STATIC_FLAGS, USE_SMEM>(
+          p, B, sm_phi, sm_c6, sm_sw, A, acc, g_cy, g_cz, c_min, cx_lo, cx_hi, cx, wi0, wi, active_i,
           pr_i, reach2, lane, slane, sub_base, sub_mask);
       if (active_i) {
         const int n = p.n;
@@ -864,8 +965,8 @@ __global__ void __launch_bounds__(LW_T * 32, MGPU ? (16 / LW_T) : LR_MIN_BLOCKS)
     const int tail_lane = 31 - __clz(grp_mask);
     const int cx_hi = __shfl_sync(sub_mask, cx, tail_lane);
     const int wi_lead = wi0 + lead_s;
-    lr3_run_group<STATIC_FLAGS>(
-        p, B, A, acc, g_cy, g_cz, c_min, cx_lo, cx_hi, cx, wi_lead, wi, in_grp,
+    lr3_run_group<STATIC_FLAGS, USE_SMEM>(
+        p, B, sm_phi, sm_c6, sm_sw, A, acc, g_cy, g_cz, c_min, cx_lo, cx_hi, cx, wi_lead, wi, in_grp,
         pr_i, reach2, lane, slane, sub_base, sub_mask);
   }
   if (active_i) {
@@ -881,10 +982,17 @@ __global__ void __launch_bounds__(LW_T * 32, MGPU ? (16 / LW_T) : LR_MIN_BLOCKS)
     for (int k = 0; k < 3; ++k) {
       if (acc.f[k] != 0.f) lr3_red_add(b + (size_t)(4 + k) * n + wi, acc.f[k]);
     }
-#pragma unroll
-    for (int k = 3; k < 6; ++k) {
-      if (acc.f[k] != 0.f) b[(size_t)(4 + k) * n + wi] = acc.f[k];
-    }
+  }
+  // Sub-warp reduce virials: 32x fewer global atomics with exact total virial across slices!
+  const float vx = lr3_sub_sum(active_i ? acc.f[3] : 0.f, sub_mask);
+  const float vy = lr3_sub_sum(active_i ? acc.f[4] : 0.f, sub_mask);
+  const float vz = lr3_sub_sum(active_i ? acc.f[5] : 0.f, sub_mask);
+  if (slane == 0) {
+    const int n = p.n;
+    float* b = p.buf;
+    if (vx != 0.f) lr3_red_add(b + (size_t)7 * n + wi0, vx);
+    if (vy != 0.f) lr3_red_add(b + (size_t)8 * n + wi0, vy);
+    if (vz != 0.f) lr3_red_add(b + (size_t)9 * n + wi0, vz);
   }
 }
 
@@ -1024,23 +1132,52 @@ static ffi::Error LrFast3Impl(cudaStream_t stream, F64 px, F64 py, F64 pz, F64 b
   p.EL_SWITCH = (flags >> 4) & 1; p.DISP_SWITCH = (flags >> 5) & 1; p.IMG = (flags >> 6) & 1;
   if (p.n <= 0) return launch_status();
   lr3_pack_atoms<<<(p.n + 255) / 256, 256, 0, stream>>>(p);
-  const int nsubs = (p.n + LR_SUB - 1) / LR_SUB;
-  const int subs_per_blk = LW * (32 / LR_SUB);
-  const int grid = (nsubs + subs_per_blk - 1) / subs_per_blk;
-  const int f6 = (int)(flags & 63);
   cudaMemsetAsync(p.buf, 0, (size_t)10 * p.n * sizeof(float), stream);
-  if (grid > 0) {
-    switch (f6) {
-      case 7:  lr3_tile_newton<7><<<grid, LW * 32, 0, stream>>>(p); break;
-      case 35: lr3_tile_newton<35><<<grid, LW * 32, 0, stream>>>(p); break;
-      case 39: lr3_tile_newton<39><<<grid, LW * 32, 0, stream>>>(p); break;
-      case 51: lr3_tile_newton<51><<<grid, LW * 32, 0, stream>>>(p); break;
-      case 55: lr3_tile_newton<55><<<grid, LW * 32, 0, stream>>>(p); break;
-      case 59: lr3_tile_newton<59><<<grid, LW * 32, 0, stream>>>(p); break;
-      case 3:  lr3_tile_newton<3><<<grid, LW * 32, 0, stream>>>(p); break;
-      default: lr3_tile_newton<-1><<<grid, LW * 32, 0, stream>>>(p); break;
+  const int nsubs = (p.n + LR_SUB - 1) / LR_SUB;
+  const int f6 = (int)(flags & 63);
+  const bool sym = (p.NX >= 2 * p.KC + 1) && (p.NY >= 2 * p.KC + 1) && (p.NZ >= 2 * p.KC + 1);
+  const int n_rows = (p.KC + 1) + p.KC * (2 * p.KC + 1);
+  static const int env_nslice = []() {
+    const char* s = std::getenv("SO3LR_LR3_NSLICE");
+    return (s && s[0]) ? std::atoi(s) : 0;
+  }();
+  const int phn = max(1, (int)phi_v.dimensions()[0] - 1);
+  const bool use_smem = (phn <= 512);
+  auto launch_lr3 = [&](auto lw_tag) {
+    constexpr int BLW = decltype(lw_tag)::value;
+    const int subs_per_blk = BLW * (32 / LR_SUB);
+    const int grid_x = (nsubs + subs_per_blk - 1) / subs_per_blk;
+    if (grid_x <= 0) return;
+    int nslice = 1;
+    if (sym) {
+      if (env_nslice > 0) {
+        nslice = min(n_rows, env_nslice);
+      } else {
+        const int ideal = (n_rows == 25) ? 15 : max(1, (3 * n_rows + 4) / 5);
+        const int cap = max(1, 32768 / max(1, grid_x));
+        nslice = min(n_rows, min(ideal, cap));
+      }
     }
-  }
+    const dim3 grid(grid_x, nslice);
+    auto dispatch_smem = [&](auto smem_tag) {
+      constexpr bool SM = decltype(smem_tag)::value;
+      const size_t smem_sz = SM ? (size_t)(2 * phn + 128) * sizeof(float4) : 0;
+      switch (f6) {
+        case 7:  lr3_tile_newton<7,  false, BLW, SM><<<grid, BLW * 32, smem_sz, stream>>>(p, phn); break;
+        case 35: lr3_tile_newton<35, false, BLW, SM><<<grid, BLW * 32, smem_sz, stream>>>(p, phn); break;
+        case 39: lr3_tile_newton<39, false, BLW, SM><<<grid, BLW * 32, smem_sz, stream>>>(p, phn); break;
+        case 51: lr3_tile_newton<51, false, BLW, SM><<<grid, BLW * 32, smem_sz, stream>>>(p, phn); break;
+        case 55: lr3_tile_newton<55, false, BLW, SM><<<grid, BLW * 32, smem_sz, stream>>>(p, phn); break;
+        case 59: lr3_tile_newton<59, false, BLW, SM><<<grid, BLW * 32, smem_sz, stream>>>(p, phn); break;
+        case 3:  lr3_tile_newton<3,  false, BLW, SM><<<grid, BLW * 32, smem_sz, stream>>>(p, phn); break;
+        default: lr3_tile_newton<-1, false, BLW, SM><<<grid, BLW * 32, smem_sz, stream>>>(p, phn); break;
+      }
+    };
+    if (use_smem) dispatch_smem(std::true_type{});
+    else dispatch_smem(std::false_type{});
+  };
+  if (p.n < 24576 && LW == 4) launch_lr3(std::integral_constant<int, 2>{});
+  else launch_lr3(std::integral_constant<int, LW>{});
   lr3_scatter<<<(p.n + 255) / 256, 256, 0, stream>>>(p);
   return launch_status();
 }
