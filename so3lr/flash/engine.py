@@ -2001,8 +2001,8 @@ class FlashSO3LR:
             self.params["x0_lambdas"][li] * x0
 
     def _mlp_prec_ctx(self):
-        if (self.cuda_kernels is None and self.dtype == jnp.float32
-                and jax.default_backend() == "gpu" and not is_rocm()):
+        if ((self.cuda_kernels is None or self.cuda_kernels.chunk is not None)
+                and self.dtype == jnp.float32 and jax.default_backend() == "gpu" and not is_rocm()):
             return jax.default_matmul_precision("TF32_TF32_F32_X3" if not self._in_spmd else "highest")
         return contextlib.nullcontext()
 
