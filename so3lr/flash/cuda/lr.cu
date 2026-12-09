@@ -1642,6 +1642,239 @@ __device__ __forceinline__ double p3m_inv_sinc8(int m, int n) {
   return 1.0 / (s4 * s4);
 }
 
+// Single-GPU contiguous batched dual-mesh spread/gather/kspace into [2, n0, n1, n2]
+// (zero stack/split copies, supports both PME Lagrange and P3M B-spline electrostatics).
+template <bool BSPLINE1>
+__global__ void pme_spread2_batch_kernel(const double* __restrict__ px, const double* __restrict__ py,
+                                         const double* __restrict__ pz, const float* __restrict__ w1,
+                                         const float* __restrict__ w2, const double* __restrict__ box,
+                                         float* __restrict__ rho1, float* __restrict__ rho2,
+                                         int n, int n0, int n1, int n2) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  const float w1i = w1[i], w2i = w2[i];
+  if (w1i == 0.f && w2i == 0.f) return;
+  const double ux = px[i] * ((double)n0 / box[0]);
+  const double uy = py[i] * ((double)n1 / box[1]);
+  const double uz = pz[i] * ((double)n2 / box[2]);
+  if constexpr (!BSPLINE1) {
+    int ix[4], iy[4], iz[4];
+    float wx[4], wy[4], wz[4];
+    pme_interp4<false>(ux, n0, ix, wx, nullptr);
+    pme_interp4<false>(uy, n1, iy, wy, nullptr);
+    pme_interp4<false>(uz, n2, iz, wz, nullptr);
+#pragma unroll
+    for (int a = 0; a < 4; ++a) {
+      const float w1a = w1i * wx[a], w2a = w2i * wx[a];
+      const int row_a = ix[a] * n1;
+#pragma unroll
+      for (int b = 0; b < 4; ++b) {
+        const float w1ab = w1a * wy[b], w2ab = w2a * wy[b];
+        const size_t off = (size_t)(row_a + iy[b]) * n2;
+        float* dst1 = rho1 + off;
+        float* dst2 = rho2 + off;
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+          const float wc = wz[c];
+          const int kc = iz[c];
+          lr3_red_add(dst1 + kc, w1ab * wc);
+          lr3_red_add(dst2 + kc, w2ab * wc);
+        }
+      }
+    }
+  } else {
+    int ix[4], iy[4], iz[4];
+    float wx[4], wy[4], wz[4];
+    if (w1i != 0.f) {
+      pme_interp4<true>(ux, n0, ix, wx, nullptr);
+      pme_interp4<true>(uy, n1, iy, wy, nullptr);
+      pme_interp4<true>(uz, n2, iz, wz, nullptr);
+#pragma unroll
+      for (int a = 0; a < 4; ++a) {
+        const float wa = w1i * wx[a];
+        const int row_a = ix[a] * n1;
+#pragma unroll
+        for (int b = 0; b < 4; ++b) {
+          const float wab = wa * wy[b];
+          float* dst = rho1 + (size_t)(row_a + iy[b]) * n2;
+#pragma unroll
+          for (int c = 0; c < 4; ++c) lr3_red_add(dst + iz[c], wab * wz[c]);
+        }
+      }
+    }
+    if (w2i != 0.f) {
+      pme_interp4<false>(ux, n0, ix, wx, nullptr);
+      pme_interp4<false>(uy, n1, iy, wy, nullptr);
+      pme_interp4<false>(uz, n2, iz, wz, nullptr);
+#pragma unroll
+      for (int a = 0; a < 4; ++a) {
+        const float wa = w2i * wx[a];
+        const int row_a = ix[a] * n1;
+#pragma unroll
+        for (int b = 0; b < 4; ++b) {
+          const float wab = wa * wy[b];
+          float* dst = rho2 + (size_t)(row_a + iy[b]) * n2;
+#pragma unroll
+          for (int c = 0; c < 4; ++c) lr3_red_add(dst + iz[c], wab * wz[c]);
+        }
+      }
+    }
+  }
+}
+
+template <bool BSPLINE1>
+__global__ void pme_gather2_batch_kernel(const double* __restrict__ px, const double* __restrict__ py,
+                                         const double* __restrict__ pz, const float* __restrict__ pot1,
+                                         const float* __restrict__ pot2, const double* __restrict__ box,
+                                         const float* __restrict__ inv_v1_p, const float* __restrict__ inv_v2_p,
+                                         float* __restrict__ phi1, float* __restrict__ gx1,
+                                         float* __restrict__ gy1, float* __restrict__ gz1,
+                                         float* __restrict__ phi2, float* __restrict__ gx2,
+                                         float* __restrict__ gy2, float* __restrict__ gz2,
+                                         int m, int n0, int n1, int n2) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= m) return;
+  const double sx = (double)n0 / box[0], sy = (double)n1 / box[1], sz = (double)n2 / box[2];
+  const double ux = px[i] * sx, uy = py[i] * sy, uz = pz[i] * sz;
+  float s_phi1 = 0.f, s_gx1 = 0.f, s_gy1 = 0.f, s_gz1 = 0.f;
+  float s_phi2 = 0.f, s_gx2 = 0.f, s_gy2 = 0.f, s_gz2 = 0.f;
+  if constexpr (!BSPLINE1) {
+    int ix[4], iy[4], iz[4];
+    float wx[4], wy[4], wz[4], dx[4], dy[4], dz[4];
+    pme_interp4<false>(ux, n0, ix, wx, dx);
+    pme_interp4<false>(uy, n1, iy, wy, dy);
+    pme_interp4<false>(uz, n2, iz, wz, dz);
+#pragma unroll
+    for (int a = 0; a < 4; ++a) {
+      float bx1 = 0.f, by1 = 0.f, bz1 = 0.f;
+      float bx2 = 0.f, by2 = 0.f, bz2 = 0.f;
+      const int row_a = ix[a] * n1;
+#pragma unroll
+      for (int b = 0; b < 4; ++b) {
+        const size_t off = (size_t)(row_a + iy[b]) * n2;
+        const float* pr1 = pot1 + off;
+        const float* pr2 = pot2 + off;
+        const float g10 = __ldg(pr1 + iz[0]), g11 = __ldg(pr1 + iz[1]),
+                    g12 = __ldg(pr1 + iz[2]), g13 = __ldg(pr1 + iz[3]);
+        const float p10 = fmaf(wz[3], g13, fmaf(wz[2], g12, fmaf(wz[1], g11, wz[0] * g10)));
+        const float pz1 = fmaf(dz[3], g13, fmaf(dz[2], g12, fmaf(dz[1], g11, dz[0] * g10)));
+        bx1 = fmaf(wy[b], p10, bx1); by1 = fmaf(dy[b], p10, by1); bz1 = fmaf(wy[b], pz1, bz1);
+        const float g20 = __ldg(pr2 + iz[0]), g21 = __ldg(pr2 + iz[1]),
+                    g22 = __ldg(pr2 + iz[2]), g23 = __ldg(pr2 + iz[3]);
+        const float p20 = fmaf(wz[3], g23, fmaf(wz[2], g22, fmaf(wz[1], g21, wz[0] * g20)));
+        const float pz2 = fmaf(dz[3], g23, fmaf(dz[2], g22, fmaf(dz[1], g21, dz[0] * g20)));
+        bx2 = fmaf(wy[b], p20, bx2); by2 = fmaf(dy[b], p20, by2); bz2 = fmaf(wy[b], pz2, bz2);
+      }
+      s_phi1 = fmaf(wx[a], bx1, s_phi1); s_gx1 = fmaf(dx[a], bx1, s_gx1);
+      s_gy1  = fmaf(wx[a], by1, s_gy1);  s_gz1 = fmaf(wx[a], bz1, s_gz1);
+      s_phi2 = fmaf(wx[a], bx2, s_phi2); s_gx2 = fmaf(dx[a], bx2, s_gx2);
+      s_gy2  = fmaf(wx[a], by2, s_gy2);  s_gz2 = fmaf(wx[a], bz2, s_gz2);
+    }
+  } else {
+    int ix[4], iy[4], iz[4];
+    float wx[4], wy[4], wz[4], dx[4], dy[4], dz[4];
+    pme_interp4<true>(ux, n0, ix, wx, dx);
+    pme_interp4<true>(uy, n1, iy, wy, dy);
+    pme_interp4<true>(uz, n2, iz, wz, dz);
+#pragma unroll
+    for (int a = 0; a < 4; ++a) {
+      float bx1 = 0.f, by1 = 0.f, bz1 = 0.f;
+      const int row_a = ix[a] * n1;
+#pragma unroll
+      for (int b = 0; b < 4; ++b) {
+        const float* pr1 = pot1 + (size_t)(row_a + iy[b]) * n2;
+        const float g10 = __ldg(pr1 + iz[0]), g11 = __ldg(pr1 + iz[1]),
+                    g12 = __ldg(pr1 + iz[2]), g13 = __ldg(pr1 + iz[3]);
+        const float p10 = fmaf(wz[3], g13, fmaf(wz[2], g12, fmaf(wz[1], g11, wz[0] * g10)));
+        const float pz1 = fmaf(dz[3], g13, fmaf(dz[2], g12, fmaf(dz[1], g11, dz[0] * g10)));
+        bx1 = fmaf(wy[b], p10, bx1); by1 = fmaf(dy[b], p10, by1); bz1 = fmaf(wy[b], pz1, bz1);
+      }
+      s_phi1 = fmaf(wx[a], bx1, s_phi1); s_gx1 = fmaf(dx[a], bx1, s_gx1);
+      s_gy1  = fmaf(wx[a], by1, s_gy1);  s_gz1 = fmaf(wx[a], bz1, s_gz1);
+    }
+    pme_interp4<false>(ux, n0, ix, wx, dx);
+    pme_interp4<false>(uy, n1, iy, wy, dy);
+    pme_interp4<false>(uz, n2, iz, wz, dz);
+#pragma unroll
+    for (int a = 0; a < 4; ++a) {
+      float bx2 = 0.f, by2 = 0.f, bz2 = 0.f;
+      const int row_a = ix[a] * n1;
+#pragma unroll
+      for (int b = 0; b < 4; ++b) {
+        const float* pr2 = pot2 + (size_t)(row_a + iy[b]) * n2;
+        const float g20 = __ldg(pr2 + iz[0]), g21 = __ldg(pr2 + iz[1]),
+                    g22 = __ldg(pr2 + iz[2]), g23 = __ldg(pr2 + iz[3]);
+        const float p20 = fmaf(wz[3], g23, fmaf(wz[2], g22, fmaf(wz[1], g21, wz[0] * g20)));
+        const float pz2 = fmaf(dz[3], g23, fmaf(dz[2], g22, fmaf(dz[1], g21, dz[0] * g20)));
+        bx2 = fmaf(wy[b], p20, bx2); by2 = fmaf(dy[b], p20, by2); bz2 = fmaf(wy[b], pz2, bz2);
+      }
+      s_phi2 = fmaf(wx[a], bx2, s_phi2); s_gx2 = fmaf(dx[a], bx2, s_gx2);
+      s_gy2  = fmaf(wx[a], by2, s_gy2);  s_gz2 = fmaf(wx[a], bz2, s_gz2);
+    }
+  }
+  const float inv_v1 = inv_v1_p[0], inv_v2 = inv_v2_p[0];
+  phi1[i] = s_phi1 * inv_v1;
+  gx1[i]  = s_gx1 * (float)(sx * (double)inv_v1);
+  gy1[i]  = s_gy1 * (float)(sy * (double)inv_v1);
+  gz1[i]  = s_gz1 * (float)(sz * (double)inv_v1);
+  phi2[i] = s_phi2 * inv_v2;
+  gx2[i]  = s_gx2 * (float)(sx * (double)inv_v2);
+  gy2[i]  = s_gy2 * (float)(sy * (double)inv_v2);
+  gz2[i]  = s_gz2 * (float)(sz * (double)inv_v2);
+}
+
+static ffi::Error PmeSpread2BatchImpl(cudaStream_t stream, F64 px, F64 py, F64 pz, F32 w1, F32 w2, F64 box,
+                                      RF32 rho2_out, int64_t n0, int64_t n1, int64_t n2, int64_t bspline1) {
+  const int n = (int)px.dimensions()[0];
+  const size_t mesh_n = (size_t)n0 * n1 * n2;
+  cudaMemsetAsync(rho2_out->typed_data(), 0, 2 * mesh_n * sizeof(float), stream);
+  if (n > 0) {
+    float* r1 = rho2_out->typed_data();
+    float* r2 = r1 + mesh_n;
+    const int blk = (n + 255) / 256;
+    if (bspline1) {
+      pme_spread2_batch_kernel<true><<<blk, 256, 0, stream>>>(
+          px.typed_data(), py.typed_data(), pz.typed_data(), w1.typed_data(), w2.typed_data(),
+          box.typed_data(), r1, r2, n, (int)n0, (int)n1, (int)n2);
+    } else {
+      pme_spread2_batch_kernel<false><<<blk, 256, 0, stream>>>(
+          px.typed_data(), py.typed_data(), pz.typed_data(), w1.typed_data(), w2.typed_data(),
+          box.typed_data(), r1, r2, n, (int)n0, (int)n1, (int)n2);
+    }
+  }
+  return launch_status();
+}
+
+static ffi::Error PmeGather2BatchImpl(cudaStream_t stream, F64 px, F64 py, F64 pz, F32 pot2_in, F64 box,
+                                      F32 inv_v1, F32 inv_v2,
+                                      RF32 phi1, RF32 gx1, RF32 gy1, RF32 gz1,
+                                      RF32 phi2, RF32 gx2, RF32 gy2, RF32 gz2,
+                                      int64_t n0, int64_t n1, int64_t n2, int64_t bspline1) {
+  const int m = (int)px.dimensions()[0];
+  if (m > 0) {
+    const size_t mesh_n = (size_t)n0 * n1 * n2;
+    const float* p1 = pot2_in.typed_data();
+    const float* p2 = p1 + mesh_n;
+    const int blk = (m + 255) / 256;
+    if (bspline1) {
+      pme_gather2_batch_kernel<true><<<blk, 256, 0, stream>>>(
+          px.typed_data(), py.typed_data(), pz.typed_data(), p1, p2,
+          box.typed_data(), inv_v1.typed_data(), inv_v2.typed_data(),
+          phi1->typed_data(), gx1->typed_data(), gy1->typed_data(), gz1->typed_data(),
+          phi2->typed_data(), gx2->typed_data(), gy2->typed_data(), gz2->typed_data(),
+          m, (int)n0, (int)n1, (int)n2);
+    } else {
+      pme_gather2_batch_kernel<false><<<blk, 256, 0, stream>>>(
+          px.typed_data(), py.typed_data(), pz.typed_data(), p1, p2,
+          box.typed_data(), inv_v1.typed_data(), inv_v2.typed_data(),
+          phi1->typed_data(), gx1->typed_data(), gy1->typed_data(), gz1->typed_data(),
+          phi2->typed_data(), gx2->typed_data(), gy2->typed_data(), gz2->typed_data(),
+          m, (int)n0, (int)n1, (int)n2);
+    }
+  }
+  return launch_status();
+}
+
 // Single-pass in-place k-space multiply & virial reduction (FP64 internal math for zero
 // cancellation in C6 dispersion erfc/exp; zero k2/K/dK/s2 HBM allocations!).
 __global__ void pme_kspace_virial_kernel(const float2* __restrict__ in_hat, float2* __restrict__ out_hat,
@@ -1783,6 +2016,154 @@ static ffi::Error PmeKspaceVirialImpl(cudaStream_t stream, C64 in_hat, F64 Lk, F
   return launch_status();
 }
 
+template <bool BSPLINE1>
+__global__ void pme_kspace_virial2_kernel(const float2* __restrict__ in_hat, float2* __restrict__ out_hat,
+                                          const double* __restrict__ Lk_el, const double* __restrict__ Lk_dp,
+                                          const float* __restrict__ sm_el_p, const float* __restrict__ sm_dp_p,
+                                          double* __restrict__ blk_vir, int n0, int n1, int n2) {
+  constexpr double PME_PI = 3.14159265358979323846;
+  constexpr double PME_TWO_PI = 6.28318530717958647692;
+  constexpr double PME_SQRT_PI = 1.77245385090551602730;
+  const int nh2 = n2 / 2 + 1;
+  const size_t total = (size_t)n0 * n1 * nh2;
+  const double inv_le0 = PME_TWO_PI / Lk_el[0], inv_le1 = PME_TWO_PI / Lk_el[1], inv_le2 = PME_TWO_PI / Lk_el[2];
+  const double inv_ld0 = PME_TWO_PI / Lk_dp[0], inv_ld1 = PME_TWO_PI / Lk_dp[1], inv_ld2 = PME_TWO_PI / Lk_dp[2];
+  const double sme = (double)sm_el_p[0], half_sme2 = 0.5 * sme * sme;
+  const double smd = (double)sm_dp_p[0], smd2 = smd * smd, half_smd2 = 0.5 * smd2;
+  const double c_d = 0.5 * pow(PME_PI / (2.0 * smd2), 1.5);
+  const int hx = (n0 - 1) >> 1, hy = (n1 - 1) >> 1;
+
+  double ve0 = 0.0, ve1 = 0.0, ve2 = 0.0;
+  double vd0 = 0.0, vd1 = 0.0, vd2 = 0.0;
+  for (size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x; idx < total;
+       idx += (size_t)gridDim.x * blockDim.x) {
+    const int iz = (int)(idx % nh2);
+    const size_t t = idx / nh2;
+    const int iy = (int)(t % n1);
+    const int ix = (int)(t / n1);
+    const int mx = (ix <= hx) ? ix : (ix - n0);
+    const int my = (iy <= hy) ? iy : (iy - n1);
+    const float2 rhe = in_hat[idx];
+    const float2 rhd = in_hat[total + idx];
+    if (mx == 0 && my == 0 && iz == 0) {
+      out_hat[idx] = make_float2(0.f, 0.f);
+      out_hat[total + idx] = make_float2(0.f, 0.f);
+      continue;
+    }
+    const double w = (iz == 0 || iz * 2 == n2) ? 1.0 : 2.0;
+
+    const double kxe = inv_le0 * (double)mx, kye = inv_le1 * (double)my, kze = inv_le2 * (double)iz;
+    const double kxe2 = kxe * kxe, kye2 = kye * kye, kze2 = kze * kze;
+    const double k2e = kxe2 + kye2 + kze2;
+    double Ke = (4.0 * PME_PI) * exp(-half_sme2 * k2e) / k2e;
+    if constexpr (BSPLINE1) {
+      Ke *= p3m_inv_sinc8(mx, n0) * p3m_inv_sinc8(my, n1) * p3m_inv_sinc8(iz, n2);
+    }
+    const double dKe = -Ke * (1.0 / k2e + half_sme2);
+    const float kef = (float)Ke;
+    out_hat[idx] = make_float2(rhe.x * kef, rhe.y * kef);
+    const double s2e = w * ((double)rhe.x * (double)rhe.x + (double)rhe.y * (double)rhe.y);
+    const double s2Ke = s2e * Ke, s2dKe = 2.0 * s2e * dKe;
+    ve0 -= s2dKe * kxe2 + s2Ke;
+    ve1 -= s2dKe * kye2 + s2Ke;
+    ve2 -= s2dKe * kze2 + s2Ke;
+
+    const double kxd = inv_ld0 * (double)mx, kyd = inv_ld1 * (double)my, kzd = inv_ld2 * (double)iz;
+    const double kxd2 = kxd * kxd, kyd2 = kyd * kyd, kzd2 = kzd * kzd;
+    const double k2d = kxd2 + kyd2 + kzd2;
+    const double xd = half_smd2 * k2d;
+    const double sd = sqrt(xd), ed = exp(-xd), erd = erfc(sd);
+    const double Kd = c_d * ((2.0 / 3.0) * ed * (1.0 - 2.0 * xd) + (4.0 / 3.0) * PME_SQRT_PI * xd * sd * erd);
+    const double dKd = c_d * smd2 * (PME_SQRT_PI * sd * erd - ed);
+    const float kdf = (float)Kd;
+    out_hat[total + idx] = make_float2(rhd.x * kdf, rhd.y * kdf);
+    const double s2d = w * ((double)rhd.x * (double)rhd.x + (double)rhd.y * (double)rhd.y);
+    const double s2Kd = s2d * Kd, s2dKd = 2.0 * s2d * dKd;
+    vd0 -= s2dKd * kxd2 + s2Kd;
+    vd1 -= s2dKd * kyd2 + s2Kd;
+    vd2 -= s2dKd * kzd2 + s2Kd;
+  }
+
+  for (int off = 16; off > 0; off >>= 1) {
+    ve0 += __shfl_down_sync(0xffffffff, ve0, off);
+    ve1 += __shfl_down_sync(0xffffffff, ve1, off);
+    ve2 += __shfl_down_sync(0xffffffff, ve2, off);
+    vd0 += __shfl_down_sync(0xffffffff, vd0, off);
+    vd1 += __shfl_down_sync(0xffffffff, vd1, off);
+    vd2 += __shfl_down_sync(0xffffffff, vd2, off);
+  }
+  __shared__ double sm_v[8][6];
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  if (lane == 0) {
+    sm_v[warp][0] = ve0; sm_v[warp][1] = ve1; sm_v[warp][2] = ve2;
+    sm_v[warp][3] = vd0; sm_v[warp][4] = vd1; sm_v[warp][5] = vd2;
+  }
+  __syncthreads();
+  if (threadIdx.x < 6) {
+    double s = 0.0;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) s += sm_v[w][threadIdx.x];
+    blk_vir[(size_t)blockIdx.x * 6 + threadIdx.x] = s;
+  }
+}
+
+__global__ void pme_kspace_virial2_reduce(const double* __restrict__ blk_vir,
+                                          const double* __restrict__ Lk_el, const double* __restrict__ Lk_dp,
+                                          float* __restrict__ vir6, int nblocks) {
+  double v[6] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+  for (int b = threadIdx.x; b < nblocks; b += blockDim.x) {
+#pragma unroll
+    for (int k = 0; k < 6; ++k) v[k] += blk_vir[(size_t)b * 6 + k];
+  }
+  for (int off = 16; off > 0; off >>= 1) {
+#pragma unroll
+    for (int k = 0; k < 6; ++k) v[k] += __shfl_down_sync(0xffffffff, v[k], off);
+  }
+  __shared__ double sm_v[8][6];
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  if (lane == 0) {
+#pragma unroll
+    for (int k = 0; k < 6; ++k) sm_v[warp][k] = v[k];
+  }
+  __syncthreads();
+  if (threadIdx.x < 6) {
+    double s = 0.0;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) s += sm_v[w][threadIdx.x];
+    const double inv_v = (threadIdx.x < 3) ? (1.0 / (Lk_el[0] * Lk_el[1] * Lk_el[2]))
+                                           : (1.0 / (Lk_dp[0] * Lk_dp[1] * Lk_dp[2]));
+    vir6[threadIdx.x] = (float)(s * inv_v);
+  }
+}
+
+static ffi::Error PmeKspaceVirial2Impl(cudaStream_t stream, C64 in_hat, F64 Lk_el, F64 Lk_dp,
+                                       F32 sm_el, F32 sm_dp, RC64 out_hat, RF32 vir6, RS32 blk_scratch,
+                                       int64_t n0, int64_t n1, int64_t n2, int64_t bspline1) {
+  const size_t total = (size_t)n0 * n1 * (n2 / 2 + 1);
+  if (total > 0) {
+    const int blocks = (int)min((size_t)2048, (total + 255) / 256);
+    double* blk_vir = reinterpret_cast<double*>(blk_scratch->untyped_data());
+    if (bspline1) {
+      pme_kspace_virial2_kernel<true><<<blocks, 256, 0, stream>>>(
+          reinterpret_cast<const float2*>(in_hat.untyped_data()),
+          reinterpret_cast<float2*>(out_hat->untyped_data()),
+          Lk_el.typed_data(), Lk_dp.typed_data(), sm_el.typed_data(), sm_dp.typed_data(),
+          blk_vir, (int)n0, (int)n1, (int)n2);
+    } else {
+      pme_kspace_virial2_kernel<false><<<blocks, 256, 0, stream>>>(
+          reinterpret_cast<const float2*>(in_hat.untyped_data()),
+          reinterpret_cast<float2*>(out_hat->untyped_data()),
+          Lk_el.typed_data(), Lk_dp.typed_data(), sm_el.typed_data(), sm_dp.typed_data(),
+          blk_vir, (int)n0, (int)n1, (int)n2);
+    }
+    pme_kspace_virial2_reduce<<<1, 256, 0, stream>>>(blk_vir, Lk_el.typed_data(), Lk_dp.typed_data(),
+                                                     vir6->typed_data(), blocks);
+  } else {
+    cudaMemsetAsync(vir6->typed_data(), 0, 6 * sizeof(float), stream);
+  }
+  return launch_status();
+}
+
 }  // namespace lr_fast
 
 SO3LR_FFI_HANDLER(LongRange, lr_base::LrImpl,
@@ -1860,3 +2241,19 @@ SO3LR_FFI_HANDLER(PmeKspaceVirial, lr_fast::PmeKspaceVirialImpl,
         .Ret<lr_fast::C64>().Ret<F32>().Ret<S32>()
         .Attr<int64_t>("n0").Attr<int64_t>("n1").Attr<int64_t>("n2").Attr<int64_t>("n1s").Attr<int64_t>("xlast")
         .Attr<int64_t>("bspline"));
+SO3LR_FFI_HANDLER(PmeSpread2Batch, lr_fast::PmeSpread2BatchImpl,
+    ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>()
+        .Arg<F64>().Arg<F64>().Arg<F64>().Arg<F32>().Arg<F32>().Arg<F64>().Ret<F32>()
+        .Attr<int64_t>("n0").Attr<int64_t>("n1").Attr<int64_t>("n2").Attr<int64_t>("bspline1"));
+
+SO3LR_FFI_HANDLER(PmeGather2Batch, lr_fast::PmeGather2BatchImpl,
+    ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>()
+        .Arg<F64>().Arg<F64>().Arg<F64>().Arg<F32>().Arg<F64>().Arg<F32>().Arg<F32>()
+        .Ret<F32>().Ret<F32>().Ret<F32>().Ret<F32>().Ret<F32>().Ret<F32>().Ret<F32>().Ret<F32>()
+        .Attr<int64_t>("n0").Attr<int64_t>("n1").Attr<int64_t>("n2").Attr<int64_t>("bspline1"));
+
+SO3LR_FFI_HANDLER(PmeKspaceVirial2, lr_fast::PmeKspaceVirial2Impl,
+    ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>()
+        .Arg<lr_fast::C64>().Arg<F64>().Arg<F64>().Arg<F32>().Arg<F32>()
+        .Ret<lr_fast::C64>().Ret<F32>().Ret<S32>()
+        .Attr<int64_t>("n0").Attr<int64_t>("n1").Attr<int64_t>("n2").Attr<int64_t>("bspline1"));

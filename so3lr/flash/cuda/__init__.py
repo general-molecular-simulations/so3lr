@@ -368,9 +368,12 @@ def _register(prefix, var, prec):
         "pme_gather": (libs["lr"], "PmeGather"),
         "pme_spread2": (libs["lr"], "PmeSpread2"),
         "pme_gather2": (libs["lr"], "PmeGather2"),
+        "pme_spread2_batch": (libs["lr"], "PmeSpread2Batch"),
+        "pme_gather2_batch": (libs["lr"], "PmeGather2Batch"),
         "pme_spread_slab": (libs["lr"], "PmeSpreadSlab"),
         "pme_gather2_win": (libs["lr"], "PmeGather2Win"),
         "pme_kspace_virial": (libs["lr"], "PmeKspaceVirial"),
+        "pme_kspace_virial2": (libs["lr"], "PmeKspaceVirial2"),
     })
     fn = libs["post"].PostSmemSizes
     fn.argtypes = [ctypes.POINTER(ctypes.c_int)]
@@ -613,9 +616,12 @@ class CudaKernels:
             eng._pme_gather = self.pme_gather
             eng._pme_spread2 = self.pme_spread2
             eng._pme_gather2 = self.pme_gather2
+            eng._pme_spread2_batch = self.pme_spread2_batch
+            eng._pme_gather2_batch = self.pme_gather2_batch
             eng._pme_spread_slab = self.pme_spread_slab
             eng._pme_gather2_win = self.pme_gather2_win
             eng._pme_kspace_virial = self.pme_kspace_virial
+            eng._pme_kspace_virial2 = self.pme_kspace_virial2
         kept = dict(_layer_forward=self.layer_forward, _layer_backward=self.layer_backward,
                     _head_local=self.head_local)
         chunked = dict(_attend=self.attend, _attention_backward_pass=self.attention_backward_pass)
@@ -1428,6 +1434,39 @@ class CudaKernels:
             rho_hat.astype(jnp.complex64), Lk64, sm32, y0_arg, disp_arg,
             n0=np.int64(n0), n1=np.int64(n1), n2=np.int64(n2), n1s=np.int64(n1s),
             xlast=np.int64(int(bool(xlast))), bspline=np.int64(int(bool(bspline))))
+        return out[:2]
+
+    def pme_spread2_batch(self, pos3, w1, w2, L, shape, bspline1=False):
+        n0, n1, n2 = (int(v) for v in shape)
+        box = jnp.stack([jnp.asarray(L[k], jnp.float64) for k in range(3)])
+        return jax.ffi.ffi_call(
+            f"{self.prefix}_pme_spread2_batch", jax.ShapeDtypeStruct((2, n0, n1, n2), jnp.float32))(
+            *_f64(pos3), w1.astype(jnp.float32), w2.astype(jnp.float32), box,
+            n0=np.int64(n0), n1=np.int64(n1), n2=np.int64(n2), bspline1=np.int64(int(bool(bspline1))))
+
+    def pme_gather2_batch(self, at, pot2, L, shape, inv_v1, inv_v2, bspline1=False):
+        n0, n1, n2 = (int(v) for v in shape)
+        m = at[0].shape[0]
+        box = jnp.stack([jnp.asarray(L[k], jnp.float64) for k in range(3)])
+        S = jax.ShapeDtypeStruct
+        return jax.ffi.ffi_call(
+            f"{self.prefix}_pme_gather2_batch", (S((m,), jnp.float32),) * 8)(
+            *_f64(at), pot2.astype(jnp.float32), box,
+            jnp.asarray(inv_v1, jnp.float32).reshape(1), jnp.asarray(inv_v2, jnp.float32).reshape(1),
+            n0=np.int64(n0), n1=np.int64(n1), n2=np.int64(n2), bspline1=np.int64(int(bool(bspline1))))
+
+    def pme_kspace_virial2(self, rho2_hat, Lk_el, Lk_dp, sm_el, sm_dp, shape, bspline1=False):
+        n0, n1, n2 = (int(v) for v in shape)
+        Lk_e = jnp.stack([jnp.asarray(Lk_el[k], jnp.float64) for k in range(3)])
+        Lk_d = jnp.stack([jnp.asarray(Lk_dp[k], jnp.float64) for k in range(3)])
+        S = jax.ShapeDtypeStruct
+        out = jax.ffi.ffi_call(
+            f"{self.prefix}_pme_kspace_virial2",
+            (S(rho2_hat.shape, jnp.complex64), S((6,), jnp.float32), S((2048 * 12,), jnp.int32)),
+            input_output_aliases={0: 0})(
+            rho2_hat.astype(jnp.complex64), Lk_e, Lk_d,
+            jnp.asarray(sm_el, jnp.float32).reshape(1), jnp.asarray(sm_dp, jnp.float32).reshape(1),
+            n0=np.int64(n0), n1=np.int64(n1), n2=np.int64(n2), bspline1=np.int64(int(bool(bspline1))))
         return out[:2]
 
 

@@ -1329,7 +1329,7 @@ def _p3m_influence(shape, dt):
 
 
 def _pme_mesh(pos3, w, L, shape, Lk, kernel, dt, chunk, at=None, spread_fn=None, gather_fn=None,
-              bspline=False, reduce_rho=None, rho_pre=None):
+              bspline=False, reduce_rho=None, rho_pre=None, kspace_fn=None, smearing=None, is_disp=False):
     """At every atom i, phi_i = sum_m W_i(m) (K * rho)(m) / V and d phi_i / d r_i (three
     arrays; W_j alone moves with r_j): rho = sum_j w_j W_j on the mesh, K = kernel(k2)
     applied by FFT -- jaxpme's pme (bspline=False) or p3m (bspline=True, C^2 cubic B-spline)
@@ -1378,26 +1378,32 @@ def _pme_mesh(pos3, w, L, shape, Lk, kernel, dt, chunk, at=None, spread_fn=None,
         else:
             w_tot = w_loc
 
-    k2a = _k2_axes(shape, Lk, dt)
-    k2 = k2a[0] + k2a[1] + k2a[2]
     rho_hat = jnp.fft.rfftn(rho.reshape(shape))
     del rho
-    K, dK = jax.jvp(kernel, (k2,), (jnp.ones_like(k2),))
-    if bspline:
-        inf = _p3m_influence(shape, dt)
-        K, dK = K * inf, dK * inf
     inv_v = (1.0 / (jnp.asarray(Lk[0]) * Lk[1] * Lk[2])).astype(dt)
-    # the half spectrum: the planes kz = 0 and n2/2 once, the others twice
-    wz = jnp.asarray(np.where((np.arange(n2 // 2 + 1) == 0) | (np.arange(n2 // 2 + 1) * 2 == n2), 1.0, 2.0), dt)
-    s2 = wz * (rho_hat.real ** 2 + rho_hat.imag ** 2)
-    vir = (-2.0 * jnp.stack([(s2 * dK * ka2).sum() for ka2 in k2a]) - (s2 * K).sum()) * inv_v   # per axis
-    pot = jnp.fft.irfftn(rho_hat * K, s=shape, norm="forward").reshape(-1)
+    if kspace_fn is not None and smearing is not None and dt == jnp.float32:
+        rho_hat, vir = kspace_fn(rho_hat, Lk, smearing, shape, 0, is_disp, bspline=bspline)
+        pot = jnp.fft.irfftn(rho_hat, s=shape, norm="backward").reshape(-1)
+        inv_v_g = inv_v * jnp.asarray(float(n0 * n1 * n2), dt)
+    else:
+        k2a = _k2_axes(shape, Lk, dt)
+        k2 = k2a[0] + k2a[1] + k2a[2]
+        K, dK = jax.jvp(kernel, (k2,), (jnp.ones_like(k2),))
+        if bspline:
+            inf = _p3m_influence(shape, dt)
+            K, dK = K * inf, dK * inf
+        # the half spectrum: the planes kz = 0 and n2/2 once, the others twice
+        wz = jnp.asarray(np.where((np.arange(n2 // 2 + 1) == 0) | (np.arange(n2 // 2 + 1) * 2 == n2), 1.0, 2.0), dt)
+        s2 = wz * (rho_hat.real ** 2 + rho_hat.imag ** 2)
+        vir = (-2.0 * jnp.stack([(s2 * dK * ka2).sum() for ka2 in k2a]) - (s2 * K).sum()) * inv_v   # per axis
+        pot = jnp.fft.irfftn(rho_hat * K, s=shape, norm="forward").reshape(-1)
+        inv_v_g = inv_v
     at = pos3 if at is None else at
     m = at[0].shape[0]
     Cm = min(int(chunk), m)
 
     if gather_fn is not None:
-        return gather_fn(at, pot, L, shape, inv_v, bspline=bspline) + (vir, w_tot)
+        return gather_fn(at, pot, L, shape, inv_v_g, bspline=bspline) + (vir, w_tot)
 
     def gather(c, out):
         start = jnp.minimum(c * Cm, m - Cm)
@@ -1407,8 +1413,8 @@ def _pme_mesh(pos3, w, L, shape, Lk, kernel, dt, chunk, at=None, spread_fn=None,
         def contract(a, b, c, f):
             # elementwise (an einsum would be a dot, TF32 under default precision)
             return (a[:, None, None] * b[None, :, None] * c[None, None, :] * g).sum((0, 1, 2)) * f
-        f = [jnp.asarray(scale[a] * inv_v).astype(dt) for a in range(3)]
-        cols = [contract(wx, wy, wz, inv_v), contract(dx, wy, wz, f[0]),
+        f = [jnp.asarray(scale[a] * inv_v_g).astype(dt) for a in range(3)]
+        cols = [contract(wx, wy, wz, inv_v_g), contract(dx, wy, wz, f[0]),
                 contract(wx, dy, wz, f[1]), contract(wx, wy, dz, f[2])]
         return tuple(lax.dynamic_update_slice_in_dim(o, v, start, 0) for o, v in zip(out, cols))
     zero = jnp.zeros((m,), dt)
@@ -1416,7 +1422,8 @@ def _pme_mesh(pos3, w, L, shape, Lk, kernel, dt, chunk, at=None, spread_fn=None,
 
 
 def _pme_part(pos3, w, L, mesh, Lk, smearing, kind, sign, dt, chunk, at=None, w_at=None,
-              spread_fn=None, gather_fn=None, bspline=False, reduce_rho=None, rho_pre=None):
+              spread_fn=None, gather_fn=None, bspline=False, reduce_rho=None, rho_pre=None,
+              kspace_fn=None):
     """The mesh part of PME/P3M as so3lr adds it (jaxpme's pme/p3m kspace with its self and
     background corrections) for weights w (charges, or sqrt(C6)), smearing and Lk in the
     potential's unit: E = sign sum_i w_i pot_i, pot = (phi + c) / 2,
@@ -1427,7 +1434,8 @@ def _pme_part(pos3, w, L, mesh, Lk, smearing, kind, sign, dt, chunk, at=None, w_
     pot, raw = _pme_potential(kind)
     phi, gx, gy, gz, vir, W = _pme_mesh(pos3, w, L, mesh, Lk, partial(pot.lr, smearing), dt, chunk, at,
                                         spread_fn=spread_fn, gather_fn=gather_fn, bspline=bspline,
-                                        reduce_rho=reduce_rho, rho_pre=rho_pre)
+                                        reduce_rho=reduce_rho, rho_pre=rho_pre,
+                                        kspace_fn=kspace_fn, smearing=smearing, is_disp=(kind == "c6"))
     bg = raw.correction_background(smearing)
     inv_v = (1.0 / (jnp.asarray(Lk[0]) * Lk[1] * Lk[2])).astype(dt)
     w = w if w_at is None else w_at
@@ -2589,9 +2597,12 @@ class FlashSO3LR:
         gather_fn = getattr(self, "_pme_gather", None)
         spread2_fn = getattr(self, "_pme_spread2", None)
         gather2_fn = getattr(self, "_pme_gather2", None)
+        spread2_batch_fn = getattr(self, "_pme_spread2_batch", None)
+        gather2_batch_fn = getattr(self, "_pme_gather2_batch", None)
         spread_slab_fn = getattr(self, "_pme_spread_slab", None)
         gather2_win_fn = getattr(self, "_pme_gather2_win", None)
         kspace_fn = getattr(self, "_pme_kspace_virial", None)
+        kspace2_fn = getattr(self, "_pme_kspace_virial2", None)
 
         def add(f3, f, w):
             # the mesh's dU/d(strain) is three numbers (per axis): on atom 0's row of the
@@ -2599,14 +2610,19 @@ class FlashSO3LR:
             # ends); atom 0 is the first device's
             return ([add_mine(a, b) for a, b in zip(f3[:3], f)]
                     + [f3[3 + k].at[0].add(2.0 * w[k].astype(dt)) for k in range(3)])
-        # Fast fused dual-mesh path when both electrostatics and dispersion PME/P3M share the mesh shape
-        # (standard power-of-2 meshes):
+        # Fast fused dual-mesh path when both electrostatics and dispersion PME/P3M share the mesh shape:
         #   - Even P >= 2: even ranks solve electrostatics, odd ranks solve dispersion (1 spread + 1 FFT/rank!),
-        #     swap potentials via 1 symmetric pairwise lax.ppermute (r <-> r^1), then 1 fused PmeGather2!
-        #     On P >= 4 with mesh >= 256^3, each mesh is further slab-sharded across G = P // 2 ranks.
-        #   - P == 1 (or odd P): 1 fused PmeSpread2 + batched 3D rfftn/irfftn + 1 fused PmeGather2!
+        #     swap potentials via 1 symmetric pairwise lax.ppermute (r <-> r^1), then 1 fused PmeGather2
+        #     (or slab-sharded across G = P // 2 ranks on P >= 4 with >= 256^3).
+        #   - P == 1 (or odd P), BOTH PME and P3M: 1 contiguous PmeSpread2Batch + 1 batched 3D rfftn
+        #     + 1 fused PmeKspaceVirial2 + 1 batched 3D irfftn + 1 fused PmeGather2Batch!
+        can_mgpu_dual = (self.P >= 2 and (self.P % 2 == 0)
+                         and spread_fn is not None and gather2_fn is not None)
+        can_1gpu_dual = (not (self.P >= 2 and (self.P % 2 == 0))
+                         and spread2_batch_fn is not None and gather2_batch_fn is not None
+                         and kspace2_fn is not None)
         if (self.pme_el and self.pme_disp and self.mesh_el == self.mesh_disp
-                and spread_fn is not None and gather2_fn is not None):
+                and (can_mgpu_dual or can_1gpu_dual)):
             assert kspace_fn is not None, "CUDA dual-mesh PME requires _pme_kspace_virial"
             bspline = self.pme_bspline
             acc = jnp.promote_types(q.dtype, pos3[0].dtype)
@@ -2629,7 +2645,7 @@ class FlashSO3LR:
                 rh, vir = kspace_fn(rh, Lk, sm, shape, 0, is_disp, bspline=bspline)
                 return jnp.fft.irfftn(rh, s=shape, norm="backward").reshape(-1), vir
 
-            if self.P >= 2 and (self.P % 2 == 0):
+            if can_mgpu_dual:
                 rank = lax.axis_index(AXIS)
                 is_odd = (rank & 1) == 1
                 w_mine = jnp.where(is_odd, qd, q)
@@ -2761,14 +2777,15 @@ class FlashSO3LR:
                     g_out = gather2_fn(
                         rows, pack_m[:-4], pack_o[:-4], L, shape, inv_v_el_g, inv_v_dp_g, is_odd, bspline=bspline)
             else:
-                assert spread2_fn is not None, "CUDA dual-mesh PME requires _pme_spread2"
-                rho_el, rho_dp = spread2_fn(pos3, q, qd, L, shape, bspline=bspline)
+                rho2 = spread2_batch_fn(pos3, q, qd, L, shape, bspline1=bspline)
                 W_el, W_dp = q.astype(acc).sum().astype(dt), qd.astype(acc).sum().astype(dt)
-                pot_el, vir_el = _mesh_solve(rho_el.reshape(shape), L, sm_el, False)
-                del rho_el
-                pot_dp, vir_dp = _mesh_solve(rho_dp.reshape(shape), L / bohr, sm_dp, True)
-                del rho_dp
-                g_out = gather2_fn(rows, pot_el, pot_dp, L, shape, inv_v_el_g, inv_v_dp_g, False, bspline=bspline)
+                rh2 = jnp.fft.rfftn(rho2, axes=(-3, -2, -1))
+                del rho2
+                rh2, vir6 = kspace2_fn(rh2, L, L / bohr, sm_el, sm_dp, shape, bspline1=bspline)
+                vir_el, vir_dp = vir6[:3], vir6[3:]
+                pot2 = jnp.fft.irfftn(rh2, s=shape, axes=(-3, -2, -1), norm="backward")
+                del rh2
+                g_out = gather2_batch_fn(rows, pot2, L, shape, inv_v_el_g, inv_v_dp_g, bspline1=bspline)
 
             ql, c6f_l, qd_l = mine(q), mine(c6f), mine(qd)
             phi_e, gxe, gye, gze, phi_d, gxd, gyd, gzd = g_out
@@ -2794,7 +2811,7 @@ class FlashSO3LR:
         # CUDA spread is faster unsharded up to ~2M atoms (L2-resident mesh beats all-reduce).
         shard_pme = (self.P > 1) and (self.n >= (_PME_SHARD_MIN_ATOMS_CUDA if spread_fn is not None
                                                  else _PME_SHARD_MIN_ATOMS_FALLBACK))
-        pme_kw = dict(spread_fn=spread_fn, gather_fn=gather_fn)
+        pme_kw = dict(spread_fn=spread_fn, gather_fn=gather_fn, kspace_fn=kspace_fn)
         if shard_pme:
             pme_kw["reduce_rho"] = self._sum
 
@@ -2815,7 +2832,7 @@ class FlashSO3LR:
                 rho_dp, qd_cnt.astype(acc_w).sum().astype(dt)[None]]))
             rho_el_pre = (packed[:n_el], packed[n_el])
             rho_disp_pre = (packed[n_el + 1:-1], packed[-1])
-            pme_kw = dict(spread_fn=spread_fn, gather_fn=gather_fn)
+            pme_kw = dict(spread_fn=spread_fn, gather_fn=gather_fn, kspace_fn=kspace_fn)
 
         if self.pme_el:
             if shard_pme:
