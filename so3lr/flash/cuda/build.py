@@ -49,7 +49,7 @@ def cuda_precision(precision=None, default="strict"):
 # with enough shared memory, falling back to channel-split tiles on smaller-smem GPUs
 # (``fast_tiles``). Where the shared memory is smaller, the tiles are (``tiles``). The
 # gather: two warps per atom (four with eight heads). The long range: fast math.
-def kernel_flags(variant, precision=None):
+def kernel_flags(variant, precision=None, qk16=None):
     """{"geom", "post", "fwd", "bwd", "lr"}: (source, flags) for ``variant`` = (features,
     heads, components, hidden units, degrees as nibbles, rank) on this GPU."""
     prec = cuda_precision(precision)
@@ -57,23 +57,28 @@ def kernel_flags(variant, precision=None):
     if prec == "strict":
         t = tiles(variant)
         v = _variant_defines(variant)
-        fwd_f = v + t["fwd"].flags() + ["-DPREC=0", "-DWST_FMT=0", "-DQKV16=0", "-DCHUNK_SCHED=8"] + extra
-        bwd_f = v + t["bwd"].flags() + ["-DPREC=0", "-DWST_FMT=0", "-DQKV16=0", "-DSC16=0",
-                                        "-DGFV16=0", "-DGSPLIT=2", "-DGUNROLL=2", "-DGMINBLK=3"] + extra
+        fwd_f = v + t["fwd"].flags() + ["-DPREC=0", "-DWST_FMT=0", "-DQK16=0", "-DV16=0", "-DG16=0",
+                                        "-DRAD16_F=0", "-DRAD16_D=0", "-DCHUNK_SCHED=8"] + extra
+        bwd_f = v + t["bwd"].flags() + ["-DPREC=0", "-DWST_FMT=0", "-DQK16=0", "-DV16=0", "-DG16=0",
+                                        "-DRAD16_F=0", "-DRAD16_D=0", "-DGSPLIT=2", "-DGUNROLL=2", "-DGMINBLK=3"] + extra
     else:
         NH = variant[1]
+        is_qk16 = True if qk16 is None else bool(qk16)
         tf = fast_tiles(variant)
         vf = _variant_defines(variant[:5] + (32,))
-        fwd_f = vf + tf["fwd"].flags() + ["-DPREC=3", "-DWST_FMT=1", "-DQKV16=0", "-DCHUNK_SCHED=8"] + extra
+        pack_f = [f"-DQK16={int(is_qk16)}", "-DV16=1", "-DG16=1", "-DRAD16_F=2", "-DRAD16_D=2"]
+        fwd_f = vf + tf["fwd"].flags() + ["-DPREC=3", "-DWST_FMT=1"] + pack_f + ["-DCHUNK_SCHED=8"] + extra
         bwd_extra = []
         if not tf["bwd"].split:
             if tf["bwd"].smem >= bwd_fast_smem(variant, 32, 2, False, v4=True):
                 bwd_extra.append("-DUSE_BWD_V4")
             if NH == 8:
                 bwd_extra.append("-DNPW=8")
-            bwd_extra += ["-DGUNROLL=2", "-DGMINBLK=3"]
-        bwd_f = vf + tf["bwd"].flags() + ["-DPREC=3", "-DWST_FMT=1", "-DQKV16=0", "-DSC16=0",
-                                          "-DGFV16=0", "-DGSPLIT=2"] + bwd_extra + extra
+            gsplit = 1 if NH == 4 else 2
+            bwd_extra += [f"-DGSPLIT={gsplit}", "-DGUNROLL=2", "-DGMINBLK=3"]
+        else:
+            bwd_extra += ["-DGSPLIT=2"]
+        bwd_f = vf + tf["bwd"].flags() + ["-DPREC=3", "-DWST_FMT=1"] + pack_f + bwd_extra + extra
     return {
         "geom": ("geom.cu", extra),
         "post": ("post.cu", extra),
@@ -123,11 +128,11 @@ class Tile(NamedTuple):
 def fwd_smem(variant, pairs, stages, split):
     """The forward's shared memory per CTA in bytes (strict TF32 x3; attn_pair7.cu asserts the
     same): a channel's weights [FC][KD + 4], the stages of a tile of pairs (their [hz |
-    coefficients] rows, records, cutoffs and scores), the filters' first layer. It always runs
-    a CTA per channel (split, as bwd_smem's, is not read)."""
-    _, NH, _, SH, _, R = variant
+    coefficients] rows, records, cutoffs and scores), the filters' first layer, and channel bias.
+    It always runs a CTA per channel (split, as bwd_smem's, is not read)."""
+    F, NH, _, SH, _, R = variant
     FC, KD = 32 * NH, SH + R
-    return 4 * (FC * (KD + 4) + 2 * (NH + 1) * SH) + stages * pairs * (4 * (KD + 4) + 20 + 8 * NH)
+    return 4 * (FC * (KD + 4) + 2 * (NH + 1) * SH + F) + stages * pairs * (4 * (KD + 4) + 20 + 8 * NH)
 
 
 def bwd_smem(variant, pairs, stages, split):
@@ -138,10 +143,10 @@ def bwd_smem(variant, pairs, stages, split):
     _, NH, M, SH, _, R = variant
     FC, nch = 32 * NH, 1 if split else 2
     ncw = nch * NH                                       # consumer warps
-    gfv_str = ((M + 6 + 31) // 32) * 32 + 4
+    gfvs = ((M + 6 + 31) // 32) * 32
     w_bytes = 4 * nch * (FC * (R + 4) + SH * (FC + 4))
     stage = pairs * (4 * nch * (SH + R + 12) + 32 * NH + 48)
-    epi = 4 * pairs * (ncw * NH + 2 * ncw + 8 * NH + gfv_str)
+    epi = ((4 * pairs * (ncw * NH + 2 * ncw + 6 * NH + gfvs) + 15) // 16) * 16
     static = 4 * nch * (NH + 1) * SH
     return w_bytes + stages * stage + epi + static
 
@@ -149,14 +154,14 @@ def bwd_smem(variant, pairs, stages, split):
 def fwd_fast_smem(variant, pairs, stages, split):
     """Exact total (dynamic + static) shared memory per CTA in bytes for fast (PREC=3, R=32)
     att_pair_v3 (attn_pair7.cu asserts the same)."""
-    _, NH, _, SH, _, _ = variant
+    F, NH, _, SH, _, _ = variant
     R = 32
     FC, nch = 32 * NH, 1 if split else 2
     kd_str = SH + R + 8
     bs_bytes = ((2 * nch * FC * kd_str + 15) // 16) * 16
     a_bytes = ((2 * nch * pairs * kd_str + 15) // 16) * 16
     stage = a_bytes + pairs * (20 + 8 * nch * NH)
-    static = 4 * 2 * (NH + 1) * SH
+    static = 4 * (2 * (NH + 1) * SH + nch * F)
     return bs_bytes + stages * stage + static
 
 
@@ -168,18 +173,26 @@ def bwd_fast_smem(variant, pairs, stages, split, v4=False):
     FC, nch = 32 * NH, 1 if split else 2
     ncw = nch * NH
     kd_str = SH + R + 8
-    gfv_str = ((M + 6 + 31) // 32) * 32 + 4
+    gfvs = ((M + 6 + 31) // 32) * 32
     w_bytes = ((2 * nch * FC * kd_str + 15) // 16) * 16
-    dz_elem = 2 if (v4 or nch == 2) else 4
-    stage_row = dz_elem * nch * (SH + 8) + 4 * nch * (R + 4) + 32 * NH + 48
     if v4:
+        tp_str = pairs + 1
         mq = M // 4
         gang_str = M + 4 if mq % 4 == 0 else M + 2
-        stage_row += 2 * (M + 4) + 4 * gang_str
-    stage = ((pairs * stage_row + 15) // 16) * 16
-    epi = 4 * pairs * (ncw * NH + 2 * ncw + 8 * NH + gfv_str)
-    wa_nch = 2 if v4 else nch
-    static = 4 * wa_nch * (NH + 1) * SH + 2 * wa_nch * 8 * (SH + 8)
+        epi_parts = 16 if (ncw == 16 and M % 16 == 0) else 8
+        du_bytes = 2 * nch * pairs * (R + 8)
+        stage_raw = (2 * nch * pairs * (SH + 8) + du_bytes + 32 * NH * tp_str + 48 * pairs
+                     + 2 * pairs * (M + 4) + 4 * pairs * gang_str)
+        stage = ((stage_raw + 15) // 16) * 16
+        epi_raw = 4 * (ncw * NH * tp_str + 2 * ncw * tp_str + pairs * NH * 6
+                       + epi_parts * 3 * tp_str + gfvs * tp_str)
+        epi = ((epi_raw + 15) // 16) * 16
+        static = 4 * 2 * (NH + 1) * SH + 2 * 2 * 8 * (SH + 8)
+    else:
+        dz_elem = 2 if nch == 2 else 4
+        stage = ((pairs * (dz_elem * nch * (SH + 8) + 4 * nch * (R + 4) + 32 * NH + 48) + 15) // 16) * 16
+        epi = ((4 * pairs * (ncw * NH + 2 * ncw + 6 * NH + gfvs) + 15) // 16) * 16
+        static = 4 * nch * (NH + 1) * SH + 2 * nch * 8 * (SH + 8)
     return w_bytes + stages * stage + epi + static
 
 
@@ -301,12 +314,12 @@ def problem():
     return None
 
 
-def load_kernels(variant, precision=None):
+def load_kernels(variant, precision=None, qk16=None):
     """{"geom", "post", "fwd", "bwd", "lr"}: the loaded libraries of a model variant on this
     GPU, built where the cache has none: all at once, under a lock (processes starting together
     on an empty cache build once), each keyed on its own source and flags (the shared libraries
     are reused across variants)."""
-    libs = _load(kernel_flags(variant, precision))
+    libs = _load(kernel_flags(variant, precision, qk16=qk16))
     # Opt-in dynamic shared memory up front on JAX's local devices only (never touching
     # other visible GPUs) so CUDA Graph capture never calls cudaFuncSetAttribute.
     devs = sorted({d.local_hardware_id for d in jax.local_devices()})
