@@ -1825,7 +1825,7 @@ def test_several_gpus_give_one_gpus_forces(precision, kprec, tol, tile):
         eng = E.FlashSO3LR(*args, devices=P, tile=tile, **kw)
         e, f, w = eng.energy_forces_strain(R, diag=True)
         if eng.cuda_kernels is not None:
-            assert eng.cuda_kernels._heads_vjp_hits > 0
+            assert eng.cuda_kernels._heads_vjp_hits > 0 or eng.cuda_kernels._fused_heads_hits > 0
         _check(f"energy on {P} GPUs", e, e_ref, tol / 100)
         _check(f"forces on {P} GPUs", f, f_ref, tol)
         _check(f"dE/d(strain) per axis on {P} GPUs", w, w_ref, tol)
@@ -1943,8 +1943,8 @@ CUDA = pytest.mark.skipif(_cuda_kernels_problem() is not None,
 
 # shared memory in bytes: per block (opt-in), per SM, reserved per block
 SMEM_227K, SMEM_163K, SMEM_99K = (232448, 233472, 1024), (166912, 167936, 1024), (101376, 102400, 1024)
-SMEM_208K, SMEM_205K = (208896, 209920, 1024), (204800, 205824, 1024)
-SMEM_80K, SMEM_48K = (81920, 82944, 1024), (49152, 50176, 1024)
+SMEM_208K, SMEM_205K, SMEM_200K = (208896, 209920, 1024), (204800, 205824, 1024), (200704, 201728, 1024)
+SMEM_95K, SMEM_80K, SMEM_48K = (97280, 98304, 1024), (81920, 82944, 1024), (49152, 50176, 1024)
 # the kernels' build variants of so3lr-tauri-m and -l (cuda.variant)
 M_VARIANT, L_VARIANT = (128, 4, 24, 32, 0x4321, 48), (256, 8, 48, 64, 0x44332211, 64)
 
@@ -1969,12 +1969,14 @@ def test_cuda_kernel_tiles(monkeypatch, limits, m, l):
 @pytest.mark.parametrize("limits,var,expect_fit,expect_split,expect_v4", [
     (SMEM_227K, M_VARIANT, True, False, True),
     (SMEM_163K, M_VARIANT, True, False, True),
-    (SMEM_99K, M_VARIANT, True, False, False),
+    (SMEM_99K, M_VARIANT, True, False, True),
+    (SMEM_95K, M_VARIANT, True, False, False),
     (SMEM_80K, M_VARIANT, True, True, False),
     (SMEM_48K, M_VARIANT, False, None, False),
     (SMEM_227K, L_VARIANT, True, False, True),
     (SMEM_208K, L_VARIANT, True, False, False),
-    (SMEM_205K, L_VARIANT, True, True, False),
+    (SMEM_205K, L_VARIANT, True, False, False),
+    (SMEM_200K, L_VARIANT, True, True, False),
     (SMEM_163K, L_VARIANT, True, True, False),
     (SMEM_99K, L_VARIANT, False, None, False),
 ])
@@ -2633,7 +2635,9 @@ def test_cuda_fast_precision(model, monkeypatch):
     _check("forces", f, f_ref, 2e-2)
     _check("dE/d(strain) per axis", w, w_ref, 2e-2)
     f_rms = float(np.sqrt(np.mean((np.asarray(f, np.float64) - np.asarray(f_ref, np.float64)) ** 2)))
-    assert f_rms <= 5e-3, f"CUDA fast RMS force error {f_rms:.4e} eV/A > 5e-3"
+    max_rms = {"so3lr-tauri-s-2606": 2.0e-3, "so3lr-tauri-m-2606": 1.0e-3,
+               "so3lr-tauri-l-2606": 0.8e-3, "so3lr": 0.9e-3}[model]
+    assert f_rms <= max_rms, f"CUDA fast RMS force error {f_rms:.4e} eV/A > {max_rms:.1e}"
     e2, f2, w2 = eng.energy_forces_strain_staged(jnp.asarray(R, jnp.float32), diag=True)
     _check("staged energy", e2, e, 1e-5)
     _check("staged forces", f2, f, 1e-4)
@@ -2671,7 +2675,7 @@ def test_cuda_fast_kernels_for_less_shared_memory(monkeypatch, limits, fits, dec
             _check("forces", f, f_ref, 2e-2)
             _check("dE/d(strain) per axis", w, w_ref, 2e-2)
             f_rms = float(np.sqrt(np.mean((np.asarray(f, np.float64) - np.asarray(f_ref, np.float64)) ** 2)))
-            assert f_rms <= 5e-3, f"CUDA fast ({limits[0] // 1024}K, chunk={chunk}) RMS {f_rms:.4e} > 5e-3"
+            assert f_rms <= 1.2e-3, f"CUDA fast ({limits[0] // 1024}K, chunk={chunk}) RMS {f_rms:.4e} > 1.2e-3"
     for m in declines:
         eng = _engine(m, atoms, "float32", keep_attention=True, kernels="pallas", kernel_precision="fast")
         assert cuda.attach(eng, precision="fast") is None
@@ -3274,15 +3278,17 @@ def test_qkv_fusion_layer0_subsampling_smem_and_batched_gather_rows(monkeypatch)
     np.testing.assert_allclose(float(eng32._l0.scal[1]), float(eng32.scal[1]) * 8.0, rtol=1e-6)
     assert eng64._l0.sub == 1 and eng64._l0.nodes == eng64.table_grid.size == 4097
 
-    # 3. bwd_smem / bwd_fast_smem include +16*pairs bytes for GFV_STR = GFVS + 4
+    # 3. bwd_smem uses compact SC_STR=6 and exact GFVS alignment; bwd_fast_smem fits split < unsplit
     for var in (M_VARIANT, L_VARIANT):
         _, nh, m, sh, _, r = var
         gfvs = ((m + 6 + 31) // 32) * 32
-        unpadded = (4 * 2 * (32 * nh * (r + 4) + sh * (32 * nh + 4))
+        expected = (4 * 2 * (32 * nh * (r + 4) + sh * (32 * nh + 4))
                     + 2 * 32 * (4 * 2 * (sh + r + 12) + 32 * nh + 48)
-                    + 4 * 32 * (2 * nh * nh + 4 * nh + 8 * nh + gfvs)
+                    + ((4 * 32 * (2 * nh * nh + 4 * nh + 6 * nh + gfvs) + 15) // 16) * 16
                     + 4 * 2 * (nh + 1) * sh)
-        assert build.bwd_smem(var, 32, 2, False) - unpadded == 16 * 32
+        assert build.bwd_smem(var, 32, 2, False) == expected
+        assert build.bwd_fast_smem(var, 32, 2, True, v4=False) < build.bwd_fast_smem(var, 32, 2, False, v4=False)
+        assert build.bwd_fast_smem(var, 32, 2, False, v4=True) > 0
 
     # 4. should_use_pair budget includes gfv_ev + gfv_f (use >= 2*rc_lr box so images=False)
     eng32.set_box([30.0, 30.0, 30.0])
@@ -4788,3 +4794,105 @@ def test_layer0_helpers():
     assert len(cols) == 3 + 5
     assert cols[:3] == ((0, 0, 0, -1.0), (0, 1, 1, -1.0), (0, 2, 2, -1.0))
     assert cols[3:] == ((1, 3, 3, 1.0), (1, 4, 4, 1.0), (1, 5, 5, 1.0), (1, 6, 6, 1.0), (1, 7, 7, 1.0))
+
+
+def test_cuda_wire_chunked_keeps_engine_per_atom_methods_and_wave4_flags(monkeypatch):
+    """Chunked CUDA mode leaves _project/_post/_heads/_head_backward on the engine's memory-safe
+    tiled implementations, fast kernel_flags enable Wave 4 packing, and radial-SVD rmin_idx uses
+    all system species (eng.zu) even when eng.z is a single-species placeholder (FlashDomains)."""
+    from so3lr.flash import cuda as fcuda
+    from so3lr.flash.cuda import build as fbuild
+
+    monkeypatch.setattr(fbuild, "smem", lambda: SMEM_227K)
+    flags_m = fbuild.kernel_flags(M_VARIANT, precision="fast")
+    for flag in ("-DQK16=1", "-DV16=1", "-DG16=1", "-DRAD16_F=2", "-DRAD16_D=2"):
+        assert flag in flags_m["fwd"][1] and flag in flags_m["bwd"][1]
+    assert "-DGSPLIT=1" in flags_m["bwd"][1]
+    assert "-DUSE_BWD_V4" in flags_m["bwd"][1]
+
+    atoms = _water((1, 1, 1))
+    eng = _engine("so3lr-tauri-s-2606", atoms, "float32", keep_attention=True, kernels="pallas")
+    ck = object.__new__(fcuda.CudaKernels)
+    ck.eng = eng
+    ck._chunk = 32
+    ck._budget = None
+    ck.wire()
+    for name in ("_project", "_post", "_heads", "_head_backward"):
+        assert name not in eng.__dict__, f"chunked wire() must not override eng.{name}"
+    assert "_attend" in eng.__dict__ and "_attention_backward_pass" in eng.__dict__
+
+    ck._chunk = None
+    ck.wire()
+    for name in ("_project", "_post", "_heads", "_head_backward", "_layer_forward", "_layer_backward", "_head_local"):
+        assert name in eng.__dict__, f"kept wire() must bind eng.{name}"
+    assert "_attend" not in eng.__dict__ and "_attention_backward_pass" not in eng.__dict__
+
+    # FlashDomains constructs engines with placeholder z and full species list elements=(zu, counts).
+    # _system_rmin_idx must inspect eng.zu (e.g. H+O with O placeholder, or C+N where rmin(N,N)<rmin(C,C)).
+    params, statics = _load_params_cached("so3lr-tauri-s-2606", "float32")
+    eng_dom = E.FlashSO3LR(params, statics, np.full(4, 8, np.int32), np.asarray(atoms.cell[:]),
+                           elements=(np.array([1, 8], np.int32), np.array([2, 2], np.int32)),
+                           kernels="pallas")
+    eng_o_only = E.FlashSO3LR(params, statics, np.full(4, 8, np.int32), np.asarray(atoms.cell[:]),
+                              kernels="pallas")
+    assert fcuda._system_rmin_idx(eng_dom) < fcuda._system_rmin_idx(eng_o_only)
+
+
+@CUDA
+def test_cuda_wave4_fast_paths_and_batched_p3m():
+    """Single-GPU fast mode activates Wave 4 kernels (bwd_gather_proj, FusedPostV2, folded
+    FusedHeads, QK16/V16/G16, mixed-FP16 radial tables, contiguous f3) and batched P3M (equal
+    and unequal electrostatics/dispersion meshes) matching float64 references."""
+    _skip_without_tiles("so3lr-tauri-m-2606")
+    from so3lr.flash.cuda import build as fbuild
+    atoms = _water((2, 2, 2))
+    R = atoms.get_positions()
+    R64, R32 = jnp.asarray(R, jnp.float64), jnp.asarray(R, jnp.float32)
+
+    for label, kw in (
+        ("pme-equal", dict(pme_electrostatics=(2.0, 1.55), pme_dispersion=(2.0, 1.55), pme_bspline=False)),
+        ("p3m-equal", dict(pme_electrostatics=(2.0, 1.55), pme_dispersion=(2.0, 1.55), pme_bspline=True)),
+        ("p3m-unequal", dict(pme_electrostatics=(2.0, 1.55), pme_dispersion=(2.0, 3.0), pme_bspline=True)),
+    ):
+        ref = _engine("so3lr-tauri-m-2606", atoms, "float64", kernels="pallas", **kw)
+        e_ref, f_ref, w_ref = ref.energy_forces_strain(R64, diag=True)
+
+        eng = _engine("so3lr-tauri-m-2606", atoms, "float32", keep_attention=True,
+                      kernels="cuda", kernel_precision="fast", **kw)
+        ck = eng.cuda_kernels
+        assert ck is not None and ck.is_fp16
+        assert ck.use_qk16 and ck.use_v16 and ck.use_g16 and ck.rad16
+        if fbuild.smem()[0] >= 225000:
+            assert ck._use_post_v2 and ck._use_folded_heads and ck._use_gather_proj
+        e, f, w = eng.energy_forces_strain(R32, diag=True)
+        _check(f"{label} energy", e, e_ref, 5e-4)
+        _check(f"{label} forces", f, f_ref, 2e-2)
+        _check(f"{label} strain", w, w_ref, 2e-2)
+        f_rms = float(np.sqrt(np.mean((np.asarray(f, np.float64) - np.asarray(f_ref, np.float64)) ** 2)))
+        assert f_rms <= 1.0e-3, f"Wave4 CUDA fast ({label}) RMS {f_rms:.4e} > 1.0e-3"
+
+
+@CUDA
+def test_cuda_wave4_large_n_8warp_tail():
+    """Systems with n > 16384 and non-multiple-of-128 atom count exercise the 8-warp
+    FusedPostV2 / folded FusedHeads dispatch and tail masking."""
+    _skip_without_tiles("so3lr-tauri-s-2606")
+    from so3lr.flash.cuda import build as fbuild
+    atoms = _water((4, 5, 5))[:-3]  # 19197 atoms (> 16384, 19197 % 128 == 125)
+    assert len(atoms) > 16384 and len(atoms) % 128 != 0
+    R32 = jnp.asarray(atoms.get_positions(), jnp.float32)
+    ref = _engine("so3lr-tauri-s-2606", atoms, "float32", keep_attention=True,
+                  kernels="cuda", kernel_precision="strict")
+    e_ref, f_ref, w_ref = ref.energy_forces_strain(R32, diag=True)
+    eng = _engine("so3lr-tauri-s-2606", atoms, "float32", keep_attention=True,
+                  kernels="cuda", kernel_precision="fast")
+    ck = eng.cuda_kernels
+    if fbuild.smem()[0] >= 225000:
+        assert ck._use_post_v2 and ck._use_folded_heads
+    e, f, w = eng.energy_forces_strain(R32, diag=True)
+    assert ck._fused_heads_hits > 0 or ck._heads_vjp_hits > 0
+    _check("large-n energy", e, e_ref, 5e-4)
+    _check("large-n forces", f, f_ref, 2e-2)
+    _check("large-n strain", w, w_ref, 2e-2)
+    f_rms = float(np.sqrt(np.mean((np.asarray(f, np.float64) - np.asarray(f_ref, np.float64)) ** 2)))
+    assert f_rms <= 2.0e-3, f"Large-n CUDA fast RMS {f_rms:.4e} > 2.0e-3"
