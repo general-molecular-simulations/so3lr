@@ -1688,6 +1688,7 @@ class FlashSO3LR:
             if np.any(np.diff(zu) <= 0) or not np.isin(z, zu).all():
                 raise ValueError("elements: sorted atomic numbers, every one of z's among them")
         self.elem = jnp.asarray(inv.astype(np.int32))
+        self.zu = np.asarray(zu, np.int32)
         self.x0_table = self._embed_table(jnp.asarray(zu), jnp.asarray(counts, dt), total_charge, total_spin)
         # radial tables per layer, both filters
         ti = int(table_intervals)
@@ -2589,7 +2590,8 @@ class FlashSO3LR:
         """The mesh parts of PME: energies added to e_atom, dE/dq and dE/dc6 (c6 ratios)
         to gq and gc6, forces to f3."""
         dt = self.dtype
-        f3 = list(f3)
+        is_tup = isinstance(f3, tuple)
+        f3 = list(f3) if is_tup else f3
         L = self._box(pos3[0])
         mine, add_mine = self._mine, self._add_mine
         rows = [mine(p) for p in pos3]
@@ -2608,8 +2610,11 @@ class FlashSO3LR:
             # the mesh's dU/d(strain) is three numbers (per axis): on atom 0's row of the
             # per-atom virials, which count half (the pair terms count every pair from both
             # ends); atom 0 is the first device's
-            return ([add_mine(a, b) for a, b in zip(f3[:3], f)]
-                    + [f3[3 + k].at[0].add(2.0 * w[k].astype(dt)) for k in range(3)])
+            if is_tup:
+                return ([add_mine(a, b) for a, b in zip(f3[:3], f)]
+                        + [f3[3 + k].at[0].add(2.0 * w[k].astype(dt)) for k in range(3)])
+            f3 = f3.at[:3].add(jnp.stack(f, axis=0))
+            return f3.at[3:, 0].add(2.0 * jnp.asarray(w, dt))
         # Fast fused dual-mesh path when both electrostatics and dispersion PME/P3M share the mesh shape:
         #   - Even P >= 2: even ranks solve electrostatics, odd ranks solve dispersion (1 spread + 1 FFT/rank!),
         #     swap potentials via 1 symmetric pairwise lax.ppermute (r <-> r^1), then 1 fused PmeGather2
@@ -2805,7 +2810,7 @@ class FlashSO3LR:
             gq = add_mine(gq, ke * pot2_el)
             gc6 = add_mine(gc6, (-hartree * pot2_dp) * dq_l)
             f3 = add(f3, f_both, dstrain_el + dstrain_dp)
-            return e_atom, gq, gc6, tuple(f3)
+            return e_atom, gq, gc6, (tuple(f3) if is_tup else f3)
 
         # General fallback (single PME term, mismatched mesh shapes, or non-CUDA):
         # CUDA spread is faster unsharded up to ~2M atoms (L2-resident mesh beats all-reduce).
@@ -2869,7 +2874,7 @@ class FlashSO3LR:
                 gc6 = add_mine(gc6, g * mine(dq))
             e_atom = add_mine(e_atom, e)
             f3 = add(f3, f, w)
-        return e_atom, gq, gc6, tuple(f3)
+        return e_atom, gq, gc6, (tuple(f3) if is_tup else f3)
 
     def _head_backward(self, x, g_raw, ga0, gc6, w_e=None, heads_fn=None):
         """dE/dx of sum_i w_e[i] e_local[i] + g_raw[i] raw_q[i] + ga0[i] a0[i] + gc6[i] c6[i]
@@ -3042,7 +3047,7 @@ class FlashSO3LR:
             else:
                 overflow = (tables.astype(jnp.int32) + 2 * self._outgrown(R).astype(jnp.int32)
                             + 16 * pair_ov.astype(jnp.int32))
-                f_full = jnp.stack(f3[:3], -1)
+                f_full = jnp.stack(f3[:3], -1) if isinstance(f3, tuple) else f3[:3].T
                 w_tot = self._strain(f3[3:], R)
                 mean_f = ((f_full.astype(acc_f).sum(axis=0) / self.n).astype(f_full.dtype)
                           if uniform_net else jnp.zeros((3,), f_full.dtype))

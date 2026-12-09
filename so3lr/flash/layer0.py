@@ -322,7 +322,7 @@ class Layer0Tables:
             el_in = ck._elem_win if H else eng.elem
             out_fused = (jax.ShapeDtypeStruct((n_out, eng.F), dt), jax.ShapeDtypeStruct((n_out, eng.M), dt))
             return jax.ffi.ffi_call(f"{ck.l0_prefix}_fwd_pg", out_fused)(
-                PI, PG, PIDX, cnt, el_in, ck.l0_tab, self.C, ck.scal, eng._row_arg(), self.x0, self.v1,
+                PI, PG, PIDX, cnt, el_in, ck.l0_tab_c, self.C, ck.scal, eng._row_arg(), self.x0, self.v1,
                 nodes=np.int64(ck.l0_nodes), K=np.int64(eng.K), NL=np.int64(eng.nl),
                 halo_H=np.int64(H), local_out=np.int64(int(loc_out)))
         if self._prefix() is not None:
@@ -357,16 +357,20 @@ class Layer0Tables:
             H = getattr(eng, "halo_H", 0) if ck.chunk is None else 0
             pmax = ck._sized()["pmax"]
             el_in = ck._elem_win if H else eng.elem
+            is_tup = isinstance(fw, tuple)
+            fw_in = jnp.stack([f.astype(dt) for f in fw]) if is_tup else fw.astype(dt)
             out = jax.ffi.ffi_call(
                 f"{ck.l0_prefix}_bwd_pair", jax.ShapeDtypeStruct((E.NFW, n), dt), input_output_aliases={10: 0})(
-                PI, PG, off, el_in, ck.l0_tab, self.C, ck.scal, eng._row_arg(), P, gdev,
-                jnp.stack([f.astype(dt) for f in fw]),
-                nodes=np.int64(ck.l0_nodes), P=np.int64(pmax), NL=np.int64(eng.nl), halo_H=np.int64(H))
-            return tuple(out[k].astype(f.dtype) for k, f in enumerate(fw))
+                PI, PG, off, el_in, ck.l0_mtab, self.C, ck.scal, eng._row_arg(), P, gdev,
+                fw_in,
+                nodes=np.int64(ck.l0_n_int), P=np.int64(pmax), NL=np.int64(eng.nl), halo_H=np.int64(H))
+            return tuple(out[k].astype(f.dtype) for k, f in enumerate(fw)) if is_tup else out.astype(fw.dtype)
         if self._prefix() is not None:
+            is_tup = isinstance(fw, tuple)
+            fw_in = jnp.stack([f.astype(dt) for f in fw]) if is_tup else fw.astype(dt)
             out = self._cuda("bwd", jax.ShapeDtypeStruct((E.NFW, n), dt), pos3, nbr, cnt, P, gdev,
-                             jnp.stack([f.astype(dt) for f in fw]), input_output_aliases={15: 0})
-            return tuple(out[k].astype(f.dtype) for k, f in enumerate(fw))
+                             fw_in, input_output_aliases={15: 0})
+            return tuple(out[k].astype(f.dtype) for k, f in enumerate(fw)) if is_tup else out.astype(fw.dtype)
         px, py, pz = pos3
         progs, warps, meta = self._pallas()
         out = pl.pallas_call(

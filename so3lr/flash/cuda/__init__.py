@@ -412,16 +412,32 @@ class CudaKernels:
         self._proj_prec_ov = None
 
         # layer 0 on element-pair tables: its kernels for the system's elements, on the other
-        # layers' grid (every TABLE_SUB-th node: the float32 derivatives); where they do not
-        # build or load, layer 0 runs on the Pallas table kernels
+        # layers' grid (every TABLE_SUB-th node: the float32 derivatives + monomial cubic table);
+        # where they do not build or load, layer 0 runs on the Pallas table kernels
         self.l0_prefix = None
         if eng._l0 is not None:
             l0 = eng._l0
             if l0.sub == TABLE_SUB:
+                l0_sub = np.asarray(l0.tab, np.float64).reshape(-1, l0.nodes, 4 * eng.nh)
                 self.l0_tab, self.l0_nodes = l0.tab, l0.nodes
             else:
-                self.l0_tab = l0.tab.reshape(-1, l0.nodes, l0.tab.shape[1])[:, ::TABLE_SUB].reshape(-1, l0.tab.shape[1])
-                self.l0_nodes = -(-l0.nodes // TABLE_SUB)
+                l0_sub = np.asarray(l0.tab, np.float64).reshape(-1, l0.nodes, 4 * eng.nh)[:, ::TABLE_SUB, :]
+                self.l0_tab = jnp.asarray(np.ascontiguousarray(l0_sub.reshape(-1, 4 * eng.nh), np.float32))
+                self.l0_nodes = l0_sub.shape[1]
+            self.l0_n_int = self.l0_nodes - 1
+            nv_l0 = 2 * eng.nh
+            c_off = np.asarray(l0.C, np.float64)[:, None, :]
+            l0_sub_c = l0_sub.copy()
+            l0_sub_c[:, :, :nv_l0] += c_off
+            self.l0_tab_c = jnp.asarray(np.ascontiguousarray(l0_sub_c.reshape(-1, 4 * eng.nh), np.float32))
+            f0, f1 = l0_sub[:, :-1, :nv_l0], l0_sub[:, 1:, :nv_l0]
+            d0, d1 = l0_sub[:, :-1, nv_l0:], l0_sub[:, 1:, nv_l0:]
+            h_l0 = float(eng.scal[1]) * TABLE_SUB
+            m0 = c_off + f0
+            m1 = h_l0 * d0
+            m2 = 3.0 * (f1 - f0) - h_l0 * (2.0 * d0 + d1)
+            m3 = 2.0 * (f0 - f1) + h_l0 * (d0 + d1)
+            self.l0_mtab = jnp.asarray(np.ascontiguousarray(np.stack([m0, m1, m2, m3], axis=2), np.float32))
             try:
                 self.l0_prefix = layer0_prefix(self.variant, l0.TP)
             except (BuildError, OSError) as e:
@@ -832,21 +848,37 @@ class CudaKernels:
             f_in.astype(jnp.float32), perm, mf, sub_mean=np.int64(int(bool(sub_mean))))
 
     # ---- once per force call: CUDA grid + EllSort + PairPrepV2 ---------------------------
-    def build_grid(self, pos3):
-        eng = self.eng
-        NX, NY, NZ = eng.nc
-        ncells = NX * NY * NZ
-        pos3 = _f64(pos3)
+    def _grid_call(self, pos3, box_d, nc):
+        """Run BuildGridFast -> (order, cell_start, cell_of, px_o, py_o, pz_o, pos_o)."""
         px, py, pz = pos3
-        box_d = eng._box(px)
-        n = eng.n
+        n = self.eng.n
+        NX, NY, NZ = nc
+        ncells = NX * NY * NZ
         nblks = (ncells + 255) // 256
-        i32, f64, S = jnp.int32, jnp.float64, jax.ShapeDtypeStruct
-        order, cell_start, cell_of, px_o, py_o, pz_o, _ = jax.ffi.ffi_call(
+        i32, f32, f64, S = jnp.int32, jnp.float32, jnp.float64, jax.ShapeDtypeStruct
+        order, cell_start, cell_of, px_o, py_o, pz_o, pos_o, _ = jax.ffi.ffi_call(
             f"{self.prefix}_grid",
             (S((n,), i32), S((ncells + 1,), i32), S((n,), i32),
-             S((n,), f64), S((n,), f64), S((n,), f64), S((2 * ncells + nblks,), i32)))(
+             S((n,), f64), S((n,), f64), S((n,), f64), S((n, 4), f32), S((2 * ncells + nblks,), i32)))(
             px, py, pz, box_d, NX=np.int64(NX), NY=np.int64(NY), NZ=np.int64(NZ))
+        return order, cell_start, cell_of, px_o, py_o, pz_o, pos_o
+
+    def _ell_call(self, pos3, px_o, py_o, pz_o, pos_o, box_d, order, cell_start, cell_of, r0, rc, nc, K, nl, KS):
+        """Run EllSort -> (nbr_sorted, cnt, lo, hi)."""
+        px, py, pz = pos3
+        n = self.eng.n
+        NX, NY, NZ = nc
+        i32, S = jnp.int32, jax.ShapeDtypeStruct
+        return jax.ffi.ffi_call(
+            f"{self.prefix}_ell", (S((n, K), i32), S((n,), i32), S((nl,), i32), S((nl,), i32)))(
+            px, py, pz, px_o, py_o, pz_o, pos_o, box_d, order, cell_start, cell_of, r0,
+            rc2=float(rc ** 2), NX=np.int64(NX), NY=np.int64(NY), NZ=np.int64(NZ),
+            K=np.int64(K), NL=np.int64(nl), KS=np.int64(KS))
+
+    def build_grid(self, pos3):
+        eng = self.eng
+        pos3 = _f64(pos3)
+        order, cell_start, cell_of, px_o, py_o, pz_o, _ = self._grid_call(pos3, eng._box(pos3[0]), eng.nc)
         self._pord = (px_o, py_o, pz_o)
         return order, cell_start, cell_of
 
@@ -857,26 +889,14 @@ class CudaKernels:
         with K <= 512, pre-wrapped ordered positions are also appended for long_range)."""
         eng = self.eng
         pos3 = _f64(pos3)                 # the kernels form every distance in float64
-        px, py, pz = pos3
-        box_d = eng._box(px)
-        n, K, nl, KS = eng.n, eng.K, eng.nl, eng.ks
-        NX, NY, NZ = eng.nc
-        ncells = NX * NY * NZ
-        i32, f64, S = jnp.int32, jnp.float64, jax.ShapeDtypeStruct
+        box_d = eng._box(pos3[0])
+        K, nl, KS = eng.K, eng.nl, eng.ks
 
         if K <= 512:
-            nblks = (ncells + 255) // 256
-            order, cell_start, cell_of, px_o, py_o, pz_o, _ = jax.ffi.ffi_call(
-                f"{self.prefix}_grid",
-                (S((n,), i32), S((ncells + 1,), i32), S((n,), i32),
-                 S((n,), f64), S((n,), f64), S((n,), f64), S((2 * ncells + nblks,), i32)))(
-                px, py, pz, box_d, NX=np.int64(NX), NY=np.int64(NY), NZ=np.int64(NZ))
+            order, cell_start, cell_of, px_o, py_o, pz_o, pos_o = self._grid_call(pos3, box_d, eng.nc)
             r0 = _row_arg(eng._r0, eng._r0)
-            ns, cnt, lo, hi = jax.ffi.ffi_call(
-                f"{self.prefix}_ell", (S((n, K), i32), S((n,), i32), S((nl,), i32), S((nl,), i32)))(
-                px, py, pz, px_o, py_o, pz_o, box_d, order, cell_start, cell_of, r0,
-                rc2=float(eng.rc ** 2), NX=np.int64(NX), NY=np.int64(NY), NZ=np.int64(NZ),
-                K=np.int64(K), NL=np.int64(nl), KS=np.int64(KS))
+            ns, cnt, lo, hi = self._ell_call(
+                pos3, px_o, py_o, pz_o, pos_o, box_d, order, cell_start, cell_of, r0, eng.rc, eng.nc, K, nl, KS)
             if self.chunk is not None:
                 self._pp = None
                 self._pord = None
@@ -1085,10 +1105,12 @@ class CudaKernels:
             pk, psaved = self._proj_and_pack(li, xt)
         SC, GFV = self._pair_backward(c, li, pk, ev_l, gdx, gdev, self._pp, Sp)
         qk1, _, qk2 = pk
+        is_tup = isinstance(f3, tuple)
+        f_in = (jnp.stack(f3) if is_tup else f3).astype(jnp.float32)
         nbr_in = self._nbr_w if c["halo_H"] else nbr
-        *g, gev, f = c["gather"](qk1, qk2, gdx, Wst, SC, GFV, gdev, jnp.stack(f3).astype(jnp.float32),
+        *g, gev, f = c["gather"](qk1, qk2, gdx, Wst, SC, GFV, gdev, f_in,
                                  nbr_in, cnt, self._pp[2], _row_arg(eng._r0, eng._r0))
-        f = tuple(f)                          # forces and the per-axis virial
+        f = tuple(f) if is_tup else f         # forces and the per-axis virial
         if li == 0:                           # no layer below takes dE/dx_in (_g_x_below)
             return gdx, gev, f
         gx = self._proj_bwd(li, psaved, g)
@@ -1213,7 +1235,8 @@ class CudaKernels:
         e_sr, fw_sr = nb[9], nb[10]
         e_loc, raw_q, a0, c6 = eng._heads(self._local(x), eng._mine(eng.z))
         raw_q, a0, c6 = eng._gather_rows(raw_q, a0, c6)
-        return eng._add_mine(e_sr, e_loc), raw_q, a0, c6, tuple(fw_sr)
+        fw_out = fw_sr if (eng.P == 1 and not eng.staged and self.chunk is None) else tuple(fw_sr)
+        return eng._add_mine(e_sr, e_loc), raw_q, a0, c6, fw_out
 
     def _heads_py(self, x, z):
         with jax.default_matmul_precision(self._heads_prec):
@@ -1344,14 +1367,16 @@ class CudaKernels:
             pord = tuple(x[order] for x in pos3)
             z_arg, q_arg, a0_arg, c6_arg = eng.z[order], q_f32[order], a0[order], c6[order]
             fn = c["lr"]
+        is_tup = isinstance(f3, tuple)
+        f_in = jnp.stack(f3) if is_tup else f3
         res = fn(
             *pord, box_d, z_arg, order, cell_start, cell_of,
             q_arg, a0_arg, c6_arg, eng.alphas, eng.c6tab, phi_v, phi_d, lrs,
-            c6lr_v, c6lr_d, e_atom, jnp.stack(f3), eng._row_arg(),
+            c6lr_v, c6lr_d, e_atom, f_in, eng._row_arg(),
             NX=np.int64(eng.nc[0]), NY=np.int64(eng.nc[1]), NZ=np.int64(eng.nc[2]), KC=np.int64(eng.kc),
             flags=np.int64(self._lr_flags()), NL=np.int64(eng.nl))
         e, gq, ga0, gc6, f = res[:5]
-        return e, gq, ga0, gc6, tuple(f), jnp.zeros((), jnp.int32)
+        return e, gq, ga0, gc6, (tuple(f) if is_tup else f), jnp.zeros((), jnp.int32)
 
     def pme_spread(self, pos3, w, L, shape, bspline=False):
         n0, n1, n2 = (int(v) for v in shape)
