@@ -69,9 +69,10 @@ def kernel_flags(variant, precision=None, qk16=None):
         pack_f = [f"-DQK16={int(is_qk16)}", "-DV16=1", "-DG16=1", "-DRAD16_F=2", "-DRAD16_D=2"]
         fwd_f = vf + tf["fwd"].flags() + ["-DPREC=3", "-DWST_FMT=1"] + pack_f + ["-DCHUNK_SCHED=8"] + extra
         bwd_extra = []
+        _, use_v4, du16, _, _ = _fast_bwd_mode(variant, smem())
         if not tf["bwd"].split:
-            if tf["bwd"].smem >= bwd_fast_smem(variant, 32, 2, False, v4=True):
-                bwd_extra.append("-DUSE_BWD_V4")
+            if use_v4:
+                bwd_extra += ["-DUSE_BWD_V4", f"-DBWD_DU16={int(du16)}"]
             if NH == 8:
                 bwd_extra.append("-DNPW=8")
             gsplit = 1 if NH == 4 else 2
@@ -165,7 +166,7 @@ def fwd_fast_smem(variant, pairs, stages, split):
     return bs_bytes + stages * stage + static
 
 
-def bwd_fast_smem(variant, pairs, stages, split, v4=False):
+def bwd_fast_smem(variant, pairs, stages, split, v4=False, du16=True):
     """Exact total (dynamic + static) shared memory per CTA in bytes for fast (PREC=3, R=32)
     bwd7_v3 / bwd7_v4 (attn_bwd7.cu asserts the same)."""
     _, NH, M, SH, _, _ = variant
@@ -180,7 +181,7 @@ def bwd_fast_smem(variant, pairs, stages, split, v4=False):
         mq = M // 4
         gang_str = M + 4 if mq % 4 == 0 else M + 2
         epi_parts = 16 if (ncw == 16 and M % 16 == 0) else 8
-        du_bytes = 2 * nch * pairs * (R + 8)
+        du_bytes = (2 * nch * pairs * (R + 8)) if du16 else (4 * nch * pairs * (R + 4))
         stage_raw = (2 * nch * pairs * (SH + 8) + du_bytes + 32 * NH * tp_str + 48 * pairs
                      + 2 * pairs * (M + 4) + 4 * pairs * gang_str)
         stage = ((stage_raw + 15) // 16) * 16
@@ -234,6 +235,32 @@ def _tiles(variant, limits):
 
 
 @functools.cache
+def _fast_bwd_mode(variant, limits):
+    """Best fast-mode backward tile (split, v4, du16, ctas, smem) fitting ``limits``.
+    Within bwd7_v4, keeps FP32 S.DU wherever shared memory allows at the same CTA occupancy,
+    falling back to FP16 S.DU on smaller-SMEM GPUs (e.g. Ada/L40S 99 KB) or NH=8."""
+    per_block, per_sm, reserved = limits
+    lim = min(per_block, per_sm - reserved)
+    NH = variant[1]
+    best = None
+    best_key = None
+    for split, v4, du16 in (
+        (False, True, False),
+        (False, True, True),
+        (False, False, False),
+        (True, False, False),
+    ):
+        bwd_s = bwd_fast_smem(variant, 32, 2, split, v4=v4, du16=du16)
+        if lim >= bwd_s:
+            ctas = 2 if (NH == 4 and not split and per_sm >= 2 * (bwd_s + reserved)) else 1
+            key = (not split, v4, ctas, not du16)
+            if best_key is None or key > best_key:
+                best_key = key
+                best = (split, v4, du16, ctas, bwd_s)
+    return best
+
+
+@functools.cache
 def _fast_tiles(variant, limits):
     per_block, per_sm, reserved = limits
     lim = min(per_block, per_sm - reserved)
@@ -243,12 +270,11 @@ def _fast_tiles(variant, limits):
     if lim < fwd_s:
         return None
     fwd = Tile(32, 2, fwd_split, 2 if per_sm >= 2 * (fwd_s + reserved) else 1, fwd_s)
-    for split, v4 in ((False, True), (False, False), (True, False)):
-        bwd_s = bwd_fast_smem(variant, 32, 2, split, v4=v4)
-        if lim >= bwd_s:
-            ctas = 2 if (NH == 4 and not split and per_sm >= 2 * (bwd_s + reserved)) else 1
-            return {"fwd": fwd, "bwd": Tile(32, 2, split, ctas, bwd_s)}
-    return None
+    bwd = _fast_bwd_mode(variant, limits)
+    if bwd is None:
+        return None
+    split, _, _, ctas, bwd_s = bwd
+    return {"fwd": fwd, "bwd": Tile(32, 2, split, ctas, bwd_s)}
 
 
 @functools.cache

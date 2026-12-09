@@ -738,6 +738,11 @@ class PartialChargesSparse(BaseSubModule):
         q_ = nn.Embed(num_embeddings=100, features=1)(atomic_numbers).squeeze(axis=-1)  # shape: (num_nodes)
 
         if self.regression_dim is not None:
+            # Prevent XLA GPU (jaxlib 0.10.x) from horizontally fusing this float64 Dense
+            # with EnergySparse's sibling Dense on the same x, which triggers non-deterministic
+            # energy/force corruption (~+1e5..+3e6 eV) on GPU float64 at N=1280, 1536, etc.
+            if x.dtype == jnp.float64:
+                x = jax.lax.optimization_barrier(x)
             y = nn.Dense(
                 self.regression_dim,
                 kernel_init=nn.initializers.lecun_normal(),

@@ -30,6 +30,9 @@ static_assert(WST_FMT == 0 || WST_FMT == 1, "WST_FMT must be 0 (FP32) or 1 (FP16
 #ifndef G16
 #define G16 0
 #endif
+#ifndef BWD_DU16
+#define BWD_DU16 1
+#endif
 static_assert(V16 == G16, "V16 and G16 must match");
 static_assert(!QK16 || (V16 && G16 && WST_FMT == 1), "QK16 requires V16=1, G16=1, WST_FMT=1");
 #ifndef TP
@@ -311,6 +314,13 @@ struct B7Params {
 constexpr int MQ_B4 = M / 4;
 constexpr int DF_STR = M + 4;
 constexpr int GANG_STR = (MQ_B4 % 4 == 0) ? (M + 4) : (M + 2);
+#if BWD_DU16
+using du_t = __half;
+constexpr int DU_PAD = 8;
+#else
+using du_t = float;
+constexpr int DU_PAD = 4;
+#endif
 
 constexpr int TP_STR = TP + 1;
 constexpr int SCR_SZ = 4 * NH * TP_STR;
@@ -318,7 +328,7 @@ constexpr int SCR_SZ = 4 * NH * TP_STR;
 template <int R_EFF>
 struct alignas(16) B7V4StageT {
   sm_t DZ[NCH_B][TP][SH + 8];
-  __half DU[NCH_B][TP][R_EFF + 8];
+  du_t DU[NCH_B][TP][R_EFF + DU_PAD];
   float ga2[NH][TP_STR], gar2[NH][TP_STR];
   float ga1[HC][TP_STR], gar1[HC][TP_STR];
   int4 pi[TP];
@@ -1265,11 +1275,19 @@ __global__ void __launch_bounds__(NTH, CTAS) bwd7_v4(B7Params p) {
           }
         };
         auto store_du4 = [&](int off_c, float v0, float v1, float v2, float v3) {
+#if BWD_DU16
           *reinterpret_cast<uint2*>(&S.DU[ch][row][off_c]) =
               make_uint2(b_pack16_clamp(v0, v1), b_pack16_clamp(v2, v3));
+#else
+          *reinterpret_cast<float4*>(&S.DU[ch][row][off_c]) = make_float4(v0, v1, v2, v3);
+#endif
         };
         auto zero_du4 = [&](int off_c) {
+#if BWD_DU16
           *reinterpret_cast<uint2*>(&S.DU[ch][row][off_c]) = make_uint2(0u, 0u);
+#else
+          *reinterpret_cast<float4*>(&S.DU[ch][row][off_c]) = make_float4(0.f, 0.f, 0.f, 0.f);
+#endif
         };
         if constexpr ((RC / 4) >= 2 && (HU / 2) >= 2) {
           constexpr int H_MID = (HU / 2) / 2;
@@ -1518,14 +1536,14 @@ __global__ void __launch_bounds__(NTH, CTAS) bwd7_v4(B7Params p) {
             const float4 fa0b = __ldg(reinterpret_cast<const float4*>(qa0_p + o1));
             const float4 fb0b = __ldg(reinterpret_cast<const float4*>(qb0_p + o1));
             const float4 fb1b = __ldg(reinterpret_cast<const float4*>(qb1_p + o1));
-            ga_pk[mt][n2 >> 1][0] = b_pack16(fmaf(gs0, fa0.x * fb0.y, gr0 * fb0.x * fa0.y) * GWR_SCALE,
-                                             fmaf(gs0, fa0.z * fb0.w, gr0 * fb0.z * fa0.w) * GWR_SCALE);
-            ga_pk[mt][n2 >> 1][1] = b_pack16(fmaf(gs1, fa0.x * fb1.y, gr1 * fb1.x * fa0.y) * GWR_SCALE,
-                                             fmaf(gs1, fa0.z * fb1.w, gr1 * fb1.z * fa0.w) * GWR_SCALE);
-            ga_pk[mt][n2 >> 1][2] = b_pack16(fmaf(gs0, fa0b.x * fb0b.y, gr0 * fb0b.x * fa0b.y) * GWR_SCALE,
-                                             fmaf(gs0, fa0b.z * fb0b.w, gr0 * fb0b.z * fa0b.w) * GWR_SCALE);
-            ga_pk[mt][n2 >> 1][3] = b_pack16(fmaf(gs1, fa0b.x * fb1b.y, gr1 * fb1b.x * fa0b.y) * GWR_SCALE,
-                                             fmaf(gs1, fa0b.z * fb1b.w, gr1 * fb1b.z * fa0b.w) * GWR_SCALE);
+            ga_pk[mt][n2 >> 1][0] = b_pack16_clamp(fmaf(gs0, fa0.x * fb0.y, gr0 * fb0.x * fa0.y) * GWR_SCALE,
+                                                   fmaf(gs0, fa0.z * fb0.w, gr0 * fb0.z * fa0.w) * GWR_SCALE);
+            ga_pk[mt][n2 >> 1][1] = b_pack16_clamp(fmaf(gs1, fa0.x * fb1.y, gr1 * fb1.x * fa0.y) * GWR_SCALE,
+                                                   fmaf(gs1, fa0.z * fb1.w, gr1 * fb1.z * fa0.w) * GWR_SCALE);
+            ga_pk[mt][n2 >> 1][2] = b_pack16_clamp(fmaf(gs0, fa0b.x * fb0b.y, gr0 * fb0b.x * fa0b.y) * GWR_SCALE,
+                                                   fmaf(gs0, fa0b.z * fb0b.w, gr0 * fb0b.z * fa0b.w) * GWR_SCALE);
+            ga_pk[mt][n2 >> 1][3] = b_pack16_clamp(fmaf(gs1, fa0b.x * fb1b.y, gr1 * fb1b.x * fa0b.y) * GWR_SCALE,
+                                                   fmaf(gs1, fa0b.z * fb1b.w, gr1 * fb1b.z * fa0b.w) * GWR_SCALE);
           }
         } else {
 #pragma unroll
@@ -1539,14 +1557,14 @@ __global__ void __launch_bounds__(NTH, CTAS) bwd7_v4(B7Params p) {
             const float4 fb1b = __ldg(reinterpret_cast<const float4*>(qb1_p + o1));
             const float4 fa1  = same_a ? fa0  : __ldg(reinterpret_cast<const float4*>(qa1_p + o0));
             const float4 fa1b = same_a ? fa0b : __ldg(reinterpret_cast<const float4*>(qa1_p + o1));
-            ga_pk[mt][n2 >> 1][0] = b_pack16(fmaf(gs0, fa0.x * fb0.y, gr0 * fb0.x * fa0.y) * GWR_SCALE,
-                                             fmaf(gs0, fa0.z * fb0.w, gr0 * fb0.z * fa0.w) * GWR_SCALE);
-            ga_pk[mt][n2 >> 1][2] = b_pack16(fmaf(gs0, fa0b.x * fb0b.y, gr0 * fb0b.x * fa0b.y) * GWR_SCALE,
-                                             fmaf(gs0, fa0b.z * fb0b.w, gr0 * fb0b.z * fa0b.w) * GWR_SCALE);
-            ga_pk[mt][n2 >> 1][1] = b_pack16(fmaf(gs1, fa1.x * fb1.y, gr1 * fb1.x * fa1.y) * GWR_SCALE,
-                                             fmaf(gs1, fa1.z * fb1.w, gr1 * fb1.z * fa1.w) * GWR_SCALE);
-            ga_pk[mt][n2 >> 1][3] = b_pack16(fmaf(gs1, fa1b.x * fb1b.y, gr1 * fb1b.x * fa1b.y) * GWR_SCALE,
-                                             fmaf(gs1, fa1b.z * fb1b.w, gr1 * fb1b.z * fa1b.w) * GWR_SCALE);
+            ga_pk[mt][n2 >> 1][0] = b_pack16_clamp(fmaf(gs0, fa0.x * fb0.y, gr0 * fb0.x * fa0.y) * GWR_SCALE,
+                                                   fmaf(gs0, fa0.z * fb0.w, gr0 * fb0.z * fa0.w) * GWR_SCALE);
+            ga_pk[mt][n2 >> 1][2] = b_pack16_clamp(fmaf(gs0, fa0b.x * fb0b.y, gr0 * fb0b.x * fa0b.y) * GWR_SCALE,
+                                                   fmaf(gs0, fa0b.z * fb0b.w, gr0 * fb0b.z * fa0b.w) * GWR_SCALE);
+            ga_pk[mt][n2 >> 1][1] = b_pack16_clamp(fmaf(gs1, fa1.x * fb1.y, gr1 * fb1.x * fa1.y) * GWR_SCALE,
+                                                   fmaf(gs1, fa1.z * fb1.w, gr1 * fb1.z * fa1.w) * GWR_SCALE);
+            ga_pk[mt][n2 >> 1][3] = b_pack16_clamp(fmaf(gs1, fa1b.x * fb1b.y, gr1 * fb1b.x * fa1b.y) * GWR_SCALE,
+                                                   fmaf(gs1, fa1b.z * fb1b.w, gr1 * fb1b.z * fa1b.w) * GWR_SCALE);
           }
         }
 #endif
@@ -1633,15 +1651,25 @@ __global__ void __launch_bounds__(NTH, CTAS) bwd7_v4(B7Params p) {
           const int r0 = mt * 16 + g, r1 = r0 + 8;
           {
             const int rc_i = r_off + 2 * tig;
+#if BWD_DU16
             const float2 du0 = __half22float2(*reinterpret_cast<const __half2*>(&S.DU[ch][r0][rc_i]));
             const float2 du1 = __half22float2(*reinterpret_cast<const __half2*>(&S.DU[ch][r1][rc_i]));
+#else
+            const float2 du0 = *reinterpret_cast<const float2*>(&S.DU[ch][r0][rc_i]);
+            const float2 du1 = *reinterpret_cast<const float2*>(&S.DU[ch][r1][rc_i]);
+#endif
             grr[mt][0] = fmaf(gu0[0], du0.x, fmaf(gu0[1], du0.y, grr[mt][0]));
             grr[mt][1] = fmaf(gu0[2], du1.x, fmaf(gu0[3], du1.y, grr[mt][1]));
           }
           if (has_hi_r) {
             const int rc_i = r_off + 8 + 2 * tig;
+#if BWD_DU16
             const float2 du0 = __half22float2(*reinterpret_cast<const __half2*>(&S.DU[ch][r0][rc_i]));
             const float2 du1 = __half22float2(*reinterpret_cast<const __half2*>(&S.DU[ch][r1][rc_i]));
+#else
+            const float2 du0 = *reinterpret_cast<const float2*>(&S.DU[ch][r0][rc_i]);
+            const float2 du1 = *reinterpret_cast<const float2*>(&S.DU[ch][r1][rc_i]);
+#endif
             grr[mt][0] = fmaf(gu1[0], du0.x, fmaf(gu1[1], du0.y, grr[mt][0]));
             grr[mt][1] = fmaf(gu1[2], du1.x, fmaf(gu1[3], du1.y, grr[mt][1]));
           }
