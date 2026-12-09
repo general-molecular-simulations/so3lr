@@ -122,21 +122,25 @@ __global__ void bg_scatter_atoms(const double* __restrict__ px, const double* __
                                  const int* __restrict__ cell_of, int* __restrict__ cell_cur,
                                  int* __restrict__ order,
                                  double* __restrict__ px_o, double* __restrict__ py_o, double* __restrict__ pz_o,
-                                 int n) {
+                                 float4* __restrict__ pos_o, int n) {
   const int a = blockIdx.x * 256 + threadIdx.x;
   if (a >= n) return;
   const int c = cell_of[a];
   const int slot = atomicAdd(cell_cur + c, 1);
+  const double wx = wrap_box(__ldg(px + a), box[0]);
+  const double wy = wrap_box(__ldg(py + a), box[1]);
+  const double wz = wrap_box(__ldg(pz + a), box[2]);
   order[slot] = a;
-  px_o[slot] = wrap_box(__ldg(px + a), box[0]);
-  py_o[slot] = wrap_box(__ldg(py + a), box[1]);
-  pz_o[slot] = wrap_box(__ldg(pz + a), box[2]);
+  px_o[slot] = wx;
+  py_o[slot] = wy;
+  pz_o[slot] = wz;
+  pos_o[slot] = make_float4((float)wx, (float)wy, (float)wz, __int_as_float(a));
 }
 
 static ffi::Error BuildGridFastImpl(cudaStream_t stream,
                                     F64 px, F64 py, F64 pz, F64 box,
                                     RS32 order, RS32 cell_start, RS32 cell_of,
-                                    RF64 px_o, RF64 py_o, RF64 pz_o, RS32 scratch,
+                                    RF64 px_o, RF64 py_o, RF64 pz_o, RF32 pos_o, RS32 scratch,
                                     int64_t NX, int64_t NY, int64_t NZ) {
   const int n = (int)px.dimensions()[0];
   const int ncells = (int)(NX * NY * NZ);
@@ -156,17 +160,19 @@ static ffi::Error BuildGridFastImpl(cudaStream_t stream,
   bg_scatter_atoms<<<blk_n, 256, 0, stream>>>(
       px.typed_data(), py.typed_data(), pz.typed_data(), box.typed_data(),
       cell_of->typed_data(), cell_cur, order->typed_data(),
-      px_o->typed_data(), py_o->typed_data(), pz_o->typed_data(), n);
+      px_o->typed_data(), py_o->typed_data(), pz_o->typed_data(),
+      reinterpret_cast<float4*>(pos_o->typed_data()), n);
   return launch_status();
 }
 
 // ===================================================================================== //
-// 2. EllSort: coalesced 3-cell X-span + in-SMEM bitonic sort + fused lo/hi
+// 2. EllSort: coalesced 3-cell X-span + float4 fast scan + in-SMEM bitonic sort + lo/hi
 // ===================================================================================== //
 constexpr int ELL_WPB = 8;
 
 struct EllSortParams {
   const double *px, *py, *pz, *px_o, *py_o, *pz_o, *box;
+  const float4 *pos_o;
   const int *order, *cell_start, *cell_of, *row0;
   int *nbr, *cnt, *lo, *hi;
   double rc2;
@@ -202,6 +208,8 @@ __global__ void __launch_bounds__(ELL_WPB * 32, 4) ell_sort_kernel(EllSortParams
   const double ay = wrap_box(p.py[a], Ly);
   const double az = wrap_box(p.pz[a], Lz);
   const double rc2 = p.rc2;
+  const float ax_f = (float)ax;
+  const float rc2_lo = (float)(rc2 - 2e-2), rc2_hi = (float)(rc2 + 2e-2);
 
   const int NX = p.NX, NY = p.NY, NZ = p.NZ, KS = p.KS, K = p.K, Kpow = p.Kpow;
   const bool no_wrap = (!KS && NX >= 4 && NY >= 4 && NZ >= 4);
@@ -251,17 +259,26 @@ __global__ void __launch_bounds__(ELL_WPB * 32, 4) ell_sort_kernel(EllSortParams
         const int s = p.cell_start[row_yz + cx - 1];
         const int e = p.cell_start[row_yz + cx + 2];
         if (no_wrap) {
+          const float sy_off_f = (float)sy_off, sz_off_f = (float)sz_off;
           for (int k0 = s; k0 < e; k0 += 32) {
             const int kk = k0 + lane;
             bool hit = false;
             int v = INT_MAX;
             if (kk < e) {
-              const double ddx = __ldg(p.px_o + kk) - ax;
-              const double ddy = __ldg(p.py_o + kk) + sy_off;
-              const double ddz = __ldg(p.pz_o + kk) + sz_off;
-              const double r2 = ddx * ddx + ddy * ddy + ddz * ddz;
-              if (r2 < rc2) {
-                const int j = __ldg(p.order + kk);
+              const float4 po = __ldg(p.pos_o + kk);
+              const float fx = po.x - ax_f;
+              const float fy = po.y + sy_off_f;
+              const float fz = po.z + sz_off_f;
+              const float r2f = fmaf(fx, fx, fmaf(fy, fy, fz * fz));
+              bool in = (r2f < rc2_lo);
+              if (!in && r2f < rc2_hi) {
+                const double ddx = __ldg(p.px_o + kk) - ax;
+                const double ddy = __ldg(p.py_o + kk) + sy_off;
+                const double ddz = __ldg(p.pz_o + kk) + sz_off;
+                in = (ddx * ddx + ddy * ddy + ddz * ddz < rc2);
+              }
+              if (in) {
+                const int j = __float_as_int(po.w);
                 if (j != a) { hit = true; v = j; }
               }
             }
@@ -391,13 +408,14 @@ __global__ void __launch_bounds__(ELL_WPB * 32, 4) ell_sort_kernel(EllSortParams
 }
 
 static ffi::Error EllSortImpl(cudaStream_t stream,
-                              F64 px, F64 py, F64 pz, F64 px_o, F64 py_o, F64 pz_o, F64 box,
+                              F64 px, F64 py, F64 pz, F64 px_o, F64 py_o, F64 pz_o, F32 pos_o, F64 box,
                               S32 order, S32 cell_start, S32 cell_of, S32 row0,
                               RS32 nbr, RS32 cnt, RS32 lo, RS32 hi,
                               double rc2, int64_t NX, int64_t NY, int64_t NZ, int64_t K, int64_t NL, int64_t KS) {
   EllSortParams p{};
   p.px = px.typed_data(); p.py = py.typed_data(); p.pz = pz.typed_data();
   p.px_o = px_o.typed_data(); p.py_o = py_o.typed_data(); p.pz_o = pz_o.typed_data();
+  p.pos_o = reinterpret_cast<const float4*>(pos_o.typed_data());
   p.box = box.typed_data();
   p.order = order.typed_data(); p.cell_start = cell_start.typed_data(); p.cell_of = cell_of.typed_data();
   p.row0 = row0.typed_data();
@@ -790,12 +808,12 @@ SO3LR_FFI_HANDLER(BuildGridFast, BuildGridFastImpl,
     ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>()
         .Arg<F64>().Arg<F64>().Arg<F64>().Arg<F64>()
         .Ret<S32>().Ret<S32>().Ret<S32>()
-        .Ret<F64>().Ret<F64>().Ret<F64>().Ret<S32>()
+        .Ret<F64>().Ret<F64>().Ret<F64>().Ret<F32>().Ret<S32>()
         .Attr<int64_t>("NX").Attr<int64_t>("NY").Attr<int64_t>("NZ"));
 
 SO3LR_FFI_HANDLER(EllSort, EllSortImpl,
     ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>()
-        .Arg<F64>().Arg<F64>().Arg<F64>().Arg<F64>().Arg<F64>().Arg<F64>().Arg<F64>()
+        .Arg<F64>().Arg<F64>().Arg<F64>().Arg<F64>().Arg<F64>().Arg<F64>().Arg<F32>().Arg<F64>()
         .Arg<S32>().Arg<S32>().Arg<S32>().Arg<S32>()
         .Ret<S32>().Ret<S32>().Ret<S32>().Ret<S32>()
         .Attr<double>("rc2").Attr<int64_t>("NX").Attr<int64_t>("NY").Attr<int64_t>("NZ")
