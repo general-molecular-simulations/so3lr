@@ -6,9 +6,9 @@ Pallas kernels of the fast memory mode.
 
 Non-determinism: unlike the earlier pure-gather kernels, several hot paths now use
 floating-point atomics or atomic counting-sort slot assignment (``BuildGridFast`` in-cell
-order, short-range repulsion in ``PairPrepV2``, Newton's 3rd law ``LongRangeFast3``, and
-layer-0 reductions), so run-to-run energies and forces are not bitwise identical (differing
-at float32 rounding level).
+order, short-range repulsion in ``PairPrepV2``, Newton's 3rd law ``LongRangeFast3`` forces
+and virials, and layer-0 reductions), so run-to-run energies, forces, and virials are not
+bitwise identical (differing at float32 rounding level).
 
 Precision modes (``kernel_precision`` / ``$SO3LR_CUDA_PRECISION`` / ``$SO3LR_FLASH_PRECISION``):
 - ``strict`` (default for direct library calls, ``nve``, ``opt``, ``eval``): TF32 x3
@@ -704,10 +704,12 @@ class CudaKernels:
             scores = S((pmax * 4 * NH,), f32)
             kept_mgpu = (not local) and (eng.P > 1)
             local_g = local or (eng.P > 1)
+            in_place = (not eng.staged) and (eng.P == 1)
             msg_out = (S((nl, F), f32), S((nl, M), f32)) if kept_mgpu else (S((n, F), f32), S((n, M), f32))
             msg_al = None if kept_mgpu else al({7: 0, 8: 1})
             gather_ev = S((nl, M), f32) if kept_mgpu else S((n, M), f32)
             gather_al = {6: 5, 7: 6} if local else ({7: 6} if kept_mgpu else al({6: 5, 7: 6}))
+            lr_alias = {18: 0, 19: 4} if in_place else al({18: 0, 19: 4})
             tiles16 = -(-pmax // 16)
             nblks_nl = (nl + 255) // 256
             self._calls[key] = dict(
@@ -727,10 +729,10 @@ class CudaKernels:
                             + (gather_ev, S((6, n), f32)),
                             gather_al, P=pmax, NL=nl, local=int(local_g), KS=KS,
                             halo_H=halo_H, local_ev=int(kept_mgpu)),
-                lr=call("lr", tuple(S((n,), f32) for _ in range(4)) + (S((6, n), f32),), al({18: 0, 19: 4})),
+                lr=call("lr", tuple(S((n,), f32) for _ in range(4)) + (S((6, n), f32),), lr_alias),
                 lr_fast=call("lr_fast", tuple(S((n,), f32) for _ in range(4))
                              + (S((6, n), f32), S((18, n), f32)),
-                             al({18: 0, 19: 4})),
+                             lr_alias),
                 lr_fast_m=call("lr_fast_m", (S((n, 7), f32), S((3,), f32), S((15, n), f32)), nranks=eng.P),
             )
         return self._calls[key]
