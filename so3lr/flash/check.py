@@ -350,24 +350,22 @@ def settings_problem(settings, task="md"):
             normalize_npt_coupling(s.get("npt_coupling") or "isotropic")    # isotropic or semi-isotropic
         except ValueError:
             return f"its NPT is isotropic or semi-isotropic, not {s.get('npt_coupling')}"
-    # exact Verlet neighbor-list skin (CUDA flash kernels, single-GPU jitted fast mode)
+    # exact Verlet neighbor-list skin (CUDA flash kernels, jitted fast mode, single or multi-GPU)
     skin = normalize_verlet_skin(s.get("verlet_skin")) if task == "md" else None
     if skin is not None:
         if not _off(s.get("do_enhanced_sampling")):
             return "its verlet_skin does not run with enhanced sampling"
-        if int(s.get("flash_devices") or 1) > 1:
-            return "its verlet_skin runs on one GPU (flash_devices 1)"
         if (s.get("flash_kernels") or "auto") == "pallas":
             return "its verlet_skin requires CUDA kernels (flash_kernels auto or cuda)"
         if (s.get("flash_mode") or "auto") not in ("auto", "fast"):
             return f"its verlet_skin runs flash_mode fast, not {s.get('flash_mode')}"
-    # single-VJP symplectic r-RESPA long-range/PME splitting (single-GPU jitted fast mode)
+    # single-VJP symplectic r-RESPA long-range/PME splitting (jitted fast mode, single or multi-GPU)
     respa = normalize_respa_lr(s.get("respa_lr")) if task == "md" else 1
     if respa > 1:
         if not _off(s.get("do_enhanced_sampling")):
             return "its respa_lr does not run with enhanced sampling"
-        if int(s.get("flash_devices") or 1) > 1:
-            return "its respa_lr runs on one GPU (flash_devices 1)"
+        if int(s.get("flash_devices") or 1) > 1 and (s.get("flash_kernels") or "auto") == "pallas":
+            return "its multi-GPU respa_lr requires CUDA kernels (flash_kernels auto or cuda)"
         if not _off(s.get("fixed_atom_indices")):
             return "its respa_lr does not run with fixed atoms"
         if (s.get("flash_mode") or "auto") not in ("auto", "fast"):

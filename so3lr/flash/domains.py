@@ -44,10 +44,19 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from .engine import MAX_REBUILDS, FlashSO3LR, mode_kib
+from .engine import (
+    MAX_REBUILDS, FlashSO3LR, mode_kib, neighbour_rows, resolve_kernel_precision)
 
 # Max fraction of free device memory reserved for cached Sweep-1 activations (and shard_map).
 _DOMAINS_STATE_MEM_FRAC = 0.60
+# SO3LR_DOMAINS_LEAN ("auto" | "1" | "0"): "auto" switches shard_map to recompute-in-Sweep-3
+# ("lean") when k_dom saved states exceed the budget while 1 domain fits; "1" forces lean;
+# "0" disables lean and falls back to threaded mode on budget/OOM.
+
+
+def _is_oom(exc):
+    msg = str(exc).lower()
+    return "resource_exhausted" in msg or "out of memory" in msg
 
 
 @partial(jax.jit, static_argnums=(0, 1))
@@ -171,9 +180,10 @@ class FlashDomains:
         if engine_kw.get("devices", 1) != 1:
             raise ValueError("FlashDomains takes devices itself; its domains' engines run on one each")
         self.params, self.statics = params, statics
-        self.devices = jax.local_devices()[:devices] if isinstance(devices, int) else list(devices)
+        all_devs = jax.local_devices()
+        self.devices = all_devs[:max(devices, 0)] if isinstance(devices, int) else list(devices)
         if not self.devices or isinstance(devices, int) and len(self.devices) < devices:
-            raise ValueError(f"devices={devices}: 1 to {len(jax.local_devices())} here")
+            raise ValueError(f"devices={devices}: 1 to {len(all_devs)} here")
         self.splits = tuple(int(k) for k in splits)
         if len(self.splits) != 3 or min(self.splits) < 1 or max(self.splits) == 1:
             raise ValueError(f"splits {splits}: three positive counts, at least one above 1 "
@@ -393,14 +403,18 @@ class FlashDomains:
 
     def _cut_from_R(self, R, dom, z, lut, idx3, flat, h, dummy, z_dummy, n_pad):
         """Cut domain idx3 with halo h directly from contiguous R (used when max_nbrs == nd)."""
-        keep = self._inside(R, idx3, h)
+        # Keep each domain's shift calculation and inside-mask out of cross-domain multi-output
+        # tuple fusions (avoids a first-call XLA:GPU command-buffer race in jaxlib 0.10.1).
+        R, idx3 = jax.lax.optimization_barrier((R, idx3))
+        keep = jax.lax.optimization_barrier(self._inside(R, idx3, h))
         m = jnp.sum(keep, dtype=jnp.int32)
         ids = jnp.nonzero(keep, size=n_pad, fill_value=self.n)[0].astype(jnp.int32)
         return self._pack_cut(R, dom, z, lut, ids, m, idx3, flat, h, dummy, z_dummy, n_pad)
 
     def _cut_from_cand(self, R, dom, z, lut, cand, idx3, flat, h, dummy, z_dummy, n_pad):
         """Cut domain idx3 with halo h from neighbourhood candidates ``cand``."""
-        keep = self._keep(R, cand, idx3, h)
+        R, idx3 = jax.lax.optimization_barrier((R, idx3))
+        keep = jax.lax.optimization_barrier(self._keep(R, cand, idx3, h))
         m = jnp.sum(keep, dtype=jnp.int32)
         rows = jnp.nonzero(keep, size=n_pad, fill_value=cand.shape[0])[0]
         ids = jnp.concatenate([cand, jnp.full((1,), self.n, cand.dtype)])[rows].astype(jnp.int32)
@@ -594,36 +608,45 @@ class FlashDomains:
 
     # ---- shared kept-mode forward/backward helpers (threaded & shard_map) ------------
     @staticmethod
+    def _fwd_layers(eng, pos3, nb, *, keep_state=True):
+        """Run all forward layers + head_local; caller owns ``ck.clear()``.
+        Returns ``(head, saved, x, max_cnt)`` with ``saved`` as a list when ``keep_state`` else None."""
+        ck = eng.cuda_kernels
+        nbr, cnt = nb[3], nb[4]
+        pair_pp = eng._pallas_pair.prep(pos3, nbr, cnt) if eng._pallas_pair is not None else None
+        x, ev = None, jnp.zeros((eng.n, eng.M), eng.dtype)
+        saved = [] if keep_state else None
+        for li in range(eng.statics["num_layers"]):
+            if eng._pallas_pair is not None:
+                out = eng._layer_forward(li, x, ev, pos3, nbr, cnt, pair_pp=pair_pp)
+            else:
+                out = eng._layer_forward(li, x, ev, pos3, nbr, cnt)
+            if keep_state:
+                # Layer 0 on element-pair tables never uses Wst/S; store None to avoid
+                # donating aliased 0-sized placeholders across layers.
+                if li == 0 and eng._l0 is not None and ck is not None and ck.chunk is None:
+                    saved.append((x, ev, out[2], out[3], None, None))
+                else:
+                    saved.append((x, ev) + tuple(out[2:]))
+            elif ck is not None:
+                ck._proj.pop(li, None)
+                ck._post_vjp.pop(li, None)
+                ck._post_saved.pop(li, None)
+            x, ev = out[:2]
+        head = eng._head_local(x, pos3, nb)
+        return head, saved, x, jnp.max(cnt)
+
+    @staticmethod
     def _fwd_kept(eng, pos, *, keep_state=True):
         """Run kept-mode forward through all layers + head_local; returns (head, state, max_cnt)
         where state is (f3_sr, nbr, cnt, pp, saved, x) if keep_state else None."""
         ck = eng.cuda_kernels
         pos3 = eng._pos3(pos)
         nb = eng.build(pos3)
-        nbr, cnt = nb[3], nb[4]
-        pair_pp = eng._pallas_pair.prep(pos3, nbr, cnt) if eng._pallas_pair is not None else None
         try:
-            x, ev = None, jnp.zeros((eng.n, eng.M), eng.dtype)
-            saved = [] if keep_state else None
-            for li in range(eng.statics["num_layers"]):
-                if eng._pallas_pair is not None:
-                    out = eng._layer_forward(li, x, ev, pos3, nbr, cnt, pair_pp=pair_pp)
-                else:
-                    out = eng._layer_forward(li, x, ev, pos3, nbr, cnt)
-                if keep_state:
-                    # Layer 0 on element-pair tables never uses Wst/S; store None to avoid
-                    # donating aliased 0-sized placeholders across layers.
-                    if li == 0 and eng._l0 is not None and ck is not None and ck.chunk is None:
-                        saved.append((x, ev, out[2], out[3], None, None))
-                    else:
-                        saved.append((x, ev) + tuple(out[2:]))
-                elif ck is not None:
-                    ck._proj.pop(li, None)
-                    ck._post_vjp.pop(li, None)
-                x, ev = out[:2]
-            head = eng._head_local(x, pos3, nb)
-            state = (head[4], nbr, cnt, nb[5:9] if len(nb) >= 9 else None, tuple(saved), x) if keep_state else None
-            return head, state, jnp.max(cnt)
+            head, saved, x, max_cnt = FlashDomains._fwd_layers(eng, pos3, nb, keep_state=keep_state)
+            state = (head[4], nb[3], nb[4], nb[5:9] if len(nb) >= 9 else None, tuple(saved), x) if keep_state else None
+            return head, state, max_cnt
         finally:
             if ck is not None:
                 ck.clear()
@@ -636,7 +659,7 @@ class FlashDomains:
         try:
             pos3 = eng._pos3(pos)
             bar = jax.lax.optimization_barrier
-            f3 = tuple(v * w for v in f3_sr)
+            f3 = jnp.stack([v * w for v in f3_sr]) if isinstance(f3_sr, tuple) else (f3_sr * w[None, :])
             g_x = eng._head_backward(x, gr, ga, gc, w_e=w)
             g_ev = jnp.zeros((eng.n, eng.M), eng.dtype)
             for li in reversed(range(eng.statics["num_layers"])):
@@ -646,9 +669,34 @@ class FlashDomains:
                 g_xin, g_ev, f3 = ck.attention_backward(
                     li, x_l, ev_l, kept[2], kept[3], gdx, gdev, f3, pos3, nbr, cnt, fresh=True)
                 g_x = eng._g_x_below(li, g_xin)
-            return jnp.stack(f3[:3], -1)
+            return jnp.stack(f3[:3], -1) if isinstance(f3, tuple) else f3[:3].T
         finally:
             ck.clear()
+
+    @staticmethod
+    def _fwd_bwd_inline_cuda(eng, pos, w, gr, ga, gc):
+        """Single-trace forward + backward on one domain using non-staged fused CUDA kernels
+        (FusedPostV2, FusedHeadsFolded, BwdGatherProj, cached projections/post states)."""
+        ck = eng.cuda_kernels
+        pos3 = eng._pos3(pos)
+        nb = eng.build(pos3)
+        nbr, cnt = nb[3], nb[4]
+        bar = jax.lax.optimization_barrier
+        try:
+            head, saved, x, _ = FlashDomains._fwd_layers(eng, pos3, nb, keep_state=True)
+            f3_sr = head[4]
+            f3 = (jnp.stack([v * w for v in f3_sr]) if isinstance(f3_sr, tuple)
+                  else (f3_sr * w[None, :]))
+            g_x = eng._head_backward(x, gr, ga, gc, w_e=w)
+            g_ev = jnp.zeros((eng.n, eng.M), eng.dtype)
+            for li in reversed(range(eng.statics["num_layers"])):
+                (x_l, ev_l, *kept), (g_x, g_ev) = bar((saved[li], (g_x, g_ev)))
+                g_x, g_ev, f3 = eng._layer_backward(
+                    li, x_l, ev_l, tuple(kept), g_x, g_ev, f3, pos3, nbr, cnt)
+            return jnp.stack(f3[:3], -1) if isinstance(f3, tuple) else f3[:3].T
+        finally:
+            if ck is not None:
+                ck.clear()
 
     # ---- the three passes on one domain -------------------------------------------
     @staticmethod
@@ -831,10 +879,11 @@ class FlashDomains:
             k = len(domains)
             return [int(v) for v in both[:k]], [int(v) for v in both[k:]]
 
-    def _build_shard_map(self, R, counts_loc, counts_lr, K_override=None):
+    def _build_shard_map(self, R, counts_loc, counts_lr, K_override=None, *, force_lean=False):
         """Compile a single shard_map program executing all 3 sweeps across all devices
         with zero Python thread dispatch and zero mid-step host syncs."""
         from jax.sharding import NamedSharding, PartitionSpec
+        from .cuda import cuda_precision, saved_state_bytes
         from .md import _free_bytes
 
         rdtype = R.dtype
@@ -852,7 +901,34 @@ class FlashDomains:
 
         z_dummy = int(self.zu[0])
         lut_z_dummy = int(self._lut[z_dummy])
-        kw1 = dict(self.engine_kw, staged=True)
+        lean_env = os.environ.get("SO3LR_DOMAINS_LEAN", "auto").strip().lower()
+        # Estimate saved-state footprint before building eng1 so lean mode builds eng1 once.
+        K_est = max(int(K_override or self.engine_kw.get("max_neighbours") or neighbour_rows(self.rc)), 64)
+        prec_est = cuda_precision(resolve_kernel_precision(self.engine_kw.get("kernel_precision"), self.dtype)[0])
+        has_l0_est = (self.engine_kw.get("layer0_tables") is not False and not self.statics.get("legacy"))
+
+        def _pick_lean(one_s, free_b):
+            budget = _DOMAINS_STATE_MEM_FRAC * free_b
+            work_scratch = one_s // 3
+            kept_est = k_dom * one_s + work_scratch
+            lean_est = one_s + work_scratch
+            if lean_est >= budget:
+                return None
+            if force_lean or lean_env in ("1", "true", "yes", "on"):
+                return True
+            if lean_env in ("0", "false", "no", "off"):
+                return None if kept_est >= budget else False
+            return kept_est >= budget
+
+        free_b = _free_bytes()
+        one_state = saved_state_bytes(n_pad1, K_est, self.statics, prec_est, has_l0_est)
+        use_lean = _pick_lean(one_state, free_b)
+        if use_lean is None:
+            self._sm_disabled = True
+            self._sm_oom = True
+            return None
+
+        kw1 = dict(self.engine_kw, staged=(not use_lean))
         if K_override is not None:
             kw1["max_neighbours"] = K_override
         kw2 = dict(self.engine_kw, staged=True)
@@ -864,13 +940,25 @@ class FlashDomains:
             if eng1.cuda_kernels is None or eng1.cuda_kernels.chunk is not None:
                 self._sm_disabled = True
                 return None
-            from .cuda import saved_state_bytes
-            est_state = (k_dom + 1) * saved_state_bytes(
-                n_pad1, max(eng1.K, 64), self.statics, eng1.cuda_kernels.precision, eng1._l0 is not None)
-            if est_state >= _DOMAINS_STATE_MEM_FRAC * _free_bytes():
-                self._sm_disabled = True
-                self._sm_oom = True
-                return None
+            # Re-check budget only if actual (K, precision, l0) differed from the pre-build estimate.
+            actual_tuple = (max(eng1.K, 64), eng1.cuda_kernels.precision, eng1._l0 is not None)
+            if actual_tuple != (K_est, prec_est, has_l0_est):
+                one_actual = saved_state_bytes(n_pad1, actual_tuple[0], self.statics, actual_tuple[1], actual_tuple[2])
+                use_lean2 = _pick_lean(one_actual, free_b)
+                if use_lean2 is None:
+                    self._sm_disabled = True
+                    self._sm_oom = True
+                    return None
+                if use_lean2 != use_lean:
+                    use_lean = use_lean2
+                    del eng1
+                    gc.collect()
+                    eng1 = FlashSO3LR(params0, self.statics, np.full((n_pad1,), z_dummy, np.int32), np.diag(sub_L1),
+                                      total_charge=self.total_charge, total_spin=self.total_spin,
+                                      elements=(self.zu, self.counts), **dict(kw1, staged=(not use_lean)))
+                    if eng1.cuda_kernels is None or eng1.cuda_kernels.chunk is not None:
+                        self._sm_disabled = True
+                        return None
             eng2 = FlashSO3LR(params0, self.statics, np.full((n_pad2,), z_dummy, np.int32), np.diag(sub_L2),
                               total_charge=self.total_charge, total_spin=self.total_spin,
                               elements=(self.zu, self.counts), **kw2)
@@ -920,98 +1008,154 @@ class FlashDomains:
                 order = jnp.argsort(dom).astype(jnp.int32)
                 m_dom_over = (jnp.max(counts) > m_pad).astype(jnp.int32)
 
-            # ---- Sweep 1: forward (saving activations for backward-only Sweep 3) ----
-            out = jnp.zeros((4, n), dt)
-            s1_saved = []
-            max_m1 = jnp.int32(0)
-            min_m1 = jnp.int32(n_pad1)
-            max_cnt = jnp.int32(0)
             slot_m = None if all_nbrs else jnp.arange(m_pad, dtype=jnp.int32)
-            for j in range(k_dom):
+
+            def _cut_dom(j, h_cut, d_pad, n_pad_cur):
                 i3 = i3_s[0, j]
                 fl = fl_s[0, j]
                 if all_nbrs:
-                    cand = None
-                    ids1, pos1, z1, elem1, own1, real1, m1 = self._cut_from_R(
-                        R_, dom, z_, lut_, i3, fl, h_loc, d1_, z_dummy, n_pad1)
-                else:
-                    nbrs_j = nb_s[0, j]
-                    at = starts[nbrs_j][:, None] + slot_m[None, :]
-                    ok = slot_m[None, :] < counts[nbrs_j][:, None]
-                    cand = jnp.where(ok, order[jnp.minimum(at, n - 1)], n).reshape(-1)
-                    ids1, pos1, z1, elem1, own1, real1, m1 = self._cut_from_cand(
-                        R_, dom, z_, lut_, cand, i3, fl, h_loc, d1_, z_dummy, n_pad1)
-                max_m1 = jnp.maximum(max_m1, m1)
-                min_m1 = jnp.minimum(min_m1, m1)
-                with eng1._atoms(z1, elem1):
-                    head, state1, cnt_j = self._fwd_kept(eng1, pos1, keep_state=True)
-                e1, rq1, a1, c1 = head[:4]
-                max_cnt = jnp.maximum(max_cnt, cnt_j)
-                mine1 = jnp.where(own1, ids1, n)
-                out = out.at[:, mine1].set(jnp.stack([e1, rq1, a1, c1], axis=0), mode="drop")
-                if k_dom > 1:
-                    out, state1 = bar((out, state1))
-                s1_saved.append((ids1, pos1, z1, elem1, own1, real1, state1, cand))
+                    ids, pos, zc, elc, own, real, m = self._cut_from_R(
+                        R_, dom, z_, lut_, i3, fl, h_cut, d_pad, z_dummy, n_pad_cur)
+                    return ids, pos, zc, elc, own, real, m, None
+                nbrs_j = nb_s[0, j]
+                at = starts[nbrs_j][:, None] + slot_m[None, :]
+                ok = slot_m[None, :] < counts[nbrs_j][:, None]
+                cand = jnp.where(ok, order[jnp.minimum(at, n - 1)], n).reshape(-1)
+                ids, pos, zc, elc, own, real, m = self._cut_from_cand(
+                    R_, dom, z_, lut_, cand, i3, fl, h_cut, d_pad, z_dummy, n_pad_cur)
+                return ids, pos, zc, elc, own, real, m, cand
 
-            out = jax.lax.psum(out, "d")
-            e_local, raw_q, a0, c6 = out[0], out[1], out[2], out[3]
-            q = raw_q + (q_total - raw_q.astype(acc).sum().astype(dt)) / n
-
-            # ---- Sweep 2: long-range (sub-filtered from Sweep 1 when halo_lr <= halo) ----
-            lrs = jnp.zeros((4, n), dt)
-            f_part = jnp.zeros((n, 3), dt)
-            max_m2 = jnp.int32(0)
-            min_m2 = jnp.int32(n_pad2)
-            for j in range(k_dom):
-                ids1, pos1, z1, elem1, own1, real1, _, cand = s1_saved[j]
-                if sub_lr:
-                    ids2, pos2, z2, elem2, own2, real2, m2 = self._cut_sub_lr(
-                        ids1, pos1, z1, elem1, own1, real1, n_pad2, d2_, z_dummy, lut_z_dummy)
-                elif all_nbrs:
-                    ids2, pos2, z2, elem2, own2, real2, m2 = self._cut_from_R(
-                        R_, dom, z_, lut_, i3_s[0, j], fl_s[0, j], h_lr, d2_, z_dummy, n_pad2)
-                else:
-                    ids2, pos2, z2, elem2, own2, real2, m2 = self._cut_from_cand(
-                        R_, dom, z_, lut_, cand, i3_s[0, j], fl_s[0, j], h_lr, d2_, z_dummy, n_pad2)
-                max_m2 = jnp.maximum(max_m2, m2)
-                min_m2 = jnp.minimum(min_m2, m2)
+            def _lr_domain(ids2, pos2, z2, elem2, own2, q_all, a0_all, c6_all, lrs_acc, fp_acc):
                 mine2 = jnp.where(own2, ids2, n)
-                qd = q.at[ids2].get(mode="fill", fill_value=0.0)
-                ad = a0.at[ids2].get(mode="fill", fill_value=1.0)
-                cd = c6.at[ids2].get(mode="fill", fill_value=1.0)
+                qd = q_all.at[ids2].get(mode="fill", fill_value=0.0)
+                ad = a0_all.at[ids2].get(mode="fill", fill_value=1.0)
+                cd = c6_all.at[ids2].get(mode="fill", fill_value=1.0)
                 with eng2._atoms(z2, elem2):
                     try:
                         pos3 = eng2._pos3(pos2)
                         e2, gq2, ga2, gc2, f3_2, _ = eng2._long_range(
-                            pos3, eng2.build_grid(pos3), qd, ad, cd, jnp.zeros((n_pad2,), dt), eng2._fw_zeros())
+                            pos3, eng2.build_grid(pos3), qd, ad, cd,
+                            jnp.zeros((n_pad2,), dt), eng2._fw_zeros())
                         f2 = jnp.stack(f3_2[:3], -1)
                     finally:
                         if eng2.cuda_kernels is not None:
                             eng2.cuda_kernels.clear()
-                lrs = lrs.at[:, mine2].set(jnp.stack([e2, gq2, ga2, gc2], axis=0), mode="drop")
-                f_part = f_part.at[mine2].set(f2, mode="drop")
-                if k_dom > 1:
-                    lrs, f_part = bar((lrs, f_part))
+                lrs_acc = lrs_acc.at[:, mine2].set(jnp.stack([e2, gq2, ga2, gc2], axis=0), mode="drop")
+                fp_acc = fp_acc.at[mine2].set(f2, mode="drop")
+                return lrs_acc, fp_acc
 
-            lrs = jax.lax.psum(lrs, "d")
-            e_lr, gq, ga0, gc6 = lrs[0], lrs[1], lrs[2], lrs[3]
-            energy = e_local.astype(acc).sum() + e_lr.astype(acc).sum()
-            g_raw = gq - (gq.astype(acc).sum() / n).astype(dt)
+            if use_lean:
+                # Lean shard_map: lax.fori_loop over k_dom keeps XLA to one domain's activations
+                # at a time instead of scheduling all k_dom domains' buffers concurrently.
+                def _s1_step(j, carry):
+                    out_c, mx1, mn1, mxc = carry
+                    ids1, pos1, z1, elem1, own1, _, m1, _ = _cut_dom(j, h_loc, d1_, n_pad1)
+                    with eng1._atoms(z1, elem1):
+                        head, _, cnt_j = self._fwd_kept(eng1, pos1, keep_state=False)
+                    e1, rq1, a1, c1 = head[:4]
+                    mine1 = jnp.where(own1, ids1, n)
+                    out_c = out_c.at[:, mine1].set(jnp.stack([e1, rq1, a1, c1], axis=0), mode="drop")
+                    return out_c, jnp.maximum(mx1, m1), jnp.minimum(mn1, m1), jnp.maximum(mxc, cnt_j)
 
-            # ---- Sweep 3: backward-only reusing Sweep 1's saved activations ----
-            for j in range(k_dom):
-                ids1, pos1, z1, elem1, own1, real1, state1, _ = s1_saved[j]
-                w = own1.astype(dt)
-                gr = g_raw.at[ids1].get(mode="fill", fill_value=0.0) * w
-                ga = ga0.at[ids1].get(mode="fill", fill_value=0.0) * w
-                gc = gc6.at[ids1].get(mode="fill", fill_value=0.0) * w
-                rows = jnp.where(real1, ids1, n)
-                f3_sr, nbr, cnt, pp, saved, x = state1
-                with eng1._atoms(z1, elem1):
-                    f_loc = self._bwd_saved_cuda(eng1, pos1, f3_sr, nbr, cnt, pp, saved, x, w, gr, ga, gc)
-                f_part = f_part.at[rows].add(f_loc, mode="drop")
-                if k_dom > 1:
-                    f_part = bar(f_part)
+                out, max_m1, min_m1, max_cnt = jax.lax.fori_loop(
+                    0, k_dom, _s1_step,
+                    (jnp.zeros((4, n), dt), jnp.int32(0), jnp.int32(n_pad1), jnp.int32(0)))
+                out = jax.lax.psum(out, "d")
+                e_local, raw_q, a0, c6 = out[0], out[1], out[2], out[3]
+                q = raw_q + (q_total - raw_q.astype(acc).sum().astype(dt)) / n
+
+                def _s2_step(j, carry):
+                    lrs_c, fp_c, mx2, mn2 = carry
+                    ids2, pos2, z2, elem2, own2, _, m2, _ = _cut_dom(j, h_lr, d2_, n_pad2)
+                    lrs_c, fp_c = _lr_domain(ids2, pos2, z2, elem2, own2, q, a0, c6, lrs_c, fp_c)
+                    return lrs_c, fp_c, jnp.maximum(mx2, m2), jnp.minimum(mn2, m2)
+
+                lrs, f_part, max_m2, min_m2 = jax.lax.fori_loop(
+                    0, k_dom, _s2_step,
+                    (jnp.zeros((4, n), dt), jnp.zeros((n, 3), dt), jnp.int32(0), jnp.int32(n_pad2)))
+                lrs = jax.lax.psum(lrs, "d")
+                e_lr, gq, ga0, gc6 = lrs[0], lrs[1], lrs[2], lrs[3]
+                energy = e_local.astype(acc).sum() + e_lr.astype(acc).sum()
+                g_raw = gq - (gq.astype(acc).sum() / n).astype(dt)
+
+                def _s3_step(j, fp_c):
+                    ids1, pos1, z1, elem1, own1, real1, _, _ = _cut_dom(j, h_loc, d1_, n_pad1)
+                    w = own1.astype(dt)
+                    gr = g_raw.at[ids1].get(mode="fill", fill_value=0.0) * w
+                    ga = ga0.at[ids1].get(mode="fill", fill_value=0.0) * w
+                    gc = gc6.at[ids1].get(mode="fill", fill_value=0.0) * w
+                    rows = jnp.where(real1, ids1, n)
+                    with eng1._atoms(z1, elem1):
+                        f_loc = self._fwd_bwd_inline_cuda(eng1, pos1, w, gr, ga, gc)
+                    return fp_c.at[rows].add(f_loc, mode="drop")
+
+                f_part = jax.lax.fori_loop(0, k_dom, _s3_step, f_part)
+            else:
+                # ---- Kept shard_map: save Sweep 1 activations for backward-only Sweep 3 ----
+                out = jnp.zeros((4, n), dt)
+                s1_saved = []
+                max_m1 = jnp.int32(0)
+                min_m1 = jnp.int32(n_pad1)
+                max_cnt = jnp.int32(0)
+                for j in range(k_dom):
+                    ids1, pos1, z1, elem1, own1, real1, m1, cand = _cut_dom(j, h_loc, d1_, n_pad1)
+                    max_m1 = jnp.maximum(max_m1, m1)
+                    min_m1 = jnp.minimum(min_m1, m1)
+                    with eng1._atoms(z1, elem1):
+                        head, state1, cnt_j = self._fwd_kept(eng1, pos1, keep_state=True)
+                    e1, rq1, a1, c1 = head[:4]
+                    max_cnt = jnp.maximum(max_cnt, cnt_j)
+                    mine1 = jnp.where(own1, ids1, n)
+                    out = out.at[:, mine1].set(jnp.stack([e1, rq1, a1, c1], axis=0), mode="drop")
+                    if k_dom > 1:
+                        out, state1 = bar((out, state1))
+                    s1_saved.append((ids1, pos1, z1, elem1, own1, real1, state1, cand))
+
+                out = jax.lax.psum(out, "d")
+                e_local, raw_q, a0, c6 = out[0], out[1], out[2], out[3]
+                q = raw_q + (q_total - raw_q.astype(acc).sum().astype(dt)) / n
+
+                # ---- Sweep 2: long-range (sub-filtered from Sweep 1 when halo_lr <= halo) ----
+                lrs = jnp.zeros((4, n), dt)
+                f_part = jnp.zeros((n, 3), dt)
+                max_m2 = jnp.int32(0)
+                min_m2 = jnp.int32(n_pad2)
+                for j in range(k_dom):
+                    ids1, pos1, z1, elem1, own1, real1, _, cand = s1_saved[j]
+                    if sub_lr:
+                        ids2, pos2, z2, elem2, own2, real2, m2 = self._cut_sub_lr(
+                            ids1, pos1, z1, elem1, own1, real1, n_pad2, d2_, z_dummy, lut_z_dummy)
+                    elif all_nbrs:
+                        ids2, pos2, z2, elem2, own2, real2, m2 = self._cut_from_R(
+                            R_, dom, z_, lut_, i3_s[0, j], fl_s[0, j], h_lr, d2_, z_dummy, n_pad2)
+                    else:
+                        ids2, pos2, z2, elem2, own2, real2, m2 = self._cut_from_cand(
+                            R_, dom, z_, lut_, cand, i3_s[0, j], fl_s[0, j], h_lr, d2_, z_dummy, n_pad2)
+                    max_m2 = jnp.maximum(max_m2, m2)
+                    min_m2 = jnp.minimum(min_m2, m2)
+                    lrs, f_part = _lr_domain(ids2, pos2, z2, elem2, own2, q, a0, c6, lrs, f_part)
+                    if k_dom > 1:
+                        lrs, f_part = bar((lrs, f_part))
+
+                lrs = jax.lax.psum(lrs, "d")
+                e_lr, gq, ga0, gc6 = lrs[0], lrs[1], lrs[2], lrs[3]
+                energy = e_local.astype(acc).sum() + e_lr.astype(acc).sum()
+                g_raw = gq - (gq.astype(acc).sum() / n).astype(dt)
+
+                # ---- Sweep 3: backward-only reusing Sweep 1's saved activations ----
+                for j in range(k_dom):
+                    ids1, pos1, z1, elem1, own1, real1, state1, _ = s1_saved[j]
+                    if j > 0:
+                        f_part, state1 = bar((f_part, state1))
+                    w = own1.astype(dt)
+                    gr = g_raw.at[ids1].get(mode="fill", fill_value=0.0) * w
+                    ga = ga0.at[ids1].get(mode="fill", fill_value=0.0) * w
+                    gc = gc6.at[ids1].get(mode="fill", fill_value=0.0) * w
+                    rows = jnp.where(real1, ids1, n)
+                    f3_sr, nbr, cnt, pp, saved, x = state1
+                    with eng1._atoms(z1, elem1):
+                        f_loc = self._bwd_saved_cuda(eng1, pos1, f3_sr, nbr, cnt, pp, saved, x, w, gr, ga, gc)
+                    f_part = f_part.at[rows].add(f_loc, mode="drop")
 
             f = jax.lax.psum(f_part, "d")
             over = jax.lax.pmax(jnp.stack([
@@ -1033,7 +1177,7 @@ class FlashDomains:
             check_vma=False,
         ))
         self._sm = dict(
-            rdtype=rdtype, rep=rep, fn=fn, K=K1,
+            rdtype=rdtype, rep=rep, fn=fn, K=K1, mode=("lean" if use_lean else "kept"),
             args=(z_rep, lut_rep, d1_rep, d2_rep, idx3_sh, flat_sh, nbrs_sh),
         )
         return self._sm
@@ -1044,11 +1188,27 @@ class FlashDomains:
             counts_loc, counts_lr = self._measure_counts_on_dev0(R)
             if self._build_shard_map(R, counts_loc, counts_lr) is None:
                 return None
-        for _ in range(MAX_REBUILDS + 1):
+        lean_env = os.environ.get("SO3LR_DOMAINS_LEAN", "auto").strip().lower()
+        for _ in range(MAX_REBUILDS + 2):
             sm = self._sm
             R_rep = jax.device_put(R, sm["rep"])
-            energy, f, over = sm["fn"](R_rep, *sm["args"])
-            over_arr = np.asarray(over.addressable_shards[0].data)
+            try:
+                energy, f, over = sm["fn"](R_rep, *sm["args"])
+                over_arr = np.asarray(over.addressable_shards[0].data)
+            except Exception as exc:
+                if not _is_oom(exc):
+                    raise
+                # Runtime OOM fallback: kept -> lean -> threaded (never abort on tight estimate).
+                K_cur, mode_cur = sm["K"], sm["mode"]
+                self._sm = None
+                gc.collect()
+                if mode_cur == "kept" and lean_env not in ("0", "false", "no", "off"):
+                    counts_loc, counts_lr = self._measure_counts_on_dev0(R)
+                    if self._build_shard_map(R, counts_loc, counts_lr, K_override=K_cur, force_lean=True) is not None:
+                        continue
+                self._sm_disabled = True
+                self._sm_oom = True
+                return None
             if not over_arr.any():
                 e0 = energy.addressable_shards[0].data
                 f0 = f.addressable_shards[0].data
@@ -1056,7 +1216,8 @@ class FlashDomains:
                 return e0, f0
             K_new = int(math.ceil(sm["K"] * 1.25 / 16) * 16) if over_arr[2] else sm["K"]
             counts_loc, counts_lr = self._measure_counts_on_dev0(R)
-            if self._build_shard_map(R, counts_loc, counts_lr, K_override=K_new) is None:
+            if self._build_shard_map(R, counts_loc, counts_lr, K_override=K_new,
+                                     force_lean=(sm["mode"] == "lean")) is None:
                 return None
         raise RuntimeError(f"Flash domains: overflowed again after {MAX_REBUILDS} rebuilds")
 
@@ -1118,7 +1279,8 @@ class FlashDomains:
             from .md import _free_bytes
             prec = self.engine_kw.get("kernel_precision")
             K_est = max(int(self.engine_kw.get("max_neighbours") or neighbour_rows(self.rc)), 64)
-            est_b = (k_dom_max + 1) * saved_state_bytes(n_pad1_est, K_est, self.statics, prec)
+            one_b = saved_state_bytes(n_pad1_est, K_est, self.statics, prec)
+            est_b = k_dom_max * one_b + one_b // 3
             cache_fwd = est_b < _DOMAINS_STATE_MEM_FRAC * _free_bytes()
         s1_cuts = [[] for _ in self.devices] if cache_fwd else None
         s1_states = [[] for _ in self.devices] if cache_fwd else None

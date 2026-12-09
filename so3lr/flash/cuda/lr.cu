@@ -876,9 +876,9 @@ lr3_tile_newton(Lr3Params p, int phn = 0) {
     const int row_i = p_id * NX;
     const int s_p = p.cell_start[row_i];
     const int e_p = p.cell_start[row_i + NX];
-    const int first_w = s_p + chunk * 32;
+    const int first_w = s_p + (chunk * LW_T + warp) * 32;
     if (first_w >= e_p) return;
-    const int step_w = p.kp * 32;
+    const int step_w = p.kp * LW_T * 32;
     float vir0 = 0.f, vir1 = 0.f, vir2 = 0.f;
 
     for (int base_w = first_w; base_w < e_p; base_w += step_w) {
@@ -1040,6 +1040,18 @@ __global__ void lr3_scatter_mgpu(Lr3Params p, float* __restrict__ partial7) {
   dst[6] = b[6 * n + wi];
 }
 
+// Split the half-shell Newton stencil's n_rows neighbor rows across grid.y slices so
+// small/medium boxes fill the GPU while capping grid_x * nslice <= 32768 to limit atomic
+// contention. For KC=2 (n_rows=25), 15 slices balances rows across waves; otherwise ~0.6 * n_rows.
+// Override via SO3LR_LR3_NSLICE (single-GPU) or SO3LR_LR3M_NSLICE (multi-GPU), read once/process.
+static inline int lr3_choose_nslice(int n_rows, int grid_x, bool sym, int env_override) {
+  if (!sym) return 1;
+  if (env_override > 0) return min(n_rows, env_override);
+  const int ideal = (n_rows == 25) ? 15 : max(1, (3 * n_rows + 4) / 5);
+  const int cap = max(1, 32768 / max(1, grid_x));
+  return min(n_rows, min(ideal, cap));
+}
+
 static ffi::Error LrFast3MImpl(cudaStream_t stream, F64 px, F64 py, F64 pz, F64 box, S32 z, S32 order, S32 cell_start,
                                S32 cell_of, F32 q, F32 a0r, F32 c6r, F32 alphas, F32 c6tab, F32 phi_v, F32 phi_d,
                                F32 lrs, F32 c6lr_v, F32 c6lr_d, S32 rank_arg, RF32 partial7, RF32 vir3, RF32 buf,
@@ -1066,41 +1078,40 @@ static ffi::Error LrFast3MImpl(cudaStream_t stream, F64 px, F64 py, F64 pz, F64 
   lr3_pack_atoms<<<(p.n + 255) / 256, 256, 0, stream>>>(p);
   cudaMemsetAsync(p.buf, 0, (size_t)7 * p.n * sizeof(float), stream);
   cudaMemsetAsync(p.f_out, 0, 3 * sizeof(float), stream);
-  constexpr int LW_M = 1;
+  constexpr int LW_M = 2;
   const int n_pencils = p.NY * p.NZ;
   const int n_my_p = (n_pencils + p.nranks - 1) / p.nranks;
-  const int kp = max(1, (p.n / max(n_pencils, 1) + 31) / 32 + 1);
+  const int kp = max(1, (p.n / max(n_pencils, 1) + LW_M * 32 - 1) / (LW_M * 32));
   p.kp = kp;
   const int grid_x = n_my_p * kp;
   const bool sym = (p.NX >= 2 * p.KC + 1) && (p.NY >= 2 * p.KC + 1) && (p.NZ >= 2 * p.KC + 1);
   const int n_rows = (p.KC + 1) + p.KC * (2 * p.KC + 1);
-  // Neighbor-slice fan-out for multi-GPU half-space Newton's-3rd-law pencils: keeps SM
-  // occupancy high on medium boxes while limiting atomic contention on very large grids.
-  constexpr int NSLICE_KC1 = 5;
-  constexpr int NSLICE_KC2 = 7;
-  constexpr int NSLICE_KC3_LARGE = 5;
-  constexpr int NSLICE_KC3_SMALL = 13;
-  constexpr int NSLICE_KC3_GRID_THRESH = 12000;
-  int nslice = 1;
-  if (sym) {
-    if (p.KC == 1) nslice = NSLICE_KC1;
-    else if (p.KC == 2) nslice = NSLICE_KC2;
-    else if (p.KC == 3) nslice = (grid_x * NSLICE_KC3_LARGE >= NSLICE_KC3_GRID_THRESH) ? NSLICE_KC3_LARGE : NSLICE_KC3_SMALL;
-    else nslice = min(NSLICE_KC3_SMALL, (n_rows + 1) / 2);
-  }
+  static const int env_nslice_m = []() {
+    const char* s = std::getenv("SO3LR_LR3M_NSLICE");
+    return (s && s[0]) ? std::atoi(s) : 0;
+  }();
+  const int nslice = lr3_choose_nslice(n_rows, grid_x, sym, env_nslice_m);
   const dim3 grid(grid_x, nslice);
   const int f6 = (int)(flags & 63);
+  const int phn = max(1, (int)phi_v.dimensions()[0] - 1);
+  const bool use_smem = (phn <= 512);
   if (grid_x > 0) {
-    switch (f6) {
-      case 7:  lr3_tile_newton<7,  true, LW_M><<<grid, LW_M * 32, 0, stream>>>(p); break;
-      case 35: lr3_tile_newton<35, true, LW_M><<<grid, LW_M * 32, 0, stream>>>(p); break;
-      case 39: lr3_tile_newton<39, true, LW_M><<<grid, LW_M * 32, 0, stream>>>(p); break;
-      case 51: lr3_tile_newton<51, true, LW_M><<<grid, LW_M * 32, 0, stream>>>(p); break;
-      case 55: lr3_tile_newton<55, true, LW_M><<<grid, LW_M * 32, 0, stream>>>(p); break;
-      case 59: lr3_tile_newton<59, true, LW_M><<<grid, LW_M * 32, 0, stream>>>(p); break;
-      case 3:  lr3_tile_newton<3,  true, LW_M><<<grid, LW_M * 32, 0, stream>>>(p); break;
-      default: lr3_tile_newton<-1, true, LW_M><<<grid, LW_M * 32, 0, stream>>>(p); break;
-    }
+    auto dispatch_smem = [&](auto smem_tag) {
+      constexpr bool SM = decltype(smem_tag)::value;
+      const size_t smem_sz = SM ? (size_t)(2 * phn + 128) * sizeof(float4) : 0;
+      switch (f6) {
+        case 7:  lr3_tile_newton<7,  true, LW_M, SM><<<grid, LW_M * 32, smem_sz, stream>>>(p, phn); break;
+        case 35: lr3_tile_newton<35, true, LW_M, SM><<<grid, LW_M * 32, smem_sz, stream>>>(p, phn); break;
+        case 39: lr3_tile_newton<39, true, LW_M, SM><<<grid, LW_M * 32, smem_sz, stream>>>(p, phn); break;
+        case 51: lr3_tile_newton<51, true, LW_M, SM><<<grid, LW_M * 32, smem_sz, stream>>>(p, phn); break;
+        case 55: lr3_tile_newton<55, true, LW_M, SM><<<grid, LW_M * 32, smem_sz, stream>>>(p, phn); break;
+        case 59: lr3_tile_newton<59, true, LW_M, SM><<<grid, LW_M * 32, smem_sz, stream>>>(p, phn); break;
+        case 3:  lr3_tile_newton<3,  true, LW_M, SM><<<grid, LW_M * 32, smem_sz, stream>>>(p, phn); break;
+        default: lr3_tile_newton<-1, true, LW_M, SM><<<grid, LW_M * 32, smem_sz, stream>>>(p, phn); break;
+      }
+    };
+    if (use_smem) dispatch_smem(std::true_type{});
+    else dispatch_smem(std::false_type{});
   }
   lr3_scatter_mgpu<<<(p.n + 255) / 256, 256, 0, stream>>>(p, partial7->typed_data());
   return launch_status();
@@ -1148,16 +1159,7 @@ static ffi::Error LrFast3Impl(cudaStream_t stream, F64 px, F64 py, F64 pz, F64 b
     const int subs_per_blk = BLW * (32 / LR_SUB);
     const int grid_x = (nsubs + subs_per_blk - 1) / subs_per_blk;
     if (grid_x <= 0) return;
-    int nslice = 1;
-    if (sym) {
-      if (env_nslice > 0) {
-        nslice = min(n_rows, env_nslice);
-      } else {
-        const int ideal = (n_rows == 25) ? 15 : max(1, (3 * n_rows + 4) / 5);
-        const int cap = max(1, 32768 / max(1, grid_x));
-        nslice = min(n_rows, min(ideal, cap));
-      }
-    }
+    const int nslice = lr3_choose_nslice(n_rows, grid_x, sym, env_nslice);
     const dim3 grid(grid_x, nslice);
     auto dispatch_smem = [&](auto smem_tag) {
       constexpr bool SM = decltype(smem_tag)::value;
@@ -1412,7 +1414,6 @@ __global__ void pme_spread2_kernel(const double* __restrict__ px, const double* 
 template <bool BSPLINE>
 __device__ __forceinline__ void pme_gather_one(double ux, double uy, double uz,
                                                const float* __restrict__ pot, int n0, int n1, int n2,
-                                               int slab_ns, int slab_off,
                                                float& sp, float& sgx, float& sgy, float& sgz) {
   int ix[4], iy[4], iz[4];
   float wx[4], wy[4], wz[4], dx[4], dy[4], dz[4];
@@ -1422,11 +1423,7 @@ __device__ __forceinline__ void pme_gather_one(double ux, double uy, double uz,
 #pragma unroll
   for (int a = 0; a < 4; ++a) {
     float bx = 0.f, by = 0.f, bz = 0.f;
-    int row_a = ix[a] * n1;
-    if (slab_ns > 0) {
-      const int s = ix[a] / slab_ns, r = ix[a] - s * slab_ns;
-      row_a = ((2 * s + slab_off) * slab_ns + r) * n1;
-    }
+    const int row_a = ix[a] * n1;
 #pragma unroll
     for (int b = 0; b < 4; ++b) {
       const float* pr = pot + (size_t)(row_a + iy[b]) * n2;
@@ -1453,12 +1450,12 @@ __global__ void pme_gather2_kernel(const double* __restrict__ px, const double* 
                                    float* __restrict__ gy1, float* __restrict__ gz1,
                                    float* __restrict__ phi2, float* __restrict__ gx2,
                                    float* __restrict__ gy2, float* __restrict__ gz2,
-                                   int m, int n0, int n1, int n2, int slab_ns) {
+                                   int m, int n0, int n1, int n2) {
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= m) return;
   const bool sw = (swap_p[0] != 0);
-  const float* __restrict__ pot1 = (slab_ns > 0) ? pot_a : (sw ? pot_b : pot_a);
-  const float* __restrict__ pot2 = (slab_ns > 0) ? pot_a : (sw ? pot_a : pot_b);
+  const float* __restrict__ pot1 = sw ? pot_b : pot_a;
+  const float* __restrict__ pot2 = sw ? pot_a : pot_b;
   const double sx = (double)n0 / box[0], sy = (double)n1 / box[1], sz = (double)n2 / box[2];
   const double ux = px[i] * sx, uy = py[i] * sy, uz = pz[i] * sz;
   float s_phi1 = 0.f, s_gx1 = 0.f, s_gy1 = 0.f, s_gz1 = 0.f;
@@ -1473,16 +1470,11 @@ __global__ void pme_gather2_kernel(const double* __restrict__ px, const double* 
     for (int a = 0; a < 4; ++a) {
       float bx1 = 0.f, by1 = 0.f, bz1 = 0.f;
       float bx2 = 0.f, by2 = 0.f, bz2 = 0.f;
-      int row_a1 = ix[a] * n1, row_a2 = row_a1;
-      if (slab_ns > 0) {
-        const int s = ix[a] / slab_ns, r = ix[a] - s * slab_ns;
-        row_a1 = ((2 * s) * slab_ns + r) * n1;
-        row_a2 = ((2 * s + 1) * slab_ns + r) * n1;
-      }
+      const int row_a = ix[a] * n1;
 #pragma unroll
       for (int b = 0; b < 4; ++b) {
-        const float* pr1 = pot1 + (size_t)(row_a1 + iy[b]) * n2;
-        const float* pr2 = pot2 + (size_t)(row_a2 + iy[b]) * n2;
+        const float* pr1 = pot1 + (size_t)(row_a + iy[b]) * n2;
+        const float* pr2 = pot2 + (size_t)(row_a + iy[b]) * n2;
         const float g10 = __ldg(pr1 + iz[0]), g11 = __ldg(pr1 + iz[1]),
                     g12 = __ldg(pr1 + iz[2]), g13 = __ldg(pr1 + iz[3]);
         const float p10 = fmaf(wz[3], g13, fmaf(wz[2], g12, fmaf(wz[1], g11, wz[0] * g10)));
@@ -1504,8 +1496,8 @@ __global__ void pme_gather2_kernel(const double* __restrict__ px, const double* 
       s_gy2  = fmaf(wx[a], by2, s_gy2);  s_gz2 = fmaf(wx[a], bz2, s_gz2);
     }
   } else {
-    pme_gather_one<true>(ux, uy, uz, pot1, n0, n1, n2, slab_ns, 0, s_phi1, s_gx1, s_gy1, s_gz1);
-    pme_gather_one<false>(ux, uy, uz, pot2, n0, n1, n2, slab_ns, 1, s_phi2, s_gx2, s_gy2, s_gz2);
+    pme_gather_one<true>(ux, uy, uz, pot1, n0, n1, n2, s_phi1, s_gx1, s_gy1, s_gz1);
+    pme_gather_one<false>(ux, uy, uz, pot2, n0, n1, n2, s_phi2, s_gx2, s_gy2, s_gz2);
   }
   const float inv_v1 = inv_v1_p[0], inv_v2 = inv_v2_p[0];
   phi1[i] = s_phi1 * inv_v1;
@@ -1542,7 +1534,7 @@ static ffi::Error PmeGather2Impl(cudaStream_t stream, F64 px, F64 py, F64 pz, F3
                                  F32 inv_v1, F32 inv_v2, S32 swap_p,
                                  RF32 phi1, RF32 gx1, RF32 gy1, RF32 gz1,
                                  RF32 phi2, RF32 gx2, RF32 gy2, RF32 gz2,
-                                 int64_t n0, int64_t n1, int64_t n2, int64_t slab_ns, int64_t bspline) {
+                                 int64_t n0, int64_t n1, int64_t n2, int64_t bspline) {
   const int m = (int)px.dimensions()[0];
   if (m > 0) {
     if (bspline) {
@@ -1551,14 +1543,14 @@ static ffi::Error PmeGather2Impl(cudaStream_t stream, F64 px, F64 py, F64 pz, F3
           box.typed_data(), inv_v1.typed_data(), inv_v2.typed_data(), swap_p.typed_data(),
           phi1->typed_data(), gx1->typed_data(), gy1->typed_data(), gz1->typed_data(),
           phi2->typed_data(), gx2->typed_data(), gy2->typed_data(), gz2->typed_data(),
-          m, (int)n0, (int)n1, (int)n2, (int)slab_ns);
+          m, (int)n0, (int)n1, (int)n2);
     } else {
       pme_gather2_kernel<false><<<(m + 255) / 256, 256, 0, stream>>>(
           px.typed_data(), py.typed_data(), pz.typed_data(), pot_a.typed_data(), pot_b.typed_data(),
           box.typed_data(), inv_v1.typed_data(), inv_v2.typed_data(), swap_p.typed_data(),
           phi1->typed_data(), gx1->typed_data(), gy1->typed_data(), gz1->typed_data(),
           phi2->typed_data(), gx2->typed_data(), gy2->typed_data(), gz2->typed_data(),
-          m, (int)n0, (int)n1, (int)n2, (int)slab_ns);
+          m, (int)n0, (int)n1, (int)n2);
     }
   }
   return launch_status();
@@ -1615,6 +1607,115 @@ static ffi::Error PmeSpreadSlabImpl(cudaStream_t stream, F64 px, F64 py, F64 pz,
     pme_spread_slab_kernel<<<(n + 255) / 256, 256, 0, stream>>>(
         px.typed_data(), py.typed_data(), pz.typed_data(), w.typed_data(), box.typed_data(),
         x0_arg.typed_data(), bspline_arg.typed_data(), rho->typed_data(), n, (int)n0, (int)n1, (int)n2, (int)ns);
+  }
+  return launch_status();
+}
+
+template <bool BSPLINE>
+__device__ __forceinline__ void pme_spread_slab_one(double ux, double uy, double uz, float wi,
+                                                    float* __restrict__ rho, int n0, int n1, int n2,
+                                                    int x0, int ns) {
+  if (wi == 0.f) return;
+  int ix[4];
+  float wx[4];
+  pme_interp4<BSPLINE>(ux, n0, ix, wx, nullptr);
+  const int x1 = x0 + ns;
+  const bool h0 = (ix[0] >= x0 && ix[0] < x1), h1 = (ix[1] >= x0 && ix[1] < x1);
+  const bool h2 = (ix[2] >= x0 && ix[2] < x1), h3 = (ix[3] >= x0 && ix[3] < x1);
+  if (!(h0 || h1 || h2 || h3)) return;
+  int iy[4], iz[4];
+  float wy[4], wz[4];
+  pme_interp4<BSPLINE>(uy, n1, iy, wy, nullptr);
+  pme_interp4<BSPLINE>(uz, n2, iz, wz, nullptr);
+  const bool hit[4] = {h0, h1, h2, h3};
+#pragma unroll
+  for (int a = 0; a < 4; ++a) {
+    if (!hit[a]) continue;
+    const float wa = wi * wx[a];
+    const int row_a = (ix[a] - x0) * n1;
+#pragma unroll
+    for (int b = 0; b < 4; ++b) {
+      const float wab = wa * wy[b];
+      float* dst = rho + (size_t)(row_a + iy[b]) * n2;
+#pragma unroll
+      for (int c = 0; c < 4; ++c) lr3_red_add(dst + iz[c], wab * wz[c]);
+    }
+  }
+}
+
+template <bool BSPLINE1>
+__global__ void pme_spread2_slab_kernel(const double* __restrict__ px, const double* __restrict__ py,
+                                        const double* __restrict__ pz, const float* __restrict__ w1,
+                                        const float* __restrict__ w2, const double* __restrict__ box,
+                                        const int* __restrict__ x0_p,
+                                        float* __restrict__ rho1, float* __restrict__ rho2,
+                                        int n, int n0, int n1, int n2, int ns) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  const float w1i = w1[i], w2i = w2[i];
+  if (w1i == 0.f && w2i == 0.f) return;
+  const int x0 = x0_p[0];
+  const double ux = px[i] * ((double)n0 / box[0]);
+  const double uy = py[i] * ((double)n1 / box[1]);
+  const double uz = pz[i] * ((double)n2 / box[2]);
+  if constexpr (!BSPLINE1) {
+    int ix[4];
+    float wx[4];
+    pme_interp4<false>(ux, n0, ix, wx, nullptr);
+    const int x1 = x0 + ns;
+    const bool h0 = (ix[0] >= x0 && ix[0] < x1), h1 = (ix[1] >= x0 && ix[1] < x1);
+    const bool h2 = (ix[2] >= x0 && ix[2] < x1), h3 = (ix[3] >= x0 && ix[3] < x1);
+    if (!(h0 || h1 || h2 || h3)) return;
+    int iy[4], iz[4];
+    float wy[4], wz[4];
+    pme_interp4<false>(uy, n1, iy, wy, nullptr);
+    pme_interp4<false>(uz, n2, iz, wz, nullptr);
+    const bool hit[4] = {h0, h1, h2, h3};
+#pragma unroll
+    for (int a = 0; a < 4; ++a) {
+      if (!hit[a]) continue;
+      const float w1a = w1i * wx[a], w2a = w2i * wx[a];
+      const int row_a = (ix[a] - x0) * n1;
+#pragma unroll
+      for (int b = 0; b < 4; ++b) {
+        const float w1ab = w1a * wy[b], w2ab = w2a * wy[b];
+        const size_t off = (size_t)(row_a + iy[b]) * n2;
+        float* dst1 = rho1 + off;
+        float* dst2 = rho2 + off;
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+          const float wc = wz[c];
+          const int kc = iz[c];
+          lr3_red_add(dst1 + kc, w1ab * wc);
+          lr3_red_add(dst2 + kc, w2ab * wc);
+        }
+      }
+    }
+  } else {
+    pme_spread_slab_one<true>(ux, uy, uz, w1i, rho1, n0, n1, n2, x0, ns);
+    pme_spread_slab_one<false>(ux, uy, uz, w2i, rho2, n0, n1, n2, x0, ns);
+  }
+}
+
+static ffi::Error PmeSpread2SlabImpl(cudaStream_t stream, F64 px, F64 py, F64 pz, F32 w1, F32 w2, F64 box,
+                                     S32 x0_arg, RF32 rho2_out, int64_t n0, int64_t n1, int64_t n2, int64_t ns,
+                                     int64_t bspline1) {
+  const int n = (int)px.dimensions()[0];
+  const size_t slab_n = (size_t)ns * n1 * n2;
+  cudaMemsetAsync(rho2_out->typed_data(), 0, 2 * slab_n * sizeof(float), stream);
+  if (n > 0) {
+    float* r1 = rho2_out->typed_data();
+    float* r2 = r1 + slab_n;
+    const int blk = (n + 255) / 256;
+    if (bspline1) {
+      pme_spread2_slab_kernel<true><<<blk, 256, 0, stream>>>(
+          px.typed_data(), py.typed_data(), pz.typed_data(), w1.typed_data(), w2.typed_data(),
+          box.typed_data(), x0_arg.typed_data(), r1, r2, n, (int)n0, (int)n1, (int)n2, (int)ns);
+    } else {
+      pme_spread2_slab_kernel<false><<<blk, 256, 0, stream>>>(
+          px.typed_data(), py.typed_data(), pz.typed_data(), w1.typed_data(), w2.typed_data(),
+          box.typed_data(), x0_arg.typed_data(), r1, r2, n, (int)n0, (int)n1, (int)n2, (int)ns);
+    }
   }
   return launch_status();
 }
@@ -1765,6 +1866,56 @@ static ffi::Error PmeGather2WinImpl(cudaStream_t stream, F64 px, F64 py, F64 pz,
           box.typed_data(), inv_v1.typed_data(), inv_v2.typed_data(), swap_p.typed_data(), x0_p.typed_data(),
           phi1->typed_data(), gx1->typed_data(), gy1->typed_data(), gz1->typed_data(),
           phi2->typed_data(), gx2->typed_data(), gy2->typed_data(), gz2->typed_data(),
+          over_out->typed_data(), m, (int)n0, (int)n1, (int)n2, (int)ns, (int)B);
+    }
+  }
+  return launch_status();
+}
+
+// Single-mesh local+ghost potential gather for all-rank slab PME/P3M (mismatched meshes or single term).
+template <bool BSPLINE>
+__global__ void pme_gather_win_kernel(const double* __restrict__ px, const double* __restrict__ py,
+                                      const double* __restrict__ pz, const float* __restrict__ pot,
+                                      const double* __restrict__ box, const float* __restrict__ inv_v_p,
+                                      const int* __restrict__ x0_p,
+                                      float* __restrict__ phi, float* __restrict__ gx,
+                                      float* __restrict__ gy, float* __restrict__ gz,
+                                      int* __restrict__ over_out,
+                                      int m, int n0, int n1, int n2, int ns, int B) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= m) return;
+  const int x0 = x0_p[0], win_n0 = ns + 2 * B;
+  const double sx = (double)n0 / box[0], sy = (double)n1 / box[1], sz = (double)n2 / box[2];
+  const double ux = px[i] * sx, uy = py[i] * sy, uz = pz[i] * sz;
+  int over = 0;
+  float sp = 0.f, sgx = 0.f, sgy = 0.f, sgz = 0.f;
+  pme_gather_win_one<BSPLINE>(ux, uy, uz, pot, n0, n1, n2, x0, ns, B, win_n0, over, sp, sgx, sgy, sgz);
+  if (over) atomicExch(over_out, 1);
+  const float inv_v = inv_v_p[0];
+  phi[i] = sp * inv_v;
+  gx[i]  = sgx * (float)(sx * (double)inv_v);
+  gy[i]  = sgy * (float)(sy * (double)inv_v);
+  gz[i]  = sgz * (float)(sz * (double)inv_v);
+}
+
+static ffi::Error PmeGatherWinImpl(cudaStream_t stream, F64 px, F64 py, F64 pz, F32 pot, F64 box,
+                                   F32 inv_v, S32 x0_p,
+                                   RF32 phi, RF32 gx, RF32 gy, RF32 gz, RS32 over_out,
+                                   int64_t n0, int64_t n1, int64_t n2, int64_t ns, int64_t B, int64_t bspline) {
+  const int m = (int)px.dimensions()[0];
+  cudaMemsetAsync(over_out->typed_data(), 0, sizeof(int), stream);
+  if (m > 0) {
+    if (bspline) {
+      pme_gather_win_kernel<true><<<(m + 255) / 256, 256, 0, stream>>>(
+          px.typed_data(), py.typed_data(), pz.typed_data(), pot.typed_data(),
+          box.typed_data(), inv_v.typed_data(), x0_p.typed_data(),
+          phi->typed_data(), gx->typed_data(), gy->typed_data(), gz->typed_data(),
+          over_out->typed_data(), m, (int)n0, (int)n1, (int)n2, (int)ns, (int)B);
+    } else {
+      pme_gather_win_kernel<false><<<(m + 255) / 256, 256, 0, stream>>>(
+          px.typed_data(), py.typed_data(), pz.typed_data(), pot.typed_data(),
+          box.typed_data(), inv_v.typed_data(), x0_p.typed_data(),
+          phi->typed_data(), gx->typed_data(), gy->typed_data(), gz->typed_data(),
           over_out->typed_data(), m, (int)n0, (int)n1, (int)n2, (int)ns, (int)B);
     }
   }
@@ -2157,27 +2308,38 @@ template <bool BSPLINE1>
 __global__ void pme_kspace_virial2_kernel(const float2* __restrict__ in_hat, float2* __restrict__ out_hat,
                                           const double* __restrict__ Lk_el, const double* __restrict__ Lk_dp,
                                           const float* __restrict__ sm_el_p, const float* __restrict__ sm_dp_p,
-                                          double* __restrict__ blk_vir, int n0, int n1, int n2) {
+                                          const int* __restrict__ y0_p, double* __restrict__ blk_vir,
+                                          int n0, int n1, int n2, int n1s, int xlast) {
   constexpr double PME_PI = 3.14159265358979323846;
   constexpr double PME_TWO_PI = 6.28318530717958647692;
   constexpr double PME_SQRT_PI = 1.77245385090551602730;
   const int nh2 = n2 / 2 + 1;
-  const size_t total = (size_t)n0 * n1 * nh2;
+  const size_t total = (size_t)n0 * n1s * nh2;
   const double inv_le0 = PME_TWO_PI / Lk_el[0], inv_le1 = PME_TWO_PI / Lk_el[1], inv_le2 = PME_TWO_PI / Lk_el[2];
   const double inv_ld0 = PME_TWO_PI / Lk_dp[0], inv_ld1 = PME_TWO_PI / Lk_dp[1], inv_ld2 = PME_TWO_PI / Lk_dp[2];
   const double sme = (double)sm_el_p[0], half_sme2 = 0.5 * sme * sme;
   const double smd = (double)sm_dp_p[0], smd2 = smd * smd, half_smd2 = 0.5 * smd2;
   const double c_d = 0.5 * pow(PME_PI / (2.0 * smd2), 1.5);
+  const int y0 = y0_p[0];
   const int hx = (n0 - 1) >> 1, hy = (n1 - 1) >> 1;
 
   double ve0 = 0.0, ve1 = 0.0, ve2 = 0.0;
   double vd0 = 0.0, vd1 = 0.0, vd2 = 0.0;
   for (size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x; idx < total;
        idx += (size_t)gridDim.x * blockDim.x) {
-    const int iz = (int)(idx % nh2);
-    const size_t t = idx / nh2;
-    const int iy = (int)(t % n1);
-    const int ix = (int)(t / n1);
+    int ix, iy_loc, iz;
+    if (xlast) {
+      ix = (int)(idx % n0);
+      const size_t t = idx / n0;
+      iz = (int)(t % nh2);
+      iy_loc = (int)(t / nh2);
+    } else {
+      iz = (int)(idx % nh2);
+      const size_t t = idx / nh2;
+      iy_loc = (int)(t % n1s);
+      ix = (int)(t / n1s);
+    }
+    const int iy = y0 + iy_loc;
     const int mx = (ix <= hx) ? ix : (ix - n0);
     const int my = (iy <= hy) ? iy : (iy - n1);
     const float2 rhe = in_hat[idx];
@@ -2274,9 +2436,10 @@ __global__ void pme_kspace_virial2_reduce(const double* __restrict__ blk_vir,
 }
 
 static ffi::Error PmeKspaceVirial2Impl(cudaStream_t stream, C64 in_hat, F64 Lk_el, F64 Lk_dp,
-                                       F32 sm_el, F32 sm_dp, RC64 out_hat, RF32 vir6, RS32 blk_scratch,
-                                       int64_t n0, int64_t n1, int64_t n2, int64_t bspline1) {
-  const size_t total = (size_t)n0 * n1 * (n2 / 2 + 1);
+                                       F32 sm_el, F32 sm_dp, S32 y0_p, RC64 out_hat, RF32 vir6, RS32 blk_scratch,
+                                       int64_t n0, int64_t n1, int64_t n2, int64_t n1s, int64_t xlast,
+                                       int64_t bspline1) {
+  const size_t total = (size_t)n0 * n1s * (n2 / 2 + 1);
   if (total > 0) {
     const int blocks = (int)min((size_t)2048, (total + 255) / 256);
     double* blk_vir = reinterpret_cast<double*>(blk_scratch->untyped_data());
@@ -2284,14 +2447,14 @@ static ffi::Error PmeKspaceVirial2Impl(cudaStream_t stream, C64 in_hat, F64 Lk_e
       pme_kspace_virial2_kernel<true><<<blocks, 256, 0, stream>>>(
           reinterpret_cast<const float2*>(in_hat.untyped_data()),
           reinterpret_cast<float2*>(out_hat->untyped_data()),
-          Lk_el.typed_data(), Lk_dp.typed_data(), sm_el.typed_data(), sm_dp.typed_data(),
-          blk_vir, (int)n0, (int)n1, (int)n2);
+          Lk_el.typed_data(), Lk_dp.typed_data(), sm_el.typed_data(), sm_dp.typed_data(), y0_p.typed_data(),
+          blk_vir, (int)n0, (int)n1, (int)n2, (int)n1s, (int)xlast);
     } else {
       pme_kspace_virial2_kernel<false><<<blocks, 256, 0, stream>>>(
           reinterpret_cast<const float2*>(in_hat.untyped_data()),
           reinterpret_cast<float2*>(out_hat->untyped_data()),
-          Lk_el.typed_data(), Lk_dp.typed_data(), sm_el.typed_data(), sm_dp.typed_data(),
-          blk_vir, (int)n0, (int)n1, (int)n2);
+          Lk_el.typed_data(), Lk_dp.typed_data(), sm_el.typed_data(), sm_dp.typed_data(), y0_p.typed_data(),
+          blk_vir, (int)n0, (int)n1, (int)n2, (int)n1s, (int)xlast);
     }
     pme_kspace_virial2_reduce<<<1, 256, 0, stream>>>(blk_vir, Lk_el.typed_data(), Lk_dp.typed_data(),
                                                      vir6->typed_data(), blocks);
@@ -2357,18 +2520,31 @@ SO3LR_FFI_HANDLER(PmeGather2, lr_fast::PmeGather2Impl,
     ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>()
         .Arg<F64>().Arg<F64>().Arg<F64>().Arg<F32>().Arg<F32>().Arg<F64>().Arg<F32>().Arg<F32>().Arg<S32>()
         .Ret<F32>().Ret<F32>().Ret<F32>().Ret<F32>().Ret<F32>().Ret<F32>().Ret<F32>().Ret<F32>()
-        .Attr<int64_t>("n0").Attr<int64_t>("n1").Attr<int64_t>("n2").Attr<int64_t>("slab_ns").Attr<int64_t>("bspline"));
+        .Attr<int64_t>("n0").Attr<int64_t>("n1").Attr<int64_t>("n2").Attr<int64_t>("bspline"));
 
 SO3LR_FFI_HANDLER(PmeSpreadSlab, lr_fast::PmeSpreadSlabImpl,
     ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>()
         .Arg<F64>().Arg<F64>().Arg<F64>().Arg<F32>().Arg<F64>().Arg<S32>().Arg<S32>().Ret<F32>()
         .Attr<int64_t>("n0").Attr<int64_t>("n1").Attr<int64_t>("n2").Attr<int64_t>("ns"));
 
+SO3LR_FFI_HANDLER(PmeSpread2Slab, lr_fast::PmeSpread2SlabImpl,
+    ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>()
+        .Arg<F64>().Arg<F64>().Arg<F64>().Arg<F32>().Arg<F32>().Arg<F64>().Arg<S32>().Ret<F32>()
+        .Attr<int64_t>("n0").Attr<int64_t>("n1").Attr<int64_t>("n2").Attr<int64_t>("ns").Attr<int64_t>("bspline1"));
+
 SO3LR_FFI_HANDLER(PmeGather2Win, lr_fast::PmeGather2WinImpl,
     ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>()
         .Arg<F64>().Arg<F64>().Arg<F64>().Arg<F32>().Arg<F32>().Arg<F64>()
         .Arg<F32>().Arg<F32>().Arg<S32>().Arg<S32>()
         .Ret<F32>().Ret<F32>().Ret<F32>().Ret<F32>().Ret<F32>().Ret<F32>().Ret<F32>().Ret<F32>().Ret<S32>()
+        .Attr<int64_t>("n0").Attr<int64_t>("n1").Attr<int64_t>("n2").Attr<int64_t>("ns").Attr<int64_t>("B")
+        .Attr<int64_t>("bspline"));
+
+SO3LR_FFI_HANDLER(PmeGatherWin, lr_fast::PmeGatherWinImpl,
+    ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>()
+        .Arg<F64>().Arg<F64>().Arg<F64>().Arg<F32>().Arg<F64>()
+        .Arg<F32>().Arg<S32>()
+        .Ret<F32>().Ret<F32>().Ret<F32>().Ret<F32>().Ret<S32>()
         .Attr<int64_t>("n0").Attr<int64_t>("n1").Attr<int64_t>("n2").Attr<int64_t>("ns").Attr<int64_t>("B")
         .Attr<int64_t>("bspline"));
 
@@ -2391,6 +2567,7 @@ SO3LR_FFI_HANDLER(PmeGather2Batch, lr_fast::PmeGather2BatchImpl,
 
 SO3LR_FFI_HANDLER(PmeKspaceVirial2, lr_fast::PmeKspaceVirial2Impl,
     ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>()
-        .Arg<lr_fast::C64>().Arg<F64>().Arg<F64>().Arg<F32>().Arg<F32>()
+        .Arg<lr_fast::C64>().Arg<F64>().Arg<F64>().Arg<F32>().Arg<F32>().Arg<S32>()
         .Ret<lr_fast::C64>().Ret<F32>().Ret<S32>()
-        .Attr<int64_t>("n0").Attr<int64_t>("n1").Attr<int64_t>("n2").Attr<int64_t>("bspline1"));
+        .Attr<int64_t>("n0").Attr<int64_t>("n1").Attr<int64_t>("n2").Attr<int64_t>("n1s").Attr<int64_t>("xlast")
+        .Attr<int64_t>("bspline1"));
