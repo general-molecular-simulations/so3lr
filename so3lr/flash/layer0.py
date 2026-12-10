@@ -315,16 +315,17 @@ class Layer0Tables:
         out_shape = (jax.ShapeDtypeStruct((n, T * NH), dt), jax.ShapeDtypeStruct((n, eng.M), dt))
         ck = eng.cuda_kernels
         if ck is not None and ck.l0_prefix is not None and ck._pp is not None:
-            PI, PG, PIDX, _ = ck._pp
+            _, PG, PIDX, _ = ck._pp
             H = getattr(eng, "halo_H", 0) if ck.chunk is None else 0
             loc_out = (eng.P > 1) and (ck.chunk is None)
             n_out = eng.nl if loc_out else n
             el_in = ck._elem_win if H else eng.elem
+            nbr_in = ck._nbr_w if H else nbr
             out_fused = (jax.ShapeDtypeStruct((n_out, eng.F), dt), jax.ShapeDtypeStruct((n_out, eng.M), dt))
             return jax.ffi.ffi_call(f"{ck.l0_prefix}_fwd_pg", out_fused)(
-                PI, PG, PIDX, cnt, el_in, ck.l0_tab_c, self.C, ck.scal, eng._row_arg(), self.x0, self.v1,
+                nbr_in, PG, PIDX, cnt, el_in, ck.l0_tab_c, self.C, ck.scal, eng._row_arg(), self.x0, self.v1,
                 nodes=np.int64(ck.l0_nodes), K=np.int64(eng.K), NL=np.int64(eng.nl),
-                halo_H=np.int64(H), local_out=np.int64(int(loc_out)))
+                KS=np.int64(eng.ks), halo_H=np.int64(H), local_out=np.int64(int(loc_out)))
         if self._prefix() is not None:
             S, dev = self._cuda("fwd", out_shape, pos3, nbr, cnt)
         else:

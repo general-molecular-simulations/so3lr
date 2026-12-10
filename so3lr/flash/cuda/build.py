@@ -55,27 +55,45 @@ def kernel_flags(variant, precision=None, qk16=None):
     prec = cuda_precision(precision)
     extra = _extra_flags()
     if prec == "strict":
+        NH, M = variant[1], variant[2]
         t = tiles(variant)
         v = _variant_defines(variant)
+        lim_b, lim_sm, res_sm = smem()
+        lim = min(lim_b, lim_sm - res_sm)
+        df_b = 4 * t["bwd"].stages * t["bwd"].pairs * M
+        b3_cache = 0
+        if (t["bwd"].smem + 2 * df_b <= lim
+                and t["bwd"].ctas * (t["bwd"].smem + 2 * df_b + res_sm) <= lim_sm):
+            b3_cache = 2
+        elif (t["bwd"].smem + df_b <= lim
+                and t["bwd"].ctas * (t["bwd"].smem + df_b + res_sm) <= lim_sm):
+            b3_cache = 1
+        b3_f = [f"-DB3_CACHE_DF={b3_cache}", f"-DB3_SMEM_LIM={lim}"] if b3_cache else []
+        fwd_npw = ["-DNPW=8"] if (NH == 8 and t["fwd"].pairs >= 32) else []
+        bwd_npw = ["-DNPW=8"] if (NH == 8 and t["bwd"].pairs >= 32) else []
         fwd_f = v + t["fwd"].flags() + ["-DPREC=0", "-DWST_FMT=0", "-DQK16=0", "-DV16=0", "-DG16=0",
-                                        "-DRAD16_F=0", "-DRAD16_D=0", "-DCHUNK_SCHED=8"] + extra
+                                        "-DRAD16_F=0", "-DRAD16_D=0", "-DCHUNK_SCHED=8"] + fwd_npw + extra
         bwd_f = v + t["bwd"].flags() + ["-DPREC=0", "-DWST_FMT=0", "-DQK16=0", "-DV16=0", "-DG16=0",
-                                        "-DRAD16_F=0", "-DRAD16_D=0", "-DGSPLIT=2", "-DGUNROLL=2", "-DGMINBLK=3"] + extra
+                                        "-DRAD16_F=0", "-DRAD16_D=0",
+                                        "-DGSPLIT=2", "-DGUNROLL=2", "-DGMINBLK=2"] + bwd_npw + b3_f + extra
     else:
         NH = variant[1]
         is_qk16 = True if qk16 is None else bool(qk16)
         tf = fast_tiles(variant)
         vf = _variant_defines(variant[:5] + (32,))
         pack_f = [f"-DQK16={int(is_qk16)}", "-DV16=1", "-DG16=1", "-DRAD16_F=2", "-DRAD16_D=2"]
-        fwd_f = vf + tf["fwd"].flags() + ["-DPREC=3", "-DWST_FMT=1"] + pack_f + ["-DCHUNK_SCHED=8"] + extra
+        fwd_npw = ["-DNPW=8"] if (NH == 8 and not tf["fwd"].split) else []
+        fwd_f = vf + tf["fwd"].flags() + ["-DPREC=3", "-DWST_FMT=1"] + pack_f + fwd_npw + ["-DCHUNK_SCHED=8"] + extra
         bwd_extra = []
+        _, use_v4, du16, _, _ = _fast_bwd_mode(variant, smem())
         if not tf["bwd"].split:
-            if tf["bwd"].smem >= bwd_fast_smem(variant, 32, 2, False, v4=True):
-                bwd_extra.append("-DUSE_BWD_V4")
+            if use_v4:
+                bwd_extra += ["-DUSE_BWD_V4", f"-DBWD_DU16={int(du16)}"]
             if NH == 8:
                 bwd_extra.append("-DNPW=8")
             gsplit = 1 if NH == 4 else 2
-            bwd_extra += [f"-DGSPLIT={gsplit}", "-DGUNROLL=2", "-DGMINBLK=3"]
+            gminblk = 3 if is_qk16 else 2
+            bwd_extra += [f"-DGSPLIT={gsplit}", "-DGUNROLL=2", f"-DGMINBLK={gminblk}"]
         else:
             bwd_extra += ["-DGSPLIT=2"]
         bwd_f = vf + tf["bwd"].flags() + ["-DPREC=3", "-DWST_FMT=1"] + pack_f + bwd_extra + extra
@@ -165,7 +183,7 @@ def fwd_fast_smem(variant, pairs, stages, split):
     return bs_bytes + stages * stage + static
 
 
-def bwd_fast_smem(variant, pairs, stages, split, v4=False):
+def bwd_fast_smem(variant, pairs, stages, split, v4=False, du16=True):
     """Exact total (dynamic + static) shared memory per CTA in bytes for fast (PREC=3, R=32)
     bwd7_v3 / bwd7_v4 (attn_bwd7.cu asserts the same)."""
     _, NH, M, SH, _, _ = variant
@@ -177,12 +195,10 @@ def bwd_fast_smem(variant, pairs, stages, split, v4=False):
     w_bytes = ((2 * nch * FC * kd_str + 15) // 16) * 16
     if v4:
         tp_str = pairs + 1
-        mq = M // 4
-        gang_str = M + 4 if mq % 4 == 0 else M + 2
         epi_parts = 16 if (ncw == 16 and M % 16 == 0) else 8
-        du_bytes = 2 * nch * pairs * (R + 8)
+        du_bytes = (2 * nch * pairs * (R + 8)) if du16 else (4 * nch * pairs * (R + 4))
         stage_raw = (2 * nch * pairs * (SH + 8) + du_bytes + 32 * NH * tp_str + 48 * pairs
-                     + 2 * pairs * (M + 4) + 4 * pairs * gang_str)
+                     + 6 * M * pairs)
         stage = ((stage_raw + 15) // 16) * 16
         epi_raw = 4 * (ncw * NH * tp_str + 2 * ncw * tp_str + pairs * NH * 6
                        + epi_parts * 3 * tp_str + gfvs * tp_str)
@@ -234,6 +250,32 @@ def _tiles(variant, limits):
 
 
 @functools.cache
+def _fast_bwd_mode(variant, limits):
+    """Best fast-mode backward tile (split, v4, du16, ctas, smem) fitting ``limits``.
+    Within bwd7_v4, keeps FP32 S.DU wherever shared memory allows at the same CTA occupancy,
+    falling back to FP16 S.DU on smaller-SMEM GPUs (e.g. Ada/L40S 99 KB) or NH=8."""
+    per_block, per_sm, reserved = limits
+    lim = min(per_block, per_sm - reserved)
+    NH = variant[1]
+    best = None
+    best_key = None
+    for split, v4, du16 in (
+        (False, True, False),
+        (False, True, True),
+        (False, False, False),
+        (True, False, False),
+    ):
+        bwd_s = bwd_fast_smem(variant, 32, 2, split, v4=v4, du16=du16)
+        if lim >= bwd_s:
+            ctas = 2 if (NH == 4 and not split and per_sm >= 2 * (bwd_s + reserved)) else 1
+            key = (not split, v4, ctas, not du16)
+            if best_key is None or key > best_key:
+                best_key = key
+                best = (split, v4, du16, ctas, bwd_s)
+    return best
+
+
+@functools.cache
 def _fast_tiles(variant, limits):
     per_block, per_sm, reserved = limits
     lim = min(per_block, per_sm - reserved)
@@ -242,13 +284,13 @@ def _fast_tiles(variant, limits):
     fwd_s = fwd_fast_smem(variant, 32, 2, fwd_split)
     if lim < fwd_s:
         return None
-    fwd = Tile(32, 2, fwd_split, 2 if per_sm >= 2 * (fwd_s + reserved) else 1, fwd_s)
-    for split, v4 in ((False, True), (False, False), (True, False)):
-        bwd_s = bwd_fast_smem(variant, 32, 2, split, v4=v4)
-        if lim >= bwd_s:
-            ctas = 2 if (NH == 4 and not split and per_sm >= 2 * (bwd_s + reserved)) else 1
-            return {"fwd": fwd, "bwd": Tile(32, 2, split, ctas, bwd_s)}
-    return None
+    ctas_f = 2 if ((NH == 4 or fwd_split) and per_sm >= 2 * (fwd_s + reserved)) else 1
+    fwd = Tile(32, 2, fwd_split, ctas_f, fwd_s)
+    bwd = _fast_bwd_mode(variant, limits)
+    if bwd is None:
+        return None
+    split, _, _, ctas, bwd_s = bwd
+    return {"fwd": fwd, "bwd": Tile(32, 2, split, ctas, bwd_s)}
 
 
 @functools.cache

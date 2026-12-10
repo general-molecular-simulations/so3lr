@@ -28,7 +28,9 @@ __device__ __forceinline__ void geom_red_add(float* addr, float val) {
 __global__ void bg_count_cells(const double* __restrict__ px, const double* __restrict__ py,
                                const double* __restrict__ pz, const double* __restrict__ box,
                                int* __restrict__ cell_of, int* __restrict__ cell_cnt,
-                               int n, int NX, int NY, int NZ) {
+                               int n, int NX, int NY, int NZ,
+                               const int* __restrict__ do_run = nullptr) {
+  if (do_run && *do_run == 0) return;
   const int a = blockIdx.x * 256 + threadIdx.x;
   if (a >= n) return;
   const double Lx = box[0], Ly = box[1], Lz = box[2];
@@ -44,7 +46,9 @@ __global__ void bg_count_cells(const double* __restrict__ px, const double* __re
 }
 
 __global__ void bg_scan_blocks(const int* __restrict__ in, int* __restrict__ out,
-                               int* __restrict__ blk_sums, int ncells) {
+                               int* __restrict__ blk_sums, int ncells,
+                               const int* __restrict__ do_run = nullptr) {
+  if (do_run && *do_run == 0) return;
   const int tid = threadIdx.x, i = blockIdx.x * 256 + tid;
   const int orig = (i < ncells) ? in[i] : 0;
   int v = orig;
@@ -72,7 +76,9 @@ __global__ void bg_scan_blocks(const int* __restrict__ in, int* __restrict__ out
   if (tid == 255) blk_sums[blockIdx.x] = inc;
 }
 
-__global__ void bg_scan_top(int* __restrict__ blk_sums, int* __restrict__ cell_start_end, int nblks) {
+__global__ void bg_scan_top(int* __restrict__ blk_sums, int* __restrict__ cell_start_end, int nblks,
+                            const int* __restrict__ do_run = nullptr) {
+  if (do_run && *do_run == 0) return;
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
   __shared__ int wsum[8];
   __shared__ int chunk_tot;
@@ -108,8 +114,53 @@ __global__ void bg_scan_top(int* __restrict__ blk_sums, int* __restrict__ cell_s
   if (tid == 0) cell_start_end[0] = running;
 }
 
+__global__ void __launch_bounds__(1024) bg_scan_1cta(
+    const int* __restrict__ cnt, int* __restrict__ start, int* __restrict__ cur, int ncells,
+    const int* __restrict__ do_run = nullptr) {
+  if (do_run && *do_run == 0) return;
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  __shared__ int wsum[32];
+  __shared__ int chunk_tot;
+  int running = 0;
+  for (int base = 0; base < ncells; base += 1024) {
+    const int i = base + tid;
+    const int orig = (i < ncells) ? cnt[i] : 0;
+    int v = orig;
+#pragma unroll
+    for (int d = 1; d < 32; d <<= 1) {
+      int t = __shfl_up_sync(0xffffffff, v, d);
+      if (lane >= d) v += t;
+    }
+    if (lane == 31) wsum[warp] = v;
+    __syncthreads();
+    if (warp == 0) {
+      int ws = wsum[lane];
+#pragma unroll
+      for (int d = 1; d < 32; d <<= 1) {
+        int t = __shfl_up_sync(0xffffffff, ws, d);
+        if (lane >= d) ws += t;
+      }
+      wsum[lane] = ws;
+    }
+    __syncthreads();
+    const int inc = v + ((warp > 0) ? wsum[warp - 1] : 0);
+    if (i < ncells) {
+      const int exc = running + (inc - orig);
+      start[i] = exc;
+      cur[i] = exc;
+    }
+    if (tid == 1023) chunk_tot = inc;
+    __syncthreads();
+    running += chunk_tot;
+    __syncthreads();
+  }
+  if (tid == 0) start[ncells] = running;
+}
+
 __global__ void bg_add_offsets(int* __restrict__ cell_start, int* __restrict__ cell_cur,
-                               const int* __restrict__ blk_sums, int ncells) {
+                               const int* __restrict__ blk_sums, int ncells,
+                               const int* __restrict__ do_run = nullptr) {
+  if (do_run && *do_run == 0) return;
   const int i = blockIdx.x * 256 + threadIdx.x;
   if (i >= ncells) return;
   const int s = cell_start[i] + blk_sums[blockIdx.x];
@@ -122,7 +173,9 @@ __global__ void bg_scatter_atoms(const double* __restrict__ px, const double* __
                                  const int* __restrict__ cell_of, int* __restrict__ cell_cur,
                                  int* __restrict__ order,
                                  double* __restrict__ px_o, double* __restrict__ py_o, double* __restrict__ pz_o,
-                                 float4* __restrict__ pos_o, int n) {
+                                 float4* __restrict__ pos_o, int n,
+                                 const int* __restrict__ do_run = nullptr) {
+  if (do_run && *do_run == 0) return;
   const int a = blockIdx.x * 256 + threadIdx.x;
   if (a >= n) return;
   const int c = cell_of[a];
@@ -154,9 +207,13 @@ static ffi::Error BuildGridFastImpl(cudaStream_t stream,
   bg_count_cells<<<blk_n, 256, 0, stream>>>(
       px.typed_data(), py.typed_data(), pz.typed_data(), box.typed_data(),
       cell_of->typed_data(), cell_cnt, n, (int)NX, (int)NY, (int)NZ);
-  bg_scan_blocks<<<nblks, 256, 0, stream>>>(cell_cnt, cell_start->typed_data(), blk_sums, ncells);
-  bg_scan_top<<<1, 256, 0, stream>>>(blk_sums, cell_start->typed_data() + ncells, nblks);
-  bg_add_offsets<<<nblks, 256, 0, stream>>>(cell_start->typed_data(), cell_cur, blk_sums, ncells);
+  if (ncells <= 65536) {
+    bg_scan_1cta<<<1, 1024, 0, stream>>>(cell_cnt, cell_start->typed_data(), cell_cur, ncells);
+  } else {
+    bg_scan_blocks<<<nblks, 256, 0, stream>>>(cell_cnt, cell_start->typed_data(), blk_sums, ncells);
+    bg_scan_top<<<1, 256, 0, stream>>>(blk_sums, cell_start->typed_data() + ncells, nblks);
+    bg_add_offsets<<<nblks, 256, 0, stream>>>(cell_start->typed_data(), cell_cur, blk_sums, ncells);
+  }
   bg_scatter_atoms<<<blk_n, 256, 0, stream>>>(
       px.typed_data(), py.typed_data(), pz.typed_data(), box.typed_data(),
       cell_of->typed_data(), cell_cur, order->typed_data(),
@@ -173,7 +230,7 @@ constexpr int ELL_WPB = 8;
 struct EllSortParams {
   const double *px, *py, *pz, *px_o, *py_o, *pz_o, *box;
   const float4 *pos_o;
-  const int *order, *cell_start, *cell_of, *row0;
+  const int *order, *cell_start, *cell_of, *row0, *do_run;
   int *nbr, *cnt, *lo, *hi;
   double rc2;
   int n, nl, K, Kpow, NX, NY, NZ, KS, local_out;
@@ -191,9 +248,10 @@ __device__ __forceinline__ int ell_pack(int shx, int shy, int shz, int KS) {
 }
 
 __global__ void __launch_bounds__(ELL_WPB * 32, 4) ell_sort_kernel(EllSortParams p) {
+  if (p.do_run && *p.do_run == 0) return;
   extern __shared__ int sm_nbr[];
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-  const int r0 = p.row0[0];
+  const int r0 = p.row0 ? p.row0[0] : 0;
   const int al = blockIdx.x * ELL_WPB + warp;
   if (al >= p.nl) return;
   const int a = r0 + al;
@@ -786,7 +844,9 @@ __device__ __forceinline__ int ss_spread3_5(int v) {
 }
 
 __global__ void ss_count_bins(const double* __restrict__ R, const double* __restrict__ L,
-                              int* __restrict__ bin_of, int* __restrict__ bin_cnt, int n, int axis) {
+                              int* __restrict__ bin_of, int* __restrict__ bin_cnt, int n, int axis,
+                              const int* __restrict__ do_run = nullptr) {
+  if (do_run && *do_run == 0) return;
   const int a = blockIdx.x * 256 + threadIdx.x;
   if (a >= n) return;
   const double inv_Lx = 1.0 / L[0], inv_Ly = 1.0 / L[1], inv_Lz = 1.0 / L[2];
@@ -813,14 +873,18 @@ __global__ void ss_count_bins(const double* __restrict__ R, const double* __rest
 }
 
 __global__ void ss_scatter_perm(const int* __restrict__ bin_of, int* __restrict__ bin_cur,
-                                int* __restrict__ perm, int n) {
+                                int* __restrict__ perm, int n,
+                                const int* __restrict__ do_run = nullptr) {
+  if (do_run && *do_run == 0) return;
   const int a = blockIdx.x * 256 + threadIdx.x;
   if (a >= n) return;
   const int slot = atomicAdd(bin_cur + bin_of[a], 1);
   perm[slot] = a;
 }
 
-__global__ void ss_sort_bins(const int* __restrict__ bin_start, int* __restrict__ perm) {
+__global__ void ss_sort_bins(const int* __restrict__ bin_start, int* __restrict__ perm,
+                             const int* __restrict__ do_run = nullptr) {
+  if (do_run && *do_run == 0) return;
   const int b = blockIdx.x * 256 + threadIdx.x;
   if (b >= 65536) return;
   const int s = bin_start[b], e = bin_start[b + 1], len = e - s;
@@ -861,7 +925,9 @@ __global__ void ss_sort_bins(const int* __restrict__ bin_start, int* __restrict_
 
 __global__ void ss_gather_atoms(const double* __restrict__ R, const int* __restrict__ z,
                                 const int* __restrict__ elem, const int* __restrict__ perm,
-                                double* __restrict__ Rs, int* __restrict__ zs, int* __restrict__ elems, int n) {
+                                double* __restrict__ Rs, int* __restrict__ zs, int* __restrict__ elems, int n,
+                                const int* __restrict__ do_run = nullptr) {
+  if (do_run && *do_run == 0) return;
   const int i = blockIdx.x * 256 + threadIdx.x;
   if (i >= n) return;
   const int a = perm[i];
@@ -888,9 +954,7 @@ static ffi::Error SlabSortImpl(cudaStream_t stream,
   cudaMemsetAsync(bin_cnt, 0, (size_t)NBINS * sizeof(int), stream);
   const int blk_n = (n + 255) / 256;
   ss_count_bins<<<blk_n, 256, 0, stream>>>(R.typed_data(), L.typed_data(), bin_of, bin_cnt, n, (int)axis);
-  bg_scan_blocks<<<NBLKS, 256, 0, stream>>>(bin_cnt, bin_start, blk_sums, NBINS);
-  bg_scan_top<<<1, 256, 0, stream>>>(blk_sums, bin_start + NBINS, NBLKS);
-  bg_add_offsets<<<NBLKS, 256, 0, stream>>>(bin_start, bin_cur, blk_sums, NBINS);
+  bg_scan_1cta<<<1, 1024, 0, stream>>>(bin_cnt, bin_start, bin_cur, NBINS);
   ss_scatter_perm<<<blk_n, 256, 0, stream>>>(bin_of, bin_cur, perm->typed_data(), n);
   ss_sort_bins<<<NBLKS, 256, 0, stream>>>(bin_start, perm->typed_data());
   ss_gather_atoms<<<blk_n, 256, 0, stream>>>(
@@ -918,6 +982,183 @@ static ffi::Error UnsortF3Impl(cudaStream_t stream, F32 f_in, S32 perm, F32 mean
   if (n <= 0) return launch_status();
   unsort_f3_kernel<<<(n + 255) / 256, 256, 0, stream>>>(
       f_in.typed_data(), perm.typed_data(), mean_f.typed_data(), f_out->typed_data(), n, (int)sub_mean);
+  return launch_status();
+}
+
+// ===================================================================================== //
+// 4b. VerletStep: Zero-host-sync device-predicated Verlet skin check + in-place rebuild
+//     Eliminates per-step lax.cond host sync (~35 us) and carry D2D copies (~32 us)!
+// ===================================================================================== //
+__global__ void vl_clear_flag(int* __restrict__ do_run) {
+  if (threadIdx.x == 0) *do_run = 0;
+}
+
+__global__ void vl_gather_check(const double* __restrict__ R, const double* __restrict__ L,
+                                const double* __restrict__ R_ref_s, const double* __restrict__ L_ref,
+                                const int* __restrict__ perm, double* __restrict__ Rs_out,
+                                int* __restrict__ do_run, double rc_skin, double skin,
+                                int n, int sort_atoms) {
+  const int i = blockIdx.x * 256 + threadIdx.x;
+  bool need = false;
+  if (i < n) {
+    const int a = sort_atoms ? __ldg(perm + i) : i;
+    const double rx = __ldg(R + (size_t)a * 3 + 0);
+    const double ry = __ldg(R + (size_t)a * 3 + 1);
+    const double rz = __ldg(R + (size_t)a * 3 + 2);
+    Rs_out[(size_t)i * 3 + 0] = rx;
+    Rs_out[(size_t)i * 3 + 1] = ry;
+    Rs_out[(size_t)i * 3 + 2] = rz;
+
+    const double L0 = L[0], L1 = L[1], L2 = L[2];
+    const double Lr0 = L_ref[0], Lr1 = L_ref[1], Lr2 = L_ref[2];
+    double ds0 = rx / L0 - __ldg(R_ref_s + (size_t)i * 3 + 0) / Lr0;
+    double ds1 = ry / L1 - __ldg(R_ref_s + (size_t)i * 3 + 1) / Lr1;
+    double ds2 = rz / L2 - __ldg(R_ref_s + (size_t)i * 3 + 2) / Lr2;
+    ds0 -= floor(ds0 + 0.5);
+    ds1 -= floor(ds1 + 0.5);
+    ds2 -= floor(ds2 + 0.5);
+    const double dx = ds0 * L0, dy = ds1 * L1, dz = ds2 * L2;
+    const double dr = sqrt(dx * dx + dy * dy + dz * dz);
+    const double bd = rc_skin * fmax(fabs(L0 / Lr0 - 1.0), fmax(fabs(L1 / Lr1 - 1.0), fabs(L2 / Lr2 - 1.0)));
+    need = !((2.0 * dr + bd) < skin);
+  }
+  if (__any_sync(0xffffffff, need)) {
+    if ((threadIdx.x & 31) == 0) *do_run = 1;
+  }
+}
+
+__global__ void vl_zero_ints(const int* __restrict__ do_run, int* __restrict__ buf, int count) {
+  if (*do_run == 0) return;
+  const int i = blockIdx.x * 256 + threadIdx.x;
+  if (i < count) buf[i] = 0;
+}
+
+__global__ void vl_prepare_rebuild(const int* __restrict__ do_run,
+                                   const double* __restrict__ Rs, const double* __restrict__ L,
+                                   double* __restrict__ R_ref_s, double* __restrict__ L_ref,
+                                   double* __restrict__ px, double* __restrict__ py, double* __restrict__ pz,
+                                   int* __restrict__ cell_cnt, int n, int ncells) {
+  if (*do_run == 0) return;
+  const int i = blockIdx.x * 256 + threadIdx.x;
+  if (i < ncells) cell_cnt[i] = 0;
+  if (i < n) {
+    const double rx = Rs[(size_t)i * 3 + 0];
+    const double ry = Rs[(size_t)i * 3 + 1];
+    const double rz = Rs[(size_t)i * 3 + 2];
+    R_ref_s[(size_t)i * 3 + 0] = rx;
+    R_ref_s[(size_t)i * 3 + 1] = ry;
+    R_ref_s[(size_t)i * 3 + 2] = rz;
+    px[i] = rx;
+    py[i] = ry;
+    pz[i] = rz;
+  }
+  if (i < 3) L_ref[i] = L[i];
+}
+
+static ffi::Error VerletStepImpl(
+    cudaStream_t stream,
+    F64 R, F64 L, S32 z_orig, S32 elem_orig,
+    F64 R_ref_in, S32 perm_in, S32 z_s_in, S32 elem_s_in, S32 nbr_in, S32 cnt_in, F64 L_ref_in,
+    RF64 Rs_out, RF64 R_ref_out, RS32 perm_out, RS32 z_s_out, RS32 elem_s_out,
+    RS32 nbr_out, RS32 cnt_out, RF64 L_ref_out, RS32 scratch,
+    double rc_skin, double skin, int64_t NX, int64_t NY, int64_t NZ, int64_t K_skin, int64_t sort_atoms) {
+  const int n = (int)z_orig.dimensions()[0];
+  if (n <= 0) return ffi::Error::Success();
+
+  auto ensure_alias = [&](void* dst, const void* src, size_t bytes) {
+    if (dst != src) cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, stream);
+  };
+  ensure_alias(R_ref_out->typed_data(), R_ref_in.typed_data(), (size_t)n * 3 * sizeof(double));
+  ensure_alias(perm_out->typed_data(), perm_in.typed_data(), (size_t)n * sizeof(int));
+  ensure_alias(z_s_out->typed_data(), z_s_in.typed_data(), (size_t)n * sizeof(int));
+  ensure_alias(elem_s_out->typed_data(), elem_s_in.typed_data(), (size_t)n * sizeof(int));
+  ensure_alias(nbr_out->typed_data(), nbr_in.typed_data(), (size_t)n * (size_t)K_skin * sizeof(int));
+  ensure_alias(cnt_out->typed_data(), cnt_in.typed_data(), (size_t)n * sizeof(int));
+  ensure_alias(L_ref_out->typed_data(), L_ref_in.typed_data(), 3 * sizeof(double));
+
+  auto align4 = [](size_t x) -> size_t { return (x + 3) & ~size_t(3); };
+  int* sc = scratch->typed_data();
+  size_t off = 0;
+  int* do_run = sc + off; off += 4;
+
+  constexpr int NBINS = 65536;
+  constexpr int NBLKS_SS = NBINS / 256;
+  int* bin_cnt   = sc + off; off += NBINS;
+  int* bin_start = sc + off; off += align4(NBINS + 1);
+  int* bin_cur   = sc + off; off += NBINS;
+  int* blk_ss    = sc + off; off += NBLKS_SS;
+  int* bin_of    = sc + off; off += align4((size_t)n);
+
+  const int ncells = (int)(NX * NY * NZ);
+  const int nblks_c = (ncells + 255) / 256;
+  int* cell_cnt   = sc + off; off += align4((size_t)ncells);
+  int* cell_cur   = sc + off; off += align4((size_t)ncells);
+  int* blk_bg     = sc + off; off += align4((size_t)nblks_c);
+  int* cell_start = sc + off; off += align4((size_t)(ncells + 1));
+  int* cell_of    = sc + off; off += align4((size_t)n);
+  int* order      = sc + off; off += align4((size_t)n);
+  int* lo_tmp     = sc + off; off += align4((size_t)n);
+  int* hi_tmp     = sc + off; off += align4((size_t)n);
+  float4* pos_o   = reinterpret_cast<float4*>(sc + off); off += (size_t)4 * n;
+  double* px_s    = reinterpret_cast<double*>(sc + off); off += align4((size_t)2 * n);
+  double* py_s    = reinterpret_cast<double*>(sc + off); off += align4((size_t)2 * n);
+  double* pz_s    = reinterpret_cast<double*>(sc + off); off += align4((size_t)2 * n);
+  double* px_o    = reinterpret_cast<double*>(sc + off); off += align4((size_t)2 * n);
+  double* py_o    = reinterpret_cast<double*>(sc + off); off += align4((size_t)2 * n);
+  double* pz_o    = reinterpret_cast<double*>(sc + off); off += align4((size_t)2 * n);
+
+  const int blk_n = (n + 255) / 256;
+  vl_clear_flag<<<1, 1, 0, stream>>>(do_run);
+  vl_gather_check<<<blk_n, 256, 0, stream>>>(
+      R.typed_data(), L.typed_data(), R_ref_out->typed_data(), L_ref_out->typed_data(),
+      perm_out->typed_data(), Rs_out->typed_data(), do_run, rc_skin, skin, n, (int)sort_atoms);
+
+  if (sort_atoms) {
+    vl_zero_ints<<<NBLKS_SS, 256, 0, stream>>>(do_run, bin_cnt, NBINS);
+    ss_count_bins<<<blk_n, 256, 0, stream>>>(R.typed_data(), L.typed_data(), bin_of, bin_cnt, n, -1, do_run);
+    bg_scan_1cta<<<1, 1024, 0, stream>>>(bin_cnt, bin_start, bin_cur, NBINS, do_run);
+    ss_scatter_perm<<<blk_n, 256, 0, stream>>>(bin_of, bin_cur, perm_out->typed_data(), n, do_run);
+    ss_sort_bins<<<NBLKS_SS, 256, 0, stream>>>(bin_start, perm_out->typed_data(), do_run);
+    ss_gather_atoms<<<blk_n, 256, 0, stream>>>(
+        R.typed_data(), z_orig.typed_data(), elem_orig.typed_data(), perm_out->typed_data(),
+        Rs_out->typed_data(), z_s_out->typed_data(), elem_s_out->typed_data(), n, do_run);
+  }
+
+  const int blk_prep = max(blk_n, nblks_c);
+  vl_prepare_rebuild<<<blk_prep, 256, 0, stream>>>(
+      do_run, Rs_out->typed_data(), L.typed_data(), R_ref_out->typed_data(), L_ref_out->typed_data(),
+      px_s, py_s, pz_s, cell_cnt, n, ncells);
+
+  bg_count_cells<<<blk_n, 256, 0, stream>>>(
+      px_s, py_s, pz_s, L.typed_data(), cell_of, cell_cnt, n, (int)NX, (int)NY, (int)NZ, do_run);
+  if (ncells <= 65536) {
+    bg_scan_1cta<<<1, 1024, 0, stream>>>(cell_cnt, cell_start, cell_cur, ncells, do_run);
+  } else {
+    bg_scan_blocks<<<nblks_c, 256, 0, stream>>>(cell_cnt, cell_start, blk_bg, ncells, do_run);
+    bg_scan_top<<<1, 256, 0, stream>>>(blk_bg, cell_start + ncells, nblks_c, do_run);
+    bg_add_offsets<<<nblks_c, 256, 0, stream>>>(cell_start, cell_cur, blk_bg, ncells, do_run);
+  }
+  bg_scatter_atoms<<<blk_n, 256, 0, stream>>>(
+      px_s, py_s, pz_s, L.typed_data(), cell_of, cell_cur, order, px_o, py_o, pz_o, pos_o, n, do_run);
+
+  EllSortParams ep{};
+  ep.px = px_s; ep.py = py_s; ep.pz = pz_s;
+  ep.px_o = px_o; ep.py_o = py_o; ep.pz_o = pz_o;
+  ep.pos_o = pos_o;
+  ep.box = L.typed_data();
+  ep.order = order; ep.cell_start = cell_start; ep.cell_of = cell_of;
+  ep.row0 = nullptr; ep.do_run = do_run;
+  ep.nbr = nbr_out->typed_data(); ep.cnt = cnt_out->typed_data();
+  ep.lo = lo_tmp; ep.hi = hi_tmp;
+  ep.rc2 = rc_skin * rc_skin;
+  ep.n = n; ep.nl = n; ep.K = (int)K_skin;
+  int kp = 32;
+  while (kp < ep.K) kp <<= 1;
+  ep.Kpow = kp;
+  ep.NX = (int)NX; ep.NY = (int)NY; ep.NZ = (int)NZ; ep.KS = 0;
+  const int grid_ell = (n + ELL_WPB - 1) / ELL_WPB;
+  const size_t smem_ell = (size_t)ELL_WPB * ep.Kpow * sizeof(int);
+  ell_sort_kernel<<<grid_ell, ELL_WPB * 32, smem_ell, stream>>>(ep);
   return launch_status();
 }
 
@@ -963,6 +1204,15 @@ SO3LR_FFI_HANDLER(UnsortF3, UnsortF3Impl,
     ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>()
         .Arg<F32>().Arg<S32>().Arg<F32>().Ret<F32>()
         .Attr<int64_t>("sub_mean"));
+
+SO3LR_FFI_HANDLER(VerletStep, VerletStepImpl,
+    ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>()
+        .Arg<F64>().Arg<F64>().Arg<S32>().Arg<S32>()
+        .Arg<F64>().Arg<S32>().Arg<S32>().Arg<S32>().Arg<S32>().Arg<S32>().Arg<F64>()
+        .Ret<F64>().Ret<F64>().Ret<S32>().Ret<S32>().Ret<S32>().Ret<S32>().Ret<S32>().Ret<F64>().Ret<S32>()
+        .Attr<double>("rc_skin").Attr<double>("skin")
+        .Attr<int64_t>("NX").Attr<int64_t>("NY").Attr<int64_t>("NZ")
+        .Attr<int64_t>("K_skin").Attr<int64_t>("sort_atoms"));
 
 // ===================================================================================== //
 // 5. FusedQKNormPack (F16 / F32) & FusedQKNormBwd:
