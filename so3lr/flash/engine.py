@@ -2799,7 +2799,8 @@ class FlashSO3LR:
             else:
                 perm, Rs, z_s, elem_s = jnp.arange(self.n, dtype=jnp.int32), R_in, z_in, elem_in
             nbr_skin, cnt_skin = ck.build_skin(self._pos3(Rs), rc_skin, K_skin, nc_skin, L_in)
-            return (Rs, perm, z_s, elem_s, nbr_skin, cnt_skin, L_in.astype(jnp.float64))
+            r_ref = Rs.astype(jnp.float64) if self.P == 1 else Rs
+            return (r_ref, perm, z_s, elem_s, nbr_skin, cnt_skin, L_in.astype(jnp.float64))
 
         if self.P > 1:
             sm = jax.shard_map(_init_body, mesh=self.device_mesh,
@@ -2818,32 +2819,35 @@ class FlashSO3LR:
         ck = self.cuda_kernels
 
         def _body(R_in, L_in, vl_in, z_in, elem_in, *hargs):
-            R_ref_s, perm0, z_s0, elem_s0, nbr_s0, cnt_s0, L_ref = vl_in
-            L64 = L_in.astype(jnp.float64)
-            Rs_cached = R_in[perm0] if self.sort_atoms else R_in
-            R_cur_l = self._mine(Rs_cached).astype(jnp.float64)
-            R_ref_l = self._mine(R_ref_s).astype(jnp.float64)
-            ds = R_cur_l / L64 - R_ref_l / L_ref
-            ds = ds - jnp.floor(ds + 0.5)
-            dR = ds * L64
-            max_dr = jnp.sqrt(jnp.max(jnp.sum(dR * dR, axis=-1)))
-            box_drift = rc_skin * jnp.max(jnp.abs(L64 / L_ref - 1.0))
-            need_rebuild = (2.0 * max_dr + box_drift) >= float(skin)
-            if self.P > 1:
+            if self.P == 1:
+                Rs, vl_new = ck.verlet_step(
+                    R_in, L_in, z_in, elem_in, vl_in, rc_skin, skin, K_skin, nc_skin, self.sort_atoms)
+            else:
+                R_ref_s, perm0, z_s0, elem_s0, nbr_s0, cnt_s0, L_ref = vl_in
+                L64 = L_in.astype(jnp.float64)
+                Rs_cached = R_in[perm0] if self.sort_atoms else R_in
+                R_cur_l = self._mine(Rs_cached).astype(jnp.float64)
+                R_ref_l = self._mine(R_ref_s).astype(jnp.float64)
+                ds = R_cur_l / L64 - R_ref_l / L_ref
+                ds = ds - jnp.floor(ds + 0.5)
+                dR = ds * L64
+                max_dr = jnp.sqrt(jnp.max(jnp.sum(dR * dR, axis=-1)))
+                box_drift = rc_skin * jnp.max(jnp.abs(L64 / L_ref - 1.0))
+                need_rebuild = (2.0 * max_dr + box_drift) >= float(skin)
                 need_rebuild = lax.pmax(need_rebuild.astype(jnp.int32), AXIS) > 0
 
-            def rebuild(_):
-                if self.sort_atoms:
-                    perm, Rs, z_s, elem_s = ck.slab_sort(R_in, L_in, z_in, elem_in)
-                else:
-                    perm, Rs, z_s, elem_s = jnp.arange(self.n, dtype=jnp.int32), R_in, z_in, elem_in
-                nbr_s, cnt_s = ck.build_skin(self._pos3(Rs), rc_skin, K_skin, nc_skin, L64)
-                return Rs, (Rs, perm, z_s, elem_s, nbr_s, cnt_s, L64)
+                def rebuild(_):
+                    if self.sort_atoms:
+                        perm, Rs, z_s, elem_s = ck.slab_sort(R_in, L_in, z_in, elem_in)
+                    else:
+                        perm, Rs, z_s, elem_s = jnp.arange(self.n, dtype=jnp.int32), R_in, z_in, elem_in
+                    nbr_s, cnt_s = ck.build_skin(self._pos3(Rs), rc_skin, K_skin, nc_skin, L64)
+                    return Rs, (Rs, perm, z_s, elem_s, nbr_s, cnt_s, L64)
 
-            def reuse(_):
-                return Rs_cached, vl_in
+                def reuse(_):
+                    return Rs_cached, vl_in
 
-            Rs, vl_new = lax.cond(need_rebuild, rebuild, reuse, None)
+                Rs, vl_new = lax.cond(need_rebuild, rebuild, reuse, None)
             _, perm, z_s, elem_s, nbr_skin, cnt_skin, _ = vl_new
             skin_over = jnp.max(cnt_skin) > K_skin
             with self._atoms(z_s, elem_s, L_in):

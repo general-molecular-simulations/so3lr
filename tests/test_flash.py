@@ -1995,6 +1995,9 @@ def test_cuda_fast_tiles_smem_budget(monkeypatch, limits, var, expect_fit, expec
     assert t["bwd"].split is expect_split
     flags = build.kernel_flags(var, precision="fast")
     assert ("-DUSE_BWD_V4" in flags["bwd"][1]) is expect_v4
+    if expect_v4:
+        want_du16 = 0 if limits in (SMEM_227K, SMEM_163K) else 1
+        assert f"-DBWD_DU16={want_du16}" in flags["bwd"][1]
     assert f"-DSMEM={t['bwd'].smem}" in flags["bwd"][1]
     assert f"-DSMEM={t['fwd'].smem}" in flags["fwd"][1]
 
@@ -2636,7 +2639,7 @@ def test_cuda_fast_precision(model, monkeypatch):
     _check("dE/d(strain) per axis", w, w_ref, 2e-2)
     f_rms = float(np.sqrt(np.mean((np.asarray(f, np.float64) - np.asarray(f_ref, np.float64)) ** 2)))
     max_rms = {"so3lr-tauri-s-2606": 2.0e-3, "so3lr-tauri-m-2606": 1.0e-3,
-               "so3lr-tauri-l-2606": 0.8e-3, "so3lr": 0.9e-3}[model]
+               "so3lr-tauri-l-2606": 0.8e-3, "so3lr": 0.6e-3}[model]
     assert f_rms <= max_rms, f"CUDA fast RMS force error {f_rms:.4e} eV/A > {max_rms:.1e}"
     e2, f2, w2 = eng.energy_forces_strain_staged(jnp.asarray(R, jnp.float32), diag=True)
     _check("staged energy", e2, e, 1e-5)
@@ -5080,7 +5083,9 @@ def test_cuda_mgpu_fast_kernels_and_fp16_halo():
     # Long axis 74.4 A ensures halo_H > 0 at P=2 for both tauri-m and tauri-l cutoffs; odd N.
     atoms = _water((6, 3, 3))[:-3]
     R = jnp.asarray(atoms.get_positions(), jnp.float64)
-    for model, expect_v2 in (("so3lr-tauri-m-2606", True), ("so3lr-tauri-l-2606", False)):
+    from so3lr.flash.cuda import build as fbuild
+    expect_v2 = fbuild.smem()[0] >= 65536
+    for model in ("so3lr-tauri-m-2606", "so3lr-tauri-l-2606"):
         _skip_without_tiles(model)
         ref = _engine(model, atoms, "float32", devices=1, keep_attention=True,
                       kernels="cuda", kernel_precision="fast", **pme_kw)
@@ -5277,3 +5282,121 @@ def test_mgpu_md_verlet_skin_and_respa_driver(tmp_path, monkeypatch):
     ))
     npt_key = (("npt", True), 4)
     assert npt_key in captured[-1].loops and captured[-1].loops[npt_key]._cache_size() == 1
+
+
+@functools.cache
+def _cuda_fused_ref64(model, shape, drop_tail, l0_tab):
+    atoms = _water(shape)[:-drop_tail] if drop_tail else _water(shape)
+    R = atoms.get_positions()
+    kw = {} if model == "so3lr" else dict(pme_electrostatics=(2.0, 1.55))
+    ref = _engine(model, atoms, "float64", kernels="pallas", layer0_tables=l0_tab, **kw)
+    e_ref, f_ref, w_ref = ref.energy_forces_strain(jnp.asarray(R, jnp.float64), diag=True)
+    return tuple(np.asarray(x, np.float64) for x in (e_ref, f_ref, w_ref))
+
+
+@CUDA
+@pytest.mark.parametrize("model,kprec,tol_e,tol_f,rms_lim", [
+    ("so3lr-tauri-m-2606", "fast",   5e-4, 2e-2, 1.2e-3),
+    ("so3lr-tauri-m-2606", "strict", 1e-5, 5e-4, 5e-5),
+    ("so3lr-tauri-l-2606", "fast",   5e-4, 2e-2, 1.2e-3),
+    ("so3lr-tauri-l-2606", "strict", 1e-5, 5e-4, 5e-5),
+])
+def test_cuda_post_v2_and_gather_proj_f128_f256(model, kprec, tol_e, tol_f, rms_lim):
+    """FusedPostV2 and folded FusedHeads in fast mode (FP16x3, SMEM-pinned for n > 2048)
+    and BwdGatherProj in both fast (FP16x3) and strict (TF32x3) modes match float64 across
+    F=128 and F=256, including odd tail atom counts."""
+    _skip_without_tiles(model)
+    from so3lr.flash.cuda import build as fbuild
+    atoms = _water((2, 3, 2))[:-3]  # 2301 atoms (> 2048, odd tail for 48/96-row tiles)
+    assert len(atoms) > 2048 and len(atoms) % 16 != 0
+    R32 = jnp.asarray(atoms.get_positions(), jnp.float32)
+    e_ref, f_ref, w_ref = _cuda_fused_ref64(model, (2, 3, 2), 3, True)
+
+    eng = _engine(model, atoms, "float32", keep_attention=True,
+                  kernels="cuda", kernel_precision=kprec, pme_electrostatics=(2.0, 1.55))
+    ck = eng.cuda_kernels
+    assert ck is not None and ck.precision == kprec
+    if fbuild.smem()[0] >= 65536:
+        assert ck._use_gather_proj
+        if kprec == "fast":
+            assert ck._use_post_v2 and ck._use_folded_heads
+        else:
+            assert not ck._use_post_v2 and not ck._use_folded_heads
+    e, f, w = eng.energy_forces_strain(R32, diag=True)
+    _check(f"{model}-{kprec} energy", e, e_ref, tol_e)
+    _check(f"{model}-{kprec} forces", f, f_ref, tol_f)
+    _check(f"{model}-{kprec} strain", w, w_ref, max(tol_f, 2e-4))
+    f_rms = float(np.sqrt(np.mean((np.asarray(f, np.float64) - f_ref) ** 2)))
+    assert f_rms <= rms_lim, f"{model} ({kprec}) dF_rms {f_rms:.4e} > {rms_lim:.4e}"
+
+
+@CUDA
+@pytest.mark.parametrize("sort_atoms", [True, False])
+def test_cuda_verlet_step_unsorted_and_anisotropic_npt(sort_atoms):
+    """Fused device-only VerletStep reproduces fresh-grid evaluations across cache hits,
+    displacement rebuilds, and anisotropic orthorhombic box scaling with sort_atoms on or off."""
+    atoms = _water((2, 2, 2))
+    R0 = jnp.asarray(atoms.get_positions(), jnp.float64)
+    pme = dict(pme_electrostatics=(2.0, 1.55))
+    eng = _engine("so3lr-tauri-s-2606", atoms, "float32", keep_attention=True,
+                  kernels="cuda", kernel_precision="fast", sort_atoms=sort_atoms, **pme)
+    L0 = eng.box.astype(jnp.float64)
+    skin = 0.8
+    eval_vl = eng.verlet_fn(skin=skin)
+    vl = eng.verlet_init(R0, L0, skin=skin)
+    rng = np.random.default_rng(19)
+    R = R0
+    rebuilds = 0
+    for step in range(8):
+        aniso = jnp.asarray([1.0 + 0.006 * np.sin(step), 1.0 - 0.005 * np.cos(step), 1.0 + 0.004 * (step % 3)],
+                            jnp.float64)
+        Ln = L0 * (aniso if step >= 4 else 1.0)
+        R = R + jnp.asarray(rng.normal(0.0, 0.06, size=R0.shape), jnp.float64)
+        e_ref, f_ref, o_ref, w_ref = eng._jit(R, Ln)
+        prev_ref = vl[0]
+        e_vl, f_vl, o_vl, w_vl, vl = eval_vl(R, Ln, vl)
+        if not bool(jnp.array_equal(prev_ref, vl[0])):
+            rebuilds += 1
+        assert int(o_ref) == 0 and int(o_vl) == 0
+        assert abs(float(e_vl - e_ref)) * 1000.0 / len(atoms) < 2e-2
+        assert float(jnp.max(jnp.abs(f_vl - f_ref))) * 1000.0 < 3.0
+        assert float(jnp.max(jnp.abs(w_vl - w_ref))) * 1000.0 / len(atoms) < 5e-2
+    assert 0 < rebuilds < 8, f"expected both cache hits and rebuilds (sort_atoms={sort_atoms}), got {rebuilds}/8"
+
+
+@CUDA
+@pytest.mark.parametrize("model,kprec,l0_tab,tol_e,tol_f,rms_lim", [
+    ("so3lr",              "fast",   True,  5e-4, 2e-2, 6.0e-4),
+    ("so3lr",              "strict", True,  1e-5, 5e-4, 5.0e-5),
+    ("so3lr",              "fast",   False, 5e-4, 2e-2, 6.0e-4),
+    ("so3lr-tauri-m-2606", "fast",   False, 5e-4, 2e-2, 1.5e-3),
+    ("so3lr-tauri-l-2606", "strict", False, 1e-5, 5e-4, 5.0e-5),
+])
+def test_cuda_legacy_so3lr_fast_and_gather_gfv(model, kprec, l0_tab, tol_e, tol_f, rms_lim):
+    """CUDA fast mode keeps FP32 Q/K on legacy so3lr while enabling FP16x3 saved-activation
+    post-attention, FP16x3 QK32/V16 projections, and BwdGatherProj, and routes layer-0 backward
+    through BwdGatherGFV whenever layer-0 element-pair tables are disabled."""
+    _skip_without_tiles(model)
+    from so3lr.flash.cuda import build as fbuild
+    atoms = _water((2, 2, 2))[:-3]  # 1533 atoms (odd tail, neutral H2O stoichiometry)
+    R32 = jnp.asarray(atoms.get_positions(), jnp.float32)
+    kw = {} if model == "so3lr" else dict(pme_electrostatics=(2.0, 1.55))
+    e_ref, f_ref, w_ref = _cuda_fused_ref64(model, (2, 2, 2), 3, l0_tab)
+
+    eng = _engine(model, atoms, "float32", keep_attention=True,
+                  kernels="cuda", kernel_precision=kprec, layer0_tables=l0_tab, **kw)
+    ck = eng.cuda_kernels
+    assert ck is not None and ck.precision == kprec
+    if not l0_tab:
+        assert eng._l0 is None and ck.l0_prefix is None
+    if model == "so3lr" and kprec == "fast":
+        assert ck.is_fp16 and not ck.use_qk16 and ck.use_v16 and ck.use_g16
+        if fbuild.smem()[0] >= 100000:
+            assert ck._fused_post_kind == 128 and not ck._use_post_v2
+            assert ck._use_proj_fp16x3 and ck._use_gather_proj
+    e, f, w = eng.energy_forces_strain(R32, diag=True)
+    _check(f"{model}-{kprec}-l0={int(l0_tab)} energy", e, e_ref, tol_e)
+    _check(f"{model}-{kprec}-l0={int(l0_tab)} forces", f, f_ref, tol_f)
+    _check(f"{model}-{kprec}-l0={int(l0_tab)} strain", w, w_ref, max(tol_f, 2e-4))
+    f_rms = float(np.sqrt(np.mean((np.asarray(f, np.float64) - f_ref) ** 2)))
+    assert f_rms <= rms_lim, f"{model} ({kprec}, l0={l0_tab}) dF_rms {f_rms:.4e} > {rms_lim:.4e}"
