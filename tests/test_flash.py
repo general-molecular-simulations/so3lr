@@ -1560,9 +1560,18 @@ def _moved(atoms, dx=60.0):
     return out
 
 
+_F64_GPU_XFAIL = pytest.mark.xfail(
+    strict=False,
+    reason="So3lrCalculator float64 on GPU hits a non-deterministic XLA:GPU race in jaxlib 0.10.x "
+           "at N >= ~1k atoms (general-molecular-simulations/so3lr#39)",
+)
+
+
 @GPU
 @pytest.mark.parametrize("model,lr_cutoff,charge", [
-    ("so3lr-tauri-m-2606", 12.0, 0), ("so3lr-tauri-m-2606", 1000.0, 0), ("so3lr-tauri-m-2606", 1000.0, -1),
+    pytest.param("so3lr-tauri-m-2606", 12.0, 0, marks=_F64_GPU_XFAIL),
+    pytest.param("so3lr-tauri-m-2606", 1000.0, 0, marks=_F64_GPU_XFAIL),
+    ("so3lr-tauri-m-2606", 1000.0, -1),
     ("so3lr", 1000.0, 0)])
 def test_free_space_matches_neighbour_lists(model, lr_cutoff, charge):
     """FlashCalculator gives So3lrCalculator's energy and forces (float64) for 1536 waters

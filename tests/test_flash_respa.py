@@ -11,6 +11,7 @@ import pytest
 from ase.io import read
 
 from so3lr.flash import respa as R_int
+from so3lr.flash.engine import SkinLayoutError
 
 jax.config.update("jax_enable_x64", True)
 DATA = Path(__file__).parent / "test_data"
@@ -57,12 +58,15 @@ class _RespaSkinToyEngine:
     P, device_mesh, K, maxh, vacuum, cuda_kernels, kernel_precision, box_margin = \
         1, None, 0, 0, False, None, "strict", 0.03
 
-    def __init__(self, atoms, overflows=0, reference=None, fail_skin_after_widen=False, respa_fast_overflows=0):
+    def __init__(self, atoms, overflows=0, reference=None, fail_skin_after_widen=False,
+                 respa_fast_overflows=0, bad_verlet_init_error=False):
         self.toy = _HarmonicWaterToy(atoms if reference is None else reference)
         self.loops, self.overflows, self._overflowed, self.builds, self._own = {}, overflows, False, 0, False
         self.vl_inits = 0
+        self.ef_calls = 0
         self.fail_skin_after_widen = fail_skin_after_widen
         self.respa_fast_overflows = respa_fast_overflows
+        self.bad_verlet_init_error = bad_verlet_init_error
         self._layout(np.diag(atoms.cell[:]))
         self._jit = jax.jit(self._energy_forces)
 
@@ -90,6 +94,7 @@ class _RespaSkinToyEngine:
         self.builds += 1
 
     def energy_forces_strain(self, R, diag=False):
+        self.ef_calls += 1
         if self._overflowed and self.overflows > 0:
             self.widen()
         self._own = True
@@ -112,13 +117,15 @@ class _RespaSkinToyEngine:
 
     def _skin_layout(self, skin):
         if skin <= 0:
-            raise ValueError("skin must be > 0")
+            raise SkinLayoutError("skin must be > 0")
         if self.fail_skin_after_widen and self.builds > 0:
-            raise ValueError("K_skin=544 exceeds EllSort 512 SMEM limit; reduce skin")
+            raise SkinLayoutError("K_skin=544 exceeds EllSort 512 SMEM limit; reduce skin")
         return 4.5 + float(skin), 64, (3, 3, 3)
 
     def verlet_init(self, R, L=None, skin=0.8):
         self._skin_layout(skin)
+        if self.bad_verlet_init_error:
+            raise ValueError("unrelated bug inside verlet_init")
         self.vl_inits += 1
         L_arr = self.box if L is None else jnp.asarray(L, jnp.float64)
         return (jnp.asarray(R, jnp.float64), L_arr.astype(jnp.float64), jnp.zeros((), jnp.int32))
@@ -406,13 +413,80 @@ def test_md_driver_midrun_skin_disable_and_chunked_respa_refusal(tmp_path, monke
     for k in ("position", "momentum", "force", "box"):
         np.testing.assert_allclose(b[k], a[k], atol=1e-10, err_msg=f"midrun skin disable {k}")
 
-    # Non-skin r-RESPA fast-substep overflow recovery: only eval_fast overflows (never ef or
-    # eval_comb_now), so carried over_code must trigger widen() on cycle 1 and cycles 2..4 run jitted.
-    _, log_r, eng_r = _run_md(
-        tmp_path, "respa_ov", monkeypatch, atoms,
-        lambda a: _RespaSkinToyEngine(a, respa_fast_overflows=1, reference=atoms),
+    # Non-skin and skin r-RESPA fast-substep overflow recovery: only eval_fast overflows (never ef
+    # or eval_comb_now), so carried over_code widens on cycle 1 and replays the cycle as jitted
+    # r-RESPA (matching an already-widened continuous r-RESPA run with 0 plain-VV fallback steps).
+    d_r_ref, _, eng_r_ref = _run_md(
+        tmp_path, "respa_ref", monkeypatch, atoms,
+        lambda a: _RespaSkinToyEngine(a, reference=atoms),
         ensemble="nve", respa_lr=2, md_cycles=4, md_steps=8)
-    assert log_r.count("a step overflowed") == 1 and eng_r[0].builds == 1
+    r_ref = _final(d_r_ref)
+    for tag, kw in (
+        ("respa_ov", dict(respa_fast_overflows=1)),
+        ("respa_ov_skin_dis", dict(respa_fast_overflows=1, fail_skin_after_widen=True)),
+    ):
+        skin_arg = dict(verlet_skin=0.8) if "skin" in tag else dict()
+        d_r, log_r, eng_r = _run_md(
+            tmp_path, tag, monkeypatch, atoms,
+            lambda a, kw=kw: _RespaSkinToyEngine(a, reference=atoms, **kw),
+            ensemble="nve", respa_lr=2, md_cycles=4, md_steps=8, **skin_arg)
+        assert log_r.count("r-RESPA cycle repeated after rebuild") == 1 and eng_r[0].builds == 1
+        assert "step at a time" not in log_r
+        assert eng_r[0].ef_calls == eng_r_ref[0].ef_calls
+        if "skin" in tag:
+            assert "disabling verlet_skin mid-run" in log_r
+        r_ov = _final(d_r)
+        for k in ("position", "momentum", "force", "box"):
+            np.testing.assert_allclose(r_ov[k], r_ref[k], atol=1e-10, err_msg=f"{tag} {k}")
+
+    # N3: SkinLayoutError subclasses ValueError, while unrelated ValueError in verlet_init propagates.
+    assert issubclass(SkinLayoutError, ValueError)
+    with pytest.raises(ValueError, match="unrelated bug inside verlet_init"):
+        _run_md(
+            tmp_path, "bad_vl_err", monkeypatch, atoms,
+            lambda a: _RespaSkinToyEngine(a, reference=atoms, bad_verlet_init_error=True),
+            ensemble="nvt", verlet_skin=0.8, md_cycles=2, md_steps=4)
+
+    # R1: Multi-GPU halo capacity errors in FlashSO3LR.verlet_init raise SkinLayoutError (not bare
+    # ValueError) and leave the engine unmutated, so MD disables verlet_skin cleanly instead of crashing.
+    def _mgpu_stub(nl, n, L_side, chunk_on_widen=False):
+        eng = object.__new__(E.FlashSO3LR)
+        eng.P, eng.nl, eng.n = 2, nl, n
+        eng.rc, eng.K, eng.ks = 4.5, 64, 0
+        eng.halo_H, eng.halo_axis, eng._halo_H_min = 256, 0, 0
+        eng.L_lo = np.array([L_side, L_side, L_side], dtype=np.float64)
+        eng.box = jnp.asarray(eng.L_lo)
+        eng._plan_halo = lambda: None
+        ck = SimpleNamespace(chunk=None)
+        ck.replan = lambda: setattr(ck, "chunk", 32 if (chunk_on_widen and eng._halo_H_min > 0) else None)
+        eng.cuda_kernels = ck
+        return eng
+
+    stub_slab = _mgpu_stub(nl=2000, n=4000, L_side=25.0)
+    with pytest.raises(SkinLayoutError, match="exceeds slab limit"):
+        stub_slab.verlet_init(np.zeros((1, 3)), skin=0.8)
+
+    stub_mem = _mgpu_stub(nl=5000, n=10000, L_side=60.0, chunk_on_widen=True)
+    with pytest.raises(SkinLayoutError, match="exceeds non-chunked memory"):
+        stub_mem.verlet_init(np.zeros((1, 3)), skin=0.8)
+    assert stub_mem._halo_H_min == 0 and stub_mem.cuda_kernels.chunk is None
+
+    class _MgpuHaloSkinFailToy(_RespaSkinToyEngine):
+        def verlet_init(self, R, L=None, skin=0.8):
+            stub_slab.verlet_init(R, L=L, skin=skin)
+
+    d_mh_ref, _, _ = _run_md(
+        tmp_path, "mgpu_halo_ref", monkeypatch, atoms,
+        lambda a: _RespaSkinToyEngine(a, reference=atoms),
+        ensemble="nvt", md_cycles=2, md_steps=4)
+    d_mh, log_mh, _ = _run_md(
+        tmp_path, "mgpu_halo_dis", monkeypatch, atoms,
+        lambda a: _MgpuHaloSkinFailToy(a, reference=atoms),
+        ensemble="nvt", verlet_skin=0.8, md_cycles=2, md_steps=4)
+    assert "disabling verlet_skin mid-run" in log_mh and "exceeds slab limit" in log_mh
+    mh_ref, mh_dis = _final(d_mh_ref), _final(d_mh)
+    for k in ("position", "momentum", "force", "box"):
+        np.testing.assert_allclose(mh_dis[k], mh_ref[k], atol=1e-10, err_msg=f"mgpu halo disable {k}")
 
     # Chunked CUDA refuses r-RESPA
     eng_mock = object.__new__(E.FlashSO3LR)
@@ -420,3 +494,129 @@ def test_md_driver_midrun_skin_disable_and_chunked_respa_refusal(tmp_path, monke
     eng_mock.cuda_kernels = SimpleNamespace(chunk=32)
     with pytest.raises(ValueError, match="non-chunked"):
         eng_mock._check_respa_supported()
+
+
+def test_jitted_loop_keeps_first_overflow_code_only(tmp_path, monkeypatch):
+    """N1 (first code only): when step 1 in a jitted cycle overflows a table (code 1) and later
+    NaN steps emit a non-bit-2 code (e.g. 4), _acc_over preserves only the first code [1]."""
+    from so3lr.flash import md as flash_md
+    assert int(flash_md._acc_over(jnp.int32(1), 4, jnp.bool_(True))) == 1
+    atoms = _water64()
+    atoms.set_momenta(None)
+    recover_codes = []
+
+    class _FirstCodeOverflowToy(_RespaSkinToyEngine):
+        def _energy_forces(self, R, L=None, perm=None):
+            e, f, over, w = super()._energy_forces(R, L=L, perm=perm)
+            # Subsequent steps see NaN positions after step 1 overflows -> emit non-bit-2 code 4.
+            nan_in = ~jnp.all(jnp.isfinite(R))
+            over = jnp.where(nan_in, jnp.asarray(4, jnp.int32), jnp.asarray(over, jnp.int32))
+            return e, f, over, w
+
+        def _recover(self, R, over):
+            recover_codes.append(int(over))
+            self.widen()
+            return True
+
+    _run_md(
+        tmp_path, "first_ov", monkeypatch, atoms,
+        lambda a: _FirstCodeOverflowToy(a, overflows=1, reference=atoms),
+        ensemble="nve", md_cycles=2, md_steps=8)
+    assert recover_codes == [1], f"expected only first overflow code [1], got {recover_codes}"
+
+
+def test_jitted_loop_strips_midcycle_outgrown_bit_when_start_fits(tmp_path, monkeypatch):
+    """N1 (bit-2 strip): when bit 2 (free-space outgrown) fires at a finite mid-cycle position
+    while the cycle-start position still fits, recover_overflow strips bit 2 so _fit is NOT
+    called with the cycle-start position and instead runs at the outgrown geometry on replay."""
+    atoms = _water64()
+    atoms.set_momenta(None)
+    R_start = atoms.get_positions().copy()
+    fit_calls = []
+
+    class _MidCycleOutgrownToy(_RespaSkinToyEngine):
+        vacuum = True
+        reach = 12.0
+
+        def __init__(self, a):
+            super().__init__(a, reference=a)
+            self._r0 = jnp.asarray(R_start, jnp.float64)
+            self._thresh = 1e-4
+
+        def _outgrown(self, R):
+            dr = jnp.max(jnp.linalg.norm(R - self._r0, axis=-1))
+            return (~jnp.all(jnp.isfinite(R))) | (dr > self._thresh)
+
+        def _fit(self, R):
+            fit_calls.append((
+                bool(self._outgrown(R)),
+                float(np.max(np.linalg.norm(np.asarray(R) - R_start, axis=-1))),
+            ))
+            self._thresh = 1e9
+            self.loops = {}
+            self._jit = jax.jit(self._energy_forces)
+            self.builds += 1
+
+        def _energy_forces(self, R, L=None, perm=None):
+            e, f, over, w = super()._energy_forces(R, L=L, perm=perm)
+            over = jnp.where(self._outgrown(R), jnp.asarray(2, jnp.int32), jnp.asarray(over, jnp.int32))
+            return e, f, over, w
+
+        def _recover(self, R, over):
+            if not over or not bool(jnp.isfinite(jnp.asarray(R)).all()):
+                return False
+            if int(over) & 2:
+                self._fit(R)
+                return True
+            return False
+
+        def energy_forces_strain(self, R, diag=False):
+            self.ef_calls += 1
+            for _ in range(4):
+                e, f, over, w = self._jit(R, self.box)
+                if not self._recover(R, int(over)):
+                    return e, f, (w if diag else w.sum())
+            raise RuntimeError("too many rebuilds")
+
+    _run_md(
+        tmp_path, "mid_outgrown", monkeypatch, atoms,
+        _MidCycleOutgrownToy, ensemble="nve", md_cycles=2, md_steps=8)
+    assert len(fit_calls) == 1, f"expected one mid-cycle _fit call on replay, got {fit_calls}"
+    outgrown_at_fit, dr_at_fit = fit_calls[0]
+    assert outgrown_at_fit is True and dr_at_fit > 1e-4, f"_fit called on non-outgrown geometry: {fit_calls}"
+
+
+def test_jitted_loop_ignores_overflow_after_nonfinite_divergence(tmp_path, monkeypatch):
+    """S2: when a step produces non-finite forces with over=0 (dynamics diverged without overflow)
+    and later NaN-input steps emit a spurious overflow code, _acc_over ignores it so _recover/widen
+    does not fire before raising the divergence RuntimeError."""
+    atoms = _water64()
+    atoms.set_momenta(None)
+    R_start = atoms.get_positions().copy()
+    recover_calls = []
+
+    class _NonOverflowDivergeToy(_RespaSkinToyEngine):
+        def __init__(self, a):
+            super().__init__(a, reference=a)
+            self._r0 = jnp.asarray(R_start, jnp.float64)
+
+        def _energy_forces(self, R, L=None, perm=None):
+            e, f, over, w = super()._energy_forces(R, L=L, perm=perm)
+            # Once atoms move past R_start, return NaN forces with over=0 (non-overflow divergence).
+            # Subsequent steps see NaN R and emit garbage over=1.
+            nan_in = ~jnp.all(jnp.isfinite(R))
+            moved = jnp.max(jnp.linalg.norm(R - self._r0, axis=-1)) > 1e-4
+            f_bad = jnp.where(moved | nan_in, jnp.full_like(f, jnp.nan), f)
+            over = jnp.where(nan_in, jnp.asarray(1, jnp.int32), jnp.asarray(0, jnp.int32))
+            return e, f_bad, over, w
+
+        def _recover(self, R, over):
+            recover_calls.append(int(over))
+            self.widen()
+            return True
+
+    with pytest.raises(RuntimeError, match="dynamics diverged"):
+        _run_md(
+            tmp_path, "nan_div", monkeypatch, atoms,
+            _NonOverflowDivergeToy, ensemble="nve", md_cycles=1, md_steps=4)
+    assert recover_calls == [], f"unexpected _recover on non-overflow divergence: {recover_calls}"
