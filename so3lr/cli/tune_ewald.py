@@ -869,7 +869,7 @@ def tune(
     # the charges on flash come with the first candidate's engine (its largest cutoff and
     # finest mesh, the likeliest within the accuracy), which is timed too
     first_spacing = (pme_mesh_spacing(float(np.min(np.linalg.norm(cell, axis=1))), mesh_hi)
-                     if kspace_electrostatics == 'pme' else None)
+                     if kspace_electrostatics in ('pme', 'p3m') else None)
     reporter.phase('Loading', 'Loading the force field')
     on_flash = _flash_setup(settings, initial_geometry, cutoff_hi, smear_lo, first_spacing)
     if on_flash is not None:

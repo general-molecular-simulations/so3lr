@@ -40,7 +40,7 @@ def test_start_with_input_prints_the_guided_proposal_for_a_small_box(water):
     assert result.exit_code == 0, result.output
     settings = yaml.safe_load(result.output)
     assert settings['ensemble'] == 'npt' and settings['md_P'] == 1.0
-    assert (settings['lr_cutoff'], settings['kspace_electrostatics'], settings['kspace_dispersion']) == (5.5, 'pme', 'pme')
+    assert (settings['lr_cutoff'], settings['kspace_electrostatics'], settings['kspace_dispersion']) == (5.5, 'p3m', 'pme')
     assert not (water.parent / 'so3lr-run').exists()
 
 
@@ -95,8 +95,8 @@ def test_unknown_settings_are_dropped_after_the_warning(water, caplog):
     assert "Unknown setting 'md_temp'" in caplog.text
 
 
-def test_the_shipped_settings_template_keeps_the_pme_default(water):
-    # A copy of the template must not opt out of PME by setting the long range explicitly.
+def test_the_shipped_settings_template_keeps_the_p3m_default(water):
+    # A copy of the template must not opt out of k-space by setting the long range explicitly.
     from so3lr.cli.so3lr_cli import load_md_settings
     from so3lr.md_settings_validation import load_settings_yaml
     template = load_settings_yaml(pathlib.Path(__file__).resolve().parents[1] / 'so3lr' / 'cli' / 'md_settings.yaml')
@@ -104,12 +104,12 @@ def test_the_shipped_settings_template_keeps_the_pme_default(water):
     path = water.parent / 'run.yaml'
     path.write_text(yaml.safe_dump(template))
     settings = load_md_settings(path)
-    assert settings['kspace_electrostatics'] == settings['kspace_dispersion'] == 'pme'
+    assert settings['kspace_electrostatics'] == 'p3m' and settings['kspace_dispersion'] == 'pme'
     # water_64's 12.4 Å cell is too small for 10 Å: the fitted cutoff and its 1 Å mesh
     assert (settings['lr_cutoff'], settings['kspace_smearing'], settings['kspace_spacing']) == (5.5, 2.0, 1.0)
 
 
-def test_tune_ewald_reads_auto_in_a_settings_file_as_pme(water, monkeypatch):
+def test_tune_ewald_reads_auto_in_a_settings_file_as_p3m(water, monkeypatch):
     from so3lr.cli import so3lr_cli
     seen = {}
     monkeypatch.setattr(so3lr_cli, 'tune', lambda settings: seen.update(settings))
@@ -119,7 +119,7 @@ def test_tune_ewald_reads_auto_in_a_settings_file_as_pme(water, monkeypatch):
                                           'kspace_dispersion: auto\n')
     result = CliRunner().invoke(cli, ['tune-ewald', '--settings', 'md.yaml'])
     assert result.exit_code == 0, result.output
-    assert seen['kspace_electrostatics'] == 'pme'
+    assert seen['kspace_electrostatics'] == 'p3m'
 
 
 def _bundle(tmp_path, md_cycles=100, cycle=40):

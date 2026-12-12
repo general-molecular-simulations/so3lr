@@ -88,7 +88,7 @@ def long_range_settings(periodic, minimum_cell_height, model, cutoff=None, *, en
         return {'lr_cutoff': value, 'kspace_electrostatics': 'none', 'kspace_dispersion': 'none'}
     smearing, spacing = pme_mesh(value)
     return {'lr_cutoff': value,
-            'kspace_electrostatics': 'pme', 'kspace_smearing': smearing, 'kspace_spacing': spacing,
+            'kspace_electrostatics': 'p3m', 'kspace_smearing': smearing, 'kspace_spacing': spacing,
             'kspace_dispersion': 'pme',
             'kspace_dispersion_smearing': DEFAULT_KSPACE_DISPERSION_SMEARING,
             'kspace_dispersion_spacing': DEFAULT_KSPACE_DISPERSION_SPACING}
@@ -195,15 +195,15 @@ def resolve_long_range(settings, explicit, structure_path, *, fit_cell=True, ind
     """Fill the long-range settings the user left unset, in place, for this structure.
 
     ``explicit`` holds the setting names the user gave. 'auto' (or unset)
-    k-space means PME for a periodic structure and off otherwise; for the original
-    SO3LR model it stays off, with the real-space cutoff (12 Å unless set). With both
-    terms in k-space and no explicit cutoff, the cutoff is the PME default (10 Å)
-    or, for a cell too small for it, the guided setup's cell-fitting one (not with
-    fit_cell=False: evaluation lists every periodic image). With real-space
-    dispersion the cutoff stays, so dispersion is not cut short. With k-space
-    electrostatics an unset smearing and mesh come from pme_mesh. Frame
-    ``index`` of the structure file (None: every frame) is read only when one of
-    these choices needs it.
+    k-space means P3M electrostatics and PME dispersion for a periodic structure
+    and off otherwise; for the original SO3LR model it stays off, with the
+    real-space cutoff (12 Å unless set). With both terms in k-space and no explicit
+    cutoff, the cutoff is the PME default (10 Å) or, for a cell too small for it,
+    the guided setup's cell-fitting one (not with fit_cell=False: evaluation lists
+    every periodic image). With real-space dispersion the cutoff stays, so
+    dispersion is not cut short. With k-space electrostatics an unset smearing and
+    mesh come from pme_mesh. Frame ``index`` of the structure file (None: every
+    frame) is read only when one of these choices needs it.
     Returns a short description of what was chosen, for the log ('' when nothing was).
     """
     methods = {key: kspace_method(settings.get(key), key in explicit) for key in KSPACE_METHOD_KEYS}
@@ -215,13 +215,17 @@ def resolve_long_range(settings, explicit, structure_path, *, fit_cell=True, ind
     periodic = bool(cell and cell[0])
     # The model's metadata is read only when it decides something.
     real_space = periodic and bool(auto) and is_legacy_model(settings.get('model_path'))
+    auto_method = {'kspace_electrostatics': 'p3m', 'kspace_dispersion': 'pme'}
     for key, method in methods.items():
-        settings[key] = ('pme' if periodic and not real_space else None) if method == 'auto' else method
+        settings[key] = (auto_method[key] if periodic and not real_space else None) if method == 'auto' else method
     notes = []
     if periodic and auto:
-        notes.append(f"real-space {' and '.join(auto)} up to {_g(settings.get('lr_cutoff'))} Å "
-                     f"(the original so3lr model runs without k-space)" if real_space else
-                     f"PME {' and PME '.join(auto)} (the default for periodic structures)")
+        if real_space:
+            notes.append(f"real-space {' and '.join(auto)} up to {_g(settings.get('lr_cutoff'))} Å "
+                         f"(the original so3lr model runs without k-space)")
+        else:
+            chosen = [f"{auto_method['kspace_' + term].upper()} {term}" for term in auto]
+            notes.append(f"{' and '.join(chosen)} (the default for periodic structures)")
     if needs_cell and cell is None and auto:
         notes.append(f'the cell of {structure_path} could not be read, so k-space stays off')
     if settings['kspace_electrostatics']:  # periodic, or k-space the user asked for

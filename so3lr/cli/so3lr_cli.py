@@ -473,14 +473,17 @@ def flash_options(f: Optional[Callable] = None, *, allow_cpu: bool = True) -> Ca
     return decorator(f) if f is not None else decorator
 
 
-KSPACE_AUTO_HELP = ('auto: PME for a periodic structure (none for the original so3lr model), '
+KSPACE_AUTO_HELP = ('auto: P3M for a periodic structure (none for the original so3lr model), '
                     'none (real space only) otherwise; '
                     'none turns it off. [default: auto]')
+KSPACE_DISPERSION_AUTO_HELP = ('auto: PME for a periodic structure (none for the original so3lr model), '
+                               'none (real space only) otherwise; '
+                               'none turns it off. [default: auto]')
 
 
 def _kspace_electrostatics(automatic: bool) -> Callable:
     """Reciprocal-space electrostatics options (MD, opt, eval). automatic: the 'auto' default
-    (PME for periodic structures) and 'none'; tune-ewald keeps an explicit method, where
+    (P3M for periodic structures) and 'none'; tune-ewald keeps an explicit method, where
     unset means tuning the cutoff."""
     choices, default, suffix = ((['auto', 'none'], 'auto', '; ' + KSPACE_AUTO_HELP) if automatic
                                 else ([], None, '. [default: None]'))
@@ -520,7 +523,8 @@ def kspace_dispersion_options(f: Callable) -> Callable:
     """Reciprocal-space dispersion for periodic systems."""
     f = click.option('--kspace-dispersion', 'kspace_dispersion', default='auto',
                      type=click.Choice(['auto', 'none', 'ewald', 'pme'], case_sensitive=False),
-                     help='K-space method for long-range dispersion: "ewald" or "pme"; ' + KSPACE_AUTO_HELP)(f)
+                     help='K-space method for long-range dispersion: "ewald" or "pme"; '
+                          + KSPACE_DISPERSION_AUTO_HELP)(f)
     f = click.option('--kspace-dispersion-smearing', 'kspace_dispersion_smearing',
                      default=_KS.DEFAULT_KSPACE_DISPERSION_SMEARING, type=float,
                      help=f'Smearing width for k-space dispersion in Å. [default: {_KS.DEFAULT_KSPACE_DISPERSION_SMEARING}]')(f)
@@ -2264,7 +2268,7 @@ def tune_ewald(
     # A settings file written for MD (the shipped template) may say auto: tune-ewald takes
     # periodic structures only, where auto means PME.
     if str(settings_dict.get('kspace_electrostatics')).strip().lower() == 'auto':
-        settings_dict['kspace_electrostatics'] = 'pme'
+        settings_dict['kspace_electrostatics'] = 'p3m'
 
     # Default the log file to the settings YAML name with a .log extension when
     # a settings file is given (e.g. `tune.yaml` -> `tune.log`); otherwise fall
