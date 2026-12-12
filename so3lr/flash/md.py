@@ -95,7 +95,8 @@ from . import respa as R_int
 from .check import (CpuBoxLimitError, NPT_BOX_MARGIN, cpu_problem, cpu_structure_problem, flash_problem, in_vacuum,
                     model_cutoff, structure_problem, vacuum_box, vacuum_size)
 from .engine import (
-    MODES, FlashSO3LR, lr_scratch_bytes, mode_kib, pick_mode, pme_bytes, resolve_kernel_precision, spatial_order)
+    MODES, FlashSO3LR, SkinLayoutError, lr_scratch_bytes, mode_kib, pick_mode, pme_bytes,
+    resolve_kernel_precision, spatial_order)
 from .loader import load_params
 from so3lr.cli.presentation import get_reporter
 
@@ -426,6 +427,11 @@ def _traced(step):
 
 def _finite(state):
     return bool(jnp.isfinite(state.force).all() & jnp.isfinite(state.position).all())
+
+
+def _acc_over(acc, over, inputs_ok):
+    """Preserve the first non-zero overflow code from finite inputs (ignore later NaN steps)."""
+    return jnp.where((acc == 0) & inputs_ok, jnp.asarray(over, jnp.int32), acc)
 
 
 def _fallback_steps(eng, state, k, step_fn):
@@ -793,7 +799,7 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
             raise ValueError("flash: verlet_skin requires jitted fast mode (this run needed a staged mode)")
         try:
             eng._skin_layout(active_skin[0])
-        except ValueError as exc:
+        except SkinLayoutError as exc:
             ck = getattr(eng, "cuda_kernels", None)
             if (s.get("flash_kernels") or "auto") == "auto" and (ck is None or ck.chunk is not None):
                 logger.warning(f"Flash: disabling verlet_skin ({exc}); continuing without skin")
@@ -924,7 +930,12 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
     respa_mf = [None]           # [mean_field_tuple] for single-VJP symplectic r-RESPA
 
     def recover_overflow(R_cur, over_code):
-        """Recover from an exact overflow bitmask returned by a jitted loop or single call."""
+        """Recover from an exact overflow bitmask returned by a jitted loop or single call.
+        When called from a jitted-loop fallback, R_cur is the cycle-start position: if bit 2
+        (free-space outgrown) fired mid-cycle while R_cur still fits, leave re-layout to the
+        step-at-a-time replay that reaches the outgrown geometry instead of refitting R_cur."""
+        if (over_code & 2) and hasattr(eng, "_outgrown") and not bool(eng._outgrown(R_cur)):
+            over_code &= ~2
         if over_code:
             if hasattr(eng, "_recover"):
                 eng._recover(R_cur, over_code)
@@ -940,7 +951,7 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
             try:
                 vl_cache[0] = eng.verlet_init(R_cur, None if vacuum else L_cur, skin=skin)
                 vl_cache[1] = eng.builds
-            except ValueError as exc:
+            except SkinLayoutError as exc:
                 logger.warning(f"Flash: disabling verlet_skin mid-run ({exc}); continuing without skin")
                 active_skin[0] = None
                 vl_cache[0], vl_cache[1] = None, -1
@@ -1003,7 +1014,7 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
                 else:
                     e1, F1, over, w3 = eng._energy_forces(R1, L1, perm=aux)
                     aux_next = aux
-                over_acc = over_acc | jnp.asarray(over, jnp.int32)
+                over_acc = _acc_over(over_acc, over, jnp.all(jnp.isfinite(R1)) & jnp.all(jnp.isfinite(L1)))
                 ok = (over == 0) & jnp.all((L1 >= L_lo) & (L1 <= L_hi))
                 W1 = w3 if semi else w3.sum()
                 e_ok = jnp.where(ok, e1, jnp.nan).astype(sdt)
@@ -1073,7 +1084,7 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
                 else:
                     e1, F1, over, _ = eng._energy_forces(R1, perm=aux)
                     aux_next = aux
-                over_acc = over_acc | jnp.asarray(over, jnp.int32)
+                over_acc = _acc_over(over_acc, over, jnp.all(jnp.isfinite(R1)))
                 ok = over == 0
                 F1 = jnp.where(ok, F1, jnp.nan).astype(sdt)
                 e1 = jnp.where(ok, e1, jnp.nan).astype(sdt)
@@ -1091,7 +1102,7 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
                     _, F_f, over, _, aux = ef_r(R_in, L_box, mf, aux)
                 else:
                     _, F_f, over, _ = ef_r(R_in, L_box, mf, aux)
-                over_acc = over_acc | jnp.asarray(over, jnp.int32)
+                over_acc = _acc_over(over_acc, over, jnp.all(jnp.isfinite(R_in)))
                 return jnp.where(over == 0, F_f, jnp.nan).astype(sdt), (aux, over_acc)
 
             def eval_comb(R_in, car):
@@ -1100,7 +1111,7 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
                     e_c, F_c, over, _, aux = ec_r(R_in, L_box, mf, aux)
                 else:
                     e_c, F_c, over, _ = ec_r(R_in, L_box, mf, aux)
-                over_acc = over_acc | jnp.asarray(over, jnp.int32)
+                over_acc = _acc_over(over_acc, over, jnp.all(jnp.isfinite(R_in)))
                 ok = over == 0
                 return (jnp.where(ok, e_c, jnp.nan).astype(sdt),
                         jnp.where(ok, F_c, jnp.nan).astype(sdt), (aux, over_acc))
@@ -1131,10 +1142,9 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
         def advance(st, k):
             """k steps; the energy at the last positions too."""
             if not staged and respa_lr > 1:
-                vl0 = ensure_vl(st.position, box)
-                use_vl = vl0 is not None
+                n_macro = k // respa_lr
 
-                def respa_fb(carry, over_code):
+                def respa_vv_fb(carry, over_code):
                     recover_overflow(carry[0].position, over_code)
                     st_in = carry[0].set(force=jnp.asarray(ef(carry[0].position)[1], sdt))
                     st_fb, _ = _fallback_steps(eng, st_in, k, two_call_pe)
@@ -1142,9 +1152,29 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
                     e_c, F_c, vl_new = eval_comb_now(st_fb.position, box, update_vl=True)
                     return st_fb.set(force=jnp.asarray(F_c, sdt)), jnp.asarray(e_c, sdt), vl_new, zero_ov
 
-                st, e, vl1, _ = _run_jitted_carry(
-                    eng, ("respa", use_vl), lambda: make_respa_step(use_vl), (st, zero_pe, vl0, zero_ov),
-                    k // respa_lr, respa_fb)
+                for attempt in range(MAX_OVERFLOW_RETRIES + 1):
+                    vl0 = ensure_vl(st.position, box)
+                    use_vl = vl0 is not None
+                    codes = []
+                    res = _run_jitted_carry(
+                        eng, ("respa", use_vl), partial(make_respa_step, use_vl),
+                        (st, zero_pe, vl0, zero_ov), n_macro,
+                        lambda carry, code: codes.append(code) or carry)
+                    if not codes:
+                        st, e, vl1, _ = res
+                        if attempt:
+                            logger.info(
+                                f"Flash: a step overflowed; r-RESPA cycle repeated after rebuild "
+                                f"(neighbour rows {eng.K}, scratch {eng.maxh}"
+                                f"{'; ' + _free_space(eng) if eng.vacuum else ''})")
+                        break
+                    builds = eng.builds
+                    if codes[0] and attempt < MAX_OVERFLOW_RETRIES:
+                        recover_overflow(st.position, codes[0])
+                        if eng.builds != builds:
+                            continue
+                    st, e, vl1, _ = respa_vv_fb((st, zero_pe, vl0, zero_ov), codes[0])
+                    break
                 if active_skin[0] is not None and vl1 is not None:
                     vl_cache[0], vl_cache[1] = vl1, eng.builds
                 return st, e
