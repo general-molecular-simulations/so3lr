@@ -189,11 +189,16 @@ __device__ __forceinline__ void edge_disp(const double* px, const double* py, co
 // the pipelines' named barriers (producer / consumer warps) and the persistent tile loop
 __device__ __forceinline__ void bar_sync(int id, int n) { asm volatile("bar.sync %0, %1;" ::"r"(id), "r"(n) : "memory"); }
 __device__ __forceinline__ void bar_arrive(int id, int n) { asm volatile("bar.arrive %0, %1;" ::"r"(id), "r"(n) : "memory"); }
-__device__ __forceinline__ int tile_of(int i) {
+__device__ __forceinline__ int tile_of(int i, int tiles) {
 #if defined(CHUNK_SCHED)
   constexpr int CS = CHUNK_SCHED;
-  return (i / CS) * ((int)gridDim.x * CS) + (int)blockIdx.x * CS + (i % CS);
+  const int G = (int)gridDim.x;
+  const int W = G * CS;
+  const int wb = (i / CS) * W;
+  const int r = i % CS;
+  return (wb + W <= tiles) ? (wb + (int)blockIdx.x * CS + r) : (wb + r * G + (int)blockIdx.x);
 #else
+  (void)tiles;
   return i * (int)gridDim.x + (int)blockIdx.x;
 #endif
 }
