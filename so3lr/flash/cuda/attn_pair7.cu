@@ -767,8 +767,6 @@ __global__ void __launch_bounds__(NTH, CTAS) att_pair_v3(PairV3Params p) {
                          make_float2(cf[mti][ntl][2], cf[mti][ntl][3]));
               }
 #endif
-            } else {
-              asm volatile("" ::: "memory");
             }
             const qk_t* qk_t0 = qk_base + tig * 8;
             const bool same_a = (pi1.x == pi0.x);

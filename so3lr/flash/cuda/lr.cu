@@ -1276,76 +1276,6 @@ lr3_tile_newton(Lr3Params p, int phn = 0) {
     return;
   }
 
-  if (p.kp > 0) {
-    // Pencil-direct single-GPU dispatch: zero warps ever straddle an X-pencil (cy, cz) boundary!
-    const int p_id = (int)blockIdx.x / p.kp;
-    const int chunk = (int)blockIdx.x - p_id * p.kp;
-    if (p_id >= NY * NZ) return;
-    const int g_cy = p_id % NY;
-    const int g_cz = p_id / NY;
-    const int row_i = p_id * NX;
-    const int s_p = p.cell_start[row_i];
-    const int e_p = p.cell_start[row_i + NX];
-    const int first_w = s_p + (chunk * LW_T + warp) * 32;
-    if (first_w >= e_p) return;
-    const int step_w = p.kp * LW_T * 32;
-    float vir0 = 0.f, vir1 = 0.f, vir2 = 0.f;
-
-    for (int base_w = first_w; base_w < e_p; base_w += step_w) {
-      const int wi0 = base_w + sub_id * LR_SUB;
-      const bool sub_active = (wi0 < e_p);
-      const int wi = wi0 + slane;
-      const bool active_i = (wi < e_p);
-      const float4 pr_i = active_i ? __ldg(pos_c + wi) : make_float4(0.f, 0.f, 0.f, 0.f);
-      const int cx = active_i ? __float_as_int(pr_i.w) : 0;
-      const int c_i = active_i ? (row_i + cx) : -1;
-      Lr3AtomA A = {};
-      if (active_i) {
-        const float4 pa = __ldg(packed + wi);
-        A.qa = pa.x; A.al_a = pa.y; A.c6_a = pa.z; A.isq_c6_a = pa.w;
-        A.kqa = B.C.kq_c * pa.x; A.al_a2 = pa.y * pa.y;
-      }
-      Lr3Acc acc = {};
-      const int lead_lane = sub_base;
-      const int tail_lane = sub_base + (sub_active ? min(LR_SUB - 1, e_p - 1 - wi0) : 0);
-      const int c_min = sub_active ? __shfl_sync(sub_mask, c_i, lead_lane) : (row_i + NX);
-      const int cx_lo = sub_active ? __shfl_sync(sub_mask, cx, lead_lane) : 0;
-      const int cx_hi = sub_active ? __shfl_sync(sub_mask, cx, tail_lane) : -1;
-      lr3_run_group<STATIC_FLAGS, USE_SMEM>(
-          p, B, sm_phi, sm_c6, sm_sw, A, acc, g_cy, g_cz, c_min, cx_lo, cx_hi, cx, wi0, wi, active_i,
-          pr_i, reach2, lane, slane, sub_base, sub_mask);
-      if (active_i) {
-        const size_t n = (size_t)p.n;
-        float* b = p.buf;
-        if (acc.e != 0.f) lr3_red_add(b + 0 * n + wi, acc.e);
-        if (ELEC && acc.gq != 0.f) lr3_red_add(b + 1 * n + wi, acc.gq);
-        if (DISP) {
-          if (acc.gal != 0.f) lr3_red_add(b + 2 * n + wi, acc.gal);
-          if (acc.gc6 != 0.f) lr3_red_add(b + 3 * n + wi, acc.gc6);
-        }
-#pragma unroll
-        for (int k = 0; k < 3; ++k) {
-          if (acc.f[k] != 0.f) lr3_red_add(b + (size_t)(4 + k) * n + wi, acc.f[k]);
-        }
-        vir0 += acc.f[3]; vir1 += acc.f[4]; vir2 += acc.f[5];
-      }
-    }
-    const int first_wi0 = first_w + sub_id * LR_SUB;
-    if (first_wi0 < e_p) {
-      vir0 = lr3_sub_sum(vir0, sub_mask);
-      vir1 = lr3_sub_sum(vir1, sub_mask);
-      vir2 = lr3_sub_sum(vir2, sub_mask);
-      if (slane == 0) {
-        const size_t n = (size_t)p.n;
-        float* b = p.buf;
-        if (vir0 != 0.f) lr3_red_add(b + 7 * n + first_wi0, vir0);
-        if (vir1 != 0.f) lr3_red_add(b + 8 * n + first_wi0, vir1);
-        if (vir2 != 0.f) lr3_red_add(b + 9 * n + first_wi0, vir2);
-      }
-    }
-    return;
-  }
-
   const int i_slot = lane & 7, b_slot = lane >> 3;
   const int ngroups8 = (p.n + 7) / 8;
   const int first_g = (int)blockIdx.x * LW_T + warp;
@@ -1483,14 +1413,14 @@ __global__ void lr3_scatter_mgpu(Lr3Params p, float* __restrict__ partial7) {
 
 // Split the half-shell Newton stencil's n_rows neighbor rows across grid.y slices so
 // small/medium boxes fill the GPU while capping grid_x * nslice <= 32768 to limit atomic
-// contention. For KC=2 (n_rows=25), 15 slices balances rows across waves; otherwise ~0.6 * n_rows.
-// Override via SO3LR_LR3_NSLICE (single-GPU) or SO3LR_LR3M_NSLICE (multi-GPU), read once/process.
-static inline int lr3_choose_nslice(int n_rows, int grid_x, bool sym, int env_override) {
+// contention. Multi-GPU defaults to 15 slices for KC=2 (else ~0.6 * n_rows); single-GPU
+// passes ideal = ceil(target_ctas / grid_x). Override via SO3LR_LR3_NSLICE / SO3LR_LR3M_NSLICE.
+static inline int lr3_choose_nslice(int n_rows, int grid_x, bool sym, int env_override, int ideal = -1) {
   if (!sym) return 1;
   if (env_override > 0) return min(n_rows, env_override);
-  const int ideal = (n_rows == 25) ? 15 : max(1, (3 * n_rows + 4) / 5);
+  const int want = (ideal > 0) ? ideal : ((n_rows == 25) ? 15 : max(1, (3 * n_rows + 4) / 5));
   const int cap = max(1, 32768 / max(1, grid_x));
-  return min(n_rows, min(ideal, cap));
+  return min(n_rows, min(want, cap));
 }
 
 static ffi::Error LrFast3MImpl(cudaStream_t stream, F64 px, F64 py, F64 pz, F64 box, S32 z, S32 order, S32 cell_start,
@@ -1597,17 +1527,9 @@ static ffi::Error LrFast3Impl(cudaStream_t stream, F64 px, F64 py, F64 pz, F64 b
     p.kp = 0;
     const int grid_x = (ngroups8 + BLW - 1) / BLW;
     if (grid_x <= 0) return;
-    int nslice = 1;
-    if (sym) {
-      if (env_nslice > 0) {
-        nslice = min(n_rows, env_nslice);
-      } else {
-        const int target_ctas = max(1024, 12 * num_sms());
-        const int ideal_slice = max(1, (target_ctas + grid_x - 1) / max(1, grid_x));
-        const int cap = max(1, 32768 / max(1, grid_x));
-        nslice = min(n_rows, min(cap, ideal_slice));
-      }
-    }
+    const int target_ctas = max(1024, 12 * num_sms());
+    const int ideal_slice = max(1, (target_ctas + grid_x - 1) / max(1, grid_x));
+    const int nslice = lr3_choose_nslice(n_rows, grid_x, sym, env_nslice, ideal_slice);
     const dim3 grid(grid_x, nslice);
     auto dispatch_smem = [&](auto smem_tag) {
       constexpr bool SM = decltype(smem_tag)::value;

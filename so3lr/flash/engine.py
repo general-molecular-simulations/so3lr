@@ -2799,8 +2799,7 @@ class FlashSO3LR:
             else:
                 perm, Rs, z_s, elem_s = jnp.arange(self.n, dtype=jnp.int32), R_in, z_in, elem_in
             nbr_skin, cnt_skin = ck.build_skin(self._pos3(Rs), rc_skin, K_skin, nc_skin, L_in)
-            r_ref = Rs.astype(jnp.float64) if self.P == 1 else Rs
-            return (r_ref, perm, z_s, elem_s, nbr_skin, cnt_skin, L_in.astype(jnp.float64))
+            return (Rs.astype(jnp.float64), perm, z_s, elem_s, nbr_skin, cnt_skin, L_in.astype(jnp.float64))
 
         if self.P > 1:
             sm = jax.shard_map(_init_body, mesh=self.device_mesh,
@@ -2823,11 +2822,13 @@ class FlashSO3LR:
                 Rs, vl_new = ck.verlet_step(
                     R_in, L_in, z_in, elem_in, vl_in, rc_skin, skin, K_skin, nc_skin, self.sort_atoms)
             else:
+                # Multi-GPU keeps the JAX skin check because the rebuild decision is a cross-rank
+                # lax.pmax reduction over rank-local rows (_mine) and slab_sort uses halo_axis.
                 R_ref_s, perm0, z_s0, elem_s0, nbr_s0, cnt_s0, L_ref = vl_in
                 L64 = L_in.astype(jnp.float64)
                 Rs_cached = R_in[perm0] if self.sort_atoms else R_in
                 R_cur_l = self._mine(Rs_cached).astype(jnp.float64)
-                R_ref_l = self._mine(R_ref_s).astype(jnp.float64)
+                R_ref_l = self._mine(R_ref_s)
                 ds = R_cur_l / L64 - R_ref_l / L_ref
                 ds = ds - jnp.floor(ds + 0.5)
                 dR = ds * L64
@@ -2842,7 +2843,7 @@ class FlashSO3LR:
                     else:
                         perm, Rs, z_s, elem_s = jnp.arange(self.n, dtype=jnp.int32), R_in, z_in, elem_in
                     nbr_s, cnt_s = ck.build_skin(self._pos3(Rs), rc_skin, K_skin, nc_skin, L64)
-                    return Rs, (Rs, perm, z_s, elem_s, nbr_s, cnt_s, L64)
+                    return Rs, (Rs.astype(jnp.float64), perm, z_s, elem_s, nbr_s, cnt_s, L64)
 
                 def reuse(_):
                     return Rs_cached, vl_in

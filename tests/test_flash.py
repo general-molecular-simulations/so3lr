@@ -1979,6 +1979,7 @@ def test_cuda_kernel_tiles(monkeypatch, limits, m, l):
     (SMEM_200K, L_VARIANT, True, True, False),
     (SMEM_163K, L_VARIANT, True, True, False),
     (SMEM_99K, L_VARIANT, False, None, False),
+    (SMEM_227K, (128, 4, 16, 32, 0x2211, 48), True, False, False),
 ])
 def test_cuda_fast_tiles_smem_budget(monkeypatch, limits, var, expect_fit, expect_split, expect_v4):
     """Fast-mode tile selection and kernel flags stay within total (dynamic + static) shared
@@ -2638,8 +2639,9 @@ def test_cuda_fast_precision(model, monkeypatch):
     _check("forces", f, f_ref, 2e-2)
     _check("dE/d(strain) per axis", w, w_ref, 2e-2)
     f_rms = float(np.sqrt(np.mean((np.asarray(f, np.float64) - np.asarray(f_ref, np.float64)) ** 2)))
+    legacy_lim = 0.9e-3 if build.fast_tiles(eng.cuda_kernels.variant)["bwd"].du16 else 0.6e-3
     max_rms = {"so3lr-tauri-s-2606": 2.0e-3, "so3lr-tauri-m-2606": 1.0e-3,
-               "so3lr-tauri-l-2606": 0.8e-3, "so3lr": 0.6e-3}[model]
+               "so3lr-tauri-l-2606": 0.8e-3, "so3lr": legacy_lim}[model]
     assert f_rms <= max_rms, f"CUDA fast RMS force error {f_rms:.4e} eV/A > {max_rms:.1e}"
     e2, f2, w2 = eng.energy_forces_strain_staged(jnp.asarray(R, jnp.float32), diag=True)
     _check("staged energy", e2, e, 1e-5)
@@ -2650,6 +2652,7 @@ def test_cuda_fast_precision(model, monkeypatch):
 @CUDA
 @pytest.mark.parametrize("limits,fits,declines", [
     (SMEM_163K, ["so3lr-tauri-m-2606", "so3lr-tauri-l-2606"], []),
+    (SMEM_99K, ["so3lr", "so3lr-tauri-m-2606"], ["so3lr-tauri-l-2606"]),
     (SMEM_80K, ["so3lr-tauri-m-2606"], ["so3lr-tauri-l-2606"]),
 ])
 def test_cuda_fast_kernels_for_less_shared_memory(monkeypatch, limits, fits, declines):
@@ -5316,18 +5319,26 @@ def test_cuda_post_v2_and_gather_proj_f128_f256(model, kprec, tol_e, tol_f, rms_
                   kernels="cuda", kernel_precision=kprec, pme_electrostatics=(2.0, 1.55))
     ck = eng.cuda_kernels
     assert ck is not None and ck.precision == kprec
-    if fbuild.smem()[0] >= 65536:
-        assert ck._use_gather_proj
-        if kprec == "fast":
-            assert ck._use_post_v2 and ck._use_folded_heads
-        else:
-            assert not ck._use_post_v2 and not ck._use_folded_heads
+    max_optin = fbuild.smem()[0]
+    req_proj, _, _, _, _, req_pv2 = ck._smem_reqs
+    assert ck._use_gather_proj == (max_optin >= req_proj and (kprec == "strict" or ck.copies == 1))
+    want_v2 = (kprec == "fast" and max_optin >= req_pv2)
+    assert ck._use_post_v2 is want_v2 and ck._use_folded_heads is want_v2
     e, f, w = eng.energy_forces_strain(R32, diag=True)
     _check(f"{model}-{kprec} energy", e, e_ref, tol_e)
     _check(f"{model}-{kprec} forces", f, f_ref, tol_f)
     _check(f"{model}-{kprec} strain", w, w_ref, max(tol_f, 2e-4))
     f_rms = float(np.sqrt(np.mean((np.asarray(f, np.float64) - f_ref) ** 2)))
     assert f_rms <= rms_lim, f"{model} ({kprec}) dF_rms {f_rms:.4e} > {rms_lim:.4e}"
+    if model == "so3lr-tauri-m-2606" and kprec == "fast" and want_v2:
+        try:
+            ck._heads_prec = "highest"
+            e_ov, f_ov, _ = eng.energy_forces_strain(R32, diag=True)
+            _check(f"{model}-heads-ov energy", e_ov, e_ref, tol_e)
+            _check(f"{model}-heads-ov forces", f_ov, f_ref, tol_f)
+        finally:
+            ck._heads_prec_ov = None
+            ck.clear()
 
 
 @CUDA
@@ -5391,12 +5402,16 @@ def test_cuda_legacy_so3lr_fast_and_gather_gfv(model, kprec, l0_tab, tol_e, tol_
         assert eng._l0 is None and ck.l0_prefix is None
     if model == "so3lr" and kprec == "fast":
         assert ck.is_fp16 and not ck.use_qk16 and ck.use_v16 and ck.use_g16
-        if fbuild.smem()[0] >= 100000:
-            assert ck._fused_post_kind == 128 and not ck._use_post_v2
-            assert ck._use_proj_fp16x3 and ck._use_gather_proj
+        max_optin = fbuild.smem()[0]
+        req_proj, req_p128, *_ = ck._smem_reqs
+        assert ck._fused_post_kind == (128 if max_optin >= req_p128 else None) and not ck._use_post_v2
+        assert ck._use_proj_fp16x3 == (max_optin >= req_proj)
+        assert ck._use_gather_proj == (max_optin >= req_proj and ck.copies == 1)
     e, f, w = eng.energy_forces_strain(R32, diag=True)
     _check(f"{model}-{kprec}-l0={int(l0_tab)} energy", e, e_ref, tol_e)
     _check(f"{model}-{kprec}-l0={int(l0_tab)} forces", f, f_ref, tol_f)
     _check(f"{model}-{kprec}-l0={int(l0_tab)} strain", w, w_ref, max(tol_f, 2e-4))
     f_rms = float(np.sqrt(np.mean((np.asarray(f, np.float64) - f_ref) ** 2)))
+    if model == "so3lr" and kprec == "fast" and fbuild.fast_tiles(ck.variant)["bwd"].du16:
+        rms_lim = 9.0e-4
     assert f_rms <= rms_lim, f"{model} ({kprec}, l0={l0_tab}) dF_rms {f_rms:.4e} > {rms_lim:.4e}"

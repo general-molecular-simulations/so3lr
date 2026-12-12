@@ -1055,6 +1055,22 @@ __global__ void vl_prepare_rebuild(const int* __restrict__ do_run,
   if (i < 3) L_ref[i] = L[i];
 }
 
+static inline size_t verlet_scratch_ints(int n, int ncells) {
+  auto align4 = [](size_t x) -> size_t { return (x + 3) & ~size_t(3); };
+  constexpr size_t NBINS = 65536;
+  constexpr size_t NBLKS_SS = NBINS / 256;
+  const size_t nblks_c = (size_t)((ncells + 255) / 256);
+  size_t off = 4;  // do_run
+  off += NBINS + align4(NBINS + 1) + NBINS + NBLKS_SS + align4((size_t)n);
+  off += align4((size_t)ncells) + align4((size_t)ncells) + align4(nblks_c) + align4((size_t)(ncells + 1));
+  off += 4 * align4((size_t)n) + (size_t)4 * n + 6 * align4((size_t)2 * n);
+  return off;
+}
+
+extern "C" int64_t VerletScratchInts(int n, int ncells) {
+  return (int64_t)verlet_scratch_ints(n, ncells);
+}
+
 static ffi::Error VerletStepImpl(
     cudaStream_t stream,
     F64 R, F64 L, S32 z_orig, S32 elem_orig,
@@ -1106,6 +1122,9 @@ static ffi::Error VerletStepImpl(
   double* px_o    = reinterpret_cast<double*>(sc + off); off += align4((size_t)2 * n);
   double* py_o    = reinterpret_cast<double*>(sc + off); off += align4((size_t)2 * n);
   double* pz_o    = reinterpret_cast<double*>(sc + off); off += align4((size_t)2 * n);
+  if ((size_t)scratch->dimensions()[0] < off || off != verlet_scratch_ints(n, ncells)) {
+    return ffi::Error::Internal("VerletStep scratch buffer size mismatch");
+  }
 
   const int blk_n = (n + 255) / 256;
   vl_clear_flag<<<1, 1, 0, stream>>>(do_run);

@@ -1,6 +1,6 @@
 // Attention backward CUDA kernels (Arch B v3/v4):
-//   - USE_BWD_V4=1 (NH=4 Fast FP16): Zero-Global-Read SMEM Epilogue bwd7_v4 + shared bwd_gather
-//   - USE_BWD_V4=0 (NH=8 Fast, ALL Strict TF32x3, CHSPLIT): Tensor-Core WA^T bwd7_v3 + shared bwd_gather
+//   - USE_BWD_V4=1 (NH=4 and NH=8 Fast FP16): Zero-Global-Read SMEM Epilogue bwd7_v4 + shared bwd_gather
+//   - USE_BWD_V4=0 (ALL Strict TF32x3, smaller-SMEM Fast, CHSPLIT): Tensor-Core WA^T bwd7_v3 + shared bwd_gather
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cstdint>
@@ -102,18 +102,8 @@ using gx_t = float;
 #define GX_FFI_T ffi::F32
 #endif
 
-#ifndef RAD16_F
-#define RAD16_F 0
-#endif
 #ifndef RAD16_D
 #define RAD16_D 0
-#endif
-#if RAD16_F
-using radf_t = __half;
-#define RADF_FFI_T ffi::F16
-#else
-using radf_t = float;
-#define RADF_FFI_T ffi::F32
 #endif
 #if RAD16_D
 using radd_t = __half;
@@ -296,10 +286,8 @@ struct B7Params {
   const float4 *__restrict__ PG;
   const int *__restrict__ off;
   const radd_t *__restrict__ u1d, *__restrict__ u2d;
-  const radf_t *__restrict__ u1v, *__restrict__ u2v;
   const float *__restrict__ wa1, *__restrict__ ba1, *__restrict__ wb1, *__restrict__ wa2, *__restrict__ ba2,
-      *__restrict__ wb2, *__restrict__ vr1, *__restrict__ vr2, *__restrict__ cdeg, *__restrict__ scal,
-      *__restrict__ par;
+      *__restrict__ wb2, *__restrict__ vr1, *__restrict__ vr2, *__restrict__ cdeg, *__restrict__ scal;
   const float *__restrict__ S_pair;
   float *__restrict__ SC_pair;
   float *__restrict__ GFV_pair;
@@ -338,6 +326,8 @@ static_assert(NPW == 4 || b_oct_max_slots() <= 4, "octant slot count fits in 4-s
 
 #ifdef USE_BWD_V4
 constexpr int MQ_B4 = M / 4;
+static_assert(M == 6 * NPW && TP * NH == NPW * 32 && V16 && G16 && RAD16_D == 2,
+              "bwd7_v4 requires M == 6*NPW, NH == NPW, and fast-mode V16/G16/RAD16_D=2");
 #if BWD_DU16
 using du_t = __half;
 constexpr int DU_PAD = 8;
@@ -386,125 +376,6 @@ constexpr int B7_V4_STATIC_SMEM = (int)sizeof(B7V4StaticSmem);
 static_assert(B7_V4_SMEM_T<R> + B7_V4_STATIC_SMEM <= SMEM,
               "bwd7_v4 total shared memory (dynamic + static) exceeds build.py SMEM budget");
 #endif
-
-template <int W, int R_EFF>
-__device__ __forceinline__ void b4_prod_ev_quarter(const B7Params& p, B7V4StageT<R_EFF>& S, bool rvalid, int4 pi,
-                                                   float4 g0, float* scr_cc, float* scr_ga, float* scr_gr, int row) {
-  constexpr int m0 = W * MQ_B4;
-  constexpr uint32_t mask = b_deg_mask(m0, MQ_B4);
-  float cc[NH], ga[NH], gr[NH];
-#pragma unroll
-  for (int d = 0; d < NH; ++d) { cc[d] = 0.f; ga[d] = 0.f; gr[d] = 0.f; }
-  const float* eva_p = p.ev + (size_t)pi.x * M + m0;
-  const float* evb_p = p.ev + (size_t)pi.y * M + m0;
-  const float* gda_p = p.gdev + (size_t)pi.x * M + m0;
-  const float* gdb_p = p.gdev + (size_t)pi.y * M + m0;
-  if constexpr (MQ_B4 % 4 == 0) {
-    b_unroll_c<0, MQ_B4 / 4>([&](auto vc) {
-      constexpr int k4 = decltype(vc)::value * 4;
-      const float4 ea = rvalid ? __ldg(reinterpret_cast<const float4*>(eva_p + k4)) : make_float4(0.f, 0.f, 0.f, 0.f);
-      const float4 eb = rvalid ? __ldg(reinterpret_cast<const float4*>(evb_p + k4)) : make_float4(0.f, 0.f, 0.f, 0.f);
-      const float4 ga4 = rvalid ? __ldg(reinterpret_cast<const float4*>(gda_p + k4)) : make_float4(0.f, 0.f, 0.f, 0.f);
-      const float4 gb4 = rvalid ? __ldg(reinterpret_cast<const float4*>(gdb_p + k4)) : make_float4(0.f, 0.f, 0.f, 0.f);
-      const float dfs[4] = {eb.x - ea.x, eb.y - ea.y, eb.z - ea.z, eb.w - ea.w};
-      const float gas[4] = {ga4.x, ga4.y, ga4.z, ga4.w};
-      const float gbs[4] = {gb4.x, gb4.y, gb4.z, gb4.w};
-      b_unroll_c<0, 4>([&](auto ic) {
-        constexpr int idx = decltype(ic)::value;
-        constexpr int m = m0 + k4 + idx;
-        constexpr int en = b_entry_of_c(m);
-        constexpr int yi = b_yidx_c(m);
-        S.DF[m][row] = b_half16_clamp(dfs[idx]);
-        cc[en] = fmaf(dfs[idx], dfs[idx], cc[en]);
-        const float y = ylm(yi, g0.x, g0.y, g0.z);
-        constexpr float par = (deg_of(en) & 1) ? -1.f : 1.f;
-        ga[en] = fmaf(gas[idx], y, ga[en]);
-        gr[en] = fmaf(gbs[idx] * par, y, gr[en]);
-        S.GANG[m][row] = fmaf(S.sf[NH + en][row], gas[idx], par * S.sf[3 * NH + en][row] * gbs[idx]);
-      });
-    });
-  } else if constexpr (MQ_B4 == 6) {
-    // 16B-aligned float4 + float2 loads (33% fewer scatter loads + all 8 loads hoisted before ylm!)
-    float ea_v[6], eb_v[6], ga_v[6], gb_v[6];
-    if constexpr ((m0 & 3) == 0) {
-      const float4 ea0 = rvalid ? __ldg(reinterpret_cast<const float4*>(eva_p + 0)) : make_float4(0.f, 0.f, 0.f, 0.f);
-      const float2 ea1 = rvalid ? __ldg(reinterpret_cast<const float2*>(eva_p + 4)) : make_float2(0.f, 0.f);
-      const float4 eb0 = rvalid ? __ldg(reinterpret_cast<const float4*>(evb_p + 0)) : make_float4(0.f, 0.f, 0.f, 0.f);
-      const float2 eb1 = rvalid ? __ldg(reinterpret_cast<const float2*>(evb_p + 4)) : make_float2(0.f, 0.f);
-      const float4 ga0 = rvalid ? __ldg(reinterpret_cast<const float4*>(gda_p + 0)) : make_float4(0.f, 0.f, 0.f, 0.f);
-      const float2 ga1 = rvalid ? __ldg(reinterpret_cast<const float2*>(gda_p + 4)) : make_float2(0.f, 0.f);
-      const float4 gb0 = rvalid ? __ldg(reinterpret_cast<const float4*>(gdb_p + 0)) : make_float4(0.f, 0.f, 0.f, 0.f);
-      const float2 gb1 = rvalid ? __ldg(reinterpret_cast<const float2*>(gdb_p + 4)) : make_float2(0.f, 0.f);
-      ea_v[0] = ea0.x; ea_v[1] = ea0.y; ea_v[2] = ea0.z; ea_v[3] = ea0.w; ea_v[4] = ea1.x; ea_v[5] = ea1.y;
-      eb_v[0] = eb0.x; eb_v[1] = eb0.y; eb_v[2] = eb0.z; eb_v[3] = eb0.w; eb_v[4] = eb1.x; eb_v[5] = eb1.y;
-      ga_v[0] = ga0.x; ga_v[1] = ga0.y; ga_v[2] = ga0.z; ga_v[3] = ga0.w; ga_v[4] = ga1.x; ga_v[5] = ga1.y;
-      gb_v[0] = gb0.x; gb_v[1] = gb0.y; gb_v[2] = gb0.z; gb_v[3] = gb0.w; gb_v[4] = gb1.x; gb_v[5] = gb1.y;
-    } else {
-      const float2 ea0 = rvalid ? __ldg(reinterpret_cast<const float2*>(eva_p + 0)) : make_float2(0.f, 0.f);
-      const float4 ea1 = rvalid ? __ldg(reinterpret_cast<const float4*>(eva_p + 2)) : make_float4(0.f, 0.f, 0.f, 0.f);
-      const float2 eb0 = rvalid ? __ldg(reinterpret_cast<const float2*>(evb_p + 0)) : make_float2(0.f, 0.f);
-      const float4 eb1 = rvalid ? __ldg(reinterpret_cast<const float4*>(evb_p + 2)) : make_float4(0.f, 0.f, 0.f, 0.f);
-      const float2 ga0 = rvalid ? __ldg(reinterpret_cast<const float2*>(gda_p + 0)) : make_float2(0.f, 0.f);
-      const float4 ga1 = rvalid ? __ldg(reinterpret_cast<const float4*>(gda_p + 2)) : make_float4(0.f, 0.f, 0.f, 0.f);
-      const float2 gb0 = rvalid ? __ldg(reinterpret_cast<const float2*>(gdb_p + 0)) : make_float2(0.f, 0.f);
-      const float4 gb1 = rvalid ? __ldg(reinterpret_cast<const float4*>(gdb_p + 2)) : make_float4(0.f, 0.f, 0.f, 0.f);
-      ea_v[0] = ea0.x; ea_v[1] = ea0.y; ea_v[2] = ea1.x; ea_v[3] = ea1.y; ea_v[4] = ea1.z; ea_v[5] = ea1.w;
-      eb_v[0] = eb0.x; eb_v[1] = eb0.y; eb_v[2] = eb1.x; eb_v[3] = eb1.y; eb_v[4] = eb1.z; eb_v[5] = eb1.w;
-      ga_v[0] = ga0.x; ga_v[1] = ga0.y; ga_v[2] = ga1.x; ga_v[3] = ga1.y; ga_v[4] = ga1.z; ga_v[5] = ga1.w;
-      gb_v[0] = gb0.x; gb_v[1] = gb0.y; gb_v[2] = gb1.x; gb_v[3] = gb1.y; gb_v[4] = gb1.z; gb_v[5] = gb1.w;
-    }
-    b_unroll_c<0, 3>([&](auto vc) {
-      constexpr int k2 = decltype(vc)::value * 2;
-      const float dfs[2] = {eb_v[k2] - ea_v[k2], eb_v[k2 + 1] - ea_v[k2 + 1]};
-      b_unroll_c<0, 2>([&](auto ic) {
-        constexpr int idx = decltype(ic)::value;
-        constexpr int m = m0 + k2 + idx;
-        constexpr int en = b_entry_of_c(m);
-        constexpr int yi = b_yidx_c(m);
-        S.DF[m][row] = b_half16_clamp(dfs[idx]);
-        cc[en] = fmaf(dfs[idx], dfs[idx], cc[en]);
-        const float y = ylm(yi, g0.x, g0.y, g0.z);
-        constexpr float par = (deg_of(en) & 1) ? -1.f : 1.f;
-        ga[en] = fmaf(ga_v[k2 + idx], y, ga[en]);
-        gr[en] = fmaf(gb_v[k2 + idx] * par, y, gr[en]);
-        S.GANG[m][row] = fmaf(S.sf[NH + en][row], ga_v[k2 + idx], par * S.sf[3 * NH + en][row] * gb_v[k2 + idx]);
-      });
-    });
-  } else {
-    b_unroll_c<0, MQ_B4 / 2>([&](auto vc) {
-      constexpr int k2 = decltype(vc)::value * 2;
-      const float2 ea = rvalid ? __ldg(reinterpret_cast<const float2*>(eva_p + k2)) : make_float2(0.f, 0.f);
-      const float2 eb = rvalid ? __ldg(reinterpret_cast<const float2*>(evb_p + k2)) : make_float2(0.f, 0.f);
-      const float2 ga2 = rvalid ? __ldg(reinterpret_cast<const float2*>(gda_p + k2)) : make_float2(0.f, 0.f);
-      const float2 gb2 = rvalid ? __ldg(reinterpret_cast<const float2*>(gdb_p + k2)) : make_float2(0.f, 0.f);
-      const float dfs[2] = {eb.x - ea.x, eb.y - ea.y};
-      const float gas[2] = {ga2.x, ga2.y};
-      const float gbs[2] = {gb2.x, gb2.y};
-      b_unroll_c<0, 2>([&](auto ic) {
-        constexpr int idx = decltype(ic)::value;
-        constexpr int m = m0 + k2 + idx;
-        constexpr int en = b_entry_of_c(m);
-        constexpr int yi = b_yidx_c(m);
-        S.DF[m][row] = b_half16_clamp(dfs[idx]);
-        cc[en] = fmaf(dfs[idx], dfs[idx], cc[en]);
-        const float y = ylm(yi, g0.x, g0.y, g0.z);
-        constexpr float par = (deg_of(en) & 1) ? -1.f : 1.f;
-        ga[en] = fmaf(gas[idx], y, ga[en]);
-        gr[en] = fmaf(gbs[idx] * par, y, gr[en]);
-        S.GANG[m][row] = fmaf(S.sf[NH + en][row], gas[idx], par * S.sf[3 * NH + en][row] * gbs[idx]);
-      });
-    });
-  }
-  b_unroll_c<0, NH>([&](auto dc) {
-    constexpr int d = decltype(dc)::value;
-    if constexpr ((mask >> d) & 1u) {
-      const int idx = (W * NH + d) * TP_STR + row;
-      scr_cc[idx] = cc[d];
-      scr_ga[idx] = ga[d];
-      scr_gr[idx] = gr[d];
-    }
-  });
-}
 
 // Split 6-component ev+ylm (part 1) and S.GANG (part 2) for both NPW=4 (M=24) and NPW=8 (M=48)
 // so S_pair HBM fetch overlaps with ev/gdev+ylm and merges two producer barriers into ONE!
@@ -645,134 +516,6 @@ __device__ __forceinline__ void b4_prod_ev_q6_p2(B7V4StageT<R_EFF>& S, const flo
     constexpr int en = b_entry_of_c(m);
     constexpr float par = (deg_of(en) & 1) ? -1.f : 1.f;
     S.GANG[m][row] = fmaf(S.sf[NH + en][row], ga_v[k], par * S.sf[3 * NH + en][row] * gb_v[k]);
-  });
-}
-
-// Zero-divergence NPW=8 producer: each warp W=0..7 handles all 32 rows (row=lane) for octant W!
-template <int W, int R_EFF>
-__device__ __forceinline__ void b4_prod_ev_octant(const B7Params& p, B7V4StageT<R_EFF>& S, bool rvalid, int4 pi,
-                                                  float4 g0, float* scr_cc, float* scr_ga, float* scr_gr,
-                                                  int row) {
-  constexpr int m0 = W * MC;
-  constexpr uint32_t mask = b_deg_mask(m0, MC);
-  float cc[NH], ga[NH], gr[NH];
-#pragma unroll
-  for (int d = 0; d < NH; ++d) { cc[d] = 0.f; ga[d] = 0.f; gr[d] = 0.f; }
-  const float* eva_p = p.ev + (size_t)pi.x * M + m0;
-  const float* evb_p = p.ev + (size_t)pi.y * M + m0;
-  const float* gda_p = p.gdev + (size_t)pi.x * M + m0;
-  const float* gdb_p = p.gdev + (size_t)pi.y * M + m0;
-  if constexpr (MC == 6) {
-    {
-      float df_v[6];
-      if constexpr ((m0 & 3) == 0) {
-        const float4 ea0 = rvalid ? __ldg(reinterpret_cast<const float4*>(eva_p + 0)) : make_float4(0.f, 0.f, 0.f, 0.f);
-        const float2 ea1 = rvalid ? __ldg(reinterpret_cast<const float2*>(eva_p + 4)) : make_float2(0.f, 0.f);
-        const float4 eb0 = rvalid ? __ldg(reinterpret_cast<const float4*>(evb_p + 0)) : make_float4(0.f, 0.f, 0.f, 0.f);
-        const float2 eb1 = rvalid ? __ldg(reinterpret_cast<const float2*>(evb_p + 4)) : make_float2(0.f, 0.f);
-        df_v[0] = eb0.x - ea0.x; df_v[1] = eb0.y - ea0.y; df_v[2] = eb0.z - ea0.z;
-        df_v[3] = eb0.w - ea0.w; df_v[4] = eb1.x - ea1.x; df_v[5] = eb1.y - ea1.y;
-      } else {
-        const float2 ea0 = rvalid ? __ldg(reinterpret_cast<const float2*>(eva_p + 0)) : make_float2(0.f, 0.f);
-        const float4 ea1 = rvalid ? __ldg(reinterpret_cast<const float4*>(eva_p + 2)) : make_float4(0.f, 0.f, 0.f, 0.f);
-        const float2 eb0 = rvalid ? __ldg(reinterpret_cast<const float2*>(evb_p + 0)) : make_float2(0.f, 0.f);
-        const float4 eb1 = rvalid ? __ldg(reinterpret_cast<const float4*>(evb_p + 2)) : make_float4(0.f, 0.f, 0.f, 0.f);
-        df_v[0] = eb0.x - ea0.x; df_v[1] = eb0.y - ea0.y; df_v[2] = eb1.x - ea1.x;
-        df_v[3] = eb1.y - ea1.y; df_v[4] = eb1.z - ea1.z; df_v[5] = eb1.w - ea1.w;
-      }
-      b_unroll_c<0, 3>([&](auto vc) {
-        constexpr int k2 = decltype(vc)::value * 2;
-        b_unroll_c<0, 2>([&](auto ic) {
-          constexpr int idx = decltype(ic)::value;
-          constexpr int m = m0 + k2 + idx;
-          constexpr int en = b_entry_of_c(m);
-          S.DF[m][row] = b_half16_clamp(df_v[k2 + idx]);
-          cc[en] = fmaf(df_v[k2 + idx], df_v[k2 + idx], cc[en]);
-        });
-      });
-    }
-    {
-      float ga_v[6], gb_v[6];
-      if constexpr ((m0 & 3) == 0) {
-        const float4 ga0 = rvalid ? __ldg(reinterpret_cast<const float4*>(gda_p + 0)) : make_float4(0.f, 0.f, 0.f, 0.f);
-        const float2 ga1 = rvalid ? __ldg(reinterpret_cast<const float2*>(gda_p + 4)) : make_float2(0.f, 0.f);
-        const float4 gb0 = rvalid ? __ldg(reinterpret_cast<const float4*>(gdb_p + 0)) : make_float4(0.f, 0.f, 0.f, 0.f);
-        const float2 gb1 = rvalid ? __ldg(reinterpret_cast<const float2*>(gdb_p + 4)) : make_float2(0.f, 0.f);
-        ga_v[0] = ga0.x; ga_v[1] = ga0.y; ga_v[2] = ga0.z; ga_v[3] = ga0.w; ga_v[4] = ga1.x; ga_v[5] = ga1.y;
-        gb_v[0] = gb0.x; gb_v[1] = gb0.y; gb_v[2] = gb0.z; gb_v[3] = gb0.w; gb_v[4] = gb1.x; gb_v[5] = gb1.y;
-      } else {
-        const float2 ga0 = rvalid ? __ldg(reinterpret_cast<const float2*>(gda_p + 0)) : make_float2(0.f, 0.f);
-        const float4 ga1 = rvalid ? __ldg(reinterpret_cast<const float4*>(gda_p + 2)) : make_float4(0.f, 0.f, 0.f, 0.f);
-        const float2 gb0 = rvalid ? __ldg(reinterpret_cast<const float2*>(gdb_p + 0)) : make_float2(0.f, 0.f);
-        const float4 gb1 = rvalid ? __ldg(reinterpret_cast<const float4*>(gdb_p + 2)) : make_float4(0.f, 0.f, 0.f, 0.f);
-        ga_v[0] = ga0.x; ga_v[1] = ga0.y; ga_v[2] = ga1.x; ga_v[3] = ga1.y; ga_v[4] = ga1.z; ga_v[5] = ga1.w;
-        gb_v[0] = gb0.x; gb_v[1] = gb0.y; gb_v[2] = gb1.x; gb_v[3] = gb1.y; gb_v[4] = gb1.z; gb_v[5] = gb1.w;
-      }
-      b_unroll_c<0, 3>([&](auto vc) {
-        constexpr int k2 = decltype(vc)::value * 2;
-        b_unroll_c<0, 2>([&](auto ic) {
-          constexpr int idx = decltype(ic)::value;
-          constexpr int m = m0 + k2 + idx;
-          constexpr int en = b_entry_of_c(m);
-          constexpr int yi = b_yidx_c(m);
-          constexpr float par = (deg_of(en) & 1) ? -1.f : 1.f;
-          const float y = ylm(yi, g0.x, g0.y, g0.z);
-          ga[en] = fmaf(ga_v[k2 + idx], y, ga[en]);
-          gr[en] = fmaf(gb_v[k2 + idx] * par, y, gr[en]);
-          S.GANG[m][row] = fmaf(S.sf[NH + en][row], ga_v[k2 + idx], par * S.sf[3 * NH + en][row] * gb_v[k2 + idx]);
-        });
-      });
-    }
-  } else if constexpr (MC % 2 == 0) {
-    b_unroll_c<0, MC / 2>([&](auto vc) {
-      constexpr int k2 = decltype(vc)::value * 2;
-      const float2 ea = rvalid ? __ldg(reinterpret_cast<const float2*>(eva_p + k2)) : make_float2(0.f, 0.f);
-      const float2 eb = rvalid ? __ldg(reinterpret_cast<const float2*>(evb_p + k2)) : make_float2(0.f, 0.f);
-      const float2 ga2 = rvalid ? __ldg(reinterpret_cast<const float2*>(gda_p + k2)) : make_float2(0.f, 0.f);
-      const float2 gb2 = rvalid ? __ldg(reinterpret_cast<const float2*>(gdb_p + k2)) : make_float2(0.f, 0.f);
-      const float dfs[2] = {eb.x - ea.x, eb.y - ea.y};
-      const float gas[2] = {ga2.x, ga2.y};
-      const float gbs[2] = {gb2.x, gb2.y};
-      b_unroll_c<0, 2>([&](auto ic) {
-        constexpr int idx = decltype(ic)::value;
-        constexpr int m = m0 + k2 + idx;
-        constexpr int en = b_entry_of_c(m);
-        constexpr int yi = b_yidx_c(m);
-        constexpr float par = (deg_of(en) & 1) ? -1.f : 1.f;
-        S.DF[m][row] = b_half16_clamp(dfs[idx]);
-        cc[en] = fmaf(dfs[idx], dfs[idx], cc[en]);
-        const float y = ylm(yi, g0.x, g0.y, g0.z);
-        ga[en] = fmaf(gas[idx], y, ga[en]);
-        gr[en] = fmaf(gbs[idx] * par, y, gr[en]);
-        S.GANG[m][row] = fmaf(S.sf[NH + en][row], gas[idx], par * S.sf[3 * NH + en][row] * gbs[idx]);
-      });
-    });
-  } else {
-    b_unroll_c<0, MC>([&](auto kc) {
-      constexpr int m = m0 + decltype(kc)::value;
-      constexpr int en = b_entry_of_c(m);
-      constexpr int yi = b_yidx_c(m);
-      constexpr float par = (deg_of(en) & 1) ? -1.f : 1.f;
-      const float df = rvalid ? __ldg(p.ev + (size_t)pi.y * M + m) - __ldg(p.ev + (size_t)pi.x * M + m) : 0.f;
-      const float gda = rvalid ? __ldg(p.gdev + (size_t)pi.x * M + m) : 0.f;
-      const float gdb = rvalid ? __ldg(p.gdev + (size_t)pi.y * M + m) : 0.f;
-      S.DF[m][row] = b_half16_clamp(df);
-      S.GANG[m][row] = fmaf(S.sf[NH + en][row], gda, par * S.sf[3 * NH + en][row] * gdb);
-      cc[en] = fmaf(df, df, cc[en]);
-      const float y = ylm(yi, g0.x, g0.y, g0.z);
-      ga[en] = fmaf(gda, y, ga[en]);
-      gr[en] = fmaf(gdb * par, y, gr[en]);
-    });
-  }
-  b_unroll_c<0, NH>([&](auto dc) {
-    constexpr int d = decltype(dc)::value;
-    if constexpr ((mask >> d) & 1u) {
-      constexpr int sl = b_oct_slot(W, d);
-      const int idx = (sl * NH + d) * TP_STR + row;
-      scr_cc[idx] = cc[d];
-      scr_ga[idx] = ga[d];
-      scr_gr[idx] = gr[d];
-    }
   });
 }
 
@@ -999,7 +742,7 @@ __global__ void __launch_bounds__(NTH, CTAS) bwd7_v4(B7Params p) {
         scr_gr = scr_ga + SCR_SZ;
       }
 
-      if constexpr ((M / NPW) == 6 && (M % NPW) == 0 && SF_F4 == NPW * 32) {
+      {
         const float4 sf_x = (tid < valid_f4) ? __ldcs(sp_tile + tid) : make_float4(0.f, 0.f, 0.f, 0.f);
         const int q_l = t * TP + lane;
         const bool rvalid = (q_l < P);
@@ -1054,44 +797,6 @@ __global__ void __launch_bounds__(NTH, CTAS) bwd7_v4(B7Params p) {
             default: b4_prod_ev_q6_p2<7>(S, ga_v, gb_v, lane); break;
           }
         }
-      } else {
-        for (int v = tid; v < SF_F4; v += NPW * 32) {
-          const float4 x = (v < valid_f4) ? __ldcs(sp_tile + v) : make_float4(0.f, 0.f, 0.f, 0.f);
-          const int row_s = v / NH, q4 = (v % NH) * 4;
-          S.sf[q4 + 0][row_s] = x.x; S.sf[q4 + 1][row_s] = x.y;
-          S.sf[q4 + 2][row_s] = x.z; S.sf[q4 + 3][row_s] = x.w;
-        }
-        bar_sync(BAR_P, NPW * 32);
-
-        const int q_l = t * TP + lane;
-        const bool rvalid = (q_l < P);
-        const int4 pi_l = rvalid ? p.PI[q_l] : make_int4(0, 0, -1, -1);
-        const float4 g0_l = rvalid ? p.PG[2 * q_l] : make_float4(1.f, 0.f, 0.f, 1.f);
-        if (warp == 0) {
-          S.pi[lane] = pi_l;
-          S.g0[lane] = g0_l;
-          S.g1[lane] = rvalid ? p.PG[2 * q_l + 1] : make_float4(0.f, 0.f, 1.f, 0.f);
-        }
-        if constexpr (NPW == 4) {
-          switch (warp) {
-            case 0: b4_prod_ev_quarter<0>(p, S, rvalid, pi_l, g0_l, scr_cc, scr_ga, scr_gr, lane); break;
-            case 1: b4_prod_ev_quarter<1>(p, S, rvalid, pi_l, g0_l, scr_cc, scr_ga, scr_gr, lane); break;
-            case 2: b4_prod_ev_quarter<2>(p, S, rvalid, pi_l, g0_l, scr_cc, scr_ga, scr_gr, lane); break;
-            default: b4_prod_ev_quarter<3>(p, S, rvalid, pi_l, g0_l, scr_cc, scr_ga, scr_gr, lane); break;
-          }
-        } else {
-          switch (warp) {
-            case 0: b4_prod_ev_octant<0>(p, S, rvalid, pi_l, g0_l, scr_cc, scr_ga, scr_gr, lane); break;
-            case 1: b4_prod_ev_octant<1>(p, S, rvalid, pi_l, g0_l, scr_cc, scr_ga, scr_gr, lane); break;
-            case 2: b4_prod_ev_octant<2>(p, S, rvalid, pi_l, g0_l, scr_cc, scr_ga, scr_gr, lane); break;
-            case 3: b4_prod_ev_octant<3>(p, S, rvalid, pi_l, g0_l, scr_cc, scr_ga, scr_gr, lane); break;
-            case 4: b4_prod_ev_octant<4>(p, S, rvalid, pi_l, g0_l, scr_cc, scr_ga, scr_gr, lane); break;
-            case 5: b4_prod_ev_octant<5>(p, S, rvalid, pi_l, g0_l, scr_cc, scr_ga, scr_gr, lane); break;
-            case 6: b4_prod_ev_octant<6>(p, S, rvalid, pi_l, g0_l, scr_cc, scr_ga, scr_gr, lane); break;
-            default: b4_prod_ev_octant<7>(p, S, rvalid, pi_l, g0_l, scr_cc, scr_ga, scr_gr, lane); break;
-          }
-        }
-        bar_sync(BAR_P, NPW * 32);
       }
 
       // Overlapped producer-side ga1/gar1 BEFORE cc_rd -> keeps gdx/v1 global loads 100% off consumer warps!
@@ -1117,7 +822,6 @@ __global__ void __launch_bounds__(NTH, CTAS) bwd7_v4(B7Params p) {
             const v1_t* vb0  = p.v1  + (size_t)pi0.y * F + h_off;
             const gx_t* gxb1 = p.gdx + (size_t)pi1.y * F + h_off;
             const v1_t* vb1  = p.v1  + (size_t)pi1.y * F + h_off;
-#if V16 && G16
 #pragma unroll
             for (int j = 0; j < NJ; ++j) {
               const int o0 = j * (TPH * 8);
@@ -1130,51 +834,18 @@ __global__ void __launch_bounds__(NTH, CTAS) bwd7_v4(B7Params p) {
               dot_h8_h8(ga, vb_0, da0); dot_h8_h8(gb_0, v_a, db0);
               dot_h8_h8(ga, vb_1, da1); dot_h8_h8(gb_1, v_a, db1);
             }
-#else
-#pragma unroll 1
-            for (int j = 0; j < NJ; ++j) {
-              const int o0 = j * (TPH * 8);
-              float g8[8], v8[8];
-              b_load_f8(gxa + o0, g8); b_load_f8(vb0 + o0, v8);
-#pragma unroll
-              for (int k = 0; k < 8; ++k) da0 = fmaf(g8[k], v8[k], da0);
-              b_load_f8(gxa + o0, g8); b_load_f8(vb1 + o0, v8);
-#pragma unroll
-              for (int k = 0; k < 8; ++k) da1 = fmaf(g8[k], v8[k], da1);
-              b_load_f8(gxb0 + o0, g8); b_load_f8(va + o0, v8);
-#pragma unroll
-              for (int k = 0; k < 8; ++k) db0 = fmaf(g8[k], v8[k], db0);
-              b_load_f8(gxb1 + o0, g8); b_load_f8(va + o0, v8);
-#pragma unroll
-              for (int k = 0; k < 8; ++k) db1 = fmaf(g8[k], v8[k], db1);
-            }
-#endif
           } else {
             auto do_one = [&](int4 pi, float& da, float& db) {
               const gx_t* gxa = p.gdx + (size_t)pi.x * F + h_off;
               const gx_t* gxb = p.gdx + (size_t)pi.y * F + h_off;
               const v1_t* va  = p.v1  + (size_t)pi.x * F + h_off;
               const v1_t* vb  = p.v1  + (size_t)pi.y * F + h_off;
-#if V16 && G16
 #pragma unroll
               for (int j = 0; j < NJ; ++j) {
                 const int o0 = j * (TPH * 8);
                 dot_h8_h8(__ldg(reinterpret_cast<const uint4*>(gxa + o0)), __ldg(reinterpret_cast<const uint4*>(vb + o0)), da);
                 dot_h8_h8(__ldg(reinterpret_cast<const uint4*>(gxb + o0)), __ldg(reinterpret_cast<const uint4*>(va + o0)), db);
               }
-#else
-#pragma unroll 1
-              for (int j = 0; j < NJ; ++j) {
-                const int o0 = j * (TPH * 8);
-                float g8[8], v8[8];
-                b_load_f8(gxa + o0, g8); b_load_f8(vb + o0, v8);
-#pragma unroll
-                for (int k = 0; k < 8; ++k) da = fmaf(g8[k], v8[k], da);
-                b_load_f8(gxb + o0, g8); b_load_f8(va + o0, v8);
-#pragma unroll
-                for (int k = 0; k < 8; ++k) db = fmaf(g8[k], v8[k], db);
-              }
-#endif
             };
             if (v0) do_one(pi0, da0, db0);
             if (v1) do_one(pi1, da1, db1);
@@ -1408,7 +1079,6 @@ __global__ void __launch_bounds__(NTH, CTAS) bwd7_v4(B7Params p) {
         };
         if constexpr ((RC / 4) >= 2 && (HU / 2) >= 2) {
           constexpr int H_MID = (HU / 2) / 2;
-#if RAD16_D == 2
           // Mixed precision: exact FP32 d0 + FP16 (d1, d2) -> 128B (exact 1 cache line!), 2 LDGs, 8 regs!
           auto emit_radm_d4 = [&](int off_c, float4 d0, uint4 u12) {
             const float2 d1a = __half22float2(*reinterpret_cast<const __half2*>(&u12.x));
@@ -1454,54 +1124,6 @@ __global__ void __launch_bounds__(NTH, CTAS) bwd7_v4(B7Params p) {
               zero_du4(off_c);
             }
           }
-#else
-          const int off_c0 = qt * 4;
-          float4 d0_0, d1_0, d2_0;
-          if (off_c0 < r_e) {
-            const float* dp = tab_d + t_base + off_c0;
-            d0_0 = __ldg(reinterpret_cast<const float4*>(dp + 0));
-            d1_0 = __ldg(reinterpret_cast<const float4*>(dp + 16));
-            d2_0 = __ldg(reinterpret_cast<const float4*>(dp + 32));
-          }
-#pragma unroll
-          for (int j = 0; j < H_MID; ++j) eval_sh_j(j);
-          if (off_c0 < r_e) {
-            store_du4(off_c0, fmaf(uu, fmaf(uu, d2_0.x, d1_0.x), d0_0.x), fmaf(uu, fmaf(uu, d2_0.y, d1_0.y), d0_0.y),
-                              fmaf(uu, fmaf(uu, d2_0.z, d1_0.z), d0_0.z), fmaf(uu, fmaf(uu, d2_0.w, d1_0.w), d0_0.w));
-          } else if (off_c0 < r_lim_p) {
-            zero_du4(off_c0);
-          }
-          const int off_c1 = NQ * 4 + qt * 4;
-          float4 d0_1, d1_1, d2_1;
-          if (off_c1 < r_e) {
-            const float* dp = tab_d + t_base + (off_c1 >> 4) * 48 + (off_c1 & 15);
-            d0_1 = __ldg(reinterpret_cast<const float4*>(dp + 0));
-            d1_1 = __ldg(reinterpret_cast<const float4*>(dp + 16));
-            d2_1 = __ldg(reinterpret_cast<const float4*>(dp + 32));
-          }
-#pragma unroll
-          for (int j = H_MID; j < HU / 2; ++j) eval_sh_j(j);
-          if (off_c1 < r_e) {
-            store_du4(off_c1, fmaf(uu, fmaf(uu, d2_1.x, d1_1.x), d0_1.x), fmaf(uu, fmaf(uu, d2_1.y, d1_1.y), d0_1.y),
-                              fmaf(uu, fmaf(uu, d2_1.z, d1_1.z), d0_1.z), fmaf(uu, fmaf(uu, d2_1.w, d1_1.w), d0_1.w));
-          } else if (off_c1 < r_lim_p) {
-            zero_du4(off_c1);
-          }
-#pragma unroll
-          for (int j = 2; j < RC / 4; ++j) {
-            const int off_c = j * (NQ * 4) + qt * 4;
-            if (off_c < r_e) {
-              const float* dp = tab_d + t_base + (off_c >> 4) * 48 + (off_c & 15);
-              const float4 d0 = __ldg(reinterpret_cast<const float4*>(dp + 0));
-              const float4 d1 = __ldg(reinterpret_cast<const float4*>(dp + 16));
-              const float4 d2 = __ldg(reinterpret_cast<const float4*>(dp + 32));
-              store_du4(off_c, fmaf(uu, fmaf(uu, d2.x, d1.x), d0.x), fmaf(uu, fmaf(uu, d2.y, d1.y), d0.y),
-                               fmaf(uu, fmaf(uu, d2.z, d1.z), d0.z), fmaf(uu, fmaf(uu, d2.w, d1.w), d0.w));
-            } else if (off_c < r_lim_p) {
-              zero_du4(off_c);
-            }
-          }
-#endif
         } else {
 #pragma unroll
           for (int j = 0; j < HU / 2; ++j) eval_sh_j(j);
@@ -1509,7 +1131,6 @@ __global__ void __launch_bounds__(NTH, CTAS) bwd7_v4(B7Params p) {
           for (int j = 0; j < RC / 4; ++j) {
             const int off_c = j * (NQ * 4) + qt * 4;
             if (off_c < r_e) {
-#if RAD16_D == 2
               const __half* dp = tab_d + t_base + (off_c >> 4) * 64;
               const int q4 = (off_c & 15) >> 2;
               const float4 d0 = __ldg(reinterpret_cast<const float4*>(dp + q4 * 8));
@@ -1520,14 +1141,6 @@ __global__ void __launch_bounds__(NTH, CTAS) bwd7_v4(B7Params p) {
               const float2 d2b = __half22float2(*reinterpret_cast<const __half2*>(&u12.w));
               store_du4(off_c, fmaf(uu, fmaf(uu, d2a.x, d1a.x), d0.x), fmaf(uu, fmaf(uu, d2a.y, d1a.y), d0.y),
                                fmaf(uu, fmaf(uu, d2b.x, d1b.x), d0.z), fmaf(uu, fmaf(uu, d2b.y, d1b.y), d0.w));
-#else
-              const float* dp = tab_d + t_base + (off_c >> 4) * 48 + (off_c & 15);
-              const float4 d0 = __ldg(reinterpret_cast<const float4*>(dp + 0));
-              const float4 d1 = __ldg(reinterpret_cast<const float4*>(dp + 16));
-              const float4 d2 = __ldg(reinterpret_cast<const float4*>(dp + 32));
-              store_du4(off_c, fmaf(uu, fmaf(uu, d2.x, d1.x), d0.x), fmaf(uu, fmaf(uu, d2.y, d1.y), d0.y),
-                               fmaf(uu, fmaf(uu, d2.z, d1.z), d0.z), fmaf(uu, fmaf(uu, d2.w, d1.w), d0.w));
-#endif
             } else if (off_c < r_lim_p) {
               zero_du4(off_c);
             }
@@ -2367,7 +1980,6 @@ __global__ void __launch_bounds__(NTH, CTAS) bwd7_v3(B7Params p) {
     const int cl = (NCH_B == 1) ? 0 : ch;
     const int qt = (NCH_B == 1) ? sub : (sub & 3);
     const bool need_deg = (NCH_B == 2) || (ch0 == 1);
-    const radf_t* uv = ch ? p.u2v : p.u1v;
     const radd_t* ud = ch ? p.u2d : p.u1d;
     constexpr int NQ = (NCH_B == 1) ? 8 : 4;
     constexpr int HU = SH / NQ, RC = R / NQ;
@@ -4249,10 +3861,9 @@ static ffi::Error B7Impl(cudaStream_t stream,
                          ffi::Buffer<QK_FFI_T> qk1, ffi::Buffer<V1_FFI_T> v1,
                          ffi::Buffer<QK_FFI_T> qk2, F32 ev, ffi::Buffer<GX_FFI_T> gdx, F32 gdev,
                          S32 PI, F32 PG, S32 off,
-                         ffi::Buffer<RADF_FFI_T> u1v, ffi::Buffer<RADD_FFI_T> u1d,
-                         ffi::Buffer<RADF_FFI_T> u2v, ffi::Buffer<RADD_FFI_T> u2d,
+                         ffi::Buffer<RADD_FFI_T> u1d, ffi::Buffer<RADD_FFI_T> u2d,
                          F32 wa1, F32 ba1, F32 wb1, F32 wa2, F32 ba2, F32 wb2,
-                         F32 vr1, F32 vr2, F32 cdeg, F32 scal, F32 par, F32 S_pair,
+                         F32 vr1, F32 vr2, F32 cdeg, F32 scal, F32 S_pair,
                          RF32 SC_pair, RF32 GFV_pair,
                          int64_t P, int64_t sh0, int64_t sh1, int64_t r0, int64_t r1) {
   B7Params p{reinterpret_cast<const qk_t*>(qk1.typed_data()), reinterpret_cast<const v1_t*>(v1.typed_data()),
@@ -4261,10 +3872,9 @@ static ffi::Error B7Impl(cudaStream_t stream,
              reinterpret_cast<const int4*>(PI.typed_data()), reinterpret_cast<const float4*>(PG.typed_data()),
              off.typed_data(),
              reinterpret_cast<const radd_t*>(u1d.typed_data()), reinterpret_cast<const radd_t*>(u2d.typed_data()),
-             reinterpret_cast<const radf_t*>(u1v.typed_data()), reinterpret_cast<const radf_t*>(u2v.typed_data()),
              wa1.typed_data(), ba1.typed_data(), wb1.typed_data(), wa2.typed_data(), ba2.typed_data(),
              wb2.typed_data(), vr1.typed_data(), vr2.typed_data(), cdeg.typed_data(), scal.typed_data(),
-             par.typed_data(), S_pair.typed_data(),
+             S_pair.typed_data(),
              SC_pair->typed_data(), GFV_pair->typed_data(), nullptr, nullptr, nullptr,
              (int)off.dimensions()[0] - 1, (int)P,
              {min(SH, max(4, ((int)sh0 + 3) & ~3)), min(SH, max(4, ((int)sh1 + 3) & ~3))},
@@ -4288,10 +3898,9 @@ SO3LR_FFI_HANDLER(BwdPair7, B7Impl,
     ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>()
         .Arg<ffi::Buffer<QK_FFI_T>>().Arg<ffi::Buffer<V1_FFI_T>>().Arg<ffi::Buffer<QK_FFI_T>>()
         .Arg<F32>().Arg<ffi::Buffer<GX_FFI_T>>().Arg<F32>().Arg<S32>().Arg<F32>().Arg<S32>()
-        .Arg<ffi::Buffer<RADF_FFI_T>>().Arg<ffi::Buffer<RADD_FFI_T>>()
-        .Arg<ffi::Buffer<RADF_FFI_T>>().Arg<ffi::Buffer<RADD_FFI_T>>()
+        .Arg<ffi::Buffer<RADD_FFI_T>>().Arg<ffi::Buffer<RADD_FFI_T>>()
         .Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>()
-        .Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>()
+        .Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>()
         .Ret<F32>().Ret<F32>().Attr<int64_t>("P")
         .Attr<int64_t>("sh0").Attr<int64_t>("sh1").Attr<int64_t>("r0").Attr<int64_t>("r1"));
 #else
@@ -4299,10 +3908,9 @@ static ffi::Error B7Impl(cudaStream_t stream,
                          ffi::Buffer<QK_FFI_T> qk1, ffi::Buffer<V1_FFI_T> v1,
                          ffi::Buffer<QK_FFI_T> qk2, F32 ev, ffi::Buffer<GX_FFI_T> gdx, F32 gdev,
                          S32 PI, F32 PG, S32 off,
-                         ffi::Buffer<RADF_FFI_T> u1v, ffi::Buffer<RADD_FFI_T> u1d,
-                         ffi::Buffer<RADF_FFI_T> u2v, ffi::Buffer<RADD_FFI_T> u2d,
+                         ffi::Buffer<RADD_FFI_T> u1d, ffi::Buffer<RADD_FFI_T> u2d,
                          F32 wa1, F32 ba1, F32 wb1, F32 wa2, F32 ba2, F32 wb2,
-                         F32 vr1, F32 vr2, F32 cdeg, F32 scal, F32 par, F32 S_pair,
+                         F32 vr1, F32 vr2, F32 cdeg, F32 scal, F32 S_pair,
                          RF32 SC_pair, RF32 GFV_pair,
                          int64_t P, int64_t sh0, int64_t sh1, int64_t r0, int64_t r1) {
   B7Params p{reinterpret_cast<const qk_t*>(qk1.typed_data()), reinterpret_cast<const v1_t*>(v1.typed_data()),
@@ -4311,10 +3919,9 @@ static ffi::Error B7Impl(cudaStream_t stream,
              reinterpret_cast<const int4*>(PI.typed_data()), reinterpret_cast<const float4*>(PG.typed_data()),
              off.typed_data(),
              reinterpret_cast<const radd_t*>(u1d.typed_data()), reinterpret_cast<const radd_t*>(u2d.typed_data()),
-             reinterpret_cast<const radf_t*>(u1v.typed_data()), reinterpret_cast<const radf_t*>(u2v.typed_data()),
              wa1.typed_data(), ba1.typed_data(), wb1.typed_data(), wa2.typed_data(), ba2.typed_data(),
              wb2.typed_data(), vr1.typed_data(), vr2.typed_data(), cdeg.typed_data(), scal.typed_data(),
-             par.typed_data(), S_pair.typed_data(),
+             S_pair.typed_data(),
              SC_pair->typed_data(), GFV_pair->typed_data(), nullptr, nullptr, nullptr,
              (int)off.dimensions()[0] - 1, (int)P,
              {min(SH, max(4, ((int)sh0 + 3) & ~3)), min(SH, max(4, ((int)sh1 + 3) & ~3))},
@@ -4346,10 +3953,9 @@ SO3LR_FFI_HANDLER(BwdPair7, B7Impl,
     ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>()
         .Arg<ffi::Buffer<QK_FFI_T>>().Arg<ffi::Buffer<V1_FFI_T>>().Arg<ffi::Buffer<QK_FFI_T>>()
         .Arg<F32>().Arg<ffi::Buffer<GX_FFI_T>>().Arg<F32>().Arg<S32>().Arg<F32>().Arg<S32>()
-        .Arg<ffi::Buffer<RADF_FFI_T>>().Arg<ffi::Buffer<RADD_FFI_T>>()
-        .Arg<ffi::Buffer<RADF_FFI_T>>().Arg<ffi::Buffer<RADD_FFI_T>>()
+        .Arg<ffi::Buffer<RADD_FFI_T>>().Arg<ffi::Buffer<RADD_FFI_T>>()
         .Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>()
-        .Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>()
+        .Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>()
         .Ret<F32>().Ret<F32>().Attr<int64_t>("P")
         .Attr<int64_t>("sh0").Attr<int64_t>("sh1").Attr<int64_t>("r0").Attr<int64_t>("r1"));
 #endif

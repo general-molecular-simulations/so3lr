@@ -122,14 +122,6 @@ __device__ __forceinline__ void mma_tf32(float c[4], const uint32_t a[4], uint32
       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 
-__device__ __forceinline__ void mma_tf32_4(float4& d, const uint32_t a[4], uint32_t b0, uint32_t b1) {
-  asm volatile(
-      "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
-      "{%0,%1,%2,%3};\n"
-      : "+f"(d.x), "+f"(d.y), "+f"(d.z), "+f"(d.w)
-      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
-}
-
 __device__ __forceinline__ void ldm_a_f32(uint32_t a[4], const float* base, int stride, int lane) {
   const float* p = base + ((lane & 7) + ((lane >> 4) << 3)) * stride + ((lane >> 3) & 1) * 4;
   uint32_t r0, r1, r2, r3;
@@ -230,13 +222,6 @@ constexpr int PKT = PF / 16;     // 8 K-tiles (m16n8k16)
 constexpr int PSTR = PF + 8;     // 136 halfs (272 B -> 16B aligned, bank-conflict-free)
 constexpr int PND = 4;
 constexpr int PM = 24;
-#ifndef POST_V2_NW
-#define POST_V2_NW 8
-#endif
-constexpr int PNW_V2 = POST_V2_NW;  // 8 warps = 128 rows/tile (or 12 warps = 192 rows/tile <= 222 KB SMEM)
-constexpr int PBT_V2 = PNW_V2 * 16;
-constexpr int PNW_HF = (PNW_V2 > 8) ? 8 : PNW_V2;  // HeadsFwd has sm_hp -> max 8 warps (218 KB)
-constexpr int PBT_HF = PNW_HF * 16;
 constexpr int PNW_F = 8;            // legacy post_fwd (8 warps = 128 rows/tile)
 constexpr int PBT_F = PNW_F * 16;
 constexpr int PNW_B = 6;         // 6 warps = 96 rows/tile -> ~217 KB SMEM
@@ -1516,27 +1501,11 @@ static ffi::Error FusedPostBwdSavedG16Impl(
 }
 
 // ===================================================================================== //
-// 1b. L1-Streamed FusedPostFwdV2 / FusedPostBwdV2 & FusedHeadsFwd / FusedHeadsBwd (F=128)
+// 1b. L1/SMEM FusedPostFwdV2 / FusedPostBwdV2 & FusedHeadsFwd / FusedHeadsBwd (F=128, FP16x3)
 //     Both W_hi and W_lo are pre-packed into coalesced MMA-native [kt, nt_pair, 32, uint4]
-//     and streamed from the GPU L1 / L2 cache with ZERO W_hi in SMEM ->
-//     42 KB SMEM/CTA = 3 CTAs/SM (12 warps/SM)!
-//     Supports both FP16x3 (USE_TF32=false, fast) and TF32x3 (USE_TF32=true, strict)!
+//     and streamed from L1/L2 (or SMEM-pinned for n > 2048 where shared memory allows).
 // ===================================================================================== //
-template <bool USE_TF32>
-__device__ __forceinline__ void store_acc_wb_l1(WarpBuf128& wb, int g, int tig, const Acc16& c) {
-  if constexpr (USE_TF32) {
-    for_acc16(c, [&](int nt, const float4& v) {
-      const int col = nt * 8 + 2 * tig;
-      *reinterpret_cast<float2*>(&wb.f[g][col]) = make_float2(v.x, v.y);
-      *reinterpret_cast<float2*>(&wb.f[g + 8][col]) = make_float2(v.z, v.w);
-    });
-    __syncwarp();
-  } else {
-    store_acc_wb<true>(wb, g, tig, c);
-  }
-}
-
-template <bool USE_TF32, bool FULL_CLO = false, bool ACCUM = false, bool SMEM_HI = false, bool SMEM_LO = false>
+template <bool FULL_CLO = false, bool ACCUM = false, bool SMEM_HI = false, bool SMEM_LO = false>
 __device__ __forceinline__ void mm_l1_f128(
     Acc16& out, const WarpBuf128& wb, const void* __restrict__ W_hi_ptr,
     const void* __restrict__ W_lo_ptr, int lane) {
@@ -1545,36 +1514,6 @@ __device__ __forceinline__ void mm_l1_f128(
   }
   const uint4* whi_base = reinterpret_cast<const uint4*>(W_hi_ptr) + lane;
   const uint4* wlo_base = reinterpret_cast<const uint4*>(W_lo_ptr) + lane;
-  if constexpr (USE_TF32) {
-    constexpr int PKT_T = PF / 8;
-#pragma unroll 1
-    for (int kt = 0; kt < PKT_T; ++kt) {
-      uint32_t araw[4], ahi[4], alo[4];
-      ldm_a_f32(araw, &wb.f[0][kt * 8], PSTR, lane);
-#pragma unroll
-      for (int i = 0; i < 4; ++i) {
-        const float f = __uint_as_float(araw[i]);
-        ahi[i] = tf32(f);
-        alo[i] = tlo(f - __uint_as_float(ahi[i]));
-      }
-      const uint4* whi_kt = whi_base + kt * (8 * 32);
-      const uint4* wlo_kt = wlo_base + kt * (8 * 32);
-      uint4 bh_cur = __ldg(whi_kt), bl_cur = __ldg(wlo_kt);
-      auto sp = [&](int j, float4& o0, float4& o1) {
-        const uint4 bh_nxt = (j + 1 < 8) ? __ldg(whi_kt + (j + 1) * 32) : bh_cur;
-        const uint4 bl_nxt = (j + 1 < 8) ? __ldg(wlo_kt + (j + 1) * 32) : bl_cur;
-        mma_tf32_4(o0, ahi, bh_cur.x, bh_cur.y); mma_tf32_4(o1, ahi, bh_cur.z, bh_cur.w);
-        mma_tf32_4(o0, ahi, bl_cur.x, bl_cur.y); mma_tf32_4(o1, ahi, bl_cur.z, bl_cur.w);
-        mma_tf32_4(o0, alo, bh_cur.x, bh_cur.y); mma_tf32_4(o1, alo, bh_cur.z, bh_cur.w);
-        bh_cur = bh_nxt; bl_cur = bl_nxt;
-      };
-      sp(0, out.v0,  out.v1);  sp(1, out.v2,  out.v3);
-      sp(2, out.v4,  out.v5);  sp(3, out.v6,  out.v7);
-      sp(4, out.v8,  out.v9);  sp(5, out.v10, out.v11);
-      sp(6, out.v12, out.v13); sp(7, out.v14, out.v15);
-    }
-    return;
-  }
   if constexpr (FULL_CLO) {
     Acc16 clo;
     for_acc16(clo, [&](int, float4& v) { v = make_float4(0.f, 0.f, 0.f, 0.f); });
@@ -1676,9 +1615,6 @@ struct PostBwdV2SmemT {
   int mdeg[PM];
 };
 
-using PostFwdV2Smem = PostFwdV2SmemT<4>;
-using PostBwdV2Smem = PostBwdV2SmemT<4>;
-
 template <int NTH, bool LOAD_FWD_BIAS, bool SKIP_WXS, typename SmT>
 __device__ __forceinline__ void load_post_v2_once(SmT& sm, const PostV2Params& p, int tid) {
   for (int i = tid; i < PF; i += NTH) {
@@ -1704,10 +1640,10 @@ __device__ __forceinline__ void load_post_v2_once(SmT& sm, const PostV2Params& p
   __syncthreads();
 }
 
-template <bool USE_TF32, bool SKIP_WXS, bool FUSE_XIN, int PNW = 4, bool SMEM_W = false>
+template <bool SKIP_WXS, bool FUSE_XIN, int PNW = 4, bool SMEM_W = false>
 __global__ void __launch_bounds__(PNW * 32, SMEM_W ? 1 : (PNW == 2 ? 4 : 2)) fused_post_fwd_v2_f128(PostV2Params p) {
   constexpr int PBT = PNW * 16;
-  constexpr size_t MAT_B = (size_t)PF * PF * (USE_TF32 ? sizeof(float) : sizeof(__half));
+  constexpr size_t MAT_B = (size_t)PF * PF * sizeof(__half);
   constexpr size_t W_OFF = align128(sizeof(PostFwdV2SmemT<PNW>));
   constexpr int N_HI = SKIP_WXS ? 2 : 3;
   extern __shared__ uint8_t raw[];
@@ -1781,10 +1717,10 @@ __global__ void __launch_bounds__(PNW * 32, SMEM_W ? 1 : (PNW == 2 ? 4 : 2)) fus
       if (v0) p.ir_out[r0] = ln1_ir0;
       if (v1) p.ir_out[r1] = ln1_ir1;
     }
-    store_acc_wb_l1<USE_TF32>(wb, g, tig, c);
+    store_acc_wb<true>(wb, g, tig, c);
 
     // 1. z1 = h0 @ W1 + b1 -> coalesced FP32 z1_out (__stcs), h1 = silu(z1) -> wb
-    mm_l1_f128<USE_TF32, false, false, SMEM_W, SMEM_W>(c, wb, whi + 0 * MAT_B, wlo + 0 * MAT_B, lane);
+    mm_l1_f128<false, false, SMEM_W, SMEM_W>(c, wb, whi + 0 * MAT_B, wlo + 0 * MAT_B, lane);
     for_acc16(c, [&](int nt, float4& v) {
       const float2 b = *reinterpret_cast<const float2*>(&sm.b1[nt * 8 + 2 * tig]);
       v = make_float4(v.x + b.x, v.y + b.y, v.z + b.x, v.w + b.y);
@@ -1793,10 +1729,10 @@ __global__ void __launch_bounds__(PNW * 32, SMEM_W ? 1 : (PNW == 2 ? 4 : 2)) fus
     for_acc16(c, [&](int, float4& v) {
       v = make_float4(silu_f(v.x), silu_f(v.y), silu_f(v.z), silu_f(v.w));
     });
-    store_acc_wb_l1<USE_TF32>(wb, g, tig, c);
+    store_acc_wb<true>(wb, g, tig, c);
 
     // 2. x_mlp = h1 @ W2 + b2 + x_n1
-    mm_l1_f128<USE_TF32, false, false, SMEM_W, SMEM_W>(c, wb, whi + 1 * MAT_B, wlo + 1 * MAT_B, lane);
+    mm_l1_f128<false, false, SMEM_W, SMEM_W>(c, wb, whi + 1 * MAT_B, wlo + 1 * MAT_B, lane);
     for_acc16_2_mut(c, res_acc, [&](int nt, float4& v, float4& xn) {
       const float2 b = *reinterpret_cast<const float2*>(&sm.b2[nt * 8 + 2 * tig]);
       v.x += b.x + xn.x; v.y += b.y + xn.y;
@@ -1832,8 +1768,8 @@ __global__ void __launch_bounds__(PNW * 32, SMEM_W ? 1 : (PNW == 2 ? 4 : 2)) fus
         if (v1) write_ev(r1, lr1);
       }
 
-      store_acc_wb_l1<USE_TF32>(wb, g, tig, c);
-      mm_l1_f128<USE_TF32, false, false, SMEM_W, false>(c, wb, whi + 2 * MAT_B, wlo_g + 2 * MAT_B, lane);
+      store_acc_wb<true>(wb, g, tig, c);
+      mm_l1_f128<false, false, SMEM_W, false>(c, wb, whi + 2 * MAT_B, wlo_g + 2 * MAT_B, lane);
       {
         const float l0_00 = sm.l0[lr0][0], l0_01 = sm.l0[lr0][1], l0_02 = sm.l0[lr0][2], l0_03 = sm.l0[lr0][3];
         const float l0_10 = sm.l0[lr1][0], l0_11 = sm.l0[lr1][1], l0_12 = sm.l0[lr1][2], l0_13 = sm.l0[lr1][3];
@@ -1867,10 +1803,10 @@ __global__ void __launch_bounds__(PNW * 32, SMEM_W ? 1 : (PNW == 2 ? 4 : 2)) fus
   }
 }
 
-template <bool USE_TF32, bool SKIP_WXS, bool G16_OUT = false, int PNW = 4, bool SMEM_W = false>
+template <bool SKIP_WXS, bool G16_OUT = false, int PNW = 4, bool SMEM_W = false>
 __global__ void __launch_bounds__(PNW * 32, SMEM_W ? 1 : (PNW == 2 ? 4 : 2)) fused_post_bwd_v2_f128(PostV2Params p) {
   constexpr int PBT = PNW * 16;
-  constexpr size_t MAT_B = (size_t)PF * PF * (USE_TF32 ? sizeof(float) : sizeof(__half));
+  constexpr size_t MAT_B = (size_t)PF * PF * sizeof(__half);
   constexpr size_t W_OFF = align128(sizeof(PostBwdV2SmemT<PNW>));
   constexpr int N_HI = SKIP_WXS ? 2 : 3;
   extern __shared__ uint8_t raw[];
@@ -1921,7 +1857,7 @@ __global__ void __launch_bounds__(PNW * 32, SMEM_W ? 1 : (PNW == 2 ? 4 : 2)) fus
       }
       load_acc_coalesced(c, wb, p.gx_out, base_row, p.n, lane, g, tig);
       xm_acc = c;
-      store_acc_wb_l1<USE_TF32>(wb, g, tig, c);
+      store_acc_wb<true>(wb, g, tig, c);
     } else {
       if (tig == 0) {
         const float4 e0 = v0 ? __ldg(reinterpret_cast<const float4*>(p.eu_in + (size_t)r0 * PND)) : make_float4(0.f, 0.f, 0.f, 0.f);
@@ -2011,8 +1947,8 @@ __global__ void __launch_bounds__(PNW * 32, SMEM_W ? 1 : (PNW == 2 ? 4 : 2)) fus
       }
 
       xm_acc = c;
-      store_acc_wb_l1<USE_TF32>(wb, g, tig, c);
-      mm_l1_f128<USE_TF32, false, false, SMEM_W, false>(c, wb, whi_b + 2 * MAT_B, wlo_bg + 2 * MAT_B, lane);
+      store_acc_wb<true>(wb, g, tig, c);
+      mm_l1_f128<false, false, SMEM_W, false>(c, wb, whi_b + 2 * MAT_B, wlo_bg + 2 * MAT_B, lane);
       const float ge00 = sm.geu[lr0][0], ge01 = sm.geu[lr0][1], ge02 = sm.geu[lr0][2], ge03 = sm.geu[lr0][3];
       const float ge10 = sm.geu[lr1][0], ge11 = sm.geu[lr1][1], ge12 = sm.geu[lr1][2], ge13 = sm.geu[lr1][3];
       for_acc16_2(c, xm_acc, [&](int nt, float4& v, const float4& gp) {
@@ -2025,10 +1961,10 @@ __global__ void __launch_bounds__(PNW * 32, SMEM_W ? 1 : (PNW == 2 ? 4 : 2)) fus
       });
       xm_acc = c;
       __syncwarp();
-      store_acc_wb_l1<USE_TF32>(wb, g, tig, c);
+      store_acc_wb<true>(wb, g, tig, c);
     }
     // 2. g_z1 = (g_x_mlp @ W2.T) * dsilu(z1_in)
-    mm_l1_f128<USE_TF32, false, false, SMEM_W, SMEM_W>(c, wb, whi_b + 1 * MAT_B, wlo_b + 1 * MAT_B, lane);
+    mm_l1_f128<false, false, SMEM_W, SMEM_W>(c, wb, whi_b + 1 * MAT_B, wlo_b + 1 * MAT_B, lane);
     stage_f4_to_wb(wb, p.z1_in, base_row, p.n, lane);
     for_acc16(c, [&](int nt, float4& v) {
       const int col = nt * 8 + 2 * tig;
@@ -2037,10 +1973,10 @@ __global__ void __launch_bounds__(PNW * 32, SMEM_W ? 1 : (PNW == 2 ? 4 : 2)) fus
       v = make_float4(v.x * dsilu_f(z0.x), v.y * dsilu_f(z0.y), v.z * dsilu_f(z1.x), v.w * dsilu_f(z1.y));
     });
     __syncwarp();
-    store_acc_wb_l1<USE_TF32>(wb, g, tig, c);
+    store_acc_wb<true>(wb, g, tig, c);
 
     // 3. g_x_n1 = g_x_mlp + (g_z1 @ W1.T) * dsilu(x1 * ir) -> RMSNorm bwd -> coalesced y_x (+ optional y_x16)
-    mm_l1_f128<USE_TF32, false, false, SMEM_W, SMEM_W>(c, wb, whi_b + 0 * MAT_B, wlo_b + 0 * MAT_B, lane);
+    mm_l1_f128<false, false, SMEM_W, SMEM_W>(c, wb, whi_b + 0 * MAT_B, wlo_b + 0 * MAT_B, lane);
     stage_f4_to_wb(wb, p.x1, base_row, p.n, lane);
     const float ln1_ir0 = v0 ? __ldg(p.ir_in + r0) : 1.f;
     const float ln1_ir1 = v1 ? __ldg(p.ir_in + r1) : 1.f;
@@ -2080,9 +2016,6 @@ struct HeadsFwdSmemT : HeadsSmemT<PNW> {
   float sm_hp[PNW][8][PSTR];
 };
 
-using HeadsSmem = HeadsSmemT<4>;
-using HeadsFwdSmem = HeadsFwdSmemT<4>;
-
 struct HeadsFwdParams {
   const float *__restrict__ x_mlp, *__restrict__ l0;
   const int *__restrict__ z;
@@ -2118,10 +2051,10 @@ __device__ __forceinline__ void load_heads_once(
   __syncthreads();
 }
 
-template <bool USE_TF32, int PNW = 4, bool SMEM_W = false>
+template <int PNW = 4, bool SMEM_W = false>
 __global__ void __launch_bounds__(PNW * 32, SMEM_W ? 1 : (PNW == 2 ? 4 : 2)) fused_heads_fwd_f128(HeadsFwdParams p) {
   constexpr int PBT = PNW * 16;
-  constexpr size_t MAT_B = (size_t)PF * PF * (USE_TF32 ? sizeof(float) : sizeof(__half));
+  constexpr size_t MAT_B = (size_t)PF * PF * sizeof(__half);
   constexpr size_t W_OFF = align128(sizeof(HeadsFwdSmemT<PNW>));
   extern __shared__ uint8_t raw[];
   auto& sm = *reinterpret_cast<HeadsFwdSmemT<PNW>*>(raw);
@@ -2152,15 +2085,11 @@ __global__ void __launch_bounds__(PNW * 32, SMEM_W ? 1 : (PNW == 2 ? 4 : 2)) fus
       const int gr = base_row + r;
       const float4 v = (gr < p.n) ? __ldg(reinterpret_cast<const float4*>(p.x_mlp + (size_t)gr * PF + c4))
                                   : make_float4(0.f, 0.f, 0.f, 0.f);
-      if constexpr (USE_TF32) {
-        *reinterpret_cast<float4*>(&wb.f[r][c4]) = v;
-      } else {
-        uint32_t h0, l0, h1, l1;
-        split_f16x2(v.x, v.y, h0, l0);
-        split_f16x2(v.z, v.w, h1, l1);
-        *reinterpret_cast<uint2*>(&wb.hi[r][c4]) = make_uint2(h0, h1);
-        *reinterpret_cast<uint2*>(&wb.lo[r][c4]) = make_uint2(l0, l1);
-      }
+      uint32_t h0, l0, h1, l1;
+      split_f16x2(v.x, v.y, h0, l0);
+      split_f16x2(v.z, v.w, h1, l1);
+      *reinterpret_cast<uint2*>(&wb.hi[r][c4]) = make_uint2(h0, h1);
+      *reinterpret_cast<uint2*>(&wb.lo[r][c4]) = make_uint2(l0, l1);
     }
     __syncwarp();
 
@@ -2179,7 +2108,7 @@ __global__ void __launch_bounds__(PNW * 32, SMEM_W ? 1 : (PNW == 2 ? 4 : 2)) fus
 
     Acc16 c;
     // Block 0: Energy head (128) — FULL_CLO=true (0 spills!)
-    mm_l1_f128<USE_TF32, true, false, SMEM_W, SMEM_W>(c, wb, whi + 0 * MAT_B, wlo + 0 * MAT_B, lane);
+    mm_l1_f128<true, false, SMEM_W, SMEM_W>(c, wb, whi + 0 * MAT_B, wlo + 0 * MAT_B, lane);
     float ae0 = 0.f, ae1 = 0.f;
     for_acc16(c, [&](int nt, float4& v) {
       const int col_l = nt * 8 + 2 * tig, col = col_l;
@@ -2210,7 +2139,7 @@ __global__ void __launch_bounds__(PNW * 32, SMEM_W ? 1 : (PNW == 2 ? 4 : 2)) fus
     }
 
     // Block 1: Charge head (128)
-    mm_l1_f128<USE_TF32, true, false, SMEM_W, SMEM_W>(c, wb, whi + 1 * MAT_B, wlo + 1 * MAT_B, lane);
+    mm_l1_f128<true, false, SMEM_W, SMEM_W>(c, wb, whi + 1 * MAT_B, wlo + 1 * MAT_B, lane);
     float aq0 = 0.f, aq1 = 0.f;
     for_acc16(c, [&](int nt, float4& v) {
       const int col_l = nt * 8 + 2 * tig, col = PF + col_l;
@@ -2241,7 +2170,7 @@ __global__ void __launch_bounds__(PNW * 32, SMEM_W ? 1 : (PNW == 2 ? 4 : 2)) fus
     }
 
     // Block 2: Hirshfeld a0 (64) + c6 (64)
-    mm_l1_f128<USE_TF32, true, false, SMEM_W, false>(c, wb, whi + 2 * MAT_B, wlo_g + 2 * MAT_B, lane);
+    mm_l1_f128<true, false, SMEM_W, false>(c, wb, whi + 2 * MAT_B, wlo_g + 2 * MAT_B, lane);
     float aa0 = 0.f, aa1 = 0.f, ac0 = 0.f, ac1 = 0.f;
     for_acc16(c, [&](int nt, float4& v) {
       const int col_l = nt * 8 + 2 * tig, col = 2 * PF + col_l;
@@ -2283,10 +2212,10 @@ __global__ void __launch_bounds__(PNW * 32, SMEM_W ? 1 : (PNW == 2 ? 4 : 2)) fus
   }
 }
 
-template <bool USE_TF32, int PNW = 4, bool SMEM_W = false>
+template <int PNW = 4, bool SMEM_W = false>
 __global__ void __launch_bounds__(PNW * 32, SMEM_W ? 1 : (PNW == 2 ? 4 : 2)) fused_heads_bwd_f128(HeadsBwdParams p) {
   constexpr int PBT = PNW * 16;
-  constexpr size_t MAT_B = (size_t)PF * PF * (USE_TF32 ? sizeof(float) : sizeof(__half));
+  constexpr size_t MAT_B = (size_t)PF * PF * sizeof(__half);
   constexpr size_t W_OFF = align128(sizeof(HeadsSmemT<PNW>));
   extern __shared__ uint8_t raw[];
   auto& sm = *reinterpret_cast<HeadsSmemT<PNW>*>(raw);
@@ -2347,32 +2276,27 @@ __global__ void __launch_bounds__(PNW * 32, SMEM_W ? 1 : (PNW == 2 ? 4 : 2)) fus
       for (int nt = 0; nt < 16; ++nt) {
         const int col_l = nt * 8 + 2 * tig;
         const float4 v = gbuf[nt];
-        if constexpr (USE_TF32) {
-          *reinterpret_cast<float2*>(&wb.f[g][col_l]) = make_float2(v.x, v.y);
-          *reinterpret_cast<float2*>(&wb.f[g + 8][col_l]) = make_float2(v.z, v.w);
-        } else {
-          uint32_t h0, l0, h1, l1;
-          split_f16x2(v.x, v.y, h0, l0);
-          split_f16x2(v.z, v.w, h1, l1);
-          *reinterpret_cast<uint32_t*>(&wb.hi[g][col_l]) = h0;
-          *reinterpret_cast<uint32_t*>(&wb.lo[g][col_l]) = l0;
-          *reinterpret_cast<uint32_t*>(&wb.hi[g + 8][col_l]) = h1;
-          *reinterpret_cast<uint32_t*>(&wb.lo[g + 8][col_l]) = l1;
-        }
+        uint32_t h0, l0, h1, l1;
+        split_f16x2(v.x, v.y, h0, l0);
+        split_f16x2(v.z, v.w, h1, l1);
+        *reinterpret_cast<uint32_t*>(&wb.hi[g][col_l]) = h0;
+        *reinterpret_cast<uint32_t*>(&wb.lo[g][col_l]) = l0;
+        *reinterpret_cast<uint32_t*>(&wb.hi[g + 8][col_l]) = h1;
+        *reinterpret_cast<uint32_t*>(&wb.lo[g + 8][col_l]) = l1;
       }
       __syncwarp();
     };
 
     Acc16 gx_acc;
     prep_block(0, me0, me1, me0, me1);
-    mm_l1_f128<USE_TF32, true, false, SMEM_W, SMEM_W>(gx_acc, wb, whi_b + 0 * MAT_B, wlo_b + 0 * MAT_B, lane);
+    mm_l1_f128<true, false, SMEM_W, SMEM_W>(gx_acc, wb, whi_b + 0 * MAT_B, wlo_b + 0 * MAT_B, lane);
 
     prep_block(1, mq0, mq1, mq0, mq1);
-    mm_l1_f128<USE_TF32, true, true, SMEM_W, SMEM_W>(gx_acc, wb, whi_b + 1 * MAT_B, wlo_b + 1 * MAT_B, lane);
+    mm_l1_f128<true, true, SMEM_W, SMEM_W>(gx_acc, wb, whi_b + 1 * MAT_B, wlo_b + 1 * MAT_B, lane);
 
     if (p.do_disp) {
       prep_block(2, ma0, ma1, mc0, mc1);
-      mm_l1_f128<USE_TF32, true, true, SMEM_W, false>(gx_acc, wb, whi_b + 2 * MAT_B, wlo_bg + 2 * MAT_B, lane);
+      mm_l1_f128<true, true, SMEM_W, false>(gx_acc, wb, whi_b + 2 * MAT_B, wlo_bg + 2 * MAT_B, lane);
     }
     store_acc_coalesced(gx_acc, wb, p.gx_mlp, base_row, p.n, lane, g, tig);
 
@@ -2385,9 +2309,8 @@ __global__ void __launch_bounds__(PNW * 32, SMEM_W ? 1 : (PNW == 2 ? 4 : 2)) fus
   }
 }
 
-template <bool USE_TF32, typename WBuf = typename std::conditional<USE_TF32, F32, F16Buf>::type>
 static ffi::Error FusedPostFwdV2Impl(
-    cudaStream_t stream, F32 x1, F32 ev1, WBuf W_hi, WBuf W_lo, F32 b1, F32 b2, F32 Wex, F32 bex,
+    cudaStream_t stream, F32 x1, F32 ev1, F16Buf W_hi, F16Buf W_lo, F32 b1, F32 b2, F32 Wex, F32 bex,
     S32 mdeg, F32 cdeg, S32 elem, F32 x0_tab,
     RF32 y_x, RF32 y_ev, RF32 z1_out, RF32 eu_out, RF32 l0_out, RF32 ir_out,
     int64_t skip_wxs, int64_t fuse_xin, double res_lam, double x0_lam) {
@@ -2402,36 +2325,33 @@ static ffi::Error FusedPostFwdV2Impl(
                  (int)x1.dimensions()[0], (float)res_lam, (float)x0_lam};
   if (p.n <= 0) return ffi::Error::Success();
   const int nsm = num_sms();
-  if constexpr (!USE_TF32) {
-    const size_t smem_w = align128(sizeof(PostFwdV2SmemT<6>)) + (size_t)(skip_wxs ? 4 : 5) * PF * PF * sizeof(__half);
-    if (p.n > 2048 && (size_t)max_smem_optin() >= smem_w) {
-      const int grid = min(nsm, (p.n + 95) / 96);
-      if (skip_wxs) fused_post_fwd_v2_f128<false, true, false, 6, true><<<grid, 6 * 32, smem_w, stream>>>(p);
-      else if (fuse_xin) fused_post_fwd_v2_f128<false, false, true, 6, true><<<grid, 6 * 32, smem_w, stream>>>(p);
-      else fused_post_fwd_v2_f128<false, false, false, 6, true><<<grid, 6 * 32, smem_w, stream>>>(p);
-      return launch_status();
-    }
+  const size_t smem_w = align128(sizeof(PostFwdV2SmemT<6>)) + (size_t)(skip_wxs ? 4 : 5) * PF * PF * sizeof(__half);
+  if (p.n > 2048 && (size_t)max_smem_optin() >= smem_w) {
+    const int grid = min(nsm, (p.n + 95) / 96);
+    if (skip_wxs) fused_post_fwd_v2_f128<true, false, 6, true><<<grid, 6 * 32, smem_w, stream>>>(p);
+    else if (fuse_xin) fused_post_fwd_v2_f128<false, true, 6, true><<<grid, 6 * 32, smem_w, stream>>>(p);
+    else fused_post_fwd_v2_f128<false, false, 6, true><<<grid, 6 * 32, smem_w, stream>>>(p);
+    return launch_status();
   }
   if (p.n <= 8192) {
     constexpr size_t smem = sizeof(PostFwdV2SmemT<2>);
     const int grid = min(4 * nsm, (p.n + 31) / 32);
-    if (skip_wxs) fused_post_fwd_v2_f128<USE_TF32, true, false, 2><<<grid, 2 * 32, smem, stream>>>(p);
-    else if (fuse_xin) fused_post_fwd_v2_f128<USE_TF32, false, true, 2><<<grid, 2 * 32, smem, stream>>>(p);
-    else fused_post_fwd_v2_f128<USE_TF32, false, false, 2><<<grid, 2 * 32, smem, stream>>>(p);
+    if (skip_wxs) fused_post_fwd_v2_f128<true, false, 2><<<grid, 2 * 32, smem, stream>>>(p);
+    else if (fuse_xin) fused_post_fwd_v2_f128<false, true, 2><<<grid, 2 * 32, smem, stream>>>(p);
+    else fused_post_fwd_v2_f128<false, false, 2><<<grid, 2 * 32, smem, stream>>>(p);
   } else {
     constexpr size_t smem = sizeof(PostFwdV2SmemT<4>);
     const int grid = min(2 * nsm, (p.n + 63) / 64);
-    if (skip_wxs) fused_post_fwd_v2_f128<USE_TF32, true, false, 4><<<grid, 4 * 32, smem, stream>>>(p);
-    else if (fuse_xin) fused_post_fwd_v2_f128<USE_TF32, false, true, 4><<<grid, 4 * 32, smem, stream>>>(p);
-    else fused_post_fwd_v2_f128<USE_TF32, false, false, 4><<<grid, 4 * 32, smem, stream>>>(p);
+    if (skip_wxs) fused_post_fwd_v2_f128<true, false, 4><<<grid, 4 * 32, smem, stream>>>(p);
+    else if (fuse_xin) fused_post_fwd_v2_f128<false, true, 4><<<grid, 4 * 32, smem, stream>>>(p);
+    else fused_post_fwd_v2_f128<false, false, 4><<<grid, 4 * 32, smem, stream>>>(p);
   }
   return launch_status();
 }
 
-template <bool USE_TF32, typename WBuf = typename std::conditional<USE_TF32, F32, F16Buf>::type>
 static ffi::Error FusedPostBwdV2Impl(
     cudaStream_t stream, F32 x1, F32 ev1, F32 gx_out, F32 gev_out, F32 z1_in, F32 eu_in, F32 ir_in,
-    WBuf W_hi, WBuf W_lo, F32 Wex, S32 mdeg, F32 cdeg,
+    F16Buf W_hi, F16Buf W_lo, F32 Wex, S32 mdeg, F32 cdeg,
     RF32 y_x, RF32 y_ev, int64_t skip_wxs, double res_scale) {
   PostV2Params p{x1.typed_data(), ev1.typed_data(), gx_out.typed_data(), gev_out.typed_data(),
                  z1_in.typed_data(), eu_in.typed_data(), ir_in.typed_data(),
@@ -2442,33 +2362,30 @@ static ffi::Error FusedPostBwdV2Impl(
                  (int)x1.dimensions()[0], (float)res_scale, 0.f};
   if (p.n <= 0) return ffi::Error::Success();
   const int nsm = num_sms();
-  if constexpr (!USE_TF32) {
-    const size_t smem_w = align128(sizeof(PostBwdV2SmemT<6>)) + (size_t)(skip_wxs ? 4 : 5) * PF * PF * sizeof(__half);
-    if (p.n > 2048 && (size_t)max_smem_optin() >= smem_w) {
-      const int grid = min(nsm, (p.n + 95) / 96);
-      if (skip_wxs) fused_post_bwd_v2_f128<false, true, false, 6, true><<<grid, 6 * 32, smem_w, stream>>>(p);
-      else fused_post_bwd_v2_f128<false, false, false, 6, true><<<grid, 6 * 32, smem_w, stream>>>(p);
-      return launch_status();
-    }
+  const size_t smem_w = align128(sizeof(PostBwdV2SmemT<6>)) + (size_t)(skip_wxs ? 4 : 5) * PF * PF * sizeof(__half);
+  if (p.n > 2048 && (size_t)max_smem_optin() >= smem_w) {
+    const int grid = min(nsm, (p.n + 95) / 96);
+    if (skip_wxs) fused_post_bwd_v2_f128<true, false, 6, true><<<grid, 6 * 32, smem_w, stream>>>(p);
+    else fused_post_bwd_v2_f128<false, false, 6, true><<<grid, 6 * 32, smem_w, stream>>>(p);
+    return launch_status();
   }
   if (p.n <= 8192) {
     constexpr size_t smem = sizeof(PostBwdV2SmemT<2>);
     const int grid = min(4 * nsm, (p.n + 31) / 32);
-    if (skip_wxs) fused_post_bwd_v2_f128<USE_TF32, true, false, 2><<<grid, 2 * 32, smem, stream>>>(p);
-    else fused_post_bwd_v2_f128<USE_TF32, false, false, 2><<<grid, 2 * 32, smem, stream>>>(p);
+    if (skip_wxs) fused_post_bwd_v2_f128<true, false, 2><<<grid, 2 * 32, smem, stream>>>(p);
+    else fused_post_bwd_v2_f128<false, false, 2><<<grid, 2 * 32, smem, stream>>>(p);
   } else {
     constexpr size_t smem = sizeof(PostBwdV2SmemT<4>);
     const int grid = min(2 * nsm, (p.n + 63) / 64);
-    if (skip_wxs) fused_post_bwd_v2_f128<USE_TF32, true, false, 4><<<grid, 4 * 32, smem, stream>>>(p);
-    else fused_post_bwd_v2_f128<USE_TF32, false, false, 4><<<grid, 4 * 32, smem, stream>>>(p);
+    if (skip_wxs) fused_post_bwd_v2_f128<true, false, 4><<<grid, 4 * 32, smem, stream>>>(p);
+    else fused_post_bwd_v2_f128<false, false, 4><<<grid, 4 * 32, smem, stream>>>(p);
   }
   return launch_status();
 }
 
-template <bool USE_TF32, typename WBuf = typename std::conditional<USE_TF32, F32, F16Buf>::type>
 static ffi::Error FusedPostBwdV2G16Impl(
     cudaStream_t stream, F32 x1, F32 ev1, F32 gx_out, F32 gev_out, F32 z1_in, F32 eu_in, F32 ir_in,
-    WBuf W_hi, WBuf W_lo, F32 Wex, S32 mdeg, F32 cdeg,
+    F16Buf W_hi, F16Buf W_lo, F32 Wex, S32 mdeg, F32 cdeg,
     RF32 y_x, ffi::ResultBuffer<ffi::F16> y_x16, RF32 y_ev, int64_t skip_wxs, double res_scale) {
   PostV2Params p{x1.typed_data(), ev1.typed_data(), gx_out.typed_data(), gev_out.typed_data(),
                  z1_in.typed_data(), eu_in.typed_data(), ir_in.typed_data(),
@@ -2480,32 +2397,29 @@ static ffi::Error FusedPostBwdV2G16Impl(
                  (int)x1.dimensions()[0], (float)res_scale, 0.f};
   if (p.n <= 0) return ffi::Error::Success();
   const int nsm = num_sms();
-  if constexpr (!USE_TF32) {
-    const size_t smem_w = align128(sizeof(PostBwdV2SmemT<6>)) + (size_t)(skip_wxs ? 4 : 5) * PF * PF * sizeof(__half);
-    if (p.n > 2048 && (size_t)max_smem_optin() >= smem_w) {
-      const int grid = min(nsm, (p.n + 95) / 96);
-      if (skip_wxs) fused_post_bwd_v2_f128<false, true, true, 6, true><<<grid, 6 * 32, smem_w, stream>>>(p);
-      else fused_post_bwd_v2_f128<false, false, true, 6, true><<<grid, 6 * 32, smem_w, stream>>>(p);
-      return launch_status();
-    }
+  const size_t smem_w = align128(sizeof(PostBwdV2SmemT<6>)) + (size_t)(skip_wxs ? 4 : 5) * PF * PF * sizeof(__half);
+  if (p.n > 2048 && (size_t)max_smem_optin() >= smem_w) {
+    const int grid = min(nsm, (p.n + 95) / 96);
+    if (skip_wxs) fused_post_bwd_v2_f128<true, true, 6, true><<<grid, 6 * 32, smem_w, stream>>>(p);
+    else fused_post_bwd_v2_f128<false, true, 6, true><<<grid, 6 * 32, smem_w, stream>>>(p);
+    return launch_status();
   }
   if (p.n <= 8192) {
     constexpr size_t smem = sizeof(PostBwdV2SmemT<2>);
     const int grid = min(4 * nsm, (p.n + 31) / 32);
-    if (skip_wxs) fused_post_bwd_v2_f128<USE_TF32, true, true, 2><<<grid, 2 * 32, smem, stream>>>(p);
-    else fused_post_bwd_v2_f128<USE_TF32, false, true, 2><<<grid, 2 * 32, smem, stream>>>(p);
+    if (skip_wxs) fused_post_bwd_v2_f128<true, true, 2><<<grid, 2 * 32, smem, stream>>>(p);
+    else fused_post_bwd_v2_f128<false, true, 2><<<grid, 2 * 32, smem, stream>>>(p);
   } else {
     constexpr size_t smem = sizeof(PostBwdV2SmemT<4>);
     const int grid = min(2 * nsm, (p.n + 63) / 64);
-    if (skip_wxs) fused_post_bwd_v2_f128<USE_TF32, true, true, 4><<<grid, 4 * 32, smem, stream>>>(p);
-    else fused_post_bwd_v2_f128<USE_TF32, false, true, 4><<<grid, 4 * 32, smem, stream>>>(p);
+    if (skip_wxs) fused_post_bwd_v2_f128<true, true, 4><<<grid, 4 * 32, smem, stream>>>(p);
+    else fused_post_bwd_v2_f128<false, true, 4><<<grid, 4 * 32, smem, stream>>>(p);
   }
   return launch_status();
 }
 
-template <bool USE_TF32, typename WBuf = typename std::conditional<USE_TF32, F32, F16Buf>::type>
 static ffi::Error FusedHeadsFwdImpl(
-    cudaStream_t stream, F32 x_mlp, F32 l0, S32 z, WBuf W_hi, WBuf W_lo,
+    cudaStream_t stream, F32 x_mlp, F32 l0, S32 z, F16Buf W_hi, F16Buf W_lo,
     F32 We_l0, F32 b1, F32 w2, F32 e_sc, F32 e_off, F32 q_sh, F32 a_sh, F32 c_sh,
     RF32 e_loc, RF32 raw_q, RF32 a0, RF32 c6, RF32 h_pre, RF32 s_ac) {
   HeadsFwdParams p{x_mlp.typed_data(), l0.typed_data(), z.typed_data(),
@@ -2516,30 +2430,27 @@ static ffi::Error FusedHeadsFwdImpl(
                    h_pre->typed_data(), s_ac->typed_data(), (int)x_mlp.dimensions()[0]};
   if (p.n <= 0) return ffi::Error::Success();
   const int nsm = num_sms();
-  if constexpr (!USE_TF32) {
-    constexpr size_t smem_w = align128(sizeof(HeadsFwdSmemT<4>)) + (size_t)5 * PF * PF * sizeof(__half);
-    if (p.n > 2048 && (size_t)max_smem_optin() >= smem_w) {
-      const int grid = min(nsm, (p.n + 63) / 64);
-      fused_heads_fwd_f128<false, 4, true><<<grid, 4 * 32, smem_w, stream>>>(p);
-      return launch_status();
-    }
+  constexpr size_t smem_w = align128(sizeof(HeadsFwdSmemT<4>)) + (size_t)5 * PF * PF * sizeof(__half);
+  if (p.n > 2048 && (size_t)max_smem_optin() >= smem_w) {
+    const int grid = min(nsm, (p.n + 63) / 64);
+    fused_heads_fwd_f128<4, true><<<grid, 4 * 32, smem_w, stream>>>(p);
+    return launch_status();
   }
   if (p.n <= 8192) {
     constexpr size_t smem = sizeof(HeadsFwdSmemT<2>);
     const int grid = min(4 * nsm, (p.n + 31) / 32);
-    fused_heads_fwd_f128<USE_TF32, 2><<<grid, 2 * 32, smem, stream>>>(p);
+    fused_heads_fwd_f128<2><<<grid, 2 * 32, smem, stream>>>(p);
   } else {
     constexpr size_t smem = sizeof(HeadsFwdSmemT<4>);
     const int grid = min(2 * nsm, (p.n + 63) / 64);
-    fused_heads_fwd_f128<USE_TF32, 4><<<grid, 4 * 32, smem, stream>>>(p);
+    fused_heads_fwd_f128<4><<<grid, 4 * 32, smem, stream>>>(p);
   }
   return launch_status();
 }
 
-template <bool USE_TF32, typename WBuf = typename std::conditional<USE_TF32, F32, F16Buf>::type>
 static ffi::Error FusedHeadsBwdImpl(
     cudaStream_t stream, F32 h_pre, F32 s_ac, S32 z, F32 g_e, F32 g_q, F32 g_a0, F32 g_c6,
-    WBuf W_hi, WBuf W_lo, F32 We_l0, F32 w2, F32 e_sc,
+    F16Buf W_hi, F16Buf W_lo, F32 We_l0, F32 w2, F32 e_sc,
     RF32 gx_mlp, RF32 g_l0, int64_t do_disp) {
   HeadsBwdParams p{h_pre.typed_data(), s_ac.typed_data(), z.typed_data(),
                    g_e.typed_data(), g_q.typed_data(), g_a0.typed_data(), g_c6.typed_data(),
@@ -2548,22 +2459,20 @@ static ffi::Error FusedHeadsBwdImpl(
                    gx_mlp->typed_data(), g_l0->typed_data(), (int)h_pre.dimensions()[0], (int)do_disp};
   if (p.n <= 0) return ffi::Error::Success();
   const int nsm = num_sms();
-  if constexpr (!USE_TF32) {
-    constexpr size_t smem_w = align128(sizeof(HeadsSmemT<6>)) + (size_t)5 * PF * PF * sizeof(__half);
-    if (p.n > 2048 && (size_t)max_smem_optin() >= smem_w) {
-      const int grid = min(nsm, (p.n + 95) / 96);
-      fused_heads_bwd_f128<false, 6, true><<<grid, 6 * 32, smem_w, stream>>>(p);
-      return launch_status();
-    }
+  constexpr size_t smem_w = align128(sizeof(HeadsSmemT<6>)) + (size_t)5 * PF * PF * sizeof(__half);
+  if (p.n > 2048 && (size_t)max_smem_optin() >= smem_w) {
+    const int grid = min(nsm, (p.n + 95) / 96);
+    fused_heads_bwd_f128<6, true><<<grid, 6 * 32, smem_w, stream>>>(p);
+    return launch_status();
   }
   if (p.n <= 8192) {
     constexpr size_t smem = sizeof(HeadsSmemT<2>);
     const int grid = min(4 * nsm, (p.n + 31) / 32);
-    fused_heads_bwd_f128<USE_TF32, 2><<<grid, 2 * 32, smem, stream>>>(p);
+    fused_heads_bwd_f128<2><<<grid, 2 * 32, smem, stream>>>(p);
   } else {
     constexpr size_t smem = sizeof(HeadsSmemT<4>);
     const int grid = min(2 * nsm, (p.n + 63) / 64);
-    fused_heads_bwd_f128<USE_TF32, 4><<<grid, 4 * 32, smem, stream>>>(p);
+    fused_heads_bwd_f128<4><<<grid, 4 * 32, smem, stream>>>(p);
   }
   return launch_status();
 }
@@ -2698,24 +2607,6 @@ __device__ __forceinline__ void store_acc_wb256(WarpBuf256& wb, int wp, int g, i
     *reinterpret_cast<uint32_t*>(&wb.hi[g + 8][col]) = h1;
     *reinterpret_cast<uint32_t*>(&wb.lo[g + 8][col]) = l1;
   });
-}
-
-template <bool USE_TF32>
-__device__ __forceinline__ void store_acc_wb256_l1(WarpBuf256& wb, int wp, int g, int tig, int col_off, const Acc16& c) {
-  if constexpr (USE_TF32) {
-    for_acc16(c, [&](int nt, const float4& v) {
-      const int col = col_off + nt * 8 + 2 * tig;
-      *reinterpret_cast<float2*>(&wb.f[g][col]) = make_float2(v.x, v.y);
-      *reinterpret_cast<float2*>(&wb.f[g + 8][col]) = make_float2(v.z, v.w);
-    });
-  } else {
-    store_acc_wb256(wb, wp, g, tig, col_off, c);
-  }
-}
-
-__device__ __forceinline__ float2 read_wb256_pair(const WarpBuf256& wb, int row, int col) {
-  return unsplit_f16x2(*reinterpret_cast<const uint32_t*>(&wb.hi[row][col]),
-                       *reinterpret_cast<const uint32_t*>(&wb.lo[row][col]));
 }
 
 template <bool TRANS>
@@ -3440,51 +3331,14 @@ static ffi::Error FusedPostBwd256Impl(
 }
 
 // ===================================================================================== //
-// 1b-256. Single-Launch L1-Streamed FusedPostFwdV2_256 / BwdV2_256 & FoldedHeads_256
-//         Replaces 28 kernel launches/step on Tauri-L with 8 high-occupancy launches
-//         (55-57 KB SMEM -> 3 CTAs/SM = 12 warps/SM, 0 intermediate HBM round-trips!)
-//         Supports both FP16x3 (USE_TF32=false, fast) and TF32x3 (USE_TF32=true, strict)!
+// 1b-256. Single-Launch L1/SMEM-Panel FusedPostFwdV2_256 / BwdV2_256 & FoldedHeads_256 (FP16x3)
+//         Replaces 28 kernel launches/step on F=256 with 8 high-occupancy launches.
 // ===================================================================================== //
-template <bool USE_TF32, bool SMEM_HI = false>
 __device__ __forceinline__ void mm_l1_f256_half(
     Acc16& out, const WarpBuf256& wb, const void* __restrict__ W_hi_ptr,
     const void* __restrict__ W_lo_ptr, int wp, int wh, int lane) {
-  if constexpr (USE_TF32) {
-    for_acc16(out, [&](int, float4& v) { v = make_float4(0.f, 0.f, 0.f, 0.f); });
-  }
   const uint4* whi_base = reinterpret_cast<const uint4*>(W_hi_ptr) + (wh * 8) * 32 + lane;
   const uint4* wlo_base = reinterpret_cast<const uint4*>(W_lo_ptr) + (wh * 8) * 32 + lane;
-  if constexpr (USE_TF32) {
-    constexpr int PKT2_T = PF2 / 8;
-#pragma unroll 1
-    for (int kt = 0; kt < PKT2_T; ++kt) {
-      uint32_t araw[4], ahi[4], alo[4];
-      ldm_a_f32(araw, &wb.f[0][kt * 8], PSTR2, lane);
-#pragma unroll
-      for (int i = 0; i < 4; ++i) {
-        const float f = __uint_as_float(araw[i]);
-        ahi[i] = tf32(f);
-        alo[i] = tlo(f - __uint_as_float(ahi[i]));
-      }
-      const uint4* whi_kt = whi_base + kt * (16 * 32);
-      const uint4* wlo_kt = wlo_base + kt * (16 * 32);
-      uint4 bh_cur = __ldg(whi_kt), bl_cur = __ldg(wlo_kt);
-      auto sp = [&](int j, float4& o0, float4& o1) {
-        const uint4 bh_nxt = (j + 1 < 8) ? __ldg(whi_kt + (j + 1) * 32) : bh_cur;
-        const uint4 bl_nxt = (j + 1 < 8) ? __ldg(wlo_kt + (j + 1) * 32) : bl_cur;
-        mma_tf32_4(o0, ahi, bh_cur.x, bh_cur.y); mma_tf32_4(o1, ahi, bh_cur.z, bh_cur.w);
-        mma_tf32_4(o0, ahi, bl_cur.x, bl_cur.y); mma_tf32_4(o1, ahi, bl_cur.z, bl_cur.w);
-        mma_tf32_4(o0, alo, bh_cur.x, bh_cur.y); mma_tf32_4(o1, alo, bh_cur.z, bh_cur.w);
-        bh_cur = bh_nxt; bl_cur = bl_nxt;
-      };
-      sp(0, out.v0,  out.v1);  sp(1, out.v2,  out.v3);
-      sp(2, out.v4,  out.v5);  sp(3, out.v6,  out.v7);
-      sp(4, out.v8,  out.v9);  sp(5, out.v10, out.v11);
-      sp(6, out.v12, out.v13); sp(7, out.v14, out.v15);
-    }
-    bar_wp(wp);
-    return;
-  }
   auto fold = [](float4& o, const float4& c) {
     o.x = fmaf(c.x, INV_LO_SCALE, o.x); o.y = fmaf(c.y, INV_LO_SCALE, o.y);
     o.z = fmaf(c.z, INV_LO_SCALE, o.z); o.w = fmaf(c.w, INV_LO_SCALE, o.w);
@@ -3512,13 +3366,13 @@ __device__ __forceinline__ void mm_l1_f256_half(
         mma_f16_4(ca, ahi, bl.x, bl.y); mma_f16_4(cb, ahi, bl.z, bl.w);
       };
       {
-        const uint4 bh0 = load_w_u4<SMEM_HI>(whi_kt + 0 * 32), bl0 = __ldg(wlo_kt + 0 * 32);
-        const uint4 bh1 = load_w_u4<SMEM_HI>(whi_kt + 1 * 32), bl1 = __ldg(wlo_kt + 1 * 32);
+        const uint4 bh0 = __ldg(whi_kt + 0 * 32), bl0 = __ldg(wlo_kt + 0 * 32);
+        const uint4 bh1 = __ldg(whi_kt + 1 * 32), bl1 = __ldg(wlo_kt + 1 * 32);
         sp(bh0, bl0, o0, o1, c0, c1); sp(bh1, bl1, o2, o3, c2, c3);
       }
       {
-        const uint4 bh2 = load_w_u4<SMEM_HI>(whi_kt + 2 * 32), bl2 = __ldg(wlo_kt + 2 * 32);
-        const uint4 bh3 = load_w_u4<SMEM_HI>(whi_kt + 3 * 32), bl3 = __ldg(wlo_kt + 3 * 32);
+        const uint4 bh2 = __ldg(whi_kt + 2 * 32), bl2 = __ldg(wlo_kt + 2 * 32);
+        const uint4 bh3 = __ldg(whi_kt + 3 * 32), bl3 = __ldg(wlo_kt + 3 * 32);
         sp(bh2, bl2, o4, o5, c4, c5); sp(bh3, bl3, o6, o7, c6, c7);
       }
     }
@@ -3537,8 +3391,8 @@ __device__ __forceinline__ void mm_l1_f256_half(
       ldm_a4_f16(alo, &wb.lo[0][kt * 16], PSTR2, lane);
       const uint4* whi_kt = whi_base + kt * (16 * 32) + j0 * 32;
       const uint4* wlo_kt = wlo_base + kt * (16 * 32) + j0 * 32;
-      const uint4 bh0 = load_w_u4<SMEM_HI>(whi_kt + 0 * 32), bl0 = __ldg(wlo_kt + 0 * 32);
-      const uint4 bh1 = load_w_u4<SMEM_HI>(whi_kt + 1 * 32), bl1 = __ldg(wlo_kt + 1 * 32);
+      const uint4 bh0 = __ldg(whi_kt + 0 * 32), bl0 = __ldg(wlo_kt + 0 * 32);
+      const uint4 bh1 = __ldg(whi_kt + 1 * 32), bl1 = __ldg(wlo_kt + 1 * 32);
       mma_f16_4(o0, ahi, bh0.x, bh0.y); mma_f16_4(o1, ahi, bh0.z, bh0.w);
       mma_f16_4(c0, alo, bh0.x, bh0.y); mma_f16_4(c1, alo, bh0.z, bh0.w);
       mma_f16_4(c0, ahi, bl0.x, bl0.y); mma_f16_4(c1, ahi, bl0.z, bl0.w);
@@ -3554,43 +3408,12 @@ __device__ __forceinline__ void mm_l1_f256_half(
   bar_wp(wp);
 }
 
-template <bool USE_TF32>
 __device__ __forceinline__ void mm_l1_256x128(
     Acc16& out, const WarpBuf256& wb, const void* __restrict__ W_hi_ptr,
     const void* __restrict__ W_lo_ptr, int lane) {
   for_acc16(out, [&](int, float4& v) { v = make_float4(0.f, 0.f, 0.f, 0.f); });
   const uint4* whi_base = reinterpret_cast<const uint4*>(W_hi_ptr) + lane;
   const uint4* wlo_base = reinterpret_cast<const uint4*>(W_lo_ptr) + lane;
-  if constexpr (USE_TF32) {
-    constexpr int PKT2_T = PF2 / 8;
-#pragma unroll 1
-    for (int kt = 0; kt < PKT2_T; ++kt) {
-      uint32_t araw[4], ahi[4], alo[4];
-      ldm_a_f32(araw, &wb.f[0][kt * 8], PSTR2, lane);
-#pragma unroll
-      for (int i = 0; i < 4; ++i) {
-        const float f = __uint_as_float(araw[i]);
-        ahi[i] = tf32(f);
-        alo[i] = tlo(f - __uint_as_float(ahi[i]));
-      }
-      const uint4* whi_kt = whi_base + kt * (8 * 32);
-      const uint4* wlo_kt = wlo_base + kt * (8 * 32);
-      uint4 bh_cur = __ldg(whi_kt), bl_cur = __ldg(wlo_kt);
-      auto sp = [&](int j, float4& o0, float4& o1) {
-        const uint4 bh_nxt = (j + 1 < 8) ? __ldg(whi_kt + (j + 1) * 32) : bh_cur;
-        const uint4 bl_nxt = (j + 1 < 8) ? __ldg(wlo_kt + (j + 1) * 32) : bl_cur;
-        mma_tf32_4(o0, ahi, bh_cur.x, bh_cur.y); mma_tf32_4(o1, ahi, bh_cur.z, bh_cur.w);
-        mma_tf32_4(o0, ahi, bl_cur.x, bl_cur.y); mma_tf32_4(o1, ahi, bl_cur.z, bl_cur.w);
-        mma_tf32_4(o0, alo, bh_cur.x, bh_cur.y); mma_tf32_4(o1, alo, bh_cur.z, bh_cur.w);
-        bh_cur = bh_nxt; bl_cur = bl_nxt;
-      };
-      sp(0, out.v0,  out.v1);  sp(1, out.v2,  out.v3);
-      sp(2, out.v4,  out.v5);  sp(3, out.v6,  out.v7);
-      sp(4, out.v8,  out.v9);  sp(5, out.v10, out.v11);
-      sp(6, out.v12, out.v13); sp(7, out.v14, out.v15);
-    }
-    return;
-  }
   Acc16 clo;
   for_acc16(clo, [&](int, float4& v) { v = make_float4(0.f, 0.f, 0.f, 0.f); });
 #pragma unroll 1
@@ -3670,24 +3493,19 @@ __device__ __forceinline__ void load_post_v2_256_once(SmT& sm, const PostV2Param
   __syncthreads();
 }
 
-template <bool USE_TF32, bool SKIP_WXS, bool FUSE_XIN, int PWP = 2, bool SMEM_W1 = false>
-__global__ void __launch_bounds__(PWP * 64, SMEM_W1 ? 1 : (PWP == 1 ? 4 : 2)) fused_post_fwd_v2_f256(PostV2Params p) {
+template <bool SKIP_WXS, bool FUSE_XIN, int PWP = 2>
+__global__ void __launch_bounds__(PWP * 64, PWP == 1 ? 4 : 2) fused_post_fwd_v2_f256(PostV2Params p) {
   constexpr int PBT = PWP * 16;
-  constexpr size_t MAT_B = (size_t)PF2 * PF2 * (USE_TF32 ? sizeof(float) : sizeof(__half));
-  constexpr size_t W_OFF = align128(sizeof(PostFwdV2_256SmemT<PWP>));
+  constexpr size_t MAT_B = (size_t)PF2 * PF2 * sizeof(__half);
   extern __shared__ uint8_t raw[];
   auto& sm = *reinterpret_cast<PostFwdV2_256SmemT<PWP>*>(raw);
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, tig = lane & 3;
   const int wp = warp >> 1, wh = warp & 1, col_off = wh * 128;
-  if constexpr (SMEM_W1) {
-    copy_w_smem_nosync<PWP * 64>(raw + W_OFF, p.W_hi, MAT_B, nullptr, 0, tid);
-  }
   load_post_v2_256_once<PWP * 64, true, SKIP_WXS>(sm, p, tid);
 
   const int total_tiles = (p.n + PBT - 1) / PBT;
   WarpBuf256& wb = sm.wb[wp];
   const uint8_t *whi = static_cast<const uint8_t*>(p.W_hi), *wlo = static_cast<const uint8_t*>(p.W_lo);
-  const uint8_t *whi0 = SMEM_W1 ? (raw + W_OFF) : whi;
 
   for (int tile = blockIdx.x; tile < total_tiles; tile += gridDim.x) {
     const int base_row = tile * PBT + wp * 16;
@@ -3756,11 +3574,11 @@ __global__ void __launch_bounds__(PWP * 64, SMEM_W1 ? 1 : (PWP == 1 ? 4 : 2)) fu
       if (v0) p.ir_out[r0] = ln1_ir0;
       if (v1) p.ir_out[r1] = ln1_ir1;
     }
-    store_acc_wb256_l1<USE_TF32>(wb, wp, g, tig, col_off, c);
+    store_acc_wb256(wb, wp, g, tig, col_off, c);
     bar_wp(wp);
 
     // 3. z1 = h0 @ W1 + b1 -> coalesced __stcs z1_out, h1 = silu(z1) -> wb
-    mm_l1_f256_half<USE_TF32, SMEM_W1>(c, wb, whi0, wlo + 0 * MAT_B, wp, wh, lane);
+    mm_l1_f256_half(c, wb, whi + 0 * MAT_B, wlo + 0 * MAT_B, wp, wh, lane);
     for_acc16(c, [&](int nt, float4& v) {
       const float2 b = *reinterpret_cast<const float2*>(&sm.b1[col_off + nt * 8 + 2 * tig]);
       v = make_float4(v.x + b.x, v.y + b.y, v.z + b.x, v.w + b.y);
@@ -3769,11 +3587,11 @@ __global__ void __launch_bounds__(PWP * 64, SMEM_W1 ? 1 : (PWP == 1 ? 4 : 2)) fu
     for_acc16(c, [&](int, float4& v) {
       v = make_float4(silu_f(v.x), silu_f(v.y), silu_f(v.z), silu_f(v.w));
     });
-    store_acc_wb256_l1<USE_TF32>(wb, wp, g, tig, col_off, c);
+    store_acc_wb256(wb, wp, g, tig, col_off, c);
     bar_wp(wp);
 
     // 4. x_mlp = h1 @ W2 + b2 + x_n1
-    mm_l1_f256_half<USE_TF32>(c, wb, whi + 1 * MAT_B, wlo + 1 * MAT_B, wp, wh, lane);
+    mm_l1_f256_half(c, wb, whi + 1 * MAT_B, wlo + 1 * MAT_B, wp, wh, lane);
     for_acc16_2_mut(c, res_acc, [&](int nt, float4& v, float4& xn) {
       const float2 b = *reinterpret_cast<const float2*>(&sm.b2[col_off + nt * 8 + 2 * tig]);
       v.x += b.x + xn.x; v.y += b.y + xn.y;
@@ -3796,7 +3614,7 @@ __global__ void __launch_bounds__(PWP * 64, SMEM_W1 ? 1 : (PWP == 1 ? 4 : 2)) fu
         acc0 = sum4(acc0); acc1 = sum4(acc1);
         if (tig == 0) { sm.red[wp][wh][g][d] = acc0; sm.red[wp][wh][g + 8][d] = acc1; }
       }
-      store_acc_wb256_l1<USE_TF32>(wb, wp, g, tig, col_off, c);
+      store_acc_wb256(wb, wp, g, tig, col_off, c);
       bar_wp(wp);  // syncs both wb AND sm.red(eu)!
       if (wh == 0 && tig == 0) {
 #pragma unroll
@@ -3841,7 +3659,7 @@ __global__ void __launch_bounds__(PWP * 64, SMEM_W1 ? 1 : (PWP == 1 ? 4 : 2)) fu
       }
 
       // 6. x_out = x_mlp + x_mlp @ Wxs + bs + l0 @ Wes -> optional fused _x_in -> coalesced y_x
-      mm_l1_f256_half<USE_TF32>(c, wb, whi + 2 * MAT_B, wlo + 2 * MAT_B, wp, wh, lane);
+      mm_l1_f256_half(c, wb, whi + 2 * MAT_B, wlo + 2 * MAT_B, wp, wh, lane);
       float l0_0[PND2], l0_1[PND2];
 #pragma unroll
       for (int d = 0; d < PND2; ++d) { l0_0[d] = sm.l0[lr0][d]; l0_1[d] = sm.l0[lr1][d]; }
@@ -3874,25 +3692,20 @@ __global__ void __launch_bounds__(PWP * 64, SMEM_W1 ? 1 : (PWP == 1 ? 4 : 2)) fu
   }
 }
 
-template <bool USE_TF32, bool SKIP_WXS, bool G16_OUT = false, int PWP = 2, bool SMEM_W1 = false>
-__global__ void __launch_bounds__(PWP * 64, SMEM_W1 ? 1 : (PWP == 1 ? 4 : 2)) fused_post_bwd_v2_f256(PostV2Params p) {
+template <bool SKIP_WXS, bool G16_OUT = false, int PWP = 2>
+__global__ void __launch_bounds__(PWP * 64, PWP == 1 ? 4 : 2) fused_post_bwd_v2_f256(PostV2Params p) {
   constexpr int PBT = PWP * 16;
-  constexpr size_t MAT_B = (size_t)PF2 * PF2 * (USE_TF32 ? sizeof(float) : sizeof(__half));
-  constexpr size_t W_OFF = align128(sizeof(PostBwdV2_256SmemT<PWP>));
+  constexpr size_t MAT_B = (size_t)PF2 * PF2 * sizeof(__half);
   extern __shared__ uint8_t raw[];
   auto& sm = *reinterpret_cast<PostBwdV2_256SmemT<PWP>*>(raw);
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, tig = lane & 3;
   const int wp = warp >> 1, wh = warp & 1, col_off = wh * 128;
   const uint8_t *whi_b = static_cast<const uint8_t*>(p.W_hi) + 3 * MAT_B;
   const uint8_t *wlo_b = static_cast<const uint8_t*>(p.W_lo) + 3 * MAT_B;
-  if constexpr (SMEM_W1) {
-    copy_w_smem_nosync<PWP * 64>(raw + W_OFF, whi_b, MAT_B, nullptr, 0, tid);
-  }
   load_post_v2_256_once<PWP * 64, false, SKIP_WXS>(sm, p, tid);
 
   const int total_tiles = (p.n + PBT - 1) / PBT;
   WarpBuf256& wb = sm.wb[wp];
-  const uint8_t *whi_b0 = SMEM_W1 ? (raw + W_OFF) : whi_b;
 
   for (int tile = blockIdx.x; tile < total_tiles; tile += gridDim.x) {
     const int base_row = tile * PBT + wp * 16;
@@ -3916,7 +3729,7 @@ __global__ void __launch_bounds__(PWP * 64, SMEM_W1 ? 1 : (PWP == 1 ? 4 : 2)) fu
       }
       load_acc256_half_coalesced(c, wb, p.gx_out, base_row, col_off, p.n, lane, g, tig);
       xm_acc = c;
-      store_acc_wb256_l1<USE_TF32>(wb, wp, g, tig, col_off, c);
+      store_acc_wb256(wb, wp, g, tig, col_off, c);
       bar_wp(wp);  // syncs both sm.gl0 and wb!
       {
         const int m_base = (wh * 4 + tig) * 6;
@@ -3975,7 +3788,7 @@ __global__ void __launch_bounds__(PWP * 64, SMEM_W1 ? 1 : (PWP == 1 ? 4 : 2)) fu
         for_acc16(c, [&](int, float4& v) { v.x *= rs; v.y *= rs; v.z *= rs; v.w *= rs; });
       }
       xm_acc = c;
-      store_acc_wb256_l1<USE_TF32>(wb, wp, g, tig, col_off, c);
+      store_acc_wb256(wb, wp, g, tig, col_off, c);
       bar_wp(wp);  // syncs sm.eu, sm.red(geu), and wb!
 
       if (wh == 0 && tig == 0) {
@@ -4039,7 +3852,7 @@ __global__ void __launch_bounds__(PWP * 64, SMEM_W1 ? 1 : (PWP == 1 ? 4 : 2)) fu
       }
 
       // 1. g_x_mlp = gx_scaled + gx_scaled @ Wxs^T + geu @ Wxe^T
-      mm_l1_f256_half<USE_TF32>(c, wb, whi_b + 2 * MAT_B, wlo_b + 2 * MAT_B, wp, wh, lane);
+      mm_l1_f256_half(c, wb, whi_b + 2 * MAT_B, wlo_b + 2 * MAT_B, wp, wh, lane);
       float ge0[PND2], ge1[PND2];
 #pragma unroll
       for (int d = 0; d < PND2; ++d) { ge0[d] = sm.geu[lr0][d]; ge1[d] = sm.geu[lr1][d]; }
@@ -4055,12 +3868,12 @@ __global__ void __launch_bounds__(PWP * 64, SMEM_W1 ? 1 : (PWP == 1 ? 4 : 2)) fu
         v = make_float4(s0x, s0y, s1x, s1y);
       });
       xm_acc = c;
-      store_acc_wb256_l1<USE_TF32>(wb, wp, g, tig, col_off, c);
+      store_acc_wb256(wb, wp, g, tig, col_off, c);
       bar_wp(wp);
     }
 
     // 2. g_z1 = (g_x_mlp @ W2^T) * dsilu(z1_in)
-    mm_l1_f256_half<USE_TF32>(c, wb, whi_b + 1 * MAT_B, wlo_b + 1 * MAT_B, wp, wh, lane);
+    mm_l1_f256_half(c, wb, whi_b + 1 * MAT_B, wlo_b + 1 * MAT_B, wp, wh, lane);
     stage_f4_to_wb256_half(wb, p.z1_in, base_row, col_off, p.n, lane);
     for_acc16(c, [&](int nt, float4& v) {
       const int col = col_off + nt * 8 + 2 * tig;
@@ -4069,11 +3882,11 @@ __global__ void __launch_bounds__(PWP * 64, SMEM_W1 ? 1 : (PWP == 1 ? 4 : 2)) fu
       v = make_float4(v.x * dsilu_f(z0.x), v.y * dsilu_f(z0.y), v.z * dsilu_f(z1.x), v.w * dsilu_f(z1.y));
     });
     __syncwarp();
-    store_acc_wb256_l1<USE_TF32>(wb, wp, g, tig, col_off, c);
+    store_acc_wb256(wb, wp, g, tig, col_off, c);
     bar_wp(wp);
 
     // 3. g_x_n1 = g_x_mlp + (g_z1 @ W1^T) * dsilu(x1 * ir) -> RMSNorm bwd -> coalesced y_x (+ optional y_x16)
-    mm_l1_f256_half<USE_TF32, SMEM_W1>(c, wb, whi_b0, wlo_b + 0 * MAT_B, wp, wh, lane);
+    mm_l1_f256_half(c, wb, whi_b + 0 * MAT_B, wlo_b + 0 * MAT_B, wp, wh, lane);
     stage_f4_to_wb256_half(wb, p.x1, base_row, col_off, p.n, lane);
     const float ln1_ir0 = v0 ? __ldg(p.ir_in + r0) : 1.f;
     const float ln1_ir1 = v1 ? __ldg(p.ir_in + r1) : 1.f;
@@ -4617,10 +4430,10 @@ __global__ void __launch_bounds__(256, 1) fused_post_bwd_v2_f256_panel(PostV2Par
   }
 }
 
-template <bool USE_TF32, int PNW = 2>
+template <int PNW = 2>
 __global__ void __launch_bounds__(PNW * 32, 4) fused_heads_fwd_v2_f256(HeadsFwdParams p) {
   constexpr int PBT = PNW * 16;
-  constexpr size_t MAT_B = (size_t)PF2 * PF * (USE_TF32 ? sizeof(float) : sizeof(__half));
+  constexpr size_t MAT_B = (size_t)PF2 * PF * sizeof(__half);
   extern __shared__ uint8_t raw[];
   auto& sm = *reinterpret_cast<HeadsFwd256V2SmemT<PNW>*>(raw);
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, tig = lane & 3;
@@ -4657,15 +4470,11 @@ __global__ void __launch_bounds__(PNW * 32, 4) fused_heads_fwd_v2_f256(HeadsFwdP
         const int gr = base_row + r;
         const float4 v = (gr < p.n) ? __ldg(reinterpret_cast<const float4*>(p.x_mlp + (size_t)gr * PF2 + cc))
                                     : make_float4(0.f, 0.f, 0.f, 0.f);
-        if constexpr (USE_TF32) {
-          *reinterpret_cast<float4*>(&wb.f[r][cc]) = v;
-        } else {
-          uint32_t h0, l0, h1, l1;
-          split_f16x2(v.x, v.y, h0, l0);
-          split_f16x2(v.z, v.w, h1, l1);
-          *reinterpret_cast<uint2*>(&wb.hi[r][cc]) = make_uint2(h0, h1);
-          *reinterpret_cast<uint2*>(&wb.lo[r][cc]) = make_uint2(l0, l1);
-        }
+        uint32_t h0, l0, h1, l1;
+        split_f16x2(v.x, v.y, h0, l0);
+        split_f16x2(v.z, v.w, h1, l1);
+        *reinterpret_cast<uint2*>(&wb.hi[r][cc]) = make_uint2(h0, h1);
+        *reinterpret_cast<uint2*>(&wb.lo[r][cc]) = make_uint2(l0, l1);
       }
     }
     __syncwarp();
@@ -4707,7 +4516,7 @@ __global__ void __launch_bounds__(PNW * 32, 4) fused_heads_fwd_v2_f256(HeadsFwdP
     Acc16 c;
     float dm0 = 0.f, dm1 = 0.f;
     // Block 0: Energy
-    mm_l1_256x128<USE_TF32>(c, wb, whi + 0 * MAT_B, wlo + 0 * MAT_B, lane);
+    mm_l1_256x128(c, wb, whi + 0 * MAT_B, wlo + 0 * MAT_B, lane);
     float ae0 = 0.f, ae1 = 0.f;
     eval_h(c, 0, ae0, ae1, dm0, dm1, false);
     flush_hp8(0, 0);
@@ -4722,7 +4531,7 @@ __global__ void __launch_bounds__(PNW * 32, 4) fused_heads_fwd_v2_f256(HeadsFwdP
     }
 
     // Block 1: Charge
-    mm_l1_256x128<USE_TF32>(c, wb, whi + 1 * MAT_B, wlo + 1 * MAT_B, lane);
+    mm_l1_256x128(c, wb, whi + 1 * MAT_B, wlo + 1 * MAT_B, lane);
     float aq0 = 0.f, aq1 = 0.f;
     eval_h(c, PF, aq0, aq1, dm0, dm1, false);
     flush_hp8(1, 0);
@@ -4737,7 +4546,7 @@ __global__ void __launch_bounds__(PNW * 32, 4) fused_heads_fwd_v2_f256(HeadsFwdP
     }
 
     // Block 2: Hirshfeld a0 (64) + c6 (64)
-    mm_l1_256x128<USE_TF32>(c, wb, whi + 2 * MAT_B, wlo + 2 * MAT_B, lane);
+    mm_l1_256x128(c, wb, whi + 2 * MAT_B, wlo + 2 * MAT_B, lane);
     float aa0 = 0.f, aa1 = 0.f, ac0 = 0.f, ac1 = 0.f;
     eval_h(c, 2 * PF, aa0, aa1, ac0, ac1, true);
     flush_hp8(2, 0);
@@ -4762,10 +4571,10 @@ __global__ void __launch_bounds__(PNW * 32, 4) fused_heads_fwd_v2_f256(HeadsFwdP
   }
 }
 
-template <bool USE_TF32, int PWP = 2>
+template <int PWP = 2>
 __global__ void __launch_bounds__(PWP * 64, PWP == 1 ? 4 : 2) fused_heads_bwd_v2_f256(HeadsBwdParams p) {
   constexpr int PBT = PWP * 16;
-  constexpr size_t MAT128_B = (size_t)PF * PF * (USE_TF32 ? sizeof(float) : sizeof(__half));
+  constexpr size_t MAT128_B = (size_t)PF * PF * sizeof(__half);
   extern __shared__ uint8_t raw[];
   auto& sm = *reinterpret_cast<HeadsBwd256V2SmemT<PWP>*>(raw);
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, tig = lane & 3;
@@ -4838,36 +4647,31 @@ __global__ void __launch_bounds__(PWP * 64, PWP == 1 ? 4 : 2) fused_heads_bwd_v2
       for (int k = 0; k < 8; ++k) {
         const int col_l = (nt_base + k) * 8 + 2 * tig;
         const float4 v = gbuf[k];
-        if constexpr (USE_TF32) {
-          *reinterpret_cast<float2*>(&wb_gh.f[g][col_l]) = make_float2(v.x, v.y);
-          *reinterpret_cast<float2*>(&wb_gh.f[g + 8][col_l]) = make_float2(v.z, v.w);
-        } else {
-          uint32_t h0, l0, h1, l1;
-          split_f16x2(v.x, v.y, h0, l0);
-          split_f16x2(v.z, v.w, h1, l1);
-          *reinterpret_cast<uint32_t*>(&wb_gh.hi[g][col_l]) = h0;
-          *reinterpret_cast<uint32_t*>(&wb_gh.lo[g][col_l]) = l0;
-          *reinterpret_cast<uint32_t*>(&wb_gh.hi[g + 8][col_l]) = h1;
-          *reinterpret_cast<uint32_t*>(&wb_gh.lo[g + 8][col_l]) = l1;
-        }
+        uint32_t h0, l0, h1, l1;
+        split_f16x2(v.x, v.y, h0, l0);
+        split_f16x2(v.z, v.w, h1, l1);
+        *reinterpret_cast<uint32_t*>(&wb_gh.hi[g][col_l]) = h0;
+        *reinterpret_cast<uint32_t*>(&wb_gh.lo[g][col_l]) = l0;
+        *reinterpret_cast<uint32_t*>(&wb_gh.hi[g + 8][col_l]) = h1;
+        *reinterpret_cast<uint32_t*>(&wb_gh.lo[g + 8][col_l]) = l1;
       }
       bar_wp(wp);
     };
 
     Acc16 gx_acc;
     prep_block(0, me0, me1);
-    mm_l1_f128<USE_TF32, true, false>(
+    mm_l1_f128<true, false>(
         gx_acc, wb_gh, whi_b + (0 + wh) * MAT128_B, wlo_b + (0 + wh) * MAT128_B, lane);
     bar_wp(wp);
 
     prep_block(1, mq0, mq1);
-    mm_l1_f128<USE_TF32, true, true>(
+    mm_l1_f128<true, true>(
         gx_acc, wb_gh, whi_b + (2 + wh) * MAT128_B, wlo_b + (2 + wh) * MAT128_B, lane);
     bar_wp(wp);
 
     if (p.do_disp) {
       prep_block(2, wh == 0 ? ma0 : mc0, wh == 0 ? ma1 : mc1);
-      mm_l1_f128<USE_TF32, true, true>(
+      mm_l1_f128<true, true>(
           gx_acc, wb_gh, whi_b + (4 + wh) * MAT128_B, wlo_b + (4 + wh) * MAT128_B, lane);
       bar_wp(wp);
     }
@@ -4899,9 +4703,8 @@ __global__ void __launch_bounds__(PWP * 64, PWP == 1 ? 4 : 2) fused_heads_bwd_v2
   }
 }
 
-template <bool USE_TF32, typename WBuf = typename std::conditional<USE_TF32, F32, F16Buf>::type>
 static ffi::Error FusedPostFwdV2_256Impl(
-    cudaStream_t stream, F32 x1, F32 ev1, WBuf W_hi, WBuf W_lo, F32 b1, F32 b2, F32 Wex, F32 bex,
+    cudaStream_t stream, F32 x1, F32 ev1, F16Buf W_hi, F16Buf W_lo, F32 b1, F32 b2, F32 Wex, F32 bex,
     S32 mdeg, F32 cdeg, S32 elem, F32 x0_tab,
     RF32 y_x, RF32 y_ev, RF32 z1_out, RF32 eu_out, RF32 l0_out, RF32 ir_out,
     int64_t skip_wxs, int64_t fuse_xin, double res_lam, double x0_lam) {
@@ -4916,36 +4719,33 @@ static ffi::Error FusedPostFwdV2_256Impl(
                  (int)x1.dimensions()[0], (float)res_lam, (float)x0_lam};
   if (p.n <= 0) return ffi::Error::Success();
   const int nsm = num_sms();
-  if constexpr (!USE_TF32) {
-    constexpr size_t smem_p = sizeof(PostFwdV2_256PanelSmem);
-    if (p.n > 2048 && (size_t)max_smem_optin() >= smem_p) {
-      const int grid = min(2 * nsm, (p.n + 63) / 64);
-      if (skip_wxs) fused_post_fwd_v2_f256_panel<true, false><<<grid, 256, smem_p, stream>>>(p);
-      else if (fuse_xin) fused_post_fwd_v2_f256_panel<false, true><<<grid, 256, smem_p, stream>>>(p);
-      else fused_post_fwd_v2_f256_panel<false, false><<<grid, 256, smem_p, stream>>>(p);
-      return launch_status();
-    }
+  constexpr size_t smem_p = sizeof(PostFwdV2_256PanelSmem);
+  if (p.n > 2048 && (size_t)max_smem_optin() >= smem_p) {
+    const int grid = min(2 * nsm, (p.n + 63) / 64);
+    if (skip_wxs) fused_post_fwd_v2_f256_panel<true, false><<<grid, 256, smem_p, stream>>>(p);
+    else if (fuse_xin) fused_post_fwd_v2_f256_panel<false, true><<<grid, 256, smem_p, stream>>>(p);
+    else fused_post_fwd_v2_f256_panel<false, false><<<grid, 256, smem_p, stream>>>(p);
+    return launch_status();
   }
   if (p.n <= 2048) {
     constexpr size_t smem = sizeof(PostFwdV2_256SmemT<1>);
     const int grid = min(4 * nsm, (p.n + 15) / 16);
-    if (skip_wxs) fused_post_fwd_v2_f256<USE_TF32, true, false, 1><<<grid, 64, smem, stream>>>(p);
-    else if (fuse_xin) fused_post_fwd_v2_f256<USE_TF32, false, true, 1><<<grid, 64, smem, stream>>>(p);
-    else fused_post_fwd_v2_f256<USE_TF32, false, false, 1><<<grid, 64, smem, stream>>>(p);
+    if (skip_wxs) fused_post_fwd_v2_f256<true, false, 1><<<grid, 64, smem, stream>>>(p);
+    else if (fuse_xin) fused_post_fwd_v2_f256<false, true, 1><<<grid, 64, smem, stream>>>(p);
+    else fused_post_fwd_v2_f256<false, false, 1><<<grid, 64, smem, stream>>>(p);
   } else {
     constexpr size_t smem = sizeof(PostFwdV2_256SmemT<2>);
     const int grid = min(2 * nsm, (p.n + 31) / 32);
-    if (skip_wxs) fused_post_fwd_v2_f256<USE_TF32, true, false, 2><<<grid, 128, smem, stream>>>(p);
-    else if (fuse_xin) fused_post_fwd_v2_f256<USE_TF32, false, true, 2><<<grid, 128, smem, stream>>>(p);
-    else fused_post_fwd_v2_f256<USE_TF32, false, false, 2><<<grid, 128, smem, stream>>>(p);
+    if (skip_wxs) fused_post_fwd_v2_f256<true, false, 2><<<grid, 128, smem, stream>>>(p);
+    else if (fuse_xin) fused_post_fwd_v2_f256<false, true, 2><<<grid, 128, smem, stream>>>(p);
+    else fused_post_fwd_v2_f256<false, false, 2><<<grid, 128, smem, stream>>>(p);
   }
   return launch_status();
 }
 
-template <bool USE_TF32, typename WBuf = typename std::conditional<USE_TF32, F32, F16Buf>::type>
 static ffi::Error FusedPostBwdV2_256Impl(
     cudaStream_t stream, F32 x1, F32 ev1, F32 gx_out, F32 gev_out, F32 z1_in, F32 eu_in, F32 ir_in,
-    WBuf W_hi, WBuf W_lo, F32 Wex, S32 mdeg, F32 cdeg,
+    F16Buf W_hi, F16Buf W_lo, F32 Wex, S32 mdeg, F32 cdeg,
     RF32 y_x, RF32 y_ev, int64_t skip_wxs, double res_scale) {
   PostV2Params p{x1.typed_data(), ev1.typed_data(), gx_out.typed_data(), gev_out.typed_data(),
                  z1_in.typed_data(), eu_in.typed_data(), ir_in.typed_data(),
@@ -4956,33 +4756,30 @@ static ffi::Error FusedPostBwdV2_256Impl(
                  (int)x1.dimensions()[0], (float)res_scale, 0.f};
   if (p.n <= 0) return ffi::Error::Success();
   const int nsm = num_sms();
-  if constexpr (!USE_TF32) {
-    constexpr size_t smem_p = sizeof(PostBwdV2_256PanelSmem);
-    if (p.n > 2048 && (size_t)max_smem_optin() >= smem_p) {
-      const int grid = min(2 * nsm, (p.n + 63) / 64);
-      if (skip_wxs) fused_post_bwd_v2_f256_panel<true, false><<<grid, 256, smem_p, stream>>>(p);
-      else fused_post_bwd_v2_f256_panel<false, false><<<grid, 256, smem_p, stream>>>(p);
-      return launch_status();
-    }
+  constexpr size_t smem_p = sizeof(PostBwdV2_256PanelSmem);
+  if (p.n > 2048 && (size_t)max_smem_optin() >= smem_p) {
+    const int grid = min(2 * nsm, (p.n + 63) / 64);
+    if (skip_wxs) fused_post_bwd_v2_f256_panel<true, false><<<grid, 256, smem_p, stream>>>(p);
+    else fused_post_bwd_v2_f256_panel<false, false><<<grid, 256, smem_p, stream>>>(p);
+    return launch_status();
   }
   if (p.n <= 2048) {
     constexpr size_t smem = sizeof(PostBwdV2_256SmemT<1>);
     const int grid = min(4 * nsm, (p.n + 15) / 16);
-    if (skip_wxs) fused_post_bwd_v2_f256<USE_TF32, true, false, 1><<<grid, 64, smem, stream>>>(p);
-    else fused_post_bwd_v2_f256<USE_TF32, false, false, 1><<<grid, 64, smem, stream>>>(p);
+    if (skip_wxs) fused_post_bwd_v2_f256<true, false, 1><<<grid, 64, smem, stream>>>(p);
+    else fused_post_bwd_v2_f256<false, false, 1><<<grid, 64, smem, stream>>>(p);
   } else {
     constexpr size_t smem = sizeof(PostBwdV2_256SmemT<2>);
     const int grid = min(2 * nsm, (p.n + 31) / 32);
-    if (skip_wxs) fused_post_bwd_v2_f256<USE_TF32, true, false, 2><<<grid, 128, smem, stream>>>(p);
-    else fused_post_bwd_v2_f256<USE_TF32, false, false, 2><<<grid, 128, smem, stream>>>(p);
+    if (skip_wxs) fused_post_bwd_v2_f256<true, false, 2><<<grid, 128, smem, stream>>>(p);
+    else fused_post_bwd_v2_f256<false, false, 2><<<grid, 128, smem, stream>>>(p);
   }
   return launch_status();
 }
 
-template <bool USE_TF32, typename WBuf = typename std::conditional<USE_TF32, F32, F16Buf>::type>
 static ffi::Error FusedPostBwdV2_256G16Impl(
     cudaStream_t stream, F32 x1, F32 ev1, F32 gx_out, F32 gev_out, F32 z1_in, F32 eu_in, F32 ir_in,
-    WBuf W_hi, WBuf W_lo, F32 Wex, S32 mdeg, F32 cdeg,
+    F16Buf W_hi, F16Buf W_lo, F32 Wex, S32 mdeg, F32 cdeg,
     RF32 y_x, ffi::ResultBuffer<ffi::F16> y_x16, RF32 y_ev, int64_t skip_wxs, double res_scale) {
   PostV2Params p{x1.typed_data(), ev1.typed_data(), gx_out.typed_data(), gev_out.typed_data(),
                  z1_in.typed_data(), eu_in.typed_data(), ir_in.typed_data(),
@@ -4994,32 +4791,29 @@ static ffi::Error FusedPostBwdV2_256G16Impl(
                  (int)x1.dimensions()[0], (float)res_scale, 0.f};
   if (p.n <= 0) return ffi::Error::Success();
   const int nsm = num_sms();
-  if constexpr (!USE_TF32) {
-    constexpr size_t smem_p = sizeof(PostBwdV2_256PanelSmem);
-    if (p.n > 2048 && (size_t)max_smem_optin() >= smem_p) {
-      const int grid = min(2 * nsm, (p.n + 63) / 64);
-      if (skip_wxs) fused_post_bwd_v2_f256_panel<true, true><<<grid, 256, smem_p, stream>>>(p);
-      else fused_post_bwd_v2_f256_panel<false, true><<<grid, 256, smem_p, stream>>>(p);
-      return launch_status();
-    }
+  constexpr size_t smem_p = sizeof(PostBwdV2_256PanelSmem);
+  if (p.n > 2048 && (size_t)max_smem_optin() >= smem_p) {
+    const int grid = min(2 * nsm, (p.n + 63) / 64);
+    if (skip_wxs) fused_post_bwd_v2_f256_panel<true, true><<<grid, 256, smem_p, stream>>>(p);
+    else fused_post_bwd_v2_f256_panel<false, true><<<grid, 256, smem_p, stream>>>(p);
+    return launch_status();
   }
   if (p.n <= 2048) {
     constexpr size_t smem = sizeof(PostBwdV2_256SmemT<1>);
     const int grid = min(4 * nsm, (p.n + 15) / 16);
-    if (skip_wxs) fused_post_bwd_v2_f256<USE_TF32, true, true, 1><<<grid, 64, smem, stream>>>(p);
-    else fused_post_bwd_v2_f256<USE_TF32, false, true, 1><<<grid, 64, smem, stream>>>(p);
+    if (skip_wxs) fused_post_bwd_v2_f256<true, true, 1><<<grid, 64, smem, stream>>>(p);
+    else fused_post_bwd_v2_f256<false, true, 1><<<grid, 64, smem, stream>>>(p);
   } else {
     constexpr size_t smem = sizeof(PostBwdV2_256SmemT<2>);
     const int grid = min(2 * nsm, (p.n + 31) / 32);
-    if (skip_wxs) fused_post_bwd_v2_f256<USE_TF32, true, true, 2><<<grid, 128, smem, stream>>>(p);
-    else fused_post_bwd_v2_f256<USE_TF32, false, true, 2><<<grid, 128, smem, stream>>>(p);
+    if (skip_wxs) fused_post_bwd_v2_f256<true, true, 2><<<grid, 128, smem, stream>>>(p);
+    else fused_post_bwd_v2_f256<false, true, 2><<<grid, 128, smem, stream>>>(p);
   }
   return launch_status();
 }
 
-template <bool USE_TF32, typename WBuf = typename std::conditional<USE_TF32, F32, F16Buf>::type>
 static ffi::Error FusedHeadsFwdV2_256Impl(
-    cudaStream_t stream, F32 x_mlp, F32 l0, S32 z, WBuf W_hi, WBuf W_lo,
+    cudaStream_t stream, F32 x_mlp, F32 l0, S32 z, F16Buf W_hi, F16Buf W_lo,
     F32 We_l0, F32 b1, F32 w2, F32 e_sc, F32 e_off, F32 q_sh, F32 a_sh, F32 c_sh,
     RF32 e_loc, RF32 raw_q, RF32 a0, RF32 c6, RF32 h_pre, RF32 s_ac) {
   HeadsFwdParams p{x_mlp.typed_data(), l0.typed_data(), z.typed_data(),
@@ -5031,14 +4825,13 @@ static ffi::Error FusedHeadsFwdV2_256Impl(
   if (p.n <= 0) return ffi::Error::Success();
   constexpr size_t smem = sizeof(HeadsFwd256V2SmemT<2>);
   const int grid = min(4 * num_sms(), (p.n + 31) / 32);
-  fused_heads_fwd_v2_f256<USE_TF32, 2><<<grid, 64, smem, stream>>>(p);
+  fused_heads_fwd_v2_f256<2><<<grid, 64, smem, stream>>>(p);
   return launch_status();
 }
 
-template <bool USE_TF32, typename WBuf = typename std::conditional<USE_TF32, F32, F16Buf>::type>
 static ffi::Error FusedHeadsBwdV2_256Impl(
     cudaStream_t stream, F32 h_pre, F32 s_ac, S32 z, F32 g_e, F32 g_q, F32 g_a0, F32 g_c6,
-    WBuf W_hi, WBuf W_lo, F32 We_l0, F32 w2, F32 e_sc,
+    F16Buf W_hi, F16Buf W_lo, F32 We_l0, F32 w2, F32 e_sc,
     RF32 gx_mlp, RF32 g_l0, int64_t do_disp) {
   HeadsBwdParams p{h_pre.typed_data(), s_ac.typed_data(), z.typed_data(),
                    g_e.typed_data(), g_q.typed_data(), g_a0.typed_data(), g_c6.typed_data(),
@@ -5050,11 +4843,11 @@ static ffi::Error FusedHeadsBwdV2_256Impl(
   if (p.n <= 4096) {
     constexpr size_t smem = sizeof(HeadsBwd256V2SmemT<1>);
     const int grid = min(4 * nsm, (p.n + 15) / 16);
-    fused_heads_bwd_v2_f256<USE_TF32, 1><<<grid, 64, smem, stream>>>(p);
+    fused_heads_bwd_v2_f256<1><<<grid, 64, smem, stream>>>(p);
   } else {
     constexpr size_t smem = sizeof(HeadsBwd256V2SmemT<2>);
     const int grid = min(2 * nsm, (p.n + 31) / 32);
-    fused_heads_bwd_v2_f256<USE_TF32, 2><<<grid, 128, smem, stream>>>(p);
+    fused_heads_bwd_v2_f256<2><<<grid, 128, smem, stream>>>(p);
   }
   return launch_status();
 }
@@ -6551,19 +6344,23 @@ extern "C" void PostSmemSizes(int* out) {
   const int pjf = (int)((160 * JSTR + JNW * 16 * JSTR) * sizeof(float));
   const int pjb = (int)((160 * JSTR + JNW * 16 * (JSTR + JSTR_QK)) * sizeof(float));
   const int pjb16_x3 = (int)(2 * 160 * JSTR_H * sizeof(__half) + JNW * sizeof(ProjWarpBuf) + JNW * 16 * JSTR_QK_H * sizeof(__half));
-  int p128 = mx((int)sizeof(PostFwdSmem), (int)sizeof(PostBwdSmem));
-  p128 = mx(p128, mx((int)sizeof(PostFwdV2SmemT<4>), (int)sizeof(PostBwdV2SmemT<4>)));
+  const int pjb16_qk32 = (int)(2 * 160 * JSTR_H * sizeof(__half) + JNW * sizeof(ProjWarpBuf) + JNW * 16 * JSTR_QK * sizeof(float));
+  const int p128 = mx((int)sizeof(PostFwdSmem), mx((int)sizeof(PostBwdSmem), (int)sizeof(PostBwdSavedSmem)));
   int p256 = mx((int)sizeof(Post256S1Smem), (int)sizeof(Post256S2FwdSmem));
   p256 = mx(p256, mx((int)sizeof(Post256S3FwdSmem), (int)sizeof(Post256S3BwdSmem)));
   p256 = mx(p256, (int)sizeof(Post256S2BwdSmem));
-  int h128 = mx((int)sizeof(Heads128FwdSmem), (int)sizeof(Heads128BwdSmem));
-  h128 = mx(h128, mx((int)sizeof(HeadsFwdSmemT<4>), (int)sizeof(HeadsSmemT<4>)));
+  const int h128 = mx((int)sizeof(Heads128FwdSmem), (int)sizeof(Heads128BwdSmem));
   const int h256 = mx((int)sizeof(Heads256FwdSmem), (int)sizeof(Heads256BwdSmem));
-  out[0] = mx(mx(pjf, pjb), pjb16_x3);
+  int pv2 = mx((int)sizeof(PostFwdV2SmemT<4>), (int)sizeof(PostBwdV2SmemT<4>));
+  pv2 = mx(pv2, mx((int)sizeof(HeadsFwdSmemT<4>), (int)sizeof(HeadsSmemT<4>)));
+  pv2 = mx(pv2, mx((int)sizeof(PostFwdV2_256SmemT<2>), (int)sizeof(PostBwdV2_256SmemT<2>)));
+  pv2 = mx(pv2, mx((int)sizeof(HeadsFwd256V2SmemT<2>), (int)sizeof(HeadsBwd256V2SmemT<2>)));
+  out[0] = mx(mx(pjf, pjb), mx(pjb16_x3, pjb16_qk32));
   out[1] = p128;
   out[2] = p256;
   out[3] = h128;
   out[4] = h256;
+  out[5] = pv2;
 }
 
 extern "C" int InitPostSmem(int dev) {
@@ -6609,62 +6406,39 @@ extern "C" int InitPostSmem(int dev) {
   const int pbv2_w5 = (int)(align128(sizeof(PostBwdV2SmemT<6>)) + (size_t)5 * PF * PF * sizeof(__half));
   const int hdf_w5  = (int)(align128(sizeof(HeadsFwdSmemT<4>))  + (size_t)5 * PF * PF * sizeof(__half));
   const int hdb_w5  = (int)(align128(sizeof(HeadsSmemT<6>))     + (size_t)5 * PF * PF * sizeof(__half));
-  const int pfv2_256_w1 = (int)(align128(sizeof(PostFwdV2_256SmemT<3>)) + (size_t)PF2 * PF2 * sizeof(__half));
-  const int pbv2_256_w1 = (int)(align128(sizeof(PostBwdV2_256SmemT<3>)) + (size_t)PF2 * PF2 * sizeof(__half));
   struct Entry { const void* fn; int req; };
   const Entry entries[] = {
       {(const void*)fused_post_fwd_f128<true,  true>,            pf_smem},
       {(const void*)fused_post_fwd_f128<true,  false>,           pf_smem},
       {(const void*)fused_post_bwd_f128<true,  true>,            pb_smem},
       {(const void*)fused_post_bwd_f128<true,  false>,           pb_smem},
-      {(const void*)fused_post_fwd_v2_f128<false, true,  false, 6, true>, pfv2_w4},
-      {(const void*)fused_post_fwd_v2_f128<false, false, true,  6, true>, pfv2_w5},
-      {(const void*)fused_post_fwd_v2_f128<false, false, false, 6, true>, pfv2_w5},
-      {(const void*)fused_post_bwd_v2_f128<false, true,  false, 6, true>, pbv2_w4},
-      {(const void*)fused_post_bwd_v2_f128<false, false, false, 6, true>, pbv2_w5},
-      {(const void*)fused_post_bwd_v2_f128<false, true,  true,  6, true>, pbv2_w4},
-      {(const void*)fused_post_bwd_v2_f128<false, false, true,  6, true>, pbv2_w5},
-      {(const void*)fused_heads_fwd_f128<false, 4, true>,        hdf_w5},
-      {(const void*)fused_heads_bwd_f128<false, 6, true>,        hdb_w5},
-      {(const void*)fused_post_fwd_v2_f256<false, true,  false, 3, true>, pfv2_256_w1},
-      {(const void*)fused_post_fwd_v2_f256<false, false, true,  3, true>, pfv2_256_w1},
-      {(const void*)fused_post_fwd_v2_f256<false, false, false, 3, true>, pfv2_256_w1},
-      {(const void*)fused_post_bwd_v2_f256<false, true,  false, 3, true>, pbv2_256_w1},
-      {(const void*)fused_post_bwd_v2_f256<false, false, false, 3, true>, pbv2_256_w1},
-      {(const void*)fused_post_bwd_v2_f256<false, true,  true,  3, true>, pbv2_256_w1},
-      {(const void*)fused_post_bwd_v2_f256<false, false, true,  3, true>, pbv2_256_w1},
-      {(const void*)fused_post_fwd_v2_f128<false, true,  false, 4>, pfv2_4},
-      {(const void*)fused_post_fwd_v2_f128<false, false, true,  4>, pfv2_4},
-      {(const void*)fused_post_fwd_v2_f128<false, false, false, 4>, pfv2_4},
-      {(const void*)fused_post_fwd_v2_f128<true,  true,  false, 4>, pfv2_4},
-      {(const void*)fused_post_fwd_v2_f128<true,  false, true,  4>, pfv2_4},
-      {(const void*)fused_post_fwd_v2_f128<true,  false, false, 4>, pfv2_4},
-      {(const void*)fused_post_bwd_v2_f128<false, true,  false, 4>, pbv2_4},
-      {(const void*)fused_post_bwd_v2_f128<false, false, false, 4>, pbv2_4},
-      {(const void*)fused_post_bwd_v2_f128<false, true,  true,  4>, pbv2_4},
-      {(const void*)fused_post_bwd_v2_f128<false, false, true,  4>, pbv2_4},
-      {(const void*)fused_post_bwd_v2_f128<true,  true,  false, 4>, pbv2_4},
-      {(const void*)fused_post_bwd_v2_f128<true,  false, false, 4>, pbv2_4},
-      {(const void*)fused_heads_fwd_f128<false, 4>,              hdf_4},
-      {(const void*)fused_heads_fwd_f128<true,  4>,              hdf_4},
-      {(const void*)fused_heads_bwd_f128<false, 4>,              hd_4},
-      {(const void*)fused_heads_bwd_f128<true,  4>,              hd_4},
-      {(const void*)fused_post_fwd_v2_f256<false, true,  false, 2>, pfv2_256},
-      {(const void*)fused_post_fwd_v2_f256<false, false, true,  2>, pfv2_256},
-      {(const void*)fused_post_fwd_v2_f256<false, false, false, 2>, pfv2_256},
-      {(const void*)fused_post_fwd_v2_f256<true,  true,  false, 2>, pfv2_256},
-      {(const void*)fused_post_fwd_v2_f256<true,  false, true,  2>, pfv2_256},
-      {(const void*)fused_post_fwd_v2_f256<true,  false, false, 2>, pfv2_256},
-      {(const void*)fused_post_bwd_v2_f256<false, true,  false, 2>, pbv2_256},
-      {(const void*)fused_post_bwd_v2_f256<false, false, false, 2>, pbv2_256},
-      {(const void*)fused_post_bwd_v2_f256<false, true,  true,  2>, pbv2_256},
-      {(const void*)fused_post_bwd_v2_f256<false, false, true,  2>, pbv2_256},
-      {(const void*)fused_post_bwd_v2_f256<true,  true,  false, 2>, pbv2_256},
-      {(const void*)fused_post_bwd_v2_f256<true,  false, false, 2>, pbv2_256},
-      {(const void*)fused_heads_fwd_v2_f256<false, 2>,           hdf_256},
-      {(const void*)fused_heads_fwd_v2_f256<true,  2>,           hdf_256},
-      {(const void*)fused_heads_bwd_v2_f256<false, 2>,           hdb_256},
-      {(const void*)fused_heads_bwd_v2_f256<true,  2>,           hdb_256},
+      {(const void*)fused_post_fwd_v2_f128<true,  false, 6, true>, pfv2_w4},
+      {(const void*)fused_post_fwd_v2_f128<false, true,  6, true>, pfv2_w5},
+      {(const void*)fused_post_fwd_v2_f128<false, false, 6, true>, pfv2_w5},
+      {(const void*)fused_post_bwd_v2_f128<true,  false, 6, true>, pbv2_w4},
+      {(const void*)fused_post_bwd_v2_f128<false, false, 6, true>, pbv2_w5},
+      {(const void*)fused_post_bwd_v2_f128<true,  true,  6, true>, pbv2_w4},
+      {(const void*)fused_post_bwd_v2_f128<false, true,  6, true>, pbv2_w5},
+      {(const void*)fused_heads_fwd_f128<4, true>,               hdf_w5},
+      {(const void*)fused_heads_bwd_f128<6, true>,               hdb_w5},
+      {(const void*)fused_post_fwd_v2_f128<true,  false, 4>,     pfv2_4},
+      {(const void*)fused_post_fwd_v2_f128<false, true,  4>,     pfv2_4},
+      {(const void*)fused_post_fwd_v2_f128<false, false, 4>,     pfv2_4},
+      {(const void*)fused_post_bwd_v2_f128<true,  false, 4>,     pbv2_4},
+      {(const void*)fused_post_bwd_v2_f128<false, false, 4>,     pbv2_4},
+      {(const void*)fused_post_bwd_v2_f128<true,  true,  4>,     pbv2_4},
+      {(const void*)fused_post_bwd_v2_f128<false, true,  4>,     pbv2_4},
+      {(const void*)fused_heads_fwd_f128<4>,                     hdf_4},
+      {(const void*)fused_heads_bwd_f128<4>,                     hd_4},
+      {(const void*)fused_post_fwd_v2_f256<true,  false, 2>,     pfv2_256},
+      {(const void*)fused_post_fwd_v2_f256<false, true,  2>,     pfv2_256},
+      {(const void*)fused_post_fwd_v2_f256<false, false, 2>,     pfv2_256},
+      {(const void*)fused_post_bwd_v2_f256<true,  false, 2>,     pbv2_256},
+      {(const void*)fused_post_bwd_v2_f256<false, false, 2>,     pbv2_256},
+      {(const void*)fused_post_bwd_v2_f256<true,  true,  2>,     pbv2_256},
+      {(const void*)fused_post_bwd_v2_f256<false, true,  2>,     pbv2_256},
+      {(const void*)fused_heads_fwd_v2_f256<2>,                  hdf_256},
+      {(const void*)fused_heads_bwd_v2_f256<2>,                  hdb_256},
       {(const void*)heads128_fwd,                                hf128_smem},
       {(const void*)heads128_bwd,                                hb128_smem},
       {(const void*)post256_fwd_s1<true>,                        p2s1_smem},
@@ -6720,35 +6494,35 @@ using F16Arg = ffi::Buffer<ffi::F16>;
       .Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<S32>().Arg<F32>()            \
       .Ret<F32>().Ret<F32>().Attr<int64_t>("ln1").Attr<int64_t>("ln2").Attr<int64_t>("rms_norm")
 
-#define POST_FWD_V2_BIND_T(WT)                                                                            \
+#define POST_FWD_V2_BIND()                                                                                \
   ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>()                                               \
-      .Arg<F32>().Arg<F32>().Arg<WT>().Arg<WT>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>()              \
+      .Arg<F32>().Arg<F32>().Arg<F16Arg>().Arg<F16Arg>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>()      \
       .Arg<S32>().Arg<F32>().Arg<S32>().Arg<F32>()                                                        \
       .Ret<F32>().Ret<F32>().Ret<F32>().Ret<F32>().Ret<F32>().Ret<F32>()                                  \
       .Attr<int64_t>("skip_wxs").Attr<int64_t>("fuse_xin").Attr<double>("res_lam").Attr<double>("x0_lam")
 
-#define POST_BWD_V2_BIND_T(WT)                                                                            \
+#define POST_BWD_V2_BIND()                                                                                \
   ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>()                                               \
       .Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>()                       \
-      .Arg<WT>().Arg<WT>().Arg<F32>().Arg<S32>().Arg<F32>()                                               \
+      .Arg<F16Arg>().Arg<F16Arg>().Arg<F32>().Arg<S32>().Arg<F32>()                                       \
       .Ret<F32>().Ret<F32>().Attr<int64_t>("skip_wxs").Attr<double>("res_scale")
 
-#define POST_BWD_V2_G16_BIND_T(WT)                                                                        \
+#define POST_BWD_V2_G16_BIND()                                                                            \
   ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>()                                               \
       .Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>()                       \
-      .Arg<WT>().Arg<WT>().Arg<F32>().Arg<S32>().Arg<F32>()                                               \
+      .Arg<F16Arg>().Arg<F16Arg>().Arg<F32>().Arg<S32>().Arg<F32>()                                       \
       .Ret<F32>().Ret<F16Arg>().Ret<F32>().Attr<int64_t>("skip_wxs").Attr<double>("res_scale")
 
-#define HEADS_FWD_BIND_T(WT)                                                                              \
+#define HEADS_FWD_BIND()                                                                                  \
   ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>()                                               \
-      .Arg<F32>().Arg<F32>().Arg<S32>().Arg<WT>().Arg<WT>()                                               \
+      .Arg<F32>().Arg<F32>().Arg<S32>().Arg<F16Arg>().Arg<F16Arg>()                                       \
       .Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>()            \
       .Ret<F32>().Ret<F32>().Ret<F32>().Ret<F32>().Ret<F32>().Ret<F32>()
 
-#define HEADS_BWD_BIND_T(WT)                                                                              \
+#define HEADS_BWD_BIND()                                                                                  \
   ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>()                                               \
       .Arg<F32>().Arg<F32>().Arg<S32>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>()                       \
-      .Arg<WT>().Arg<WT>().Arg<F32>().Arg<F32>().Arg<F32>()                                               \
+      .Arg<F16Arg>().Arg<F16Arg>().Arg<F32>().Arg<F32>().Arg<F32>()                                       \
       .Ret<F32>().Ret<F32>().Attr<int64_t>("do_disp")
 
 #define PROJ_FWD_QK16_V16_BIND()                                                                          \
@@ -6783,27 +6557,17 @@ SO3LR_FFI_HANDLER(FusedPostBwdSavedFP16X3_G16, post_proj::FusedPostBwdSavedG16Im
         .Ret<F32>().Ret<F16Arg>().Ret<F32>()
         .Attr<int64_t>("ln1").Attr<int64_t>("ln2").Attr<int64_t>("rms_norm"));
 
-SO3LR_FFI_HANDLER(FusedPostFwdV2FP16X3, post_proj::FusedPostFwdV2Impl<false>, POST_FWD_V2_BIND_T(F16Arg));
-SO3LR_FFI_HANDLER(FusedPostBwdV2FP16X3, post_proj::FusedPostBwdV2Impl<false>, POST_BWD_V2_BIND_T(F16Arg));
-SO3LR_FFI_HANDLER(FusedPostBwdV2FP16X3_G16, post_proj::FusedPostBwdV2G16Impl<false>, POST_BWD_V2_G16_BIND_T(F16Arg));
-SO3LR_FFI_HANDLER(FusedHeadsFwdFP16X3, post_proj::FusedHeadsFwdImpl<false>, HEADS_FWD_BIND_T(F16Arg));
-SO3LR_FFI_HANDLER(FusedHeadsBwdFP16X3, post_proj::FusedHeadsBwdImpl<false>, HEADS_BWD_BIND_T(F16Arg));
+SO3LR_FFI_HANDLER(FusedPostFwdV2FP16X3, post_proj::FusedPostFwdV2Impl, POST_FWD_V2_BIND());
+SO3LR_FFI_HANDLER(FusedPostBwdV2FP16X3, post_proj::FusedPostBwdV2Impl, POST_BWD_V2_BIND());
+SO3LR_FFI_HANDLER(FusedPostBwdV2FP16X3_G16, post_proj::FusedPostBwdV2G16Impl, POST_BWD_V2_G16_BIND());
+SO3LR_FFI_HANDLER(FusedHeadsFwdFP16X3, post_proj::FusedHeadsFwdImpl, HEADS_FWD_BIND());
+SO3LR_FFI_HANDLER(FusedHeadsBwdFP16X3, post_proj::FusedHeadsBwdImpl, HEADS_BWD_BIND());
 
-SO3LR_FFI_HANDLER(FusedPostFwdV2TF32X3, post_proj::FusedPostFwdV2Impl<true>, POST_FWD_V2_BIND_T(F32));
-SO3LR_FFI_HANDLER(FusedPostBwdV2TF32X3, post_proj::FusedPostBwdV2Impl<true>, POST_BWD_V2_BIND_T(F32));
-SO3LR_FFI_HANDLER(FusedHeadsFwdTF32X3, post_proj::FusedHeadsFwdImpl<true>, HEADS_FWD_BIND_T(F32));
-SO3LR_FFI_HANDLER(FusedHeadsBwdTF32X3, post_proj::FusedHeadsBwdImpl<true>, HEADS_BWD_BIND_T(F32));
-
-SO3LR_FFI_HANDLER(FusedPostFwdV2_256_FP16X3, post_proj::FusedPostFwdV2_256Impl<false>, POST_FWD_V2_BIND_T(F16Arg));
-SO3LR_FFI_HANDLER(FusedPostBwdV2_256_FP16X3, post_proj::FusedPostBwdV2_256Impl<false>, POST_BWD_V2_BIND_T(F16Arg));
-SO3LR_FFI_HANDLER(FusedPostBwdV2_256_FP16X3_G16, post_proj::FusedPostBwdV2_256G16Impl<false>, POST_BWD_V2_G16_BIND_T(F16Arg));
-SO3LR_FFI_HANDLER(FusedHeadsFwdV2_256_FP16X3, post_proj::FusedHeadsFwdV2_256Impl<false>, HEADS_FWD_BIND_T(F16Arg));
-SO3LR_FFI_HANDLER(FusedHeadsBwdV2_256_FP16X3, post_proj::FusedHeadsBwdV2_256Impl<false>, HEADS_BWD_BIND_T(F16Arg));
-
-SO3LR_FFI_HANDLER(FusedPostFwdV2_256_TF32X3, post_proj::FusedPostFwdV2_256Impl<true>, POST_FWD_V2_BIND_T(F32));
-SO3LR_FFI_HANDLER(FusedPostBwdV2_256_TF32X3, post_proj::FusedPostBwdV2_256Impl<true>, POST_BWD_V2_BIND_T(F32));
-SO3LR_FFI_HANDLER(FusedHeadsFwdV2_256_TF32X3, post_proj::FusedHeadsFwdV2_256Impl<true>, HEADS_FWD_BIND_T(F32));
-SO3LR_FFI_HANDLER(FusedHeadsBwdV2_256_TF32X3, post_proj::FusedHeadsBwdV2_256Impl<true>, HEADS_BWD_BIND_T(F32));
+SO3LR_FFI_HANDLER(FusedPostFwdV2_256_FP16X3, post_proj::FusedPostFwdV2_256Impl, POST_FWD_V2_BIND());
+SO3LR_FFI_HANDLER(FusedPostBwdV2_256_FP16X3, post_proj::FusedPostBwdV2_256Impl, POST_BWD_V2_BIND());
+SO3LR_FFI_HANDLER(FusedPostBwdV2_256_FP16X3_G16, post_proj::FusedPostBwdV2_256G16Impl, POST_BWD_V2_G16_BIND());
+SO3LR_FFI_HANDLER(FusedHeadsFwdV2_256_FP16X3, post_proj::FusedHeadsFwdV2_256Impl, HEADS_FWD_BIND());
+SO3LR_FFI_HANDLER(FusedHeadsBwdV2_256_FP16X3, post_proj::FusedHeadsBwdV2_256Impl, HEADS_BWD_BIND());
 
 SO3LR_FFI_HANDLER(FusedPostFwd256, post_proj::FusedPostFwd256Impl,
     ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>()
