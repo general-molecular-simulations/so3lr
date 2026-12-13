@@ -1850,7 +1850,12 @@ class FlashSO3LR:
         self._build_jit()
 
     def _build_fused_heads(self):
-        """Pre-fuse the 4 first-layer head GEMMs (energy, charge, a0, c6) for non-legacy models."""
+        """Pre-pack the 4 first-layer head GEMMs (energy, charge, a0, c6) for non-legacy models.
+
+        Consumed by ``CudaKernels`` for its tiled fused-heads CUDA kernels; ``_heads_inner`` runs
+        each head separately so untiled staged Pallas and chunked CUDA paths never materialize a
+        four-heads-wide hidden layer across all atoms.
+        """
         if self.statics["legacy"]:
             return None
         ep = self.params["observables_0"]
@@ -2088,18 +2093,6 @@ class FlashSO3LR:
         p = self.params
         ep = p["observables_0"]
         pc = ep["electrostatic_energy"]["partial_charges"]
-        if self._fused_heads is not None:
-            W1, b1, splits = self._fused_heads
-            h_all = jax.nn.silu(x @ W1 + b1)
-            he, hq, ha, hc = jnp.split(h_all, splits, axis=-1)
-            ae = blocks.linear(ep["energy_dense_final"], he)
-            e_loc = (ae * ep["atomic_scales"][z] + ep["energy_offset"][z])[:, self.statics["head_index"]]
-            raw_q = blocks.linear(pc["charge_dense_final_vec"], hq).squeeze(-1) + pc["Embed_0"]["embedding"][z].squeeze(-1)
-            a0 = jnp.abs(blocks.linear(p["observables_2"]["hirshfeld_ratios_dense_final"], ha).squeeze(-1)
-                         + p["observables_2"]["Embed_0"]["embedding"][z].squeeze(-1))
-            c6 = jnp.abs(blocks.linear(p["observables_3"]["c6_ratios_dense_final"], hc).squeeze(-1)
-                         + p["observables_3"]["Embed_0"]["embedding"][z].squeeze(-1))
-            return e_loc, raw_q, a0, c6
         e_loc = blocks.local_node_energy(ep, x, z, head_index=self.statics["head_index"])
         raw_q = (blocks.mlp(pc, ("charge_dense_regression_vec", "charge_dense_final_vec"), x).squeeze(-1)
                  + pc["Embed_0"]["embedding"][z].squeeze(-1))

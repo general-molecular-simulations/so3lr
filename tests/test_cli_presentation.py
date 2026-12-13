@@ -172,7 +172,7 @@ def test_opt_owns_display_and_journal_before_initialization(tmp_path, monkeypatc
         calls.append(name)
     def reserve(settings, task):
         assert task == 'opt'
-        record('reserve')
+        calls.append('reserve')     # before the display, whose logger starts JAX and fixes its GPU pool
     def perform(settings):
         record('perform')
         captured.update(settings)
@@ -185,7 +185,7 @@ def test_opt_owns_display_and_journal_before_initialization(tmp_path, monkeypatc
     result = CliRunner().invoke(cli, ['--display', 'plain', 'opt', '--input', str(source),
                                     '--output', str(output), '--min-cycles', '2', '--min-steps', '3'])
     assert result.exit_code == (1 if fails else 0), result.output
-    assert calls == ['log', 'reserve', 'hardware', 'perform']
+    assert calls == ['reserve', 'log', 'hardware', 'perform']
     assert captured['min_cycles'] == 2 and captured['min_steps'] == 3
     assert captured['log_file'] == str(output.with_suffix('.log'))
     journal, = tmp_path.glob('optimized.*.events.jsonl')
@@ -507,3 +507,33 @@ def test_log_simulation_settings_emits_valid_yaml_round_trip(tmp_path, caplog):
 
     opaque = {'custom': _Opaque()}
     assert yaml.safe_load(_format_yaml_value(opaque)) == str(opaque)
+
+
+@pytest.mark.parametrize('cmd,task,runner_attr', [
+    (['nvt', '--md-cycles', '1', '--md-steps', '1'], 'md', 'run'),
+    (['eval', '--datafile'], 'eval', 'evaluate_so3lr_on'),
+    (['tune-ewald'], 'tune', 'tune'),
+])
+def test_reserve_gpu_runs_before_display_in_md_eval_and_tune(tmp_path, monkeypatch, cmd, task, runner_attr):
+    from so3lr.cli import so3lr_cli
+    source = tmp_path / 'box.xyz'
+    source.write_text('1\nLattice="25 0 0 0 25 0 0 0 25" Properties=species:S:1:pos:R:3\nH 0 0 0\n')
+    calls = []
+    def reserve(settings, task='md'):
+        calls.append(('reserve', task))
+    monkeypatch.setattr(so3lr_cli, 'reserve_gpu', reserve)
+    monkeypatch.setattr(so3lr_cli, 'setup_logger', lambda path: calls.append(('log', None)))
+    monkeypatch.setattr(so3lr_cli, 'get_hardware_info', lambda: calls.append(('hardware', None)))
+    monkeypatch.setattr(so3lr_cli, runner_attr, lambda *a, **kw: calls.append(('run', None)))
+    if task == 'eval':
+        args = ['--display', 'plain', 'eval', '--datafile', str(source), '--log-file', str(tmp_path / 'eval.log')]
+    elif task == 'tune':
+        args = ['--display', 'plain', 'tune-ewald', '--input', str(source), '--log-file', str(tmp_path / 'tune.log')]
+    else:
+        args = ['--display', 'plain'] + cmd + ['--input', str(source), '--output', str(tmp_path / 'out.h5'),
+                                               '--log-file', str(tmp_path / 'md.log')]
+    result = CliRunner().invoke(cli, args)
+    assert result.exit_code == 0, result.output
+    assert calls[:2] == [('reserve', task), ('log', None)]
+    assert calls[-2:] == [('hardware', None), ('run', None)]
+
