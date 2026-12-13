@@ -461,7 +461,7 @@ def test_example_structures_report_actual_frames_pbc_and_cell():
     assert water.input_temperature == pytest.approx(1008.8347683)
 
 
-def test_manual_water_input_reviews_pme_and_explicit_velocity_choice(tmp_path, monkeypatch):
+def test_manual_water_input_reviews_kspace_and_explicit_velocity_choice(tmp_path, monkeypatch):
     # Retaining the input velocities: test_editing_temperature_keeps_this_drafts_pressure_and_velocity_choice.
     from ase.io import read
     from so3lr.cli.setup_physics import long_range_settings

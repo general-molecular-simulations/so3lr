@@ -21,7 +21,7 @@ LARGE_CELL = {'lr_cutoff': 10.0, 'kspace_electrostatics': 'p3m', 'kspace_smearin
               'kspace_dispersion': 'pme', 'kspace_dispersion_smearing': 2.0, 'kspace_dispersion_spacing': 3.0}
 
 
-def test_periodic_cells_get_pme_and_isolated_structures_a_long_cutoff():
+def test_periodic_cells_get_kspace_and_isolated_structures_a_long_cutoff():
     assert long_range_settings(False, None, DEFAULT_MODEL) == {
         'lr_cutoff': 100.0, 'kspace_electrostatics': 'none', 'kspace_dispersion': 'none'}
     assert long_range_settings(True, 999.9, DEFAULT_MODEL) == LARGE_CELL
@@ -123,7 +123,7 @@ def _water(tmp_path, side=12.4, periodic=True):
     return path
 
 
-def test_unset_kspace_means_pme_for_periodic_structures_with_a_cell_fitting_cutoff(tmp_path):
+def test_unset_kspace_means_p3m_and_pme_for_periodic_structures_with_a_cell_fitting_cutoff(tmp_path):
     settings = {'lr_cutoff': 12.0, 'kspace_smearing': 4.0, 'kspace_spacing': 2.0, 'ensemble': 'npt'}
     note = resolve_long_range(settings, set(), _water(tmp_path))
     assert settings['kspace_electrostatics'] == 'p3m' and settings['kspace_dispersion'] == 'pme'
@@ -131,7 +131,7 @@ def test_unset_kspace_means_pme_for_periodic_structures_with_a_cell_fitting_cuto
     assert 'P3M electrostatics and PME dispersion' in note and 'default for periodic structures' in note and '12.4 Å cell' in note
 
 
-def test_large_cells_get_the_pme_default_and_gas_phase_stays_real_space(tmp_path):
+def test_large_cells_get_the_kspace_default_and_gas_phase_stays_real_space(tmp_path):
     settings = {'lr_cutoff': 12.0, 'kspace_smearing': 4.0, 'kspace_spacing': 2.0, 'kspace_electrostatics': 'auto'}
     note = resolve_long_range(settings, set(), _water(tmp_path, side=30.0))
     assert ({key: settings[key] for key in ('kspace_electrostatics', 'lr_cutoff', 'kspace_smearing', 'kspace_spacing')}

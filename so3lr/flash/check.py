@@ -7,7 +7,7 @@ not compute.
 
 The tasks (``TASKS``): ``md`` (``so3lr nve|nvt|nvt-langevin|npt``), ``opt`` (``so3lr opt``),
 ``eval`` (``so3lr eval``: energies and forces only), ``ase`` (``calculator.FlashCalculator``) and
-``tune`` (``so3lr tune-ewald``: PME electrostatics only).
+``tune`` (``so3lr tune-ewald``: PME or 4-node P3M electrostatics only).
 
 ``engine: cpu`` runs ``md`` and ``opt`` on the CPU engine instead (``so3lr.flash.cpu``: C++/OpenMP
 kernels on the host, driven by the same MD and FIRE loops in ``so3lr.flash.md``), and ``ase``

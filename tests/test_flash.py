@@ -319,8 +319,8 @@ def test_p3m_electrostatics_check_and_md_plumbing(monkeypatch):
     (None, {}, "it tunes PME/P3M, not cutoff dispersion"),
 ])
 def test_tune_task_takes_pme_and_p3m_only(kspace, extra, reason):
-    """so3lr tune-ewald runs on flash for 4-node PME and P3M electrostatics; the tuning ranges
-    are settings flash ignores."""
+    """so3lr tune-ewald runs on flash for 4-node PME and P3M electrostatics; of the tuning
+    ranges flash reads only the interpolation orders (it times 4 nodes)."""
     s = dict(model_path=None, lr_cutoff=10.0, kspace_electrostatics=kspace, accuracy=1e-3, smear_lo=2.0,
              mesh_hi=7, cutoff_lo=6.0, engine="auto", jit_compile=True, **extra)
     assert check.settings_problem(s, task="tune") == reason

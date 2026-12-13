@@ -693,7 +693,7 @@ def _report_recommendation(rec, error, timing, accuracy, *, met, kspace, command
 
 def _flash_setup(settings, atoms, cutoff, smearing, spacing):
     """(charges, timer) on the flash engine where ``run_on_flash`` takes the tune task (PME
-    on a structure flash runs; engine auto or flash), else None: the neighbour-list engine
+    or 4-node P3M on a structure flash runs; engine auto or flash), else None: the neighbour-list engine
     tunes. The charges come from the engine of the candidate (cutoff, smearing, spacing),
     which is timed with them, and no neighbour list's per-edge arrays are built (they do not
     fit a GPU at tens of thousands of atoms)."""
@@ -869,7 +869,7 @@ def tune(
     # the charges on flash come with the first candidate's engine (its largest cutoff and
     # finest mesh, the likeliest within the accuracy), which is timed too
     first_spacing = (pme_mesh_spacing(float(np.min(np.linalg.norm(cell, axis=1))), mesh_hi)
-                     if kspace_electrostatics in ('pme', 'p3m') else None)
+                     if kspace_electrostatics in KSPACE_INTERP_NODES else None)
     reporter.phase('Loading', 'Loading the force field')
     on_flash = _flash_setup(settings, initial_geometry, cutoff_hi, smear_lo, first_spacing)
     if on_flash is not None:
@@ -1013,7 +1013,7 @@ def tune(
     elif kspace_electrostatics == 'cutoff' or kspace_dispersion == 'cutoff':
         logger.info("=" * 60)
         logger.info("To run MD with this cutoff, e.g. NVT (CLI):")
-        # Real space only, as tuned: periodic structures otherwise default to PME.
+        # Real space only, as tuned: periodic structures otherwise default to k-space.
         command = (f"so3lr nvt --input {input_file_path} --lr-cutoff {rec['cutoff']:g} "
                    f"--kspace-electrostatics none --kspace-dispersion none --temperature 300")
         logger.info(f"  {command}")

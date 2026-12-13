@@ -220,7 +220,7 @@ def eval_setup(console):
 
     def details():
         default = state['cutoff'] or f"{PME_LR_CUTOFF if state['kind'] == 'periodic' else GAS_PHASE_LR_CUTOFF:g}"
-        _say(console, f'Use {PME_LR_CUTOFF:g} Å for periodic data (PME electrostatics and dispersion by default); '
+        _say(console, f'Use {PME_LR_CUTOFF:g} Å for periodic data (P3M electrostatics and PME dispersion by default); '
              f'gas-phase molecules need a long cutoff such as {GAS_PHASE_LR_CUTOFF:g} Å.', theme.MUTED)
         state['cutoff'] = _positive(console, 'Long-range cutoff (Å)', default)
         state['destination'] = ask_new_directory(console, _unused_directory('so3lr-eval'))

@@ -66,7 +66,7 @@ restart_pysages_load_path: null            # Path to load PySAGES state from a p
 
 ## Model Settings
 model_path: null                           # Model: a canonical bundled name (for example so3lr-tauri-m-2606), a floating alias (so3lr-tauri-s/m/l), or a custom MLFF directory. If null, uses the pinned so3lr-tauri-m-2606 default. [Default: null -> so3lr-tauri-m-2606]
-# lr_cutoff:                               # Long-range cutoff distance in Å. Leave unset for 10 Å with PME for both terms on a periodic structure (fitted to a cell under 20 Å), 12 Å otherwise and for the original so3lr model; an isolated molecule usually wants 100. A value set here is used as given, also in a small cell.  (CLI: --lr-cutoff)
+# lr_cutoff:                               # Long-range cutoff distance in Å. Leave unset for 10 Å with k-space for both terms on a periodic structure (fitted to a cell under 20 Å), 12 Å otherwise and for the original so3lr model; an isolated molecule usually wants 100. A value set here is used as given, also in a small cell.  (CLI: --lr-cutoff)
 dispersion_damping: 2.0                    # Dispersion interactions start damping at (lr_cutoff - dispersion_damping) Å [Default: 2.0]  (CLI: --dispersion-damping)
 buffer_size_multiplier_sr: 1.25           # Buffer size multiplier for short-range neighbor list [Default: 1.25]  (CLI: --buffer-sr)
 buffer_size_multiplier_lr: 1.25           # Buffer size multiplier for long-range neighbor list [Default: 1.25]  (CLI: --buffer-lr)

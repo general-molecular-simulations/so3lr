@@ -28,7 +28,7 @@ from ..flash.check import ENGINES, FLASH_MODES, KERNELS, prepare_cpu_engine, res
 # listed names and the default cannot go stale when a release lands.
 from ..model_registry import DEFAULT_MODEL, available_models
 from .help import GroupedCommand, NVT_EXAMPLE, format_overview
-from .setup_physics import PME_LR_CUTOFF, PME_SMEARING, PME_SPACING, REAL_SPACE_LR_CUTOFF
+from .setup_physics import AUTO_KSPACE_METHOD, PME_LR_CUTOFF, PME_SMEARING, PME_SPACING, REAL_SPACE_LR_CUTOFF
 from . import presentation
 from .formatting import show_command as show_argument
 
@@ -327,12 +327,12 @@ def common_model_options(f: Callable) -> Callable:
                      callback=_validate_model_choice, help=MODEL_HELP)(f)
     f = click.option('--precision', default=DEFAULT_PRECISION, type=click.Choice(PRECISIONS), help=PRECISION_HELP)(f)
     f = click.option('--lr-cutoff', default=DEFAULT_LR_CUTOFF, type=float,
-                     help=f'Long-range (real-space) cutoff distance in Å. With PME for electrostatics and '
+                     help=f'Long-range (real-space) cutoff distance in Å. With k-space electrostatics and '
                           f'dispersion (the default for periodic structures) it defaults to {PME_LR_CUTOFF:g} Å '
                           f'with a {PME_SMEARING:g} Å smearing and {PME_SPACING:g} Å mesh, or to a cutoff and '
                           f'mesh that fit a smaller cell; for gas-phase / non-periodic systems use '
                           f'--lr-cutoff 100 so the long-range electrostatics and dispersion are not '
-                          f'artificially truncated. [default: {PME_LR_CUTOFF:g} with PME, '
+                          f'artificially truncated. [default: {PME_LR_CUTOFF:g} with k-space, '
                           f'{DEFAULT_LR_CUTOFF:g} otherwise, and for the original so3lr model, which keeps '
                           f'real space on periodic structures]')(f)
     f = click.option('--dispersion-damping', 'dispersion_damping', default=DEFAULT_DISPERSION_DAMPING, type=float,
@@ -444,13 +444,13 @@ def flash_options(f: Optional[Callable] = None, *, allow_cpu: bool = True) -> Ca
                                'no per-edge arrays: 2.5x faster, and tens of millions of atoms on one '
                                'GPU) whenever it computes what the other options ask for -- an NVIDIA '
                                'GPU or an AMD MI355X, a periodic orthorhombic box or none (gas phase), '
-                               'real-space long range or PME, '
+                               'real-space long range or PME/P3M, '
                                'so3lr-tauri-s/m/l or the legacy so3lr; for MD nve/nvt/nvt-langevin/isotropic or '
                                'semi-isotropic npt, for eval the targets energy and forces -- else the neighbour-list potential; the '
                                'log says which and why. flash or standard forces one.'
                                + (' cpu (md and opt): the CPU engine, '
                                   'C++/OpenMP kernels on the host (orthorhombic boxes at least twice the cutoff across or none, '
-                                  'real space or PME; built with the system C++ compiler on first use, GCC 11 or newer), '
+                                  'real space or PME/P3M; built with the system C++ compiler on first use, GCC 11 or newer), '
                                   'usually much faster than the neighbour-list potential on CPU-only nodes.' if allow_cpu else '')
                                + ' [default: auto]')(fn)
         fn = click.option('--flash-mode', 'flash_mode', default='auto',
@@ -473,19 +473,18 @@ def flash_options(f: Optional[Callable] = None, *, allow_cpu: bool = True) -> Ca
     return decorator(f) if f is not None else decorator
 
 
-KSPACE_AUTO_HELP = ('auto: P3M for a periodic structure (none for the original so3lr model), '
-                    'none (real space only) otherwise; '
-                    'none turns it off. [default: auto]')
-KSPACE_DISPERSION_AUTO_HELP = ('auto: PME for a periodic structure (none for the original so3lr model), '
-                               'none (real space only) otherwise; '
-                               'none turns it off. [default: auto]')
+def _kspace_auto_help(key):
+    """Help for the 'auto' default of the k-space option for key (AUTO_KSPACE_METHOD)."""
+    return (f'auto: {AUTO_KSPACE_METHOD[key].upper()} for a periodic structure (none for the original '
+            'so3lr model), none (real space only) otherwise; none turns it off. [default: auto]')
 
 
 def _kspace_electrostatics(automatic: bool) -> Callable:
     """Reciprocal-space electrostatics options (MD, opt, eval). automatic: the 'auto' default
     (P3M for periodic structures) and 'none'; tune-ewald keeps an explicit method, where
     unset means tuning the cutoff."""
-    choices, default, suffix = ((['auto', 'none'], 'auto', '; ' + KSPACE_AUTO_HELP) if automatic
+    choices, default, suffix = ((['auto', 'none'], 'auto', '; ' + _kspace_auto_help('kspace_electrostatics'))
+                                if automatic
                                 else ([], None, '. [default: None]'))
 
     def decorate(f):
@@ -524,7 +523,7 @@ def kspace_dispersion_options(f: Callable) -> Callable:
     f = click.option('--kspace-dispersion', 'kspace_dispersion', default='auto',
                      type=click.Choice(['auto', 'none', 'ewald', 'pme'], case_sensitive=False),
                      help='K-space method for long-range dispersion: "ewald" or "pme"; '
-                          + KSPACE_DISPERSION_AUTO_HELP)(f)
+                          + _kspace_auto_help('kspace_dispersion'))(f)
     f = click.option('--kspace-dispersion-smearing', 'kspace_dispersion_smearing',
                      default=_KS.DEFAULT_KSPACE_DISPERSION_SMEARING, type=float,
                      help=f'Smearing width for k-space dispersion in Å. [default: {_KS.DEFAULT_KSPACE_DISPERSION_SMEARING}]')(f)
@@ -605,7 +604,7 @@ def _given(names):
 
 
 def _resolve_long_range(settings, structure_path, explicit=None, **options):
-    """PME for periodic structures and a cutoff that fits small cells, unless the user set
+    """K-space for periodic structures and a cutoff that fits small cells, unless the user set
     them (explicit: the setting names given, by default the running command's options).
     Returns the note for the log."""
     from .setup_physics import LONG_RANGE_KEYS, resolve_long_range
@@ -1803,7 +1802,7 @@ def nve_md(**kwargs) -> None:
 @click.option('--precision', default=DEFAULT_PRECISION, type=click.Choice(PRECISIONS), help=PRECISION_HELP)
 @click.option('--lr-cutoff', default=DEFAULT_LR_CUTOFF, type=float,
               help=f'Long-range cutoff distance in Å. [default: {PME_LR_CUTOFF:g} when every structure is '
-                   f'periodic (PME), {DEFAULT_LR_CUTOFF:g} otherwise and for the original so3lr model, '
+                   f'periodic (k-space), {DEFAULT_LR_CUTOFF:g} otherwise and for the original so3lr model, '
                    f'which keeps real space]')
 @click.option('--dispersion-damping', 'dispersion_damping', default=DEFAULT_DISPERSION_DAMPING, type=float,
               help=f'Dispersion interactions start to switch off at (lr_cutoff - dispersion_damping) Å. [default: {DEFAULT_DISPERSION_DAMPING}].')
@@ -1930,7 +1929,7 @@ def eval_model(
         kspace_dispersion_spacing=kspace_dispersion_spacing,
         kspace_dispersion_interp_nodes=kspace_dispersion_interp_nodes,
         engine=engine, flash_mode=flash_mode, flash_mixed=flash_mixed, flash_devices=flash_devices, flash_kernels=flash_kernels)
-    # PME for a dataset of periodic structures only (a mixed one keeps real space) unless set otherwise
+    # K-space for a dataset of periodic structures only (a mixed one keeps real space) unless set otherwise
     long_range_note = _resolve_long_range(settings, datafile, fit_cell=False, index=None)
     from so3lr.model_registry import DEFAULT_MODEL, available_models
     _model = model_path or DEFAULT_MODEL
@@ -2168,11 +2167,11 @@ def train_model(
 @click.option('--jit-compile/--no-jit-compile', 'jit_compile', default=True,
               help='Use JIT compilation for speed. [default: enabled]')
 @click.option('--engine', 'engine', default='auto', type=click.Choice([e for e in ENGINES if e != 'cpu']),
-              help='auto: tune PME on the flash engine (its charges, and timings of its force calls, '
+              help='auto: tune PME or 4-node P3M on the flash engine (its charges, and timings of its force calls, '
                    'with no per-edge arrays: tens of thousands of atoms fit a GPU) whenever flash takes the '
                    'structure, else on the neighbour-list potential; the log says which and why. standard '
                    'forces the neighbour lists, flash forces flash (an error where it cannot run, e.g. for '
-                   'Ewald, P3M or cutoff tuning, which auto runs on the neighbour lists). [default: auto]')
+                   'Ewald or cutoff tuning, which auto runs on the neighbour lists). [default: auto]')
 @click.option('--help', '-h', is_flag=True, help='Show command help.')
 @click.pass_context
 def tune_ewald(
@@ -2266,9 +2265,9 @@ def tune_ewald(
         else:
             settings_dict.setdefault(internal_key, val)
     # A settings file written for MD (the shipped template) may say auto: tune-ewald takes
-    # periodic structures only, where auto means PME.
+    # periodic structures only, where auto means AUTO_KSPACE_METHOD's electrostatics.
     if str(settings_dict.get('kspace_electrostatics')).strip().lower() == 'auto':
-        settings_dict['kspace_electrostatics'] = 'p3m'
+        settings_dict['kspace_electrostatics'] = AUTO_KSPACE_METHOD['kspace_electrostatics']
 
     # Default the log file to the settings YAML name with a .log extension when
     # a settings file is given (e.g. `tune.yaml` -> `tune.log`); otherwise fall
