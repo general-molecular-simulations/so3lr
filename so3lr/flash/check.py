@@ -7,7 +7,7 @@ not compute.
 
 The tasks (``TASKS``): ``md`` (``so3lr nve|nvt|nvt-langevin|npt``), ``opt`` (``so3lr opt``),
 ``eval`` (``so3lr eval``: energies and forces only), ``ase`` (``calculator.FlashCalculator``) and
-``tune`` (``so3lr tune-ewald``: PME electrostatics only).
+``tune`` (``so3lr tune-ewald``: PME or 4-node P3M electrostatics only).
 
 ``engine: cpu`` runs ``md`` and ``opt`` on the CPU engine instead (``so3lr.flash.cpu``: C++/OpenMP
 kernels on the host, driven by the same MD and FIRE loops in ``so3lr.flash.md``), and ``ase``
@@ -299,8 +299,11 @@ def settings_problem(settings, task="md"):
     ens = s.get("ensemble")
     if task == "md" and ens not in ("nve", "nvt", "nvt-langevin", "npt"):
         return f"it runs nve, nvt, nvt-langevin and npt, not {ens}"
-    if task == "tune" and s.get("kspace_electrostatics") != "pme":
-        return f"it tunes PME, not {s.get('kspace_electrostatics') or 'cutoff dispersion'}"
+    if task == "tune":
+        if s.get("kspace_electrostatics") not in ("pme", "p3m"):
+            return f"it tunes PME/P3M, not {s.get('kspace_electrostatics') or 'cutoff dispersion'}"
+        if int(s.get("nodes_lo") or 4) != 4 or int(s.get("nodes_hi") or 4) != 4:
+            return f"its {s['kspace_electrostatics'].upper()} tunes with 4 nodes"
     if task == "eval":
         other = [t for t in _targets(s.get("targets")) if t not in EVAL_TARGETS]
         if other:

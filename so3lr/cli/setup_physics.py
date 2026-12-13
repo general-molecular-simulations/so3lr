@@ -1,7 +1,7 @@
 """Long-range settings shared by the CLI commands and the guided setup.
 
-Periodic structures use PME for electrostatics and dispersion by default, with a
-10 Å real-space cutoff and a 2 Å electrostatic smearing. A cell too small for
+Periodic structures use P3M for electrostatics and PME for dispersion by default
+(AUTO_KSPACE_METHOD), with a 10 Å real-space cutoff and a 2 Å electrostatic smearing. A cell too small for
 10 Å gets a cutoff that fits it and a finer mesh. The original SO3LR model keeps
 real-space long range up to 12 Å instead. These are starting settings,
 displayed for review, not an accuracy tuning procedure; the numerical backend's minimum-image bounds stay
@@ -15,12 +15,14 @@ from so3lr.kspace_defaults import (
 from so3lr.model_config import is_legacy_model
 
 KSPACE_METHOD_KEYS = ('kspace_electrostatics', 'kspace_dispersion')
+# What 'auto' k-space means on a periodic structure (the original SO3LR model aside).
+AUTO_KSPACE_METHOD = {'kspace_electrostatics': 'p3m', 'kspace_dispersion': 'pme'}
 # The cutoff and mesh the PME defaults set when the user left them unset.
 _CELL_FITTED_KEYS = ('lr_cutoff', 'kspace_smearing', 'kspace_spacing')
 # What resolve_long_range chooses unless the user set it.
 LONG_RANGE_KEYS = KSPACE_METHOD_KEYS + _CELL_FITTED_KEYS
-# The PME default for periodic structures, as in the SO3LR Tauri liquid and scaling runs.
-# Against a converged Ewald split (512 waters) it errs by 0.16 meV/Å in forces and 5 bar in
+# The k-space cutoff and mesh for periodic structures, as in the SO3LR Tauri liquid and scaling
+# runs (PME electrostatics). Against a converged Ewald split (512 waters) PME errs by 0.16 meV/Å in forces and 5 bar in
 # pressure, a third of 12 Å with the library's 4 Å smearing (0.54 meV/Å, 22 bar). The
 # real-space term fades out from 0.45 × the cutoff, so a 4 Å smearing at 10 Å would be
 # 4.5 times worse; a 1 Å mesh changes nothing.
@@ -35,7 +37,7 @@ REAL_SPACE_LR_CUTOFF = 12.0  # Å
 
 
 def long_range_settings(periodic, minimum_cell_height, model, cutoff=None, *, ensemble=None, real_space=None):
-    """Propose the long-range settings for a structure: PME for periodic cells, except
+    """Propose the long-range settings for a structure: k-space for periodic cells, except
     real space up to 12 Å for the original model (real_space=None: the model decides).
 
     The water example's 12.4 Å cell cannot use the usual 10 Å real-space
@@ -88,8 +90,9 @@ def long_range_settings(periodic, minimum_cell_height, model, cutoff=None, *, en
         return {'lr_cutoff': value, 'kspace_electrostatics': 'none', 'kspace_dispersion': 'none'}
     smearing, spacing = pme_mesh(value)
     return {'lr_cutoff': value,
-            'kspace_electrostatics': 'pme', 'kspace_smearing': smearing, 'kspace_spacing': spacing,
-            'kspace_dispersion': 'pme',
+            'kspace_electrostatics': AUTO_KSPACE_METHOD['kspace_electrostatics'],
+            'kspace_smearing': smearing, 'kspace_spacing': spacing,
+            'kspace_dispersion': AUTO_KSPACE_METHOD['kspace_dispersion'],
             'kspace_dispersion_smearing': DEFAULT_KSPACE_DISPERSION_SMEARING,
             'kspace_dispersion_spacing': DEFAULT_KSPACE_DISPERSION_SPACING}
 
@@ -195,19 +198,19 @@ def resolve_long_range(settings, explicit, structure_path, *, fit_cell=True, ind
     """Fill the long-range settings the user left unset, in place, for this structure.
 
     ``explicit`` holds the setting names the user gave. 'auto' (or unset)
-    k-space means PME for a periodic structure and off otherwise; for the original
-    SO3LR model it stays off, with the real-space cutoff (12 Å unless set). With both
-    terms in k-space and no explicit cutoff, the cutoff is the PME default (10 Å)
-    or, for a cell too small for it, the guided setup's cell-fitting one (not with
-    fit_cell=False: evaluation lists every periodic image). With real-space
-    dispersion the cutoff stays, so dispersion is not cut short. With k-space
-    electrostatics an unset smearing and mesh come from pme_mesh. Frame
-    ``index`` of the structure file (None: every frame) is read only when one of
-    these choices needs it.
+    k-space means P3M electrostatics and PME dispersion for a periodic structure
+    and off otherwise; for the original SO3LR model it stays off, with the
+    real-space cutoff (12 Å unless set). With both terms in k-space and no explicit
+    cutoff, the cutoff is the k-space default (10 Å) or, for a cell too small for it,
+    the guided setup's cell-fitting one (not with fit_cell=False: evaluation lists
+    every periodic image). With real-space dispersion the cutoff stays, so
+    dispersion is not cut short. With k-space electrostatics an unset smearing and
+    mesh come from pme_mesh. Frame ``index`` of the structure file (None: every
+    frame) is read only when one of these choices needs it.
     Returns a short description of what was chosen, for the log ('' when nothing was).
     """
     methods = {key: kspace_method(settings.get(key), key in explicit) for key in KSPACE_METHOD_KEYS}
-    auto = [key.removeprefix('kspace_') for key, method in methods.items() if method == 'auto']
+    auto = {key.removeprefix('kspace_'): key for key, method in methods.items() if method == 'auto'}
     pme_defaults = 'lr_cutoff' not in explicit and None not in methods.values()
     fit_cutoff = fit_cell and pme_defaults
     needs_cell = structure_path is not None and (bool(auto) or fit_cutoff)
@@ -216,12 +219,15 @@ def resolve_long_range(settings, explicit, structure_path, *, fit_cell=True, ind
     # The model's metadata is read only when it decides something.
     real_space = periodic and bool(auto) and is_legacy_model(settings.get('model_path'))
     for key, method in methods.items():
-        settings[key] = ('pme' if periodic and not real_space else None) if method == 'auto' else method
+        settings[key] = (AUTO_KSPACE_METHOD[key] if periodic and not real_space else None) if method == 'auto' else method
     notes = []
     if periodic and auto:
-        notes.append(f"real-space {' and '.join(auto)} up to {_g(settings.get('lr_cutoff'))} Å "
-                     f"(the original so3lr model runs without k-space)" if real_space else
-                     f"PME {' and PME '.join(auto)} (the default for periodic structures)")
+        if real_space:
+            notes.append(f"real-space {' and '.join(auto)} up to {_g(settings.get('lr_cutoff'))} Å "
+                         f"(the original so3lr model runs without k-space)")
+        else:
+            chosen = ' and '.join(f'{settings[key].upper()} {term}' for term, key in auto.items())
+            notes.append(f'{chosen} (the default for periodic structures)')
     if needs_cell and cell is None and auto:
         notes.append(f'the cell of {structure_path} could not be read, so k-space stays off')
     if settings['kspace_electrostatics']:  # periodic, or k-space the user asked for

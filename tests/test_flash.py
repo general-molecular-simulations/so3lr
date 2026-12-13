@@ -310,14 +310,19 @@ def test_p3m_electrostatics_check_and_md_plumbing(monkeypatch):
     assert el_d is None and disp_d is None and flash_md._pme_bspline(dict(SETTINGS, kspace_dispersion="p3m")) is False
 
 
-@pytest.mark.parametrize("kspace,reason", [("pme", None), ("ewald", "it tunes PME, not ewald"),
-                                           ("cutoff", "it tunes PME, not cutoff"),
-                                           (None, "it tunes PME, not cutoff dispersion")])
-def test_tune_task_takes_pme_only(kspace, reason):
-    """so3lr tune-ewald runs on flash for PME electrostatics; the tuning ranges are settings
-    flash ignores."""
+@pytest.mark.parametrize("kspace,extra,reason", [
+    ("pme", {}, None),
+    ("p3m", {}, None),
+    ("p3m", {"nodes_lo": 3, "nodes_hi": 4}, "its P3M tunes with 4 nodes"),
+    ("ewald", {}, "it tunes PME/P3M, not ewald"),
+    ("cutoff", {}, "it tunes PME/P3M, not cutoff"),
+    (None, {}, "it tunes PME/P3M, not cutoff dispersion"),
+])
+def test_tune_task_takes_pme_and_p3m_only(kspace, extra, reason):
+    """so3lr tune-ewald runs on flash for 4-node PME and P3M electrostatics; of the tuning
+    ranges flash reads only the interpolation orders (it times 4 nodes)."""
     s = dict(model_path=None, lr_cutoff=10.0, kspace_electrostatics=kspace, accuracy=1e-3, smear_lo=2.0,
-             mesh_hi=7, cutoff_lo=6.0, engine="auto", jit_compile=True)
+             mesh_hi=7, cutoff_lo=6.0, engine="auto", jit_compile=True, **extra)
     assert check.settings_problem(s, task="tune") == reason
 
 

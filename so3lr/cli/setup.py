@@ -649,9 +649,10 @@ class _Draft:
 
     def _announce_pme(self):
         proposal = self.proposal
-        if proposal.get('kspace_electrostatics') == 'pme':
+        el = proposal.get('kspace_electrostatics')
+        if el in ('pme', 'p3m'):
             _say(self.console, f'Proposed for this cell: {proposal["lr_cutoff"]:g} Å real-space cutoff, '
-                 'PME electrostatics and PME dispersion. '
+                 f'{el.upper()} electrostatics and PME dispersion. '
                  f'Electrostatics: {proposal["kspace_smearing"]:g} Å smearing, '
                  f'{proposal["kspace_spacing"]:g} Å mesh spacing; '
                  f'dispersion: {proposal["kspace_dispersion_smearing"]:g} Å smearing, '
@@ -810,8 +811,9 @@ def review_view(structure, destination, settings):
                   f"{settings['save_buffer'] * settings['md_steps'] * settings['md_dt'] / 1000:g} ps; also at completion"),
                  ('Seed / initial relaxation', f"{settings['seed']} / {'yes' if settings['relax_before_run'] else 'no'}"),
                  ('Long-range cutoff', f"{settings['lr_cutoff']:g} Å")]
-    if settings.get('kspace_electrostatics') == 'pme':
-        dynamics.append(('Electrostatics', f"PME · {settings['kspace_smearing']:g} Å smearing · "
+    if settings.get('kspace_electrostatics') in ('pme', 'p3m'):
+        dynamics.append(('Electrostatics', f"{settings['kspace_electrostatics'].upper()} · "
+                         f"{settings['kspace_smearing']:g} Å smearing · "
                          f"{settings['kspace_spacing']:g} Å mesh spacing"))
     if settings.get('kspace_dispersion') == 'pme':
         dynamics.append(('Dispersion', f"PME · {settings['kspace_dispersion_smearing']:g} Å smearing · "

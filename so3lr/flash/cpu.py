@@ -19,7 +19,7 @@ It runs from
 
 It takes orthorhombic boxes at least twice the larger cutoff across (its rows hold one image of
 each partner, the minimum image) or free space (box None); the long range in real space or with
-PME (not Ewald or P3M); float32, float64, or a float32 model around float64 positions (mixed).
+PME or P3M (not Ewald); float32, float64, or a float32 model around float64 positions (mixed).
 energy_forces (MD) runs a compiled call of its own that does not differentiate by the strain,
 energy_forces_strain (NPT, stress) one that does. Rows that fill up widen (one compile). Its
 energy and forces are so3lr's: float64 matches the neighbour-list model to rounding; the float32

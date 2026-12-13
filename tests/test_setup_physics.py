@@ -10,18 +10,18 @@ from so3lr.model_registry import DEFAULT_MODEL
 def test_water64_proposal_fits_cell_and_preserves_both_long_range_terms():
     settings = long_range_settings(True, 12.4, DEFAULT_MODEL)
     assert settings['lr_cutoff'] == 5.5
-    assert settings['kspace_electrostatics'] == settings['kspace_dispersion'] == 'pme'
+    assert settings['kspace_electrostatics'] == 'p3m' and settings['kspace_dispersion'] == 'pme'
     assert settings['kspace_smearing'] == settings['kspace_dispersion_smearing'] == 2.0
     assert settings['kspace_spacing'] == 1.0
     assert settings['kspace_dispersion_spacing'] == 3.0
     assert 2 * settings['lr_cutoff'] < 12.4
 
 
-LARGE_CELL = {'lr_cutoff': 10.0, 'kspace_electrostatics': 'pme', 'kspace_smearing': 2.0, 'kspace_spacing': 1.55,
+LARGE_CELL = {'lr_cutoff': 10.0, 'kspace_electrostatics': 'p3m', 'kspace_smearing': 2.0, 'kspace_spacing': 1.55,
               'kspace_dispersion': 'pme', 'kspace_dispersion_smearing': 2.0, 'kspace_dispersion_spacing': 3.0}
 
 
-def test_periodic_cells_get_pme_and_isolated_structures_a_long_cutoff():
+def test_periodic_cells_get_kspace_and_isolated_structures_a_long_cutoff():
     assert long_range_settings(False, None, DEFAULT_MODEL) == {
         'lr_cutoff': 100.0, 'kspace_electrostatics': 'none', 'kspace_dispersion': 'none'}
     assert long_range_settings(True, 999.9, DEFAULT_MODEL) == LARGE_CELL
@@ -49,7 +49,7 @@ def test_npt_proposal_and_custom_cutoff_leave_backend_contraction_margin(height)
     contracted = height * (1 - NPT_BOX_MARGIN)
     cell = [[contracted, 0, 0], [0, contracted, 0], [0, 0, contracted]]
     assert minimum_image_problem(cell, settings['lr_cutoff']) is None
-    assert settings['kspace_electrostatics'] == settings['kspace_dispersion'] == 'pme'
+    assert settings['kspace_electrostatics'] == 'p3m' and settings['kspace_dispersion'] == 'pme'
     with pytest.raises(ValueError, match='3% NPT contraction margin'):
         long_range_settings(True, height, DEFAULT_MODEL, cutoff=12, ensemble='npt')
     for ensemble in ('nvt', 'nve', 'nvt-langevin'):
@@ -123,19 +123,19 @@ def _water(tmp_path, side=12.4, periodic=True):
     return path
 
 
-def test_unset_kspace_means_pme_for_periodic_structures_with_a_cell_fitting_cutoff(tmp_path):
+def test_unset_kspace_means_p3m_and_pme_for_periodic_structures_with_a_cell_fitting_cutoff(tmp_path):
     settings = {'lr_cutoff': 12.0, 'kspace_smearing': 4.0, 'kspace_spacing': 2.0, 'ensemble': 'npt'}
     note = resolve_long_range(settings, set(), _water(tmp_path))
-    assert settings['kspace_electrostatics'] == settings['kspace_dispersion'] == 'pme'
+    assert settings['kspace_electrostatics'] == 'p3m' and settings['kspace_dispersion'] == 'pme'
     assert (settings['lr_cutoff'], settings['kspace_smearing'], settings['kspace_spacing']) == (5.5, 2.0, 1.0)
-    assert 'default for periodic structures' in note and '12.4 Å cell' in note
+    assert 'P3M electrostatics and PME dispersion' in note and 'default for periodic structures' in note and '12.4 Å cell' in note
 
 
-def test_large_cells_get_the_pme_default_and_gas_phase_stays_real_space(tmp_path):
+def test_large_cells_get_the_kspace_default_and_gas_phase_stays_real_space(tmp_path):
     settings = {'lr_cutoff': 12.0, 'kspace_smearing': 4.0, 'kspace_spacing': 2.0, 'kspace_electrostatics': 'auto'}
     note = resolve_long_range(settings, set(), _water(tmp_path, side=30.0))
     assert ({key: settings[key] for key in ('kspace_electrostatics', 'lr_cutoff', 'kspace_smearing', 'kspace_spacing')}
-            == {'kspace_electrostatics': 'pme', 'lr_cutoff': 10.0, 'kspace_smearing': 2.0, 'kspace_spacing': 1.55})
+            == {'kspace_electrostatics': 'p3m', 'lr_cutoff': 10.0, 'kspace_smearing': 2.0, 'kspace_spacing': 1.55})
     assert note.endswith('10 Å cutoff, 2 Å smearing and 1.55 Å mesh spacing')
     gas = {'lr_cutoff': 12.0}
     assert resolve_long_range(gas, set(), _water(tmp_path, periodic=False)) == ''
@@ -150,7 +150,7 @@ def test_explicit_choices_win_over_the_proposal(tmp_path):
     fixed = {'lr_cutoff': 6.0, 'kspace_smearing': 4.0, 'kspace_spacing': 2.0}
     resolve_long_range(fixed, {'lr_cutoff'}, water)  # the smearing and mesh follow a given cutoff
     assert (fixed['lr_cutoff'], fixed['kspace_smearing'], fixed['kspace_spacing'], fixed['kspace_electrostatics']) \
-        == (6.0, 2.0, 1.0, 'pme')
+        == (6.0, 2.0, 1.0, 'p3m')
     fitted = {'lr_cutoff': 12.0, 'kspace_smearing': 3.0, 'kspace_spacing': 2.0, 'kspace_electrostatics': 'ewald'}
     resolve_long_range(fitted, {'kspace_electrostatics', 'kspace_smearing'}, water)
     assert (fitted['kspace_electrostatics'], fitted['lr_cutoff'], fitted['kspace_smearing']) == ('ewald', 5.5, 3.0)
@@ -162,7 +162,7 @@ def test_explicit_choices_win_over_the_proposal(tmp_path):
 def test_evaluation_skips_cell_fitting_and_unreadable_structures_turn_auto_off(tmp_path):
     settings = {'lr_cutoff': 12.0}
     resolve_long_range(settings, set(), _water(tmp_path), fit_cell=False, index=0)
-    assert (settings['kspace_electrostatics'], settings['lr_cutoff'], settings['kspace_smearing']) == ('pme', 10.0, 2.0)
+    assert (settings['kspace_electrostatics'], settings['lr_cutoff'], settings['kspace_smearing']) == ('p3m', 10.0, 2.0)
     missing = {'lr_cutoff': 12.0}
     resolve_long_range(missing, set(), tmp_path / 'missing.xyz')
     assert missing['kspace_electrostatics'] is None
@@ -182,7 +182,7 @@ def test_the_cell_comes_from_the_comment_line_of_the_frame_md_reads(tmp_path):
 def test_dispersion_off_keeps_the_cutoff_and_mixed_datasets_keep_real_space(tmp_path):
     settings = {'lr_cutoff': 12.0, 'kspace_smearing': 4.0, 'kspace_spacing': 2.0, 'kspace_dispersion': 'none'}
     resolve_long_range(settings, {'kspace_dispersion'}, _water(tmp_path))
-    assert (settings['kspace_electrostatics'], settings['kspace_dispersion'], settings['lr_cutoff']) == ('pme', None, 12.0)
+    assert (settings['kspace_electrostatics'], settings['kspace_dispersion'], settings['lr_cutoff']) == ('p3m', None, 12.0)
     assert (settings['kspace_smearing'], settings['kspace_spacing']) == (2.0, 1.55)
     mixed = tmp_path / 'mixed.extxyz'
     box = '3\nLattice="30 0 0 0 30 0 0 0 30" Properties=species:S:1:pos:R:3 pbc="T T T"\nO 0 0 0\nH 1 0 0\nH 0 1 0\n'
@@ -223,7 +223,7 @@ def test_the_original_model_keeps_real_space_on_periodic_structures(tmp_path):
     assert (both['lr_cutoff'], both['kspace_smearing'], both['kspace_spacing']) == (10.0, 2.0, 1.55)
     tauri = {'lr_cutoff': 12.0, 'model_path': 'so3lr-tauri-m'}
     resolve_long_range(tauri, set(), box)
-    assert (tauri['kspace_electrostatics'], tauri['lr_cutoff']) == ('pme', 10.0)
+    assert (tauri['kspace_electrostatics'], tauri['lr_cutoff']) == ('p3m', 10.0)
     # the guided setup proposes the same, and does not shrink the cutoff to fit a small cell
     assert long_range_settings(True, 30.0, 'so3lr') == {
         'lr_cutoff': 12.0, 'kspace_electrostatics': 'none', 'kspace_dispersion': 'none'}

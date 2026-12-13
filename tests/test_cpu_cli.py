@@ -273,7 +273,7 @@ def _water(cell=None):
 @pytest.mark.parametrize("atoms,change,reason", [
     (None, {}, None),
     ([[12.4, 0, 0], [1.0, 12.4, 0], [0, 0, 12.4]], {}, "orthorhombic boxes only"),
-    # the CLI's default for periodic structures: PME with a 10 A real-space cutoff
+    # the CLI's default for periodic structures: k-space with a 10 A real-space cutoff
     (None, dict(lr_cutoff=10.0), "under twice the long-range cutoff (10 A)"),
     (None, dict(do_enhanced_sampling=True, pysages_input="p.yaml"), "it has no enhanced sampling"),
     (None, dict(flash_devices=2), "one node"),
