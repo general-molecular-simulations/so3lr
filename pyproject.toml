@@ -1,6 +1,6 @@
 [project]
 name = "so3lr"
-version = "0.2.0"
+version = "0.2.1"
 description = "SO3krates Universal Pairwise Force Field with Long Range Interactions (SO3LR) for Molecular Simulation"
 readme = "README.md"
 requires-python = ">=3.12,<3.14"
