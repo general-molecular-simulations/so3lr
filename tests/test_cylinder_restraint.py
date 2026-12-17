@@ -666,6 +666,10 @@ def test_axial_boltzmann_distribution():
 
 MD_XYZ = __import__("pathlib").Path(__file__).parent / "test_data" / "benzoic_acid_aq_1.xyz"
 MD_RESTRAINT = dict(radius=0.2, k_r=5.0, axial_max=-0.3, k_z=3.0)
+# The periodic default (P3M electrostatics, PME dispersion), set explicitly so the test
+# keeps covering mass-weighted net-force removal; smearing and mesh are left to MD, and
+# the reference reads them from the same resolved settings.
+MD_KSPACE = dict(kspace_electrostatics="p3m", kspace_dispersion="pme", kspace_remove_net_force=True)
 
 
 def _restraint_force_by_hand(atoms, R, L, axis, origin, radius, k_r, axial_max=None, k_z=None):
@@ -686,18 +690,21 @@ def _restraint_force_by_hand(atoms, R, L, axis, origin, radius, k_r, axial_max=N
     return -w[:, None] * dE_dcom[None, :]
 
 
-def _model_force(atoms, R, L):
-    """The model's force at Cartesian positions R in the box L, float64, without the restraint."""
-    from functools import partial
-    from so3lr.cli import so3lr_md as M
-    geo = M.atoms_to_jnp(atoms, precision=jnp.float64)
-    R, box, disp, _, _ = M.handle_box("periodic_cart", jnp.asarray(R), np.diag(L), precision=jnp.float64)
-    pot = M.load_model("so3lr-tauri-m-2606", precision=jnp.float64, lr_cutoff=12.0)
-    nfn, nfn_lr, efn = M.process_model(pot, geo["species"], disp, box, precision=jnp.float64)
-    nb, nb_lr = nfn.allocate(R, box=box), nfn_lr.allocate(R, box=box)
-    energy = partial(efn, k_smearing=None, k_smearing_disp=None, has_aux=False)
-    return -np.asarray(jax.grad(energy)(R, neighbor=nb.idx, neighbor_lr=nb_lr.idx, box=box,
-                                        k_grid=None, k_grid_disp=None))
+def _model_force(md_settings, atoms, R, L):
+    """The force so3lr md integrates at Cartesian positions R in the box L, without the
+    restraint: test_pme's copy of perform_md's setup with the run's resolved settings, with
+    mass-weighted net-force removal where MD removes the net force."""
+    from so3lr.cli.so3lr_md import remove_kspace_net_force
+    from so3lr.jaxmd_utils import net_force_weights, remove_net_force_array
+    from test_pme import _cli_md_energy_and_forces
+    atoms = atoms.copy()
+    atoms.set_cell(L)
+    atoms.positions = R
+    force = _cli_md_energy_and_forces(atoms, md_settings)[1]
+    if remove_kspace_net_force(md_settings):
+        weights = net_force_weights(len(atoms), atoms.get_masses())
+        force = np.asarray(remove_net_force_array(jnp.asarray(force), weights))
+    return force
 
 
 @pytest.mark.slow
@@ -709,12 +716,16 @@ def _model_force(atoms, R, L):
 ])
 def test_restraint_force_in_md(tmp_path, ensemble, cartesian, tilted):
     """``so3lr --settings`` (perform_md) adds exactly the restraint's force to the model's
-    (float64, 3 steps). Each run is its own process, as a CLI run is (an NVT run after an
-    NPT run in one Python process fails in jax-md's pytree checks, with or without the
-    restraint)."""
+    (float64, 3 steps), with P3M electrostatics, PME dispersion, and mass-weighted net-force
+    removal, as a periodic run has by default. The restraint pulls on the centre of mass of
+    every atom, so removing the net force from the total force instead of the model's alone
+    would cancel it and fail here. Each run is its own process, as a CLI run is (an NVT run
+    after an NPT run in one Python process fails in jax-md's pytree checks, with or without
+    the restraint)."""
     import subprocess
     import yaml
     from ase.io import read
+    from so3lr.cli.so3lr_cli import load_md_settings
     from subprocess_env import so3lr_subprocess_env
 
     atoms = read(MD_XYZ)
@@ -741,7 +752,8 @@ def test_restraint_force_in_md(tmp_path, ensemble, cartesian, tilted):
         relax_before_run=False, md_cycles=1, md_steps=3, save_buffer=1, seed=7, restart_save_path="r.npz",
         enforce_cartesian_coordinates=cartesian, cylinder_restraint_enabled=True,
         cylinder_restraint_atom_indices=list(range(len(atoms))),
-        cylinder_restraint_radius=restraint["radius"], cylinder_restraint_force_constant=restraint["k_r"])
+        cylinder_restraint_radius=restraint["radius"], cylinder_restraint_force_constant=restraint["k_r"],
+        **MD_KSPACE)
     if ensemble == "npt":
         settings["md_P"] = 1.0
     (tmp_path / "md.yaml").write_text(yaml.safe_dump(settings))
@@ -756,13 +768,23 @@ def test_restraint_force_in_md(tmp_path, ensemble, cartesian, tilted):
         L = np.diag(np.asarray(saved["box"], float)) if L.size == 9 else L
         R = np.asarray(saved["position"]) * (1.0 if cartesian else L)
         stored = np.asarray(saved["force"])
+    md_settings = load_md_settings(tmp_path / "md.yaml")  # as the run read it, long range resolved
     if ensemble == "npt":
         assert np.abs(L - L0).max() > 1e-6               # the box moved: the restraint sees the new one
+        # MD keeps the k-space meshes of the starting box, the reference builds them for L
+        from so3lr import kspace_defaults as KS
+        from so3lr.cli.so3lr_md import setup_kspace_grid
+        for method, h in (
+            (md_settings["kspace_electrostatics"], md_settings.get("kspace_spacing", KS.DEFAULT_KSPACE_SPACING)),
+            (md_settings["kspace_dispersion"], md_settings.get("kspace_dispersion_spacing", KS.DEFAULT_KSPACE_DISPERSION_SPACING)),
+        ):
+            shapes = {setup_kspace_grid(method, 1.0, h, jnp.diag(jnp.asarray(b)))[0].shape for b in (L0, L)}
+            assert len(shapes) == 1, f"the {h} A {method.upper()} mesh changed with the box: {shapes}"
     by_hand = _restraint_force_by_hand(atoms, R, L, axis, origin, **restraint)
     # the walls push (so a missing restraint, or one off by a factor, cannot pass) ...
     assert np.abs(by_hand).max() > 0.05
     # ... and the stored force is the model's plus exactly the restraint's
-    npt.assert_allclose(stored, _model_force(atoms, R, L) + by_hand, rtol=0, atol=1e-8)
+    npt.assert_allclose(stored, _model_force(md_settings, atoms, R, L) + by_hand, rtol=0, atol=1e-8)
 
 
 def test_npt_restart_keeps_default_origin_anchored_and_uses_checkpoint_masses(tmp_path, monkeypatch):
