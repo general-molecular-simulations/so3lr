@@ -3507,7 +3507,9 @@ class FlashSO3LR:
                 if self.net_free:
                     f_out = ((f_out - mean_f[None, :]) if uniform_net
                              else remove_net_force_array(f_out, self._net_weights))
-            return energy, f_out, overflow, w_tot
+            # Prevent XLA:GPU 0.10.x multi-output fusion from mis-evaluating caller overflow checks
+            # (e.g. `ok = (over == 0) & ...` in jitted mixed-precision NPT loops).
+            return lax.optimization_barrier((energy, f_out, overflow, w_tot))
         finally:
             if ck is not None:
                 ck.clear()
