@@ -400,6 +400,45 @@ def test_float32_products_are_full_float32(neighbor_backend):
     npt.assert_allclose(forces, reference.get_forces(), rtol=0, atol=2e-3)
 
 
+def test_ase_calculator_reused_across_structures_matches_a_fresh_one():
+    """Nothing kept between calls (neighbour lists, the k-space grid) leaks into the next
+    structure: free space, boxes with their own meshes, a skewed cell, another charge and spin."""
+    from ase import Atoms
+    from ase.build import molecule
+    from so3lr import So3lrCalculator
+
+    new_calculator = functools.partial(
+        So3lrCalculator, model='so3lr-tauri-s-2606', precision='float64', lr_cutoff=4.6,
+        kspace_electrostatics='pme', kspace_smearing=1.5, kspace_spacing=1.5)
+    free = molecule('CH3OH')
+    ion = free.copy()
+    ion.info.update(charge=1, multiplicity=2)
+    boxes = []
+    for cell in (np.eye(3) * 12.0, np.eye(3) * 30.0, [[12.0, 0, 0], [3.0, 12.0, 0], [0, 2.0, 13.0]]):
+        box = free.copy()
+        box.set_cell(cell)
+        box.set_pbc(True)
+        boxes.append(box)
+    override = boxes[0].copy()
+    override.info.update(k_grid=np.ones((24, 24, 24)), k_smearing=np.array([1.5]))
+    pair = boxes[0].copy()
+    pair += Atoms('He', positions=[[6.0, 6.0, 6.0]])
+
+    def results(atoms, calc):
+        atoms = atoms.copy()
+        atoms.calc = calc
+        return atoms.get_potential_energy(), atoms.get_forces()
+
+    structures = [free, boxes[0], boxes[1], ion, boxes[2], override, pair]
+    fresh = [results(atoms, new_calculator()) for atoms in structures]
+    reused = new_calculator()
+    for i in (0, 1, 2, 3, 4, 5, 6, 1, 0):
+        e, f = results(structures[i], reused)
+        e_fresh, f_fresh = fresh[i]
+        assert e == pytest.approx(e_fresh, rel=1e-12, abs=1e-10)
+        npt.assert_allclose(f, f_fresh, rtol=0, atol=1e-9)
+
+
 def test_ase_calculator_rejects_stress_on_non_periodic_atoms():
     """Requesting calculate_stress=True on a non-periodic structure raises ValueError."""
     from ase.build import molecule

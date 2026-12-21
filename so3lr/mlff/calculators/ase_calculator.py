@@ -16,11 +16,12 @@ from so3lr.mlff.calculators.potential import PotentialSparse
 from so3lr.md_settings_validation import (
     available_precision, canonical_precision, model_precision, state_precision)
 from so3lr.mlff.nn.observable.dispersion_ref_data import check_atomic_numbers_supported
+from so3lr.mlff.utils.param_utils import MAX_NUM_THEORY_LEVELS
 from so3lr.pbc import is_fully_periodic, lattice_rows
 from so3lr.structure_info import info_changes, recorded_charge_and_unpaired, spin_key_note
 
 from glp.calculators.utils import get_strain, strain_system
-from glp import System, atoms_to_system
+from glp import System
 from glp.graph import system_to_graph
 
 SpatialPartitioning = namedtuple(
@@ -416,6 +417,7 @@ class AseCalculatorSparse(Calculator):
         self.kspace_smearing = kspace_smearing
         self.kspace_spacing = kspace_spacing
         self._kspace_reported_source = None
+        self._k_grid_cell = None
         self._spin_key_note = ''
 
         if self.kspace_electrostatics is not None:
@@ -459,25 +461,19 @@ class AseCalculatorSparse(Calculator):
         if note and self._spin_key_note != note:
             logger.info(note)
             self._spin_key_note = note
-        if 'charge' in atoms.info and charge is None:
-            glp_atoms = atoms.copy()
-            glp_atoms.info.pop('charge', None)
-            system = atoms_to_system(glp_atoms, dtype=self.dtype)
-        else:
-            system = atoms_to_system(atoms, dtype=self.dtype)
-        system = system._replace(
-            total_charge=jnp.array([total_charge], dtype=self.dtype),
-            num_unpaired_electrons=jnp.array([num_unpaired], dtype=self.dtype),
+        # NumPy leaves with the dtypes of glp's atoms_to_system: made with eager jnp calls, they
+        # took several times as long as the model.
+        # No cell for a pbc=False molecule that carries a bounding box: glp would
+        # minimum-image its edges.
+        cell = np.array(atoms.get_cell(), dtype=self.dtype).T if pbc_periodic else None
+        system = System(
+            R=atoms.get_positions().astype(self.dtype), Z=atoms.get_atomic_numbers().astype(np.int16), cell=cell,
+            total_charge=np.array([total_charge], dtype=self.dtype),
+            num_unpaired_electrons=np.array([num_unpaired], dtype=self.dtype),
+            k_grid=atoms.info.get('k_grid'), k_smearing=atoms.info.get('k_smearing'),
+            # The level-of-theory head to predict with.
+            theory_mask=np.eye(MAX_NUM_THEORY_LEVELS, dtype=self.dtype)[[self.head_index]],
         )
-
-        # Select the inference level-of-theory head. glp's atoms_to_system seeds
-        # theory_mask with a default head that is not necessarily the production
-        # head; pin it explicitly so multi-head models predict the right level.
-        if getattr(system, 'theory_mask', None) is not None:
-            num_theory_levels = system.theory_mask.shape[-1]
-            system = system._replace(
-                theory_mask=jnp.eye(num_theory_levels, dtype=self.dtype)[self.head_index].reshape(1, -1)
-            )
 
         has_atoms_k_grid = 'k_grid' in atoms.info
         has_atoms_k_smearing = 'k_smearing' in atoms.info
@@ -511,29 +507,12 @@ class AseCalculatorSparse(Calculator):
                 kspace_source = 'kwargs.generated'
                 kspace_message = (f'Generating {self.kspace_electrostatics.upper()} k-space '
                                   'grid from ASE calculator kwargs.')
-                import jaxpme
-                k_smearing = jnp.array([self.kspace_smearing], dtype=self.dtype)
-                k_spacing = jnp.array([self.kspace_spacing])
-                # jaxpme takes the lattice vectors as rows, as ASE stores them.
-                cell = jnp.array(np.array(atoms.get_cell()), dtype=self.dtype)
-                if self.kspace_electrostatics == 'ewald':
-                    k_grid = jaxpme.kspace.get_kgrid_ewald(cell, lr_wavelength=k_spacing)
-                else:
-                    k_grid = jaxpme.kspace.get_kgrid_mesh(cell, mesh_spacing=k_spacing)
-                system = system._replace(k_grid=k_grid, k_smearing=k_smearing)
+                system = system._replace(k_grid=self._k_grid(cell.T),
+                                         k_smearing=np.array([self.kspace_smearing], dtype=self.dtype))
 
         if kspace_source is not None and self._kspace_reported_source != kspace_source:
             logger.info(kspace_message)
             self._kspace_reported_source = kspace_source
-
-        if pbc_periodic:
-            cell = jnp.array(np.array(atoms.get_cell()), dtype=self.dtype).T  # (3, 3)
-            system = system._replace(cell=cell)
-        else:
-            cell = None
-            # glp keeps any nonzero atoms.cell and would minimum-image the
-            # edges of a pbc=False molecule that carries a bounding box.
-            system = system._replace(cell=None)
 
         with jax.default_matmul_precision(self.matmul_precision):
             if pbc_periodic and self._use_exact(atoms):
@@ -541,7 +520,7 @@ class AseCalculatorSparse(Calculator):
             else:
                 neighbors = self._glp_neighbors(system, cell)
 
-            output = self.calculate_fn(system, neighbors)
+            output = jax.device_get(self.calculate_fn(system, neighbors))
 
         def _to_numpy(x):
             arr = np.array(x, self.dtype)
@@ -550,6 +529,18 @@ class AseCalculatorSparse(Calculator):
         if self.results.get('energy') is not None:
             self.results['free_energy'] = self.results['energy']
 
+    def _k_grid(self, cell):
+        """jaxpme's k-space grid (only its shape is read) of a cell with the lattice vectors as
+        rows, kept until the cell changes."""
+        if self._k_grid_cell is None or not np.array_equal(cell, self._k_grid_cell):
+            import jaxpme
+            k_spacing = jnp.array([self.kspace_spacing])
+            if self.kspace_electrostatics == 'ewald':
+                self._k_grid_of_cell = jaxpme.kspace.get_kgrid_ewald(cell, lr_wavelength=k_spacing)
+            else:
+                self._k_grid_of_cell = jaxpme.kspace.get_kgrid_mesh(cell, mesh_spacing=k_spacing)
+            self._k_grid_cell = cell
+        return self._k_grid_of_cell
 
     def _glp_neighbors(self, system, cell):
         """glp's minimum-image neighbour list, (re)allocated when it is incomplete, the
@@ -572,8 +563,8 @@ class AseCalculatorSparse(Calculator):
                 return neighbors
             logger.info('Re-allocating neighbours.')
         neighbors, spatial_partitioning = neighbor_list(
-            positions=system.R,
-            cell=cell,
+            positions=jnp.asarray(system.R),
+            cell=None if cell is None else jnp.asarray(cell),
             cutoff=self.cutoff,
             skin=self.skin,
             capacity_multiplier=self.capacity_multiplier,

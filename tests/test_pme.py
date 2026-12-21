@@ -17,7 +17,6 @@ import pytest
 import logging
 import sys
 import types
-from collections import namedtuple
 
 from ase import Atoms
 from ase.io import read
@@ -52,13 +51,6 @@ ASE_JAXMD_ENERGY_ATOL = 1e-8
 ASE_JAXMD_FORCES_ATOL = 1e-8
 
 
-DummySystem = namedtuple(
-    'DummySystem',
-    ['R', 'k_grid', 'k_smearing', 'cell', 'total_charge', 'num_unpaired_electrons'],
-    defaults=(None, None, None),
-)
-
-
 def make_stub_ase_calculator():
     calc = object.__new__(AseCalculatorSparse)
     Calculator.__init__(calc)
@@ -80,6 +72,8 @@ def make_stub_ase_calculator():
     calc.kspace_smearing = 4.0
     calc.kspace_spacing = 0.5
     calc._kspace_reported_source = None
+    calc._k_grid_cell = None
+    calc.head_index = 5
     calc.supported_atomic_numbers = None
     return calc
 
@@ -399,16 +393,6 @@ class TestASECalculatorKSpaceReporting:
         atoms.info['k_grid'] = np.ones((2, 2, 2))
         atoms.info['k_smearing'] = np.array([4.0])
 
-        dummy_system = DummySystem(
-            R=np.asarray(atoms.get_positions()),
-            k_grid=atoms.info['k_grid'],
-            k_smearing=atoms.info['k_smearing'],
-        )
-        monkeypatch.setattr(
-            'so3lr.mlff.calculators.ase_calculator.atoms_to_system',
-            lambda atoms, dtype: dummy_system,
-        )
-
         dummy_neighbors = types.SimpleNamespace(overflow=False, cell_list=None)
         dummy_partitioning = types.SimpleNamespace(
             update_fn=lambda positions, neighbors, new_cell=None: dummy_neighbors,
@@ -428,16 +412,6 @@ class TestASECalculatorKSpaceReporting:
         atoms = Atoms('H2', positions=[(0.0, 0.0, 0.0), (0.0, 0.0, 0.74)])
         atoms.cell = np.eye(3) * 10.0
         atoms.pbc = True
-
-        dummy_system = DummySystem(
-            R=np.asarray(atoms.get_positions()),
-            k_grid=None,
-            k_smearing=None,
-        )
-        monkeypatch.setattr(
-            'so3lr.mlff.calculators.ase_calculator.atoms_to_system',
-            lambda atoms, dtype: dummy_system,
-        )
 
         dummy_neighbors = types.SimpleNamespace(overflow=False, cell_list=None)
         dummy_partitioning = types.SimpleNamespace(
