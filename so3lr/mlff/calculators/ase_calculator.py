@@ -216,7 +216,8 @@ class AseCalculatorSparse(Calculator):
             'exact' explicit periodic images (matscipy/ASE ``neighbor_list('ijS')``),
                     exact for any cell size and shape, rebuilt every call.
             'auto'  (default) 'exact' whenever the minimum image would be wrong
-                    (non-orthorhombic cell, or any height <= 2 * cutoff), else 'glp'.
+                    (non-orthorhombic cell, or any height <= 2 * cutoff) or where glp would have
+                    to compare all pairs of a large system (ALL_PAIRS_ATOMS), else 'glp'.
                     Finite systems always use 'glp'.
 
         precision: the run's, as in so3lr's MD: float32 or float64 throughout, or mixed, a float32
@@ -228,6 +229,7 @@ class AseCalculatorSparse(Calculator):
         self.neighbor_backend = neighbor_backend
         self._exact_nb = None
         self._exact_nb_natoms = None
+        self._large_box_reported = False
 
         super(AseCalculatorSparse, self).__init__(*args, **kwargs)
 
@@ -591,8 +593,17 @@ class AseCalculatorSparse(Calculator):
         """Whether a fully periodic structure needs explicit periodic images."""
         if self.neighbor_backend != 'auto':
             return self.neighbor_backend == 'exact'
-        return exact_neighbors.needs_exact(
-            np.array(atoms.get_cell()), self.cutoff, self._long_range_cutoff(), self.skin)
+        cell, lr_cutoff = np.array(atoms.get_cell()), self._long_range_cutoff()
+        if exact_neighbors.needs_exact(cell, self.cutoff, lr_cutoff, self.skin):
+            return True
+        if len(atoms) <= ALL_PAIRS_ATOMS or cell_list_is_complete(
+                jnp.asarray(cell, self.dtype), self.cutoff, self.lr_cutoff, self.skin):
+            return False
+        if not self._large_box_reported:
+            logger.info("%d atoms in a box glp's cell list gets wrong: using the exact neighbour list, "
+                        "which is rebuilt on the CPU every call (about a second for 10,000 atoms).", len(atoms))
+            self._large_box_reported = True
+        return True
 
     def _exact_neighbors(self, atoms):
         prev = self._exact_nb if self._exact_nb_natoms == len(atoms) else None
@@ -626,6 +637,23 @@ def _system_to_graph(system, neighbors):
         theory_mask=system.theory_mask)
 
 
+# Above this many atoms 'auto' takes the exact list rather than let glp compare all pairs: that needs
+# about 90 bytes per pair of atoms, 9 GB here, as much as so3lr-tauri-m itself, and grows as N^2.
+ALL_PAIRS_ATOMS = 10_000
+# glp indexes the pairs with int32.
+MAX_ALL_PAIRS_ATOMS = 46_340
+
+
+def cell_list_is_complete(cell, cutoff, lr_cutoff, skin=0.):
+    """Whether glp's cell list finds every pair in an orthorhombic cell. It numbers its cells
+    x-fastest but reads them back z-fastest, so atoms land in the wrong cells unless x and z hold
+    equally many; with fewer than three along an axis it counts pairs twice."""
+    from glp.neighborlist import cast, cell_dimensions
+    # The counts as glp makes them: a float64 estimate can differ where a side is a multiple of the cutoff.
+    n_x, n_y, n_z = np.asarray(cell_dimensions(cell, cast(max(cutoff, lr_cutoff)) + cast(skin))[2])
+    return bool(n_x == n_z and min(n_x, n_y, n_z) >= 3)
+
+
 def neighbor_list(
         positions: jnp.ndarray,
         cutoff: float,
@@ -654,12 +682,17 @@ def neighbor_list(
     except ImportError:
         raise ImportError('For neighborhood list, please install the glp package from ...')
 
+    use_cell_list = cell is not None and cell_list_is_complete(cell, cutoff, lr_cutoff, skin)
+    if not use_cell_list and len(positions) > MAX_ALL_PAIRS_ATOMS:
+        raise ValueError(
+            f"glp's neighbour list would compare all pairs of {len(positions)} atoms, more than the "
+            f"{MAX_ALL_PAIRS_ATOMS} it can index. For a periodic system use neighbor_backend='exact'.")
     allocate, update = quadratic_neighbor_list(
         cell,
         cutoff,
         skin,
         capacity_multiplier=capacity_multiplier,
-        use_cell_list=True,
+        use_cell_list=use_cell_list,
         lr_cutoff=lr_cutoff,
         buffer_size_multiplier=buffer_size_multiplier
     )

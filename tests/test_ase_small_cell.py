@@ -101,6 +101,24 @@ def test_exact_matches_glp_where_auto_keeps_glp(kspace):
     npt.assert_allclose(s_x, s_g, rtol=0, atol=1e-9)
 
 
+def test_auto_matches_exact_in_a_box_with_unequal_cell_counts():
+    """3 x 3 x 4 cells of glp's list, whose pairs glp loses: energies were wrong without a warning."""
+    from so3lr import So3lrCalculator
+    mol = np.array([[0.0, 0.0, 0.0], [0.757, 0.586, 0.0], [-0.757, 0.586, 0.0]])
+    origins = np.stack(np.meshgrid(*[np.arange(k) * 4.6 for k in (3, 3, 4)], indexing='ij'), -1).reshape(-1, 3)
+    atoms = Atoms('OH2' * len(origins), positions=(origins[:, None] + mol).reshape(-1, 3),
+                  cell=[13.8, 13.8, 18.4], pbc=True)
+    atoms.rattle(0.05, seed=0)
+    assert not needs_exact(atoms.get_cell(), 4.5, 4.5)
+    (e_a, f_a, s_a), (e_x, f_x, s_x) = (
+        _efs(atoms, So3lrCalculator(model='so3lr-tauri-s', dtype=np.float64, lr_cutoff=4.5,
+                                    neighbor_backend=backend, calculate_stress=True))
+        for backend in ('auto', 'exact'))
+    npt.assert_allclose(e_a, e_x, rtol=1e-10)
+    npt.assert_allclose(f_a, f_x, rtol=0, atol=1e-8)
+    npt.assert_allclose(s_a, s_x, rtol=0, atol=1e-9)
+
+
 def test_exact_forces_and_stress_match_finite_differences():
     unit = _small_triclinic_water()
     calc = _exact_calc(True)
