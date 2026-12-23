@@ -1675,13 +1675,21 @@ __global__ void pme_gather_kernel(const double* __restrict__ px, const double* _
   gz[i]  = s_gz * (float)(sz * (double)inv_v);
 }
 
+// Threads a block for the per-atom mesh kernels: 256 where the atoms fill the GPU anyway, fewer
+// (down to a warp) for a small system, so its atoms spread over the SMs instead of queueing on a few.
+static int mesh_block(int n) {
+  int b = 32;
+  while (b < 256 && n > b * 128) b *= 2;
+  return b;
+}
+
 template <bool BSPLINE>
 static ffi::Error PmeSpreadRun(cudaStream_t stream, F64 px, F64 py, F64 pz, F32 w, F64 box, RF32 rho,
                                int64_t n0, int64_t n1, int64_t n2) {
-  const int n = (int)px.dimensions()[0];
+  const int n = (int)px.dimensions()[0], bt = mesh_block(n);
   cudaMemsetAsync(rho->typed_data(), 0, (size_t)n0 * n1 * n2 * sizeof(float), stream);
   if (n > 0) {
-    pme_spread_kernel<BSPLINE><<<(n + 255) / 256, 256, 0, stream>>>(
+    pme_spread_kernel<BSPLINE><<<(n + bt - 1) / bt, bt, 0, stream>>>(
         px.typed_data(), py.typed_data(), pz.typed_data(), w.typed_data(), box.typed_data(),
         rho->typed_data(), n, (int)n0, (int)n1, (int)n2);
   }
@@ -1696,9 +1704,9 @@ static ffi::Error PmeSpreadImpl(cudaStream_t stream, F64 px, F64 py, F64 pz, F32
 template <bool BSPLINE>
 static ffi::Error PmeGatherRun(cudaStream_t stream, F64 px, F64 py, F64 pz, F32 pot, F64 box, F32 inv_v,
                                RF32 phi, RF32 gx, RF32 gy, RF32 gz, int64_t n0, int64_t n1, int64_t n2) {
-  const int m = (int)px.dimensions()[0];
+  const int m = (int)px.dimensions()[0], bt = mesh_block(m);
   if (m > 0) {
-    pme_gather_kernel<BSPLINE><<<(m + 255) / 256, 256, 0, stream>>>(
+    pme_gather_kernel<BSPLINE><<<(m + bt - 1) / bt, bt, 0, stream>>>(
         px.typed_data(), py.typed_data(), pz.typed_data(), pot.typed_data(), box.typed_data(),
         inv_v.typed_data(), phi->typed_data(), gx->typed_data(), gy->typed_data(), gz->typed_data(),
         m, (int)n0, (int)n1, (int)n2);
@@ -1881,17 +1889,17 @@ __global__ void pme_gather2_kernel(const double* __restrict__ px, const double* 
 
 static ffi::Error PmeSpread2Impl(cudaStream_t stream, F64 px, F64 py, F64 pz, F32 w1, F32 w2, F64 box,
                                  RF32 rho1, RF32 rho2, int64_t n0, int64_t n1, int64_t n2, int64_t bspline) {
-  const int n = (int)px.dimensions()[0];
+  const int n = (int)px.dimensions()[0], bt = mesh_block(n);
   const size_t nbytes = (size_t)n0 * n1 * n2 * sizeof(float);
   cudaMemsetAsync(rho1->typed_data(), 0, nbytes, stream);
   cudaMemsetAsync(rho2->typed_data(), 0, nbytes, stream);
   if (n > 0) {
     if (bspline) {
-      pme_spread2_kernel<true><<<(n + 255) / 256, 256, 0, stream>>>(
+      pme_spread2_kernel<true><<<(n + bt - 1) / bt, bt, 0, stream>>>(
           px.typed_data(), py.typed_data(), pz.typed_data(), w1.typed_data(), w2.typed_data(), box.typed_data(),
           rho1->typed_data(), rho2->typed_data(), n, (int)n0, (int)n1, (int)n2);
     } else {
-      pme_spread2_kernel<false><<<(n + 255) / 256, 256, 0, stream>>>(
+      pme_spread2_kernel<false><<<(n + bt - 1) / bt, bt, 0, stream>>>(
           px.typed_data(), py.typed_data(), pz.typed_data(), w1.typed_data(), w2.typed_data(), box.typed_data(),
           rho1->typed_data(), rho2->typed_data(), n, (int)n0, (int)n1, (int)n2);
     }
@@ -1904,17 +1912,17 @@ static ffi::Error PmeGather2Impl(cudaStream_t stream, F64 px, F64 py, F64 pz, F3
                                  RF32 phi1, RF32 gx1, RF32 gy1, RF32 gz1,
                                  RF32 phi2, RF32 gx2, RF32 gy2, RF32 gz2,
                                  int64_t n0, int64_t n1, int64_t n2, int64_t bspline) {
-  const int m = (int)px.dimensions()[0];
+  const int m = (int)px.dimensions()[0], bt = mesh_block(m);
   if (m > 0) {
     if (bspline) {
-      pme_gather2_kernel<true><<<(m + 255) / 256, 256, 0, stream>>>(
+      pme_gather2_kernel<true><<<(m + bt - 1) / bt, bt, 0, stream>>>(
           px.typed_data(), py.typed_data(), pz.typed_data(), pot_a.typed_data(), pot_b.typed_data(),
           box.typed_data(), inv_v1.typed_data(), inv_v2.typed_data(), swap_p.typed_data(),
           phi1->typed_data(), gx1->typed_data(), gy1->typed_data(), gz1->typed_data(),
           phi2->typed_data(), gx2->typed_data(), gy2->typed_data(), gz2->typed_data(),
           m, (int)n0, (int)n1, (int)n2);
     } else {
-      pme_gather2_kernel<false><<<(m + 255) / 256, 256, 0, stream>>>(
+      pme_gather2_kernel<false><<<(m + bt - 1) / bt, bt, 0, stream>>>(
           px.typed_data(), py.typed_data(), pz.typed_data(), pot_a.typed_data(), pot_b.typed_data(),
           box.typed_data(), inv_v1.typed_data(), inv_v2.typed_data(), swap_p.typed_data(),
           phi1->typed_data(), gx1->typed_data(), gy1->typed_data(), gz1->typed_data(),
@@ -2488,13 +2496,13 @@ static ffi::Error PmeSpread2BatchImpl(cudaStream_t stream, F64 px, F64 py, F64 p
   if (n > 0) {
     float* r1 = rho2_out->typed_data();
     float* r2 = r1 + mesh_n;
-    const int blk = (n + 255) / 256;
+    const int bt = mesh_block(n), blk = (n + bt - 1) / bt;
     if (bspline1) {
-      pme_spread2_batch_kernel<true><<<blk, 256, 0, stream>>>(
+      pme_spread2_batch_kernel<true><<<blk, bt, 0, stream>>>(
           px.typed_data(), py.typed_data(), pz.typed_data(), w1.typed_data(), w2.typed_data(),
           box.typed_data(), r1, r2, n, (int)n0, (int)n1, (int)n2);
     } else {
-      pme_spread2_batch_kernel<false><<<blk, 256, 0, stream>>>(
+      pme_spread2_batch_kernel<false><<<blk, bt, 0, stream>>>(
           px.typed_data(), py.typed_data(), pz.typed_data(), w1.typed_data(), w2.typed_data(),
           box.typed_data(), r1, r2, n, (int)n0, (int)n1, (int)n2);
     }
@@ -2512,16 +2520,16 @@ static ffi::Error PmeGather2BatchImpl(cudaStream_t stream, F64 px, F64 py, F64 p
     const size_t mesh_n = (size_t)n0 * n1 * n2;
     const float* p1 = pot2_in.typed_data();
     const float* p2 = p1 + mesh_n;
-    const int blk = (m + 255) / 256;
+    const int bt = mesh_block(m), blk = (m + bt - 1) / bt;
     if (bspline1) {
-      pme_gather2_batch_kernel<true><<<blk, 256, 0, stream>>>(
+      pme_gather2_batch_kernel<true><<<blk, bt, 0, stream>>>(
           px.typed_data(), py.typed_data(), pz.typed_data(), p1, p2,
           box.typed_data(), inv_v1.typed_data(), inv_v2.typed_data(),
           phi1->typed_data(), gx1->typed_data(), gy1->typed_data(), gz1->typed_data(),
           phi2->typed_data(), gx2->typed_data(), gy2->typed_data(), gz2->typed_data(),
           m, (int)n0, (int)n1, (int)n2);
     } else {
-      pme_gather2_batch_kernel<false><<<blk, 256, 0, stream>>>(
+      pme_gather2_batch_kernel<false><<<blk, bt, 0, stream>>>(
           px.typed_data(), py.typed_data(), pz.typed_data(), p1, p2,
           box.typed_data(), inv_v1.typed_data(), inv_v2.typed_data(),
           phi1->typed_data(), gx1->typed_data(), gy1->typed_data(), gz1->typed_data(),
