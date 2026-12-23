@@ -890,10 +890,11 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
         if ensemble == "nve":
             init, apply = jax_md.simulate.nve(force_fn, shift, md_dt)
         elif ensemble == "nvt":
-            init, apply = jax_md.simulate.nvt_nose_hoover(
-                force_fn, shift, md_dt, kT, chain_length=s.get("nhc_chain_length"),
-                chain_steps=s.get("nhc_steps"), sy_steps=s.get("nhc_sy_steps"),
-                tau=md_dt * s.get("nhc_thermo"))
+            with R_int.unrolled_chains():
+                init, apply = jax_md.simulate.nvt_nose_hoover(
+                    force_fn, shift, md_dt, kT, chain_length=s.get("nhc_chain_length"),
+                    chain_steps=s.get("nhc_steps"), sy_steps=s.get("nhc_sy_steps"),
+                    tau=md_dt * s.get("nhc_thermo"))
         else:
             init, apply = jax_md.simulate.nvt_langevin(
                 force_fn, shift, md_dt, kT, gamma=1.0 / (md_dt * thermo),
@@ -913,8 +914,9 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
         thermostat = dict(chain_length=s.get("nhc_chain_length"), chain_steps=s.get("nhc_steps"),
                           sy_steps=s.get("nhc_sy_steps"), tau=md_dt * s.get("nhc_thermo"))
         barostat = dict(thermostat, tau=md_dt * s.get("nhc_baro"))
-        init_fn, apply_fn = npt_fn(_surrogate, shift, md_dt, pressure=P, kT=kT, barostat_kwargs=barostat,
-                                   thermostat_kwargs=thermostat)
+        with R_int.unrolled_chains():
+            init_fn, apply_fn = npt_fn(_surrogate, shift, md_dt, pressure=P, kT=kT, barostat_kwargs=barostat,
+                                       thermostat_kwargs=thermostat)
 
     def cartesian(st):
         """Positions in A and the box sides of a state."""
