@@ -2632,6 +2632,28 @@ def test_jitted_npt_matches_two_call_gpu(tmp_path, coupling):
 
 
 @CUDA
+@pytest.mark.parametrize("verlet_skin", [None, 0.8])
+def test_jitted_npt_mixed_no_spurious_overflow_gpu(tmp_path, verlet_skin):
+    """Mixed-precision CUDA NPT with P3M+PME stays on the jitted fast path without spurious
+    overflow fallback (regression guard for XLA:GPU 0.10.x multi-output fusion)."""
+    from ase.io import write
+    from so3lr.cli.so3lr_cli import YAML_DEFAULTS
+    from so3lr.flash import md as flash_md
+    atoms = _water((3, 3, 3))
+    write(tmp_path / "w.xyz", atoms)
+    log_file = tmp_path / "md.log"
+    s = dict(YAML_DEFAULTS, input_file=str(tmp_path / "w.xyz"), output_file=str(tmp_path / "out.extxyz"),
+             output_format="extxyz", log_file=str(log_file), ensemble="npt", npt_coupling="isotropic",
+             precision="mixed", model_path="so3lr-tauri-s-2606", flash_mode="fast",
+             lr_cutoff=10.0, kspace_electrostatics="p3m", kspace_dispersion="pme",
+             verlet_skin=verlet_skin, md_P=1.0, md_T=300.0, md_dt=0.0005, md_cycles=2, md_steps=10,
+             save_buffer=1, relax_before_run=False, seed=0, output_cartesian_positions=True)
+    flash_md.perform_md_flash(s, atoms=atoms.copy())
+    log_text = log_file.read_text()
+    assert "cycle repeated a step at a time" not in log_text, f"Spurious NPT overflow fallback:\n{log_text}"
+
+
+@CUDA
 @pytest.mark.parametrize("model", ["so3lr-tauri-s-2606", "so3lr-tauri-m-2606", "so3lr-tauri-l-2606", "so3lr"])
 def test_cuda_fast_precision(model, monkeypatch):
     """CUDA fast precision (FP16 attention + 22-bit per-atom MLPs) matches float64 energy,
