@@ -620,3 +620,30 @@ def test_jitted_loop_ignores_overflow_after_nonfinite_divergence(tmp_path, monke
             tmp_path, "nan_div", monkeypatch, atoms,
             _NonOverflowDivergeToy, ensemble="nve", md_cycles=1, md_steps=4)
     assert recover_calls == [], f"unexpected _recover on non-overflow divergence: {recover_calls}"
+
+
+@pytest.mark.parametrize("dtype,tol", [(jnp.float64, 1e-12), (jnp.float32, 2e-5)])
+@pytest.mark.parametrize("chain", [(3, 2, 3), (1, 2, 3), (2, 1, 5), (5, 1, 1)])
+def test_unrolled_nose_hoover_chain_matches_jaxmd(chain, dtype, tol):
+    """The Nose-Hoover chain without loops gives jax-md's momenta and chain state (round-off),
+    in jax-md's dtypes and shapes, and the swap it is installed by does not outlive its block."""
+    P0 = jnp.asarray(np.random.default_rng(0).normal(size=(300, 3)), dtype) * 0.2
+    dt, kT = dtype(0.0982), dtype(0.02585)
+    out = []
+    for make in (R_int._jaxmd_chain, R_int.nose_hoover_chain):
+        fns = make(dt, *chain, dt * 100)
+        P, state = P0, fns.initialize(P0.size, 0.5 * jnp.sum(P0 ** 2), kT)
+        half = lambda P, state: fns.half_step(P, fns.update_mass(state, kT), kT)  # noqa: B023, E731
+        looped = "scan" in str(jax.make_jaxpr(half)(P, state))
+        assert looped == (make is R_int._jaxmd_chain)
+        run = jax.jit(half)
+        for _ in range(100):
+            P, state = run(P, state)
+        out.append(jax.tree.leaves((P, state)))
+    for ref, new in zip(*out):
+        assert ref.dtype == new.dtype and ref.shape == new.shape
+        np.testing.assert_allclose(new, ref, rtol=0, atol=tol * float(jnp.abs(ref).max()))
+
+    with R_int.unrolled_chains():
+        assert jax_md.simulate.nose_hoover_chain is R_int.nose_hoover_chain
+    assert jax_md.simulate.nose_hoover_chain is R_int._jaxmd_chain
