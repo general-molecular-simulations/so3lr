@@ -3,6 +3,7 @@ import flax.linen as nn
 import jax
 import jax.numpy as jnp
 import jaxpme
+import numpy as np
 
 from ase.units import Bohr, Hartree
 from ase.units import alpha as fine_structure
@@ -1885,6 +1886,48 @@ class ElectrostaticEnergySparse(BaseSubModule):
     def reset_output_convention(self, output_convention):
         pass
 
+
+def p3m_influence(mesh_shape, interpolation_nodes, dtype):
+    """P3M influence function, prod_a sinc(m_a / n_a)^(-2 * interpolation_nodes), on the
+    half-spectrum mesh.
+
+    The phase per mesh cell, k . a_i / n_i = 2 pi m_i / n_i, is fixed by the integer mode
+    m_i, so the influence depends on the mesh shape alone and has no strain derivative.
+    """
+    def axis(n, freq):
+        return jnp.asarray(np.sinc(freq(n)) ** (-2 * interpolation_nodes), dtype=dtype)
+    nx, ny, nz = mesh_shape
+    return (axis(nx, np.fft.fftfreq)[:, None, None] * axis(ny, np.fft.fftfreq)[None, :, None]
+            * axis(nz, np.fft.rfftfreq)[None, None, :])
+
+
+def p3m_solver(potential, interpolation_nodes=4):
+    """``jaxpme.solvers.p3m`` with the influence function held constant under strain.
+
+    jaxpme computes the phases as k . a_i / n_i from the k-vectors and the cell. In a tilted
+    cell those of the modes m_i = 0 come out near 1e-17 instead of 0, where the derivative
+    of sinc is rounding noise of the order of 1e3. It should cancel between the k-vectors
+    and the cell, but does not once XLA evaluates it twice with different rounding (fused
+    multiply-add on CPU): the jitted stress was wrong by several percent, silently.
+    Energies and forces were not affected.
+    """
+    from jaxpme.mesh import bspline
+
+    solver = jaxpme.solvers.p3m(potential, interpolation_nodes=interpolation_nodes)
+    compute_weights, points_to_mesh, mesh_to_points = bspline(interpolation_nodes)
+
+    def kspace(smearing, charges, reciprocal_cell, kgrid, kvectors, positions, volume, cell, pbc):
+        k2 = jax.lax.square(kvectors).sum(axis=-1)
+        mesh = compute_weights(reciprocal_cell.T / (2 * jnp.pi), positions, kgrid)
+        mesh_hat = jnp.fft.rfftn(points_to_mesh(charges, mesh), norm="backward", s=kgrid.shape)
+        kernel = potential.lr(smearing, k2) * p3m_influence(kgrid.shape, interpolation_nodes, k2.dtype)
+        potential_mesh = jnp.fft.irfftn(mesh_hat * kernel, norm="forward", s=kgrid.shape)
+        pot = mesh_to_points(potential_mesh, mesh) / volume
+        return (pot + potential.correction(smearing, charges, volume, positions, cell, pbc)) / 2
+
+    return solver._replace(kspace=kspace)
+
+
 class ElectrostaticEnergyKspace(BaseSubModule):
     prop_keys: Dict
     partial_charges: Any
@@ -1901,7 +1944,7 @@ class ElectrostaticEnergyKspace(BaseSubModule):
         elif self.kspace_method == 'pme':
             self.solver =  jaxpme.solvers.pme(jaxpme.potentials.potential(), interpolation_nodes=self.interpolation_nodes)
         elif self.kspace_method == 'p3m':
-            self.solver = jaxpme.solvers.p3m(jaxpme.potentials.potential(), interpolation_nodes=self.interpolation_nodes)
+            self.solver = p3m_solver(jaxpme.potentials.potential(), interpolation_nodes=self.interpolation_nodes)
         else:
             raise ValueError(
                 f"Invalid kspace_method: {self.kspace_method}. Must be 'ewald', 'pme', or 'p3m'."
