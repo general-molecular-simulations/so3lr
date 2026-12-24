@@ -75,6 +75,7 @@ model:
   dispersion_energy_bool: false  # Add a long-range dispersion (van der Waals) energy module. Requires neighbors_lr_bool=true during data loading.
   dispersion_energy_cutoff_lr_damping: null  # Damping distance in Angstrom for dispersion energy long-range cutoff. Uses cutoff_lr_damping if null.
   dispersion_energy_scale: 1.2  # Damping for the dispersion energy contribution.
+  dispersion_ref: null  # Free-atom dispersion reference tables: 'vv' (VV10 free-atom, default for v2), 'ts' (Tkatchenko-Scheffler / PRX Eq. 5, default for legacy v1), or null (auto).
   zbl_repulsion_bool: true  # Add a Ziegler-Biersack-Littmark (ZBL) short-range repulsion term. Prevents unphysical atom overlap.
   use_final_bias_bool: false  # Include a bias term in the final linear layer of the energy readout MLP.
   legacy_so3lr_bool: false  # Use the legacy SO3LR-v1 architecture for reproducing the JACS paper. Should stay false for new training runs.

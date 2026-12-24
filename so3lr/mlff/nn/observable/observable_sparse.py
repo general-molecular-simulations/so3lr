@@ -13,7 +13,10 @@ from typing import Any, Callable, Dict, Tuple, Optional, Sequence
 
 from so3lr.mlff.nn.sub_module import BaseSubModule
 from so3lr.mlff.masking.mask import safe_mask
-from so3lr.mlff.nn.observable.dispersion_ref_data import alphas, C6_coef, alphas_legacy, C6_coef_legacy, NLH_AA, NLH_BB
+from so3lr.mlff.nn.observable.dispersion_ref_data import (
+    alphas, C6_coef, alphas_legacy, C6_coef_legacy, NLH_AA, NLH_BB,
+    get_dispersion_ref_tables,
+)
 from so3lr.mlff.masking.mask import safe_scale
 from jax.nn import softplus
 
@@ -126,17 +129,19 @@ def _batched_kspace_electrostatic(kspace_module, inputs):
     )
 
 
-def _effective_atomic_c6(atomic_numbers, c6_ratios, legacy=False, dtype=None):
-    """Return per-atom C6 values from the model generation's reference table.
+def _effective_atomic_c6(
+    atomic_numbers, c6_ratios, legacy=False, dtype=None, dispersion_ref=None
+):
+    """Return per-atom C6 values from the model's free-atom reference table.
 
     Real-space mixing, reciprocal-space dispersion, and the real-space PME
     subtraction must use the same free-atom coefficients.  Keeping this lookup
-    in one place prevents a legacy model from mixing its original real-space
-    coefficients with the refitted SO3LR-2 table in the PME terms.
+    in one place prevents a model from mixing different free-atom tables across
+    its real-space and PME dispersion terms.
     """
     if dtype is None:
         dtype = c6_ratios.dtype
-    reference = C6_coef_legacy if legacy else C6_coef
+    _, reference = get_dispersion_ref_tables(dispersion_ref, legacy=legacy)
     reference = jnp.asarray(reference, dtype=dtype)
     c6_ratios = jnp.asarray(c6_ratios, dtype=dtype)
     return jnp.take(reference, atomic_numbers - 1, axis=0) * c6_ratios
@@ -167,7 +172,8 @@ def _batched_kspace_dispersion(kspace_module, inputs):
 
     def _solve_single(cell_g, pos_g, z_g, mask_g, c6_g):
         C6_i = _effective_atomic_c6(
-            z_g, c6_g, legacy=kspace_module.legacy, dtype=pos_g.dtype
+            z_g, c6_g, legacy=kspace_module.legacy, dtype=pos_g.dtype,
+            dispersion_ref=kspace_module.dispersion_ref,
         )
         q_disp = _dispersion_charges(C6_i, mask_g)
 
@@ -968,6 +974,9 @@ def compute_avg_dispersion_coefficients(
         atomic_numbers: jnp.ndarray,
         hirshfeld_ratios: jnp.ndarray,
         c6_ratios: jnp.ndarray,
+        *,
+        legacy: bool = False,
+        dispersion_ref: Optional[str] = None,
 ):
     """Compute species-weighted average C6, C8, C10 coefficients in atomic units.
 
@@ -978,20 +987,30 @@ def compute_avg_dispersion_coefficients(
         atomic_numbers: Atomic numbers, shape ``(N,)``.
         hirshfeld_ratios: Per-atom Hirshfeld volume ratios, shape ``(N,)``.
         c6_ratios: Per-atom C6 ratios, shape ``(N,)``.
+        legacy: If True, default to the legacy v1 free-atom tables when
+            ``dispersion_ref`` is None.
+        dispersion_ref: Optional free-atom reference table selector
+            (``'vv'`` or ``'ts'``).
 
     Returns:
         Tuple ``(C6_avg, C8_avg, C10_avg)`` in atomic units (float).
     """
     N = len(atomic_numbers)
     idx_i, idx_j = jnp.triu_indices(N, k=1)
-    alpha_ij, C6_ij = mixing_rules(atomic_numbers, idx_i, idx_j, hirshfeld_ratios, c6_ratios)
+    alpha_ij, C6_ij = mixing_rules(
+        atomic_numbers, idx_i, idx_j, hirshfeld_ratios, c6_ratios,
+        legacy=legacy, dispersion_ref=dispersion_ref,
+    )
     gamma_ij = gamma_cubic_fit(alpha_ij)
     C8_ij = 5 / gamma_ij * C6_ij
     C10_ij = 245 / 8 / gamma_ij ** 2 * C6_ij
 
     # Also include self-interaction (i==i) pairs
     idx_self = jnp.arange(N)
-    alpha_self, C6_self = mixing_rules(atomic_numbers, idx_self, idx_self, hirshfeld_ratios, c6_ratios)
+    alpha_self, C6_self = mixing_rules(
+        atomic_numbers, idx_self, idx_self, hirshfeld_ratios, c6_ratios,
+        legacy=legacy, dispersion_ref=dispersion_ref,
+    )
     gamma_self = gamma_cubic_fit(alpha_self)
     C8_self = 5 / gamma_self * C6_self
     C10_self = 245 / 8 / gamma_self ** 2 * C6_self
@@ -1190,7 +1209,7 @@ def _gauss_legendre_nodes_weights(n: int, dtype=jnp.float64):
     return jnp.asarray(nodes, dtype=dtype), jnp.asarray(weights, dtype=dtype)
 
 
-@partial(jax.jit, static_argnames=('legacy',))
+@partial(jax.jit, static_argnames=('legacy', 'dispersion_ref'))
 def mixing_rules(
         atomic_numbers: jnp.ndarray,
         idx_i: jnp.ndarray,
@@ -1198,6 +1217,7 @@ def mixing_rules(
         hirshfeld_ratios: jnp.ndarray,
         c6_ratios: jnp.ndarray,
         legacy: bool = False,
+        dispersion_ref: Optional[str] = None,
 ) -> Tuple[jnp.ndarray, jnp.ndarray]:
     """Apply Casimir-Polder mixing rules to obtain pairwise dispersion parameters.
 
@@ -1211,9 +1231,11 @@ def mixing_rules(
         idx_j: Receiver indices for long-range edges.
         hirshfeld_ratios: Per-atom Hirshfeld volume ratios, shape: (num_nodes).
         c6_ratios: Per-atom C6 volume ratios, shape: (num_nodes).
-        legacy: If True, use the legacy SO3LR (v1) free-atom reference
-            coefficients (``alphas_legacy``/``C6_coef_legacy``) instead of the
-            refitted ones used by the so3lr-tauri-s/m/l models.
+        legacy: If True, default to the legacy SO3LR (v1) free-atom reference
+            coefficients (``alphas_legacy``/``C6_coef_legacy``) when
+            ``dispersion_ref`` is None.
+        dispersion_ref: Optional explicit reference table selector
+            (``'vv'`` or ``'ts'``). Overrides the ``legacy`` table default.
 
     Returns:
         Tuple of (alpha_ij, C6_ij): mean polarizabilities and combined C6
@@ -1221,8 +1243,8 @@ def mixing_rules(
     """
     dtype = hirshfeld_ratios.dtype
 
-    # Free-atom reference coefficients: legacy v1 vs refitted (so3lr-tauri-s/m/l).
-    alphas_ref = alphas_legacy if legacy else alphas
+    # Free-atom reference coefficients: TS/PRX Eq. 5 ('ts') vs refitted ('vv').
+    alphas_ref, _ = get_dispersion_ref_tables(dispersion_ref, legacy=legacy)
     atomic_number_i = atomic_numbers[idx_i] - 1
     atomic_number_j = atomic_numbers[idx_j] - 1
     hirshfeld_ratio_i = hirshfeld_ratios[idx_i]
@@ -1238,11 +1260,13 @@ def mixing_rules(
     alphas_ref = jnp.asarray(alphas_ref, dtype=dtype)
     alpha_i = jnp.take(alphas_ref, atomic_number_i, axis=0) * hirshfeld_ratio_i
     C6_i = _effective_atomic_c6(
-        atomic_numbers[idx_i], c6_ratios[idx_i], legacy=legacy, dtype=dtype
+        atomic_numbers[idx_i], c6_ratios[idx_i], legacy=legacy, dtype=dtype,
+        dispersion_ref=dispersion_ref,
     )
     alpha_j = jnp.take(alphas_ref, atomic_number_j, axis=0) * hirshfeld_ratio_j
     C6_j = _effective_atomic_c6(
-        atomic_numbers[idx_j], c6_ratios[idx_j], legacy=legacy, dtype=dtype
+        atomic_numbers[idx_j], c6_ratios[idx_j], legacy=legacy, dtype=dtype,
+        dispersion_ref=dispersion_ref,
     )
     
     alpha_ij = (alpha_i + alpha_j) / 2
@@ -1988,6 +2012,7 @@ class DispersionEnergyKspace(BaseSubModule):
     do_ewald: bool = False
     interpolation_nodes: int = 4
     legacy: bool = False  # Legacy SO3LR: derive C6 from Hirshfeld ratios (no c6 head).
+    dispersion_ref: Optional[str] = None
     module_name: str = "dispersion_energy_kspace"
 
     def setup(self):
@@ -2040,7 +2065,7 @@ class DispersionEnergyKspace(BaseSubModule):
         # table as the real-space mixing rule and PME subtraction.
         C6_i = _effective_atomic_c6(
             atomic_numbers, c6_ratios, legacy=self.legacy,
-            dtype=positions.dtype
+            dtype=positions.dtype, dispersion_ref=self.dispersion_ref,
         )
         q_disp = _dispersion_charges(C6_i, node_mask)
 
@@ -2091,6 +2116,7 @@ class DispersionEnergySparse(nn.Module):
     dispersion_energy_scale: float = 1.0
     do_dispersion_kspace: bool = False
     legacy: bool = False  # Legacy SO3LR: derive C6 from Hirshfeld ratios (no c6 head).
+    dispersion_ref: Optional[str] = None
 
     neighborlist_format: str = 'sparse'  # or 'ordered_sparse'
     module_name = 'dispersion_energy'
@@ -2172,7 +2198,8 @@ class DispersionEnergySparse(nn.Module):
             idx_j_lr,
             hirshfeld_ratios,
             c6_ratios,
-            legacy=self.legacy
+            legacy=self.legacy,
+            dispersion_ref=self.dispersion_ref,
         )
 
         # Use cubic fit for gamma
@@ -2207,11 +2234,13 @@ class DispersionEnergySparse(nn.Module):
             # and the reciprocal-space dispersion charges.
             C6_i = _effective_atomic_c6(
                 atomic_numbers[idx_i_lr], c6_ratios[idx_i_lr],
-                legacy=self.legacy, dtype=input_dtype
+                legacy=self.legacy, dtype=input_dtype,
+                dispersion_ref=self.dispersion_ref,
             )
             C6_j = _effective_atomic_c6(
                 atomic_numbers[idx_j_lr], c6_ratios[idx_j_lr],
-                legacy=self.legacy, dtype=input_dtype
+                legacy=self.legacy, dtype=input_dtype,
+                dispersion_ref=self.dispersion_ref,
             )
             C6_geom_ij = jnp.sqrt(C6_i * C6_j)
 
