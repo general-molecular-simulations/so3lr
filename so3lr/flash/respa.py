@@ -9,7 +9,6 @@ the GNN only once) plus one combined force call returning exact physical
 """
 from contextlib import contextmanager
 
-import jax
 import jax.numpy as jnp
 import jax_md
 from jax import lax, random
@@ -19,48 +18,40 @@ _jaxmd_chain = jax_md.simulate.nose_hoover_chain
 
 
 def nose_hoover_chain(dt, chain_length, chain_steps, sy_steps, tau):
-    """``jax_md.simulate.nose_hoover_chain`` with its half step written out instead of scanned.
-
-    jax-md scans the chain_steps x sy_steps rounds, each with two scans of its own over the chain
-    and a pass over the momenta. On a GPU every one of these numbers is a kernel of its own (about
-    ten a round, and a host read per loop), which costs a small system more than its forces. Here
-    the rounds are plain expressions XLA fuses into a few kernels, and the momenta are scaled once,
-    by the product of the rounds' factors. Same state, same rounding of the step fractions
-    (float32, as jax-md's): results agree to round-off."""
+    """``jax_md.simulate.nose_hoover_chain`` with its half step written out: jax-md's nested scans
+    cost a GPU a kernel for every number of every round, more than the forces of a small system.
+    The momenta are scaled once, by the product of the rounds' factors. Same results to round-off."""
     fns = _jaxmd_chain(dt, chain_length, chain_steps, sy_steps, tau)
-    top = chain_length - 1
-    if chain_steps == 1 and sy_steps == 1:
-        steps = [dt]
-    else:
-        weights = jnp.asarray(jax_md.simulate.SUZUKI_YOSHIDA_WEIGHTS[sy_steps], jnp.float32)
-        steps = [jnp.float32(dt / chain_steps * w) for w in weights] * chain_steps
+    weights = jnp.asarray(jax_md.simulate.SUZUKI_YOSHIDA_WEIGHTS[sy_steps], jnp.float32)
+    steps = jnp.tile(dt / chain_steps * weights, chain_steps).astype(jnp.float32)    # as jax-md's
 
     def half_step(P, state, kT):
-        KE, Q, dof_kT = state.kinetic_energy, state.mass, state.degrees_of_freedom * kT
-        xi, p = list(state.position), list(state.momentum)
-        log_scale = 0.0
+        dof_kT, Q = state.degrees_of_freedom * kT, list(state.mass)
 
-        def kicked(m, G, d4, d8):
-            """p[m] after a quarter kick by G between two eighths of drag by the link above."""
-            s = jnp.exp(-d8 * p[m + 1] / Q[m + 1]) if m < top else 1.0
-            return s * (s * p[m] + d4 * G)
+        def one_round(carry, d):
+            xi, p, KE, log_scale = carry
+            p = list(p)
 
-        for d in steps:
-            d2, d4, d8 = d / 2, d / 4, d / 8
-            for m in range(top, 0, -1):
-                p[m] = kicked(m, p[m - 1] ** 2 / Q[m - 1] - kT, d4, d8)
-            p[0] = kicked(0, 2 * KE - dof_kT, d4, d8)
-            drag = -d2 * p[0] / Q[0]
-            log_scale = log_scale + drag
-            grow = jnp.expm1(drag)
-            KE = KE + KE * grow * (2 + grow)
-            xi = [x + d2 * pm / Q[m] for m, (x, pm) in enumerate(zip(xi, p))]
-            G = 2 * KE - dof_kT
-            for m in range(top + 1):
-                p[m] = kicked(m, G, d4, d8)
-                G = p[m] ** 2 / Q[m] - kT
-        grow = jnp.expm1(log_scale)
-        return (jax.tree.map(lambda x: x + x * grow, P),
+            def kick(m):
+                """A quarter step of link m's force between two eighths of drag by the link above."""
+                G = p[m - 1] ** 2 / Q[m - 1] - kT if m else 2 * KE - dof_kT
+                s = jnp.exp(-d / 8 * p[m + 1] / Q[m + 1]) if m + 1 < chain_length else 1.0
+                p[m] = s * (s * p[m] + d / 4 * G)
+
+            for m in reversed(range(chain_length)):
+                kick(m)
+            drag = -d / 2 * p[0] / Q[0]
+            KE = KE + KE * jnp.expm1(2 * drag)
+            xi = [x + d / 2 * pm / q for x, pm, q in zip(xi, p, Q)]
+            for m in range(chain_length):
+                kick(m)
+            return (xi, p, KE, log_scale + drag), None
+
+        # no loop for a usual chain; a long one keeps a loop, or XLA takes minutes to compile it
+        carry = list(state.position), list(state.momentum), state.kinetic_energy, jnp.zeros_like(state.kinetic_energy)
+        (xi, p, KE, log_scale), _ = lax.scan(one_round, carry, steps,
+                                             unroll=min(len(steps), max(1, 30 // chain_length)))
+        return (P + P * jnp.expm1(log_scale),
                 state.set(position=jnp.stack(xi), momentum=jnp.stack(p), kinetic_energy=KE))
     return fns.set(half_step=half_step)
 
