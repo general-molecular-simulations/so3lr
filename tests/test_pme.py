@@ -613,69 +613,60 @@ def _tilted_water():
 class TestTiltedCellStress:
     """The stress of a tilted cell matches finite differences of the energy.
 
-    Regression test. The P3M influence function was differentiated through its phases
-    k . a_i / n_i, which a tilted cell leaves at round-off instead of zero; under jit on
-    CPU the xx, yy and xy stress of the water cell below was wrong by 3-4 %, while PME,
-    orthorhombic boxes and the same code run op by op were right.
+    Regression test for the strain derivative of the P3M influence function (see p3m_solver
+    in observable_sparse.py): under jit on CPU the xx, yy and xy stress of the water cell
+    below was wrong by 3-4 %.
     """
+
+    CELL = np.array([[13.1, 0.0, 0.0], [4.2, 11.7, 0.0], [-5.0, 3.3, 14.9]])
 
     @pytest.mark.parametrize('nodes', [1, 2, 3, 4, 5])
     def test_p3m_influence_matches_jaxpme(self, nodes):
-        """The constant influence is jaxpme's, evaluated at the exact phases."""
+        """The influence of the integer modes, also Flash's, is jaxpme's at the k-vectors."""
         from jaxpme.kspace import generate_kvectors, get_reciprocal, p3m_influence as reference
         from so3lr.mlff.nn.observable.observable_sparse import p3m_influence
-        cell, shape = jnp.array([[13.1, 0.0, 0.0], [4.2, 11.7, 0.0], [-5.0, 3.3, 14.9]], DTYPE), (16, 8, 32)
+        cell, shape = jnp.array(self.CELL), (16, 8, 32)
         kvectors = generate_kvectors(get_reciprocal(cell), shape, dtype=DTYPE, for_ewald=False)
         npt.assert_allclose(p3m_influence(shape, nodes, DTYPE),
                             reference(kvectors, cell, jnp.array(shape), nodes), rtol=1e-12)
 
-    @pytest.mark.parametrize('kspace_method, nodes', [('pme', 4)] + [('p3m', n) for n in (3, 4, 5)])
+    @pytest.mark.parametrize('kspace_method, nodes', [('pme', 4)] + [('p3m', n) for n in range(1, 6)])
     def test_kspace_energy_gradient(self, kspace_method, nodes):
-        """The jitted strain gradient of the k-space module alone, for random charges.
-        B-splines of fewer than 3 nodes are not smooth enough for finite differences."""
+        """The jitted strain gradient of the k-space module alone, for random charges."""
         from jaxpme.kspace import get_kgrid_mesh
         from so3lr.mlff.nn.observable.observable_sparse import ElectrostaticEnergyKspace
-        cell = jnp.array([[13.1, 0.0, 0.0], [4.2, 11.7, 0.0], [-5.0, 3.3, 14.9]], DTYPE)
         rng = np.random.default_rng(0)
-        positions = jnp.array(rng.random((64, 3)) @ np.asarray(cell))
+        positions = rng.random((64, 3)) @ self.CELL
         charges = jnp.array(rng.normal(size=64))
         module = ElectrostaticEnergyKspace(prop_keys={}, partial_charges=None,
                                            kspace_method=kspace_method, interpolation_nodes=nodes)
-        k_grid = get_kgrid_mesh(cell, mesh_spacing=jnp.array([1.55]))
+        k_grid = get_kgrid_mesh(jnp.array(self.CELL), mesh_spacing=jnp.array([1.55]))
 
         @jax.jit
-        def energy(strain):
+        @jax.value_and_grad
+        def energy_and_gradient(strain):
             deformation = jnp.eye(3) + (strain + strain.T) / 2
             return module.apply({}, dict(
-                positions=positions @ deformation, cell=cell @ deformation, k_grid=k_grid,
+                positions=positions @ deformation, cell=self.CELL @ deformation, k_grid=k_grid,
                 k_smearing=jnp.array([2.0]), node_mask=jnp.ones(64, bool), partial_charges=charges,
             ))['electrostatic_energy_kspace'].sum()
 
-        gradient = np.asarray(jax.jit(jax.grad(energy))(jnp.zeros((3, 3))))
         h = 1e-5
-        for i, j in [(0, 0), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2)]:
-            step = jnp.zeros((3, 3)).at[i, j].set(h)
-            numeric = float(energy(step) - energy(-step)) / (2 * h)
-            npt.assert_allclose(gradient[i, j], numeric, rtol=0, atol=1e-4, err_msg=f'component {i}{j}')
+        numeric = np.zeros((3, 3))
+        for i, j in np.ndindex(3, 3):
+            step = np.zeros((3, 3))
+            step[i, j] = h
+            numeric[i, j] = (energy_and_gradient(step)[0] - energy_and_gradient(-step)[0]) / (2 * h)
+        npt.assert_allclose(energy_and_gradient(np.zeros((3, 3)))[1], numeric, rtol=0, atol=1e-4)
 
     def test_so3lr_calculator_p3m_stress(self):
+        from ase.calculators.fd import calculate_numerical_stress
         atoms = _tilted_water()
         atoms.calc = So3lrCalculator(model=PME_JAXMD_MODEL, lr_cutoff=12.0, dtype=np.float64,
                                      calculate_stress=True, kspace_electrostatics='p3m',
                                      kspace_smearing=2.0, kspace_spacing=1.55)
-        stress, h = atoms.get_stress(voigt=False), 1e-4
-
-        def energy(strain):
-            strained = atoms.copy()
-            strained.calc = atoms.calc
-            strained.set_cell(atoms.cell[:] @ (np.eye(3) + (strain + strain.T) / 2), scale_atoms=True)
-            return strained.get_potential_energy()
-
-        for i, j in [(0, 0), (1, 1), (2, 2), (0, 1)]:
-            step = np.zeros((3, 3))
-            step[i, j] = h
-            numeric = (energy(step) - energy(-step)) / (2 * h) / atoms.get_volume()
-            npt.assert_allclose(stress[i, j], numeric, rtol=0, atol=1e-6, err_msg=f'component {i}{j}')
+        npt.assert_allclose(atoms.get_stress(voigt=False),
+                            calculate_numerical_stress(atoms, eps=1e-4, voigt=False), rtol=0, atol=1e-6)
 
 
 class TestCLIMDPotential:

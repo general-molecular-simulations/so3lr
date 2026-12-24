@@ -1243,7 +1243,7 @@ class CpuSO3LR:
         k2 = sum(E._k2_axes(shape, Lk, self.dtype))
         K, dK = jax.jvp(functools.partial(pot_fn.lr, smearing), (k2,), (jnp.ones_like(k2),))
         if bspline:
-            inf = E._p3m_influence(shape, self.dtype)
+            inf = E.p3m_influence(shape, 4, self.dtype)
             K, dK = K * inf, dK * inf
         return K, dK
 
