@@ -2,7 +2,7 @@ import jax
 import jax.numpy as jnp
 
 from so3lr.mlff.calculators.potential import (
-    build_long_range_kwargs, cast_float_params, load_model_from_workdir, require_x64)
+    build_long_range_kwargs, cast_float_params, full_float32, load_model_from_workdir, require_x64)
 from so3lr.mlff.nn.embed.embed_sparse import pair_displacements
 from so3lr.model_registry import resolve_model
 
@@ -23,7 +23,8 @@ def make_so3lr(
     precision=None,
 ):
     """precision: the model's dtype (None: the positions'). The displacements are formed in the
-    positions' dtype before the cast, as in ``jaxmd_utils.neighbor_list_featurizer``."""
+    positions' dtype before the cast, as in ``jaxmd_utils.neighbor_list_featurizer``. Matrix
+    products run in full float32 unless the caller has set ``jax_default_matmul_precision``."""
     # ``workdir`` (legacy arg) takes precedence over ``model``; either may be a
     # bundled model name or a filesystem path. None -> DEFAULT_MODEL.
     spec = resolve_model(workdir if workdir is not None else model)
@@ -120,4 +121,4 @@ def make_so3lr(
 
             return output
 
-    return so3lr_fn
+    return full_float32(so3lr_fn)

@@ -1,4 +1,5 @@
 """Potential calculator."""
+import functools
 import jax
 import jax.numpy as jnp
 import logging
@@ -31,6 +32,17 @@ def require_x64(dtype):
     """Raise for float64 without x64, which JAX truncates to float32 with a warning only."""
     if dtype is not None and np.dtype(dtype) == np.float64 and not jax.config.jax_enable_x64:
         raise ValueError("float64 needs jax.config.update('jax_enable_x64', True) first")
+
+
+def full_float32(fn):
+    """fn with its matrix products in full float32, as in so3lr's MD, unless the caller has set
+    jax_default_matmul_precision. JAX's own default may be TF32 on GPU: faster, but its three
+    digits put distances off by about 0.01 A and energies by about 2 meV per atom."""
+    @functools.wraps(fn)
+    def wrapped(*args, **kwargs):
+        with jax.default_matmul_precision(jax.config.jax_default_matmul_precision or 'highest'):
+            return fn(*args, **kwargs)
+    return wrapped
 
 
 def load_hyperparameters(workdir: str):
@@ -319,7 +331,7 @@ class PotentialSparse:
             cutoff=cutoff,
             long_range_bool=long_range_bool,
             long_range_cutoff=long_range_kwargs['cutoff_lr'] if long_range_bool is True else None,
-            potential_fn=potential_fn,
+            potential_fn=full_float32(potential_fn),
             dtype=dtype,
             supported_atomic_numbers=supported_z
         )

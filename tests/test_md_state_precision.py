@@ -3,6 +3,7 @@ around a float64 MD state, on the neighbour-list engine as on flash, in so3lr ev
 calculator and the jax-md potential; float64 needs x64."""
 import logging
 import pathlib
+import re
 import subprocess
 from unittest import mock
 
@@ -91,6 +92,76 @@ def test_energy_is_summed_in_the_state_dtype(x64):
     energy, forces = jax.value_and_grad(energy_fn)(R, neighbor=nbr, neighbor_lr=nbr)
     assert energy.dtype == jnp.float64 and float(energy) == 1.0
     assert forces.dtype == jnp.float64
+
+
+BOX = jnp.array([[9.0, 1.0, -0.5], [0.0, 8.0, 0.7], [0.0, 0.0, 10.0]], jnp.float32)  # columns
+
+
+def _precisions(fn, *args, setting=None):
+    """The precisions that the matrix products of fn's program ask for under this JAX setting (None:
+    not set; conftest sets it). On CPU the values cannot show them: every product is exact there."""
+    with jax.default_matmul_precision(setting):
+        program = jax.jit(fn).lower(*args).as_text()
+    return set(re.findall(r'precision = \[(\w+)', program))
+
+
+@pytest.mark.parametrize('kspace', [None, 'ewald', 'pme', 'p3m'])
+def test_jax_md_potential_runs_in_full_float32(kspace):
+    """TF32, which JAX's default may be on GPU, put distances in a 3x3 box off by 0.01 A. A jitted
+    energy differentiated from outside traces the derivative rule of jax-md's transform again."""
+    from so3lr import So3lrPotential
+    R = jnp.asarray(np.random.default_rng(0).random((6, 3)), jnp.float32)
+    neighbor_fn, _, energy_fn = to_jax_md(
+        So3lrPotential(model=MODEL, lr_cutoff=4.0, coulomb_kspace_method=kspace),
+        space.periodic_general(BOX, fractional_coordinates=True)[0], BOX,
+        species=jnp.array([8, 1, 1, 8, 1, 1]), disable_cell_list=True)
+    neighbors = neighbor_fn.allocate(R)
+    grid = {} if kspace is None else dict(k_grid=jnp.ones((8, 8, 8), jnp.float32), k_smearing=jnp.float32(1.0))
+
+    def energy(R, strain):
+        return energy_fn(R, neighbors.idx, neighbors.idx, box=BOX, perturbation=strain, **grid)
+    strain = jnp.eye(3, dtype=jnp.float32)
+    for fn in (jax.value_and_grad(energy, (0, 1)), jax.grad(jax.jit(energy), (0, 1))):
+        assert _precisions(fn, R, strain) == {'HIGHEST'}
+        assert 'DEFAULT' in _precisions(fn, R, strain, setting='default')  # the caller's choice
+    assert _precisions(lambda R: neighbors.update(R).idx, R) == {'HIGHEST'}
+
+
+def test_the_box_may_be_captured_from_outside():
+    """The displacement function's own derivative rule may not break a box traced around to_jax_md."""
+    class Potential:
+        cutoff = long_range_cutoff = 3.5
+
+        def __call__(self, graph, has_aux=False):
+            return jnp.sum(graph.edges ** 4)
+
+    R = jnp.asarray(np.random.default_rng(0).random((8, 3)), jnp.float32)
+    pairs = jnp.array([[0, 1, 2, 5], [1, 0, 7, 6]])
+
+    def energy(box, **kwargs):
+        displacement = space.periodic_general(box, fractional_coordinates=True)[0]
+        return to_jax_md(Potential(), displacement, box, species=jnp.ones(8, int),
+                         disable_cell_list=True)[2](R, pairs, pairs, **kwargs)
+    with jax.default_matmul_precision(None):
+        captured = jax.grad(energy)(BOX)
+        passed = jax.grad(lambda box: energy(BOX, box=box))(BOX)
+    assert np.abs(passed).max() > 0
+    np.testing.assert_allclose(captured, passed, rtol=1e-5)
+
+
+def test_so3lr_runs_in_full_float32():
+    from so3lr import So3lr
+    pairs = jnp.array([[0, 1, 2, 0], [1, 0, 0, 2]])
+    offsets = jnp.zeros((4, 3), jnp.float32)
+    inputs = dict(
+        positions=jnp.eye(3, dtype=jnp.float32), atomic_numbers=jnp.array([8, 1, 1]), cell=BOX.T,
+        idx_i=pairs[0], idx_j=pairs[1], cell_offset=offsets,
+        idx_i_lr=pairs[0], idx_j_lr=pairs[1], cell_offset_lr=offsets,
+        total_charge=jnp.zeros(1, jnp.float32), num_unpaired_electrons=jnp.zeros(1, jnp.float32),
+        node_mask=jnp.ones(3, bool), theory_mask=jnp.eye(16, dtype=jnp.float32)[5:6])
+    fn = So3lr(model=MODEL)
+    assert _precisions(fn, inputs) == {'HIGHEST'}
+    assert 'DEFAULT' in _precisions(fn, inputs, setting='default')
 
 
 def _so3lr(tmp_path, *args):
