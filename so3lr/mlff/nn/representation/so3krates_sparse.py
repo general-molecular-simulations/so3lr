@@ -13,6 +13,7 @@ from so3lr.mlff.nn.observable import DipoleVecSparse
 from so3lr.mlff.nn.observable import HirshfeldSparse
 from so3lr.mlff.nn.observable import C6RatiosSparse
 from so3lr.mlff.nn.observable import PartialChargesSparse
+from so3lr.mlff.nn.observable.dispersion_ref_data import resolve_dispersion_ref
 
 from typing import Optional, Sequence
 
@@ -66,6 +67,7 @@ def init_so3krates_sparse(
         dispersion_energy_bool: bool = False,
         dispersion_energy_cutoff_lr_damping: Optional[float] = None,
         dispersion_energy_scale: float = 1.0,
+        dispersion_ref: Optional[str] = None,
         dispersion_energy_kspace_do_ewald_bool: Optional[bool] = None,
         dispersion_energy_kspace_interp_nodes: int = 4,
         zbl_repulsion_bool: bool = False,
@@ -145,6 +147,7 @@ def init_so3krates_sparse(
     # is explicitly set (even to False, meaning PME not Ewald). The flag is None
     # when dispersion kspace is not configured at all.
     _do_disp_kspace = dispersion_energy_kspace_do_ewald_bool is not None
+    _dispersion_ref = resolve_dispersion_ref(dispersion_ref, legacy=legacy_so3lr_bool)
 
     dispersion_energy = DispersionEnergySparse(
         prop_keys=None,
@@ -156,6 +159,7 @@ def init_so3krates_sparse(
         neighborlist_format=neighborlist_format_lr,
         do_dispersion_kspace=_do_disp_kspace,
         legacy=legacy_so3lr_bool,
+        dispersion_ref=_dispersion_ref,
     )
 
     dispersion_energy_kspace = DispersionEnergyKspace(
@@ -165,6 +169,7 @@ def init_so3krates_sparse(
         do_ewald=dispersion_energy_kspace_do_ewald_bool if dispersion_energy_kspace_do_ewald_bool is not None else False,
         interpolation_nodes=dispersion_energy_kspace_interp_nodes,
         legacy=legacy_so3lr_bool,
+        dispersion_ref=_dispersion_ref,
     )
 
     electrostatic_energy_kspace = ElectrostaticEnergyKspace(

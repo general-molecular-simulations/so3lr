@@ -414,8 +414,14 @@ def model_problem(model_path):
     if shape not in SHAPES:
         return (f"its kernels are written for degrees, heads and features {sorted(SHAPES)} "
                 f"({spec.dir.name} has {shape})")
+    from so3lr.mlff.nn.observable.dispersion_ref_data import DISPERSION_REF_TABLES
     for key, value in model.items():
         if key in ("degrees", "num_heads", "num_features"):
+            continue
+        if key == "dispersion_ref":
+            if value is not None and (not isinstance(value, str) or value not in DISPERSION_REF_TABLES):
+                return (f"its kernels do not know dispersion_ref = {value!r} "
+                        f"(expected one of {DISPERSION_REF_TABLES} or None; {spec.dir.name})")
             continue
         if key in arch:
             if value != arch[key]:

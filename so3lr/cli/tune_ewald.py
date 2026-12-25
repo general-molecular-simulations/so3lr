@@ -19,7 +19,7 @@ import gc
 import time
 import logging
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Optional
 from itertools import product
 from functools import lru_cache, partial
 
@@ -134,9 +134,9 @@ def _pair_forces(energy, q, r, unit, idx_i, idx_j, seg, n, r_max, params):
     return segment_sum(-2.0 * de[:, None] * unit, seg, num_segments=n)
 
 
-@partial(jax.jit, static_argnames=('legacy',))
+@partial(jax.jit, static_argnames=('legacy', 'dispersion_ref'))
 def dispersion_vdw_QDO_energy(hirshfeld_ratios, r, idx_i, idx_j,  atomic_numbers, sigma, cutoff_lr, cutoff_lr_damping, c6_ratios=None,
-                              legacy=False):
+                              legacy=False, dispersion_ref=None):
     input_dtype = hirshfeld_ratios.dtype
 
     # Calculate alpha_ij and C6_ij using mixing rules
@@ -147,6 +147,7 @@ def dispersion_vdw_QDO_energy(hirshfeld_ratios, r, idx_i, idx_j,  atomic_numbers
         hirshfeld_ratios,
         c6_ratios=c6_ratios,
         legacy=legacy,
+        dispersion_ref=dispersion_ref,
     )
     # Use cubic fit for gamma
     gamma_ij = gamma_cubic_fit(alpha_ij)
@@ -617,13 +618,13 @@ class NativeErrorBounds_Dispersion:
     def __init__(self, hirshfeld_ratios, positions, displacement: DisplacementFn,
                  nbrs_lr, nbrs_lr_distances, atomic_numbers,
                  *, dispersion_energy_scale: float, c6_ratios: jnp.ndarray = None,
-                 legacy: bool = False):
+                 legacy: bool = False, dispersion_ref: Optional[str] = None):
         self.positions, self.hirshfeld_ratios = positions, hirshfeld_ratios
         self.displacement = displacement
         self.nbrs_lr, self.nbrs_lr_distances = nbrs_lr, nbrs_lr_distances
         self.energy = partial(dispersion_vdw_QDO_energy, atomic_numbers=atomic_numbers,
                               sigma=dispersion_energy_scale, c6_ratios=c6_ratios,
-                              legacy=legacy)
+                              legacy=legacy, dispersion_ref=dispersion_ref)
         self.reference = self._forces(nbrs_lr, cutoff_lr=None, cutoff_lr_damping=None)
         # depends on the cutoff only, so it is computed once for all damping widths
         self.truncated = lru_cache(maxsize=None)(self._truncated)
@@ -647,12 +648,12 @@ class NativeErrorBounds_Dispersion:
 def model_pair_settings(model_path) -> dict:
     """The settings of the model's own pair functions, which the error estimates evaluate
     (model_path is a name, a path, or None for the default): the electrostatic and
-    dispersion widths, and whether the dispersion uses the legacy so3lr's free-atom
-    tables."""
+    dispersion widths, and which free-atom dispersion reference tables the model uses."""
     model = load_model_config(resolve_model(model_path).dir)['model']
     return dict(electrostatic_energy_scale=float(model['electrostatic_energy_scale']),
                 dispersion_energy_scale=float(model['dispersion_energy_scale']),
-                legacy=model.get('legacy_so3lr_bool', False) is True)
+                legacy=model.get('legacy_so3lr_bool', False) is True,
+                dispersion_ref=model.get('dispersion_ref', None))
 
 
 def cell_is_present(cell) -> bool:
@@ -927,6 +928,7 @@ def tune(
         dispersion_model_kwargs = dict(
             dispersion_energy_scale=pair['dispersion_energy_scale'],
             legacy=pair['legacy'],
+            dispersion_ref=pair['dispersion_ref'],
             atomic_numbers=initial_geometry.get_atomic_numbers()
         )
         params, errs, timings = tune_dispersion_sr(

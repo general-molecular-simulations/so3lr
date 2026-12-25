@@ -271,6 +271,7 @@ def make_so3krates_sparse_from_config(
         dispersion_energy_bool=model_config.dispersion_energy_bool,
         dispersion_energy_cutoff_lr_damping=model_config.dispersion_energy_cutoff_lr_damping,
         dispersion_energy_scale=model_config.dispersion_energy_scale,
+        dispersion_ref=model_config.get('dispersion_ref', None),
         return_representations_bool=return_representations_bool,
         zbl_repulsion_bool=model_config.zbl_repulsion_bool,
         legacy_so3lr_bool=model_config.get('legacy_so3lr_bool', False),
