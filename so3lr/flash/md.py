@@ -978,10 +978,14 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
             return _from_fractional(st.position, L1), L1
         return st.position, box
 
+    def kernel_box(L1):
+        """The run's box, or an NPT state's, as the engine's programs take it."""
+        return eng.strained_box(L1.T) if jnp.ndim(L1) == 2 else L1
+
     def in_kernels(st):
         """Positions in A and an NPT state's box as the engine's programs take it."""
         R1, L1 = cartesian(st)
-        return R1, (eng.strained_box(L1.T) if L1.ndim == 2 else L1)
+        return R1, kernel_box(L1)
 
     key = jax.random.PRNGKey(s.get("seed", 0))
     bx = None if vacuum else box
@@ -1009,7 +1013,7 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
             return None
         if vl_cache[0] is None or vl_cache[1] != eng.builds:
             try:
-                vl_cache[0] = eng.verlet_init(R_cur, None if vacuum else L_cur, skin=skin)
+                vl_cache[0] = eng.verlet_init(R_cur, None if vacuum else kernel_box(L_cur), skin=skin)
                 vl_cache[1] = eng.builds
             except SkinLayoutError as exc:
                 logger.warning(f"Flash: disabling verlet_skin mid-run ({exc}); continuing without skin")
@@ -1136,7 +1140,7 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
         def _make_nv_step(use_vl):
             _, step_apply = integrator()
             eval_vl = eng.verlet_fn(skin=active_skin[0]) if use_vl else None
-            L_box = (eng.box if vacuum else box) if use_vl else None
+            L_box = (eng.box if vacuum else kernel_box(box)) if use_vl else None
 
             def step(carry):
                 st_cur, _pe, aux, over_acc = carry

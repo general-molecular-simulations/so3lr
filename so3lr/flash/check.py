@@ -645,9 +645,9 @@ def structure_problem(settings, atoms, rc):
     if problem:
         return problem
     skin = normalize_verlet_skin(settings.get("verlet_skin"))
-    if skin is not None and settings.get("ensemble") is not None and min(run_L) < 3.0 * (rc + skin):
-        return (f"verlet_skin {skin:g} A needs box sides at least 3 * (rc + skin) = "
-                f"{3.0 * (rc + skin):.2f} A (min side with NPT margin: {min(run_L):.2f} A)")
+    if skin is not None and settings.get("ensemble") is not None and min(widths(run_L)) < 3.0 * (rc + skin):
+        return (f"verlet_skin {skin:g} A needs box widths of at least 3 * (rc + skin) = "
+                f"{3.0 * (rc + skin):.2f} A (smallest with NPT margin: {min(widths(run_L)):.2f} A)")
     return None
 
 
@@ -662,8 +662,6 @@ def tilted_problem(settings, cell):
     if int(settings.get("flash_devices") or 1) > 1:
         return f"running on several GPUs (flash_devices) {needs}"
     if settings.get("ensemble") is not None:             # the settings of MD runs only
-        if normalize_verlet_skin(settings.get("verlet_skin")) is not None:
-            return f"its verlet_skin {needs}"
         if normalize_respa_lr(settings.get("respa_lr")) > 1:
             return f"its respa_lr {needs}"
         if not _off(settings.get("do_enhanced_sampling")):

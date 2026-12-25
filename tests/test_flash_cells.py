@@ -230,7 +230,8 @@ def test_pme_in_a_tilted_cell_matches_jaxpme(part):
     ({}, "eval", None), ({}, "ase", None),
     (dict(ensemble="npt", md_P=1.0), "md", None),
     (dict(ensemble="nvt", flash_devices=2), "md", "flash_devices"),
-    (dict(ensemble="nvt", verlet_skin=0.8), "md", "verlet_skin needs an orthorhombic box"),
+    (dict(ensemble="nvt", verlet_skin=0.8), "md", None),
+    (dict(ensemble="npt", md_P=1.0, verlet_skin=4.0), "md", "box widths of at least 3 * (rc + skin)"),
     (dict(ensemble="nvt", respa_lr=2), "md", "respa_lr needs an orthorhombic box"),
     (dict(kspace_electrostatics="pme"), "tune", "tune-ewald needs an orthorhombic box"),
 ])
@@ -533,6 +534,56 @@ def test_calculator_goes_between_cell_shapes(precision):
     assert engine.backend == "flash" and abs(e - e_ref) < 1e-6 and np.abs(f - f_ref).max() < 1e-5
 
 
+@CUDA
+def test_verlet_skin_in_a_tilted_cell():
+    """The Verlet skin's list, filtered while the atoms move and the cell is strained in every way
+    (sides, tilts), has exactly the pairs within the cutoff and gives a new list's energy, forces
+    and strain. The cache is made again only now and then, also where the tilts alone change."""
+    atoms = _turned(_water((2, 2, 2), (0.45, -0.3, 0.4)), _rotation(2))
+    eng = _engine(atoms, "float32", keep_attention=True, kernels="cuda", kernel_precision="strict", **PME)
+    assert eng.tilted and eng._rot is not None
+    skin, rng = 0.8, np.random.default_rng(11)
+    R0, L0 = np.asarray(atoms.positions, np.float64), np.asarray(eng.box, np.float64)
+    H0 = C.box_matrix(L0)
+    images = np.stack(np.meshgrid(*[[-1, 0, 1]] * 3, indexing="ij"), -1).reshape(-1, 3)
+
+    def pairs(R, H):
+        d = R[:, None] - R[None]
+        d -= np.round(np.linalg.solve(H.T, d.reshape(-1, 3).T).T).reshape(d.shape) @ H
+        r2 = np.min([((d + image @ H) ** 2).sum(-1) for image in images], axis=0)
+        np.fill_diagonal(r2, np.inf)
+        return r2 < float(eng.rc) ** 2
+
+    eval_vl, evaluate = eng.verlet_fn(skin=skin), jax.jit(eng._energy_forces)
+    every, tilts = np.array([[1.0, 0, 0], [0.7, -0.6, 0], [-0.5, 0.8, -1.0]]), np.array([[0, 0, 0], [1.0, 0, 0], [1.0, -1.0, 0]])
+    for step_A, strain in [(0.05, lambda i: 0.0 * every), (0.02, lambda i: 0.03 * np.sin(0.8 * i) * every),
+                           (0.0, lambda i: 0.02 * i * tilts)]:
+        vl, R, made = eng.verlet_init(R0, L0, skin=skin), R0, 0
+        for step in range(10):
+            R = R + rng.normal(0.0, step_A, R.shape)
+            grow = np.eye(3) + strain(step)
+            H = H0 @ grow                                       # a stays along x, b in the xy plane
+            L = jnp.asarray([H[0, 0], H[1, 1], H[2, 2], H[1, 0], H[2, 0], H[2, 1]])
+            Rs = R @ eng._rot @ grow @ eng._rot.T               # the atoms go along with the cell
+            before = vl[0]
+            e_vl, f_vl, over_vl, w_vl, vl = eval_vl(jnp.asarray(Rs), L, vl)
+            made += not bool(jnp.array_equal(before, vl[0]))
+            if step_A:                                          # (the last strain leaves the long range's layout)
+                e, f, over, w = evaluate(jnp.asarray(Rs), L)
+                assert int(over) == int(over_vl) == 0
+                assert abs(float(e_vl - e)) < 1e-6 * len(atoms)
+                assert float(jnp.abs(f_vl - f).max()) < 1e-3 and float(jnp.abs(w_vl - w).max()) < 2e-2
+            _, perm, z, elem, nbr, cnt, _ = vl
+            with eng._atoms(z, elem, L):
+                nb = eng.cuda_kernels.build_from_skin(eng._pos3(jnp.asarray(Rs @ eng._rot)[perm]), nbr, cnt, need_lr=False)
+                eng.cuda_kernels.clear()
+            expected = pairs((Rs @ eng._rot)[np.asarray(perm)], H)
+            np.testing.assert_array_equal(np.asarray(nb[4]), expected.sum(1))
+            for row, want in zip(np.asarray(nb[3]), expected):
+                np.testing.assert_array_equal(row[:want.sum()], np.flatnonzero(want))
+        assert 0 < made < 5, made
+
+
 NO_KSPACE = ["--kspace-electrostatics", "none", "--kspace-dispersion", "none"]     # (auto: PME in a box)
 
 
@@ -667,6 +718,37 @@ def test_npt_run_and_restart_in_a_tilted_cell(tmp_path, coupling):
     np.testing.assert_allclose(fixed.cell[:], first.cell[:], atol=1e-5)
     d = np.linalg.solve(last.cell[:].T, (resumed.positions - last.positions).T).T
     assert np.abs((d - np.round(d)) @ last.cell[:]).max() < 1e-4
+
+
+@CUDA
+@pytest.mark.parametrize("ensemble,tilts", [("nve", (-0.5, 0.2, -0.3)), ("npt", (-0.5, 0.2, -0.3)), ("npt", (0.0, 0.0, 0.0))])
+def test_md_with_a_verlet_skin_in_a_tilted_cell(tmp_path, ensemble, tilts):
+    """MD in a turned cell, tilted or orthorhombic, takes the same path with verlet_skin as without it, in the jitted
+    loop and past the list's rebuilds."""
+    import h5py
+    from so3lr.cli.so3lr_cli import YAML_DEFAULTS
+    from so3lr.flash import md
+    atoms = _turned(_water((2, 2, 2), tilts), _rotation(6))
+    atoms.arrays.pop("momenta", None)
+    out = []
+    for skin in (None, 0.3):
+        s = dict(YAML_DEFAULTS, input_file=str(tmp_path / "w.xyz"), output_file=str(tmp_path / f"{skin}.hdf5"),
+                 output_format="hdf5", log_file=str(tmp_path / f"{skin}.log"), ensemble=ensemble, verlet_skin=skin,
+                 model_path=MODEL, md_T=300.0, init_T=300.0, md_dt=0.0005, md_cycles=4, md_steps=20, seed=3,
+                 relax_before_run=False, restart_save_path=None, **(dict(md_P=2000.0) if ensemble == "npt" else {}))
+        md.perform_md_flash(s, atoms=atoms)
+        log = (tmp_path / f"{skin}.log").read_text()
+        assert "a step at a time" not in log and ("Verlet neighbor-list skin" in log) == (skin is not None)
+        with h5py.File(tmp_path / f"{skin}.hdf5") as h:
+            cells = np.asarray(h["box"])
+            cells = np.broadcast_to(cells if cells.ndim == 3 else cells[:, None] * np.eye(3), (len(h["positions"]), 3, 3))
+            out.append((cells, np.asarray(h["positions"])))
+    (cells, a), (cells_skin, b) = out
+    np.testing.assert_allclose(cells_skin, cells, atol=1e-5)
+    assert (abs(cells[-1] - cells[0]).max() > 5e-3) == (ensemble == "npt")
+    moved = [np.linalg.norm(((d := s - s0) - np.round(d)) @ H, axis=-1).max()
+             for s, s0, H in ((b[-1], a[-1], cells[-1]), (a[-1], a[0], cells[-1]))]
+    assert moved[0] < 1e-3 and moved[1] > 0.3
 
 
 @GPU

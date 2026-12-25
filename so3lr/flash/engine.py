@@ -2912,14 +2912,12 @@ class FlashSO3LR:
     def _skin_layout(self, skin):
         if self.cuda_kernels is None or self.cuda_kernels.chunk is not None:
             raise SkinLayoutError("Verlet neighbor-list skin requires non-chunked CUDA kernels")
-        if self.tilted or self._rot is not None:
-            raise SkinLayoutError("Verlet neighbor-list skin requires an orthorhombic box along x, y, z")
         if self.ks > 0:
             raise SkinLayoutError("Verlet neighbor-list skin requires minimum-image boxes (ks == 0)")
         rc_skin = float(self.rc) + float(skin)
-        box_lo = self.L_lo
+        box_lo = widths(self.L_lo)
         if min(box_lo) < 3.0 * rc_skin:
-            raise SkinLayoutError(f"box min side {min(box_lo):.2f} A < 3 * (rc + skin) = {3.0 * rc_skin:.2f} A")
+            raise SkinLayoutError(f"box min width {min(box_lo):.2f} A < 3 * (rc + skin) = {3.0 * rc_skin:.2f} A")
         nc_skin = tuple(max(3, int(math.floor(v / rc_skin))) for v in box_lo)
         K_skin = max(self.K, ((int(math.ceil(self.K * ((rc_skin / self.rc) ** 3) * 1.15)) + 31) // 32) * 32)
         if K_skin > 512:
@@ -2931,8 +2929,11 @@ class FlashSO3LR:
         return (_SPEC_REP, _SPEC_REP, _SPEC_REP, _SPEC_REP, sh, sh, _SPEC_REP)
 
     def verlet_init(self, R, L=None, skin=0.8):
-        """Build initial exact Verlet skin cache state for jitted MD loops (single or multi-GPU)."""
+        """Build initial exact Verlet skin cache state for jitted MD loops (single or multi-GPU).
+        R and L are ``_energy_forces``'s; the cache holds the kernels' frame."""
         L_arr = self.box if L is None else jnp.asarray(L, self.box.dtype)
+        R = jnp.asarray(R)
+        R = R if self._rot is None else _dot3(R, self._rot)
         rc_skin, K_skin, nc_skin = self._skin_layout(skin)
         # On multi-GPU halo mode, check and widen halo width to cover rc + skin so frozen-sort
         # drift stays inside the halo; fail without mutating the engine if the wider halo won't fit.
@@ -2970,15 +2971,17 @@ class FlashSO3LR:
             sm = jax.shard_map(_init_body, mesh=self.device_mesh,
                                in_specs=(_SPEC_REP,) * 4, out_specs=self._vl_specs(), check_vma=False)
             return jax.jit(lambda R_in, L_in: sm(R_in, L_in, self.z, self.elem))(
-                self._rep(jnp.asarray(R)), self._rep(L_arr))
+                self._rep(R), self._rep(L_arr))
 
-        return jax.jit(lambda R_in, L_in: _init_body(R_in, L_in, self.z, self.elem))(jnp.asarray(R), L_arr)
+        return jax.jit(lambda R_in, L_in: _init_body(R_in, L_in, self.z, self.elem))(R, L_arr)
 
     def _eval_verlet(self, R, L, vl_state, *, skin=0.8, head_fn=None, head_args=(), need_lr=True):
         """Exact Verlet-skin energy/forces/strain evaluation inside jax.jit (single or multi-GPU):
         rebuilds spatial sort + skin list only when 2*max||dR|| + box_drift >= skin,
         otherwise filters cached sorted skin list to exact r < rc without re-sorting."""
         L = self.box if L is None else L
+        rot = self._rot
+        R = R if rot is None else _dot3(R, rot)
         rc_skin, K_skin, nc_skin = self._skin_layout(skin)
         ck = self.cuda_kernels
 
@@ -3030,7 +3033,8 @@ class FlashSO3LR:
                 in_specs=(_SPEC_REP, _SPEC_REP, vls, _SPEC_REP, _SPEC_REP) + (_SPEC_REP,) * len(head_args),
                 out_specs=(_SPEC_REP, _SPEC_REP, _SPEC_REP, _SPEC_REP, vls), check_vma=False)
             return sm(R, L, vl_state, self.z, self.elem, *head_args)
-        return _body(R, L, vl_state, self.z, self.elem, *head_args)
+        e, f, over, w, vl_new = _body(R, L, vl_state, self.z, self.elem, *head_args)
+        return e, (f if rot is None else _dot3(f, rot.T)), over, w, vl_new             # (rot: one device)
 
     def verlet_fn(self, skin=0.8):
         """Return jitted eval_vl(R, L, vl_state) -> (energy, forces, overflow, strain, vl_state)."""

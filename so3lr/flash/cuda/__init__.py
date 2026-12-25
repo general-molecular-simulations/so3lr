@@ -423,17 +423,14 @@ def _register_layer0(prefix, var, elements, tilted=False):
 @functools.cache
 def _register(prefix, var, prec, qk16=False, tilted=False):
     libs = load_kernels(var, prec, qk16=qk16, tilted=tilted)
-    if not tilted:                 # the Verlet skin's kernels take orthorhombic boxes only
-        _register_targets(prefix, {
-            "ell_filter": (libs["geom"], "EllFilter"),
-            "verlet_step": (libs["geom"], "VerletStep"),
-        })
     _register_targets(prefix, {
         "grid": (libs["geom"], "BuildGridFast"),
         "ell": (libs["geom"], "EllSort"),
+        "ell_filter": (libs["geom"], "EllFilter"),
         "prep": (libs["geom"], "PairPrepV2"),
         "slab_sort": (libs["geom"], "SlabSort"),
         "unsort_f3": (libs["geom"], "UnsortF3"),
+        "verlet_step": (libs["geom"], "VerletStep"),
         "qk_pack_f32": (libs["geom"], "FusedQKNormPackF32"),
         "qk_bwd": (libs["geom"], "FusedQKNormBwd"),
         "post_fwd_fp16x3": (libs["post"], "FusedPostFwdFP16X3"),
@@ -1195,7 +1192,7 @@ class CudaKernels:
         R_ref_s, perm, z_s, elem_s, nbr_skin, cnt_skin, L_ref = vl_state
         outs = (
             S((n, 3), f64), S((n, 3), f64), S((n,), i32), S((n,), i32), S((n,), i32),
-            S((n, int(K_skin)), i32), S((n,), i32), S((3,), f64), S((sc_len,), i32),
+            S((n, int(K_skin)), i32), S((n,), i32), S(L64.shape, f64), S((sc_len,), i32),
         )
         aliases = {4: 1, 5: 2, 6: 3, 7: 4, 8: 5, 9: 6, 10: 7}
         Rs64, R_ref_o, perm_o, z_o, el_o, nbr_o, cnt_o, L_ref_o, _ = jax.ffi.ffi_call(

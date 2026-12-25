@@ -16,10 +16,13 @@ __device__ __forceinline__ double wrap_box(double x, double L) {
 struct Cell {
   double Lx, Ly, Lz;
 #ifdef SO3LR_TRICLINIC
+  static constexpr int NUMBERS = 6;
   double xy, xz, yz;
   // fractional: this far outside the cell still counts as inside (engine._wrap_tol), so a position
   // wrapped before never moves again, whatever the rounding
   static constexpr double TOL = 1e-9;
+#else
+  static constexpr int NUMBERS = 3;
 #endif
 
   __device__ __forceinline__ explicit Cell(const double* L) : Lx(L[0]), Ly(L[1]), Lz(L[2]) {
@@ -111,6 +114,41 @@ struct Cell {
     x -= Lx * floor(x * iLx + 0.5);
     y -= Ly * floor(y * iLy + 0.5);
     z -= Lz * floor(z * iLz + 0.5);
+#endif
+  }
+
+  // how far (x, y, z) is from where the box's strain since the box ref moved the point (x0, y0, z0)
+  // to, to the nearest image
+  __device__ __forceinline__ double moved(const Cell& ref, double x, double y, double z, double x0, double y0,
+                                          double z0) const {
+#ifdef SO3LR_TRICLINIC
+    double a, b, c, a0, b0, c0;
+    fractional(x, y, z, a, b, c);
+    ref.fractional(x0, y0, z0, a0, b0, c0);
+    a -= a0; b -= b0; c -= c0;
+    a -= floor(a + 0.5); b -= floor(b + 0.5); c -= floor(c + 0.5);
+    const double dx = a * Lx + b * xy + c * xz, dy = b * Ly + c * yz, dz = c * Lz;
+#else
+    double a = x / Lx - x0 / ref.Lx, b = y / Ly - y0 / ref.Ly, c = z / Lz - z0 / ref.Lz;
+    a -= floor(a + 0.5);
+    b -= floor(b + 0.5);
+    c -= floor(c + 0.5);
+    const double dx = a * Lx, dy = b * Ly, dz = c * Lz;
+#endif
+    return sqrt(dx * dx + dy * dy + dz * dz);
+  }
+
+  // the most that the strain since the box ref changed any length by, relative to it. A tilted
+  // cell's: the norm of the strain is at most sqrt(its largest row sum x its largest column sum)
+  __device__ __forceinline__ double strain(const Cell& ref) const {
+    const double exx = Lx / ref.Lx - 1.0, eyy = Ly / ref.Ly - 1.0, ezz = Lz / ref.Lz - 1.0;
+#ifdef SO3LR_TRICLINIC
+    const double exy = fabs((xy - (exx + 1.0) * ref.xy) / ref.Ly), eyz = fabs((yz - (eyy + 1.0) * ref.yz) / ref.Lz);
+    const double exz = fabs((xz - (exx + 1.0) * ref.xz - (xy - (exx + 1.0) * ref.xy) / ref.Ly * ref.yz) / ref.Lz);
+    return sqrt(fmax(fabs(exx) + exy + exz, fmax(fabs(eyy) + eyz, fabs(ezz))) *
+                fmax(fabs(exx), fmax(exy + fabs(eyy), exz + eyz + fabs(ezz))));
+#else
+    return fmax(fabs(exx), fmax(fabs(eyy), fabs(ezz)));
 #endif
   }
 };
