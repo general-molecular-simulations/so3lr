@@ -83,15 +83,12 @@ def build(atoms, cutoff: float, lr_cutoff: Optional[float],
 
 
 def needs_exact(cell, cutoff: float, lr_cutoff: Optional[float], skin: float = 0.0) -> bool:
-    """True when glp's neighbour list would be wrong for this periodic cell.
+    """True when a periodic cell takes the exact list whatever its number of atoms.
 
-    glp keeps one image per pair and bins with a cell list, which it switches on
-    for all three axes as soon as ONE height exceeds 3 * rc (so3lr always requests
-    it). It is therefore exact only for an orthorhombic cell whose heights all
-    exceed 2 * rc (minimum image) and are either all below 3 * rc (no cell list)
-    or all above it (>= 3 bins per axis). Anything else takes the exact path.
-    (Above 3 * rc the cell list is still wrong when x and z hold different numbers of
-    cells; ase_calculator.neighbor_list then compares all pairs instead.)
+    glp keeps one image per pair, so it is right only for an orthorhombic cell whose
+    heights all exceed 2 * rc. A cell with heights on both sides of 3 * rc goes here too:
+    glp's cell list would have fewer than three cells along an axis. For the other cells
+    ase_calculator.cell_list_is_complete decides whether glp may use its cell list.
     """
     cell = np.asarray(cell, float)
     # Off-diagonals at file/round-off level (e.g. 1e-7 A from a CIF) are not a

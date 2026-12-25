@@ -593,8 +593,8 @@ class AseCalculatorSparse(Calculator):
         """Whether a fully periodic structure needs explicit periodic images."""
         if self.neighbor_backend != 'auto':
             return self.neighbor_backend == 'exact'
-        cell, lr_cutoff = np.array(atoms.get_cell()), self._long_range_cutoff()
-        if exact_neighbors.needs_exact(cell, self.cutoff, lr_cutoff, self.skin):
+        cell = np.array(atoms.get_cell())
+        if exact_neighbors.needs_exact(cell, self.cutoff, self._long_range_cutoff(), self.skin):
             return True
         if len(atoms) <= ALL_PAIRS_ATOMS or cell_list_is_complete(
                 jnp.asarray(cell, self.dtype), self.cutoff, self.lr_cutoff, self.skin):
@@ -647,7 +647,8 @@ MAX_ALL_PAIRS_ATOMS = 46_340
 def cell_list_is_complete(cell, cutoff, lr_cutoff, skin=0.):
     """Whether glp's cell list finds every pair in an orthorhombic cell. It numbers its cells
     x-fastest but reads them back z-fastest, so atoms land in the wrong cells unless x and z hold
-    equally many; with fewer than three along an axis it counts pairs twice."""
+    equally many; with fewer than three along an axis it counts pairs twice. Once the pinned glp
+    numbers its cells z-fastest, the comparison of x and z can go."""
     from glp.neighborlist import cast, cell_dimensions
     # The counts as glp makes them: a float64 estimate can differ where a side is a multiple of the cutoff.
     n_x, n_y, n_z = np.asarray(cell_dimensions(cell, cast(max(cutoff, lr_cutoff)) + cast(skin))[2])
