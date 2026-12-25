@@ -57,6 +57,7 @@ class _RespaSkinToyEngine:
     respa_fns, and respa_verlet_fns around _HarmonicWaterToy."""
     P, device_mesh, K, maxh, vacuum, cuda_kernels, kernel_precision, box_margin = \
         1, None, 0, 0, False, None, "strict", 0.03
+    _rot, per_axis = None, staticmethod(lambda w: w)          # an orthorhombic box
 
     def __init__(self, atoms, overflows=0, reference=None, fail_skin_after_widen=False,
                  respa_fast_overflows=0, bad_verlet_init_error=False):

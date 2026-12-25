@@ -335,7 +335,7 @@ def evaluate_so3lr_on(
         Matches the --overwrite policy used by perform_md / perform_min.
     engine : str
         'auto': SO3LR-Flash where it computes what is asked (every structure periodic
-        and orthorhombic or without a box, the targets energy and/or forces, up to
+        in all directions or without a box, the targets energy and/or forces, up to
         so3lr.flash.check.EVAL_AUTO_ENGINES sets of atoms; see so3lr.flash.evaluate),
         else the neighbour-list model; 'flash' or 'standard' forces one. flash_mode and
         flash_devices as for MD; flash_mixed is the deprecated older form of precision.

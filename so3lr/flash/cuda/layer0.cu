@@ -44,7 +44,7 @@ __device__ __forceinline__ Edge edge(const Params& p, int a, int za, int c, int 
   if (e.valid) {
     const int v = p.nbr[(size_t)a * p.K + c];
     e.b = edge_atom(v, p.ks);
-    edge_disp(p.px, p.py, p.pz, a, v, p.ks, p.box[0], p.box[1], p.box[2], dxd, dyd, dzd);
+    edge_disp(p.px, p.py, p.pz, a, v, p.ks, Cell(p.box), dxd, dyd, dzd);
   }
   const float dx = (float)dxd, dy = (float)dyd, dz = (float)dzd;
   const float r2 = dx * dx + dy * dy + dz * dz;

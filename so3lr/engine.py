@@ -11,7 +11,7 @@ needs (OpenMM, i-PI, LAMMPS, a loop of your own).
 The atoms, charge and spin are fixed; positions and box change from call to call. For each
 box the engine takes the first of so3lr's three ways that can compute it:
 
-* flash (``so3lr.flash``): GPU kernels, for orthorhombic boxes, a box smaller than twice a
+* flash (``so3lr.flash``): GPU kernels, for boxes of any shape, a box smaller than twice a
   cutoff through its periodic images (up to 16 grid cells each way), or no box
   (``flash.check.flash_problem`` says where else it declines: e.g. Ewald, or a CPU). Once the box moves, the cell grid is laid out
   with NPT's margin, so boxes within a few per cent compile nothing (with PME, each box gets

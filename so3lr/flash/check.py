@@ -20,6 +20,7 @@ import os
 
 import numpy as np
 
+from so3lr.flash.cell import is_orthorhombic, numbers_of, spans_xy, widths
 from so3lr.md_settings_validation import normalize_npt_coupling, normalize_respa_lr, normalize_verlet_skin
 
 # NPT: the cell grid is laid out for a box this much smaller, so the box moves without
@@ -429,11 +430,13 @@ def model_problem(model_path):
 
 
 def cell_grid(L, rc, rc_lr):
-    """The finest cell grid for an orthorhombic box of sides L, as (cells per side, kc),
-    or None: cells at least rc wide (the short-range search looks one cell out), and
+    """The finest cell grid for a box L (its three sides, or a tilted cell's six numbers,
+    ``cell.py``), as (cells per side, kc), or None: cells at least rc wide, between their
+    faces (the short-range search looks one cell out), and
     2 kc + 1 cells per side, kc the cells the long range reaches each way (so its walk
     visits no cell twice). Where rc-wide cells leave too few per side, wider ones that
     need a shorter reach are taken."""
+    L = widths(L)
     for k in range(max(int(math.ceil(rc_lr / rc)), 1), 0, -1):
         nc = [int(math.floor(v / max(rc, rc_lr / k))) for v in L]
         if min(nc) < 3:
@@ -449,7 +452,9 @@ def image_grid(L, rc, rc_lr):
     none), as (cells per side, kc, ks), or None: cells at least rc wide (one where the side
     is narrower), the long range walking kc cells each way through every periodic image it
     reaches, and the short range ks (0 where every side is at least 2 rc: the minimum
-    image with two cells a side); None where kc or ks would be more than MAX_IMAGE_CELLS."""
+    image with two cells a side); None where kc or ks would be more than MAX_IMAGE_CELLS.
+    A tilted cell's widths (``cell.widths``) stand for its sides."""
+    L = widths(L)
     nc = [max(int(math.floor(v / rc)), 1) for v in L]
     kc = max(int(math.ceil(rc_lr / (v / n))) for v, n in zip(L, nc))
     ks = 0 if min(L) >= 2.0 * rc else max(int(math.ceil(rc / (v / n))) for v, n in zip(L, nc))
@@ -457,7 +462,7 @@ def image_grid(L, rc, rc_lr):
 
 
 def layout(L, rc, rc_lr, images=True):
-    """(cells per side, kc, images, ks) for an orthorhombic box of sides L, or None: the
+    """(cells per side, kc, images, ks) for a box L, or None: the
     minimum image's grid (``cell_grid``, images False, ks 0) where it exists, else (images
     allowed) the periodic images' (``image_grid``, images True)."""
     grid = cell_grid(L, rc, rc_lr)
@@ -468,7 +473,7 @@ def layout(L, rc, rc_lr, images=True):
 
 
 def grid_problem(L, rc, rc_lr, images=True, n=0):
-    """Why the engine cannot lay out an orthorhombic box of sides L for n atoms (None if it
+    """Why the engine cannot lay out a box L for n atoms (None if it
     can): ``box_problem``, then its cell grid (``layout``) must have fewer than MAX_CELLS
     cells, and with the short range over the periodic images each neighbour entry (an atom
     and its image, n (2 ks + 1)^3 of them) must fit an int32. The engine raises it when it
@@ -478,30 +483,37 @@ def grid_problem(L, rc, rc_lr, images=True, n=0):
         return problem
     grid = layout(L, rc, rc_lr, images)
     if grid is not None and math.prod(grid[0]) >= MAX_CELLS:
-        return (f"box {[round(v) for v in L]} A too large for the cell grid "
+        return (f"box {_shown(L, 0)} too large for the cell grid "
                 f"({' x '.join(map(str, grid[0]))} cells, 2^{MAX_CELLS.bit_length() - 1} or more)")
     if grid is not None and n * (2 * grid[3] + 1) ** 3 >= 2 ** 31:
-        return (f"box {[round(v, 2) for v in L]} A: {n} atoms and their periodic images overflow the "
+        return (f"box {_shown(L)}: {n} atoms and their periodic images overflow the "
                 f"neighbour rows' int32 entries (a larger box)")
     return None
 
 
+def _shown(L, digits=2):
+    """A box as the messages name it: its sides, and the widths of a tilted one."""
+    def nums(v):
+        return [(round(x, digits) if digits else round(x)) if math.isfinite(x) else x for x in v]
+    return f"{nums(L)} A" if len(L) == 3 else f"with {nums(widths(L))} A between its faces"
+
+
 def box_problem(L, rc, rc_lr, images=True):
-    """Why the engine cannot take an orthorhombic box of sides L (None if it can). Where
-    every side is at least 2 rc_lr and the cell grid (``cell_grid``) exists, both ranges
-    take the minimum image; otherwise (images) they sum over the periodic images
+    """Why the engine cannot take a box L (None if it can). Where every side (a tilted
+    cell's widths, ``cell.widths``) is at least 2 rc_lr and the cell grid (``cell_grid``)
+    exists, both ranges take the minimum image; otherwise (images) they sum over the periodic images
     (``image_grid``). Free space's box (images False) is always the minimum image's."""
-    if not all(math.isfinite(v) and v > 0.0 for v in L):
+    if not all(math.isfinite(v) for v in L) or min(L[:3]) <= 0.0:
         shown = [round(v, 2) if math.isfinite(v) else v for v in L]
         return f"box {shown} A must have finite positive sides"
     if not images:
-        if min(L) < 2.0 * max(rc, rc_lr):
-            return f"box {[round(v, 2) for v in L]} A narrower than twice the cutoff {max(rc, rc_lr)} A"
+        if min(widths(L)) < 2.0 * max(rc, rc_lr):
+            return f"box {_shown(L)} narrower than twice the cutoff {max(rc, rc_lr)} A"
         if cell_grid(L, rc, rc_lr) is None:
-            return f"box {[round(v, 2) for v in L]} A too small for the cell grid"
+            return f"box {_shown(L)} too small for the cell grid"
         return None
     if layout(L, rc, rc_lr) is None:
-        return (f"box {[round(v, 2) for v in L]} A too small for its cutoffs {rc}, {rc_lr} A (the "
+        return (f"box {_shown(L)} too small for its cutoffs {rc}, {rc_lr} A (the "
                 f"periodic images' walk takes at most {MAX_IMAGE_CELLS} cells each way)")
     return None
 
@@ -586,8 +598,8 @@ def _run_box(settings, cell):
     cell: the cell, or the restart's own box (a restart starts in it), NPT_BOX_MARGIN smaller in
     NPT (the box may shrink by that before the engine is laid out again)."""
     box = _restart_box(settings)
-    if box is not None:
-        cell = np.diag(np.diag(box) if box.ndim == 2 else np.broadcast_to(box.reshape(-1), (3,)))
+    if box is not None:                          # its sides, or jax-md's matrix (vectors as columns)
+        cell = box.T if box.ndim == 2 else np.diag(np.broadcast_to(box.reshape(-1), (3,)))
     return np.asarray(cell, np.float64) * (1.0 - (NPT_BOX_MARGIN if settings.get("ensemble") == "npt" else 0.0))
 
 
@@ -620,10 +632,15 @@ def structure_problem(settings, atoms, rc):
     problem = _periodic_problem(atoms)
     if problem:
         return problem
-    cell = np.asarray(atoms.cell[:])
-    if np.abs(cell - np.diag(np.diag(cell))).max() > 1e-9:
-        return "it needs an orthorhombic box"
-    run_L = [float(v) for v in np.diag(_run_box(settings, cell))]
+    cell = _run_box(settings, np.asarray(atoms.cell[:]))
+    if not is_orthorhombic(cell):
+        problem = tilted_problem(settings, cell)
+        if problem:
+            return problem
+    try:
+        run_L = numbers_of(cell)
+    except ValueError as exc:                    # a side that is not positive
+        return str(exc)
     problem = grid_problem(run_L, rc, rc_lr, n=len(atoms))
     if problem:
         return problem
@@ -631,6 +648,26 @@ def structure_problem(settings, atoms, rc):
     if skin is not None and settings.get("ensemble") is not None and min(run_L) < 3.0 * (rc + skin):
         return (f"verlet_skin {skin:g} A needs box sides at least 3 * (rc + skin) = "
                 f"{3.0 * (rc + skin):.2f} A (min side with NPT margin: {min(run_L):.2f} A)")
+    return None
+
+
+def tilted_problem(settings, cell):
+    """Why flash cannot run these settings in a box (lattice vectors as rows) that is not
+    orthorhombic with its sides along x, y and z (None if it can): single points, relaxation and
+    MD, on one GPU."""
+    needs = "needs an orthorhombic box, its sides along x, y and z"
+    if (settings.get("ensemble") == "npt" and not spans_xy(cell)
+            and normalize_npt_coupling(settings.get("npt_coupling") or "isotropic") == "semi-isotropic"):
+        return "its semi-isotropic NPT scales x and y together: the box's a and b must lie in the xy plane"
+    if int(settings.get("flash_devices") or 1) > 1:
+        return f"running on several GPUs (flash_devices) {needs}"
+    if settings.get("ensemble") is not None:             # the settings of MD runs only
+        if normalize_verlet_skin(settings.get("verlet_skin")) is not None:
+            return f"its verlet_skin {needs}"
+        if normalize_respa_lr(settings.get("respa_lr")) > 1:
+            return f"its respa_lr {needs}"
+        if not _off(settings.get("do_enhanced_sampling")):
+            return f"its enhanced sampling {needs}"
     return None
 
 
@@ -707,7 +744,16 @@ def flash_problem(settings, atoms, task="md"):
     needed), then the device."""
     frames = atoms if isinstance(atoms, (list, tuple)) else [atoms]
     return (settings_problem(settings, task) or model_problem(settings.get("model_path"))
-            or frames_problem(settings, frames) or _engines_problem(settings, frames, task) or device_problem())
+            or frames_problem(settings, frames) or _tune_problem(frames, task)
+            or _engines_problem(settings, frames, task) or device_problem())
+
+
+def _tune_problem(frames, task):
+    """Why so3lr tune-ewald does not run on flash for these structures: its error estimates are
+    for the sides of an orthorhombic box."""
+    if task == "tune" and any(not in_vacuum(atoms) and not is_orthorhombic(atoms.cell[:]) for atoms in frames):
+        return "tune-ewald needs an orthorhombic box, its sides along x, y and z"
+    return None
 
 
 def _engines_problem(settings, frames, task):

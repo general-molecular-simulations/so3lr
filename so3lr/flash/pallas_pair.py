@@ -56,7 +56,7 @@ def _pair_prep_kernel(px, py, pz, nbr, cnt, off, z, rmin, scal, boxl, rows,
 
     def atom(a):
         n_a = jnp.minimum(cnt[a], K)
-        Lx, Ly, Lz = boxl[0], boxl[1], boxl[2]
+        box = E._box_of(boxl)
         rc = scal[3]
         ax, ay, az = px[a], py[a], pz[a]
         za = z[a]
@@ -69,7 +69,7 @@ def _pair_prep_kernel(px, py, pz, nbr, cnt, off, z, rmin, scal, boxl, rows,
             keep = m & (j > a)
             slot = pos + jnp.cumsum(keep.astype(jnp.int32)) - 1
             ok = keep & (slot < PMAX)
-            ux, uy, uz, r, ce, dce = E._geometry(px, py, pz, j, ok, ax, ay, az, Lx, Ly, Lz, rc)
+            ux, uy, uz, r, ce, dce = E._geometry(px, py, pz, j, ok, ax, ay, az, box, rc)
             rt, drt = E._floor(r, za, j, ok, z, rmin, ZMAX)
             plgpu.store(pa_out.at[slot], (j * 0 + a).astype(jnp.int32), mask=ok)
             plgpu.store(pb_out.at[slot], j.astype(jnp.int32), mask=ok)

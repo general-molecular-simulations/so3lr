@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <type_traits>
 
+#include "cell.cuh"
 #include "ffi_common.cuh"
 
 namespace lr_base {
@@ -127,7 +128,8 @@ __global__ void __launch_bounds__(LW * 32) lr_kernel(LrParams p) {
   if (wi >= p.n) return;
   const int a = p.order[wi];                       // atoms in cell order; their data at wi
   if (a < p.row0[0] || a >= p.row0[0] + p.nl) return;   // another device's row
-  const double Lx = p.box[0], Ly = p.box[1], Lz = p.box[2];
+  const Cell box(p.box);
+  const double Lx = box.Lx, Ly = box.Ly, Lz = box.Lz;
   const double iLx = 1.0 / Lx, iLy = 1.0 / Ly, iLz = 1.0 / Lz;
   const double ax = p.px[wi], ay = p.py[wi], az = p.pz[wi];
   const float reach = p.lrs[9], reach2 = reach * reach;
@@ -136,9 +138,23 @@ __global__ void __launch_bounds__(LW * 32) lr_kernel(LrParams p) {
   const float sx = (float)sxd, sy = (float)syd, sz = (float)szd;
   const int c = p.cell_of[a];
   const int cx = c % NX, cy = (c / NX) % NY, cz = c / (NX * NY);
+#ifdef SO3LR_TRICLINIC
+  // the atom from its cell's corner; the cells' tilts, how far their corners reach past their
+  // sides along x and y, and a margin for the wrapping's tolerance and the bounds' rounding
+  const Cell g = box.grid(NX, NY, NZ);
+  double wx = ax, wy = ay, wz = az;
+  box.wrap(wx, wy, wz);
+  const float ox = (float)(wx - g.shift_x(cx, cy, cz)), oy = (float)(wy - g.shift_y(cy, cz)),
+              oz = (float)(wz - g.shift_z(cz));
+  const float hxy = (float)g.xy, hxz = (float)g.xz, hyz = (float)g.yz;
+  const float xdn = fminf(hxy, 0.f) + fminf(hxz, 0.f), xup = fmaxf(hxy, 0.f) + fmaxf(hxz, 0.f);
+  const float ydn = fminf(hyz, 0.f), yup = fmaxf(hyz, 0.f);
+  const float pad = (float)(1e-3 + 2.0 * Cell::TOL * (Lx + Ly + Lz));
+#else
   const float ox = (float)fmin(fmax(wrap_box(ax, Lx) - cx * sxd, 0.0), sxd);
   const float oy = (float)fmin(fmax(wrap_box(ay, Ly) - cy * syd, 0.0), syd);
   const float oz = (float)fmin(fmax(wrap_box(az, Lz) - cz * szd, 0.0), szd);
+#endif
   AtomA A;
   const int za = p.z[wi] - 1;
   A.qa = p.q[wi];
@@ -152,7 +168,7 @@ __global__ void __launch_bounds__(LW * 32) lr_kernel(LrParams p) {
   // minimum image
   auto scan = [&](int row, int c0, int c1, int shx, int shy, int shz) {
     const bool itself = shx == 0 && shy == 0 && shz == 0;
-    const double tx = shx * Lx - ax, ty = shy * Ly - ay, tz = shz * Lz - az;
+    const double tx = box.shift_x(shx, shy, shz) - ax, ty = box.shift_y(shy, shz) - ay, tz = box.shift_z(shz) - az;
     const int s = p.cell_start[row + c0], e = p.cell_start[row + c1 + 1];
     for (int k0 = s; k0 < e; k0 += 32) {
       const int kk = k0 + lane;
@@ -166,9 +182,7 @@ __global__ void __launch_bounds__(LW * 32) lr_kernel(LrParams p) {
           dxd = p.px[j] + tx; dyd = p.py[j] + ty; dzd = p.pz[j] + tz;
         } else {
           dxd = p.px[j] - ax; dyd = p.py[j] - ay; dzd = p.pz[j] - az;
-          dxd -= Lx * floor(dxd * iLx + 0.5);
-          dyd -= Ly * floor(dyd * iLy + 0.5);
-          dzd -= Lz * floor(dzd * iLz + 0.5);
+          box.min_image(iLx, iLy, iLz, dxd, dyd, dzd);
         }
         dx = (float)dxd; dy = (float)dyd; dz = (float)dzd;
         float r2 = dx * dx + dy * dy + dz * dz;
@@ -200,6 +214,18 @@ __global__ void __launch_bounds__(LW * 32) lr_kernel(LrParams p) {
   const int W2 = 2 * KC + 1;
   for (int k = 0; k < W2 * W2; ++k) {
     const int dzc = k / W2 - KC, dyc = k % W2 - KC;
+#ifdef SO3LR_TRICLINIC
+    // the row's cells lie within z0 .. z0 + sz and y0 + ydn .. y0 + sy + yup, and its cell k
+    // along x within x0 + k sx + xdn .. x0 + (k + 1) sx + xup
+    const float z0 = dzc * sz, y0 = dyc * sy + dzc * hyz, x0 = dyc * hxy + dzc * hxz;
+    const float gz_ = fmaxf(fmaxf(z0 - oz, oz - z0 - sz) - pad, 0.f);
+    const float gy_ = fmaxf(fmaxf(y0 + ydn - oy, oy - y0 - sy - yup) - pad, 0.f);
+    const float g2 = gy_ * gy_ + gz_ * gz_;
+    if (!(g2 < reach2)) continue;
+    const float xr = sqrtf(fmaxf(reach2 - g2, 0.f)) + pad;
+    const int lo = max(cx + (int)floorf((ox - x0 - xup - xr) / sx), cx - KC);
+    const int hi = min(cx + (int)floorf((ox - x0 - xdn + xr) / sx), cx + KC);
+#else
     const float gz_ = dzc > 0 ? dzc * sz - oz : (dzc < 0 ? oz + (-dzc - 1) * sz : 0.f);
     const float gy_ = dyc > 0 ? dyc * sy - oy : (dyc < 0 ? oy + (-dyc - 1) * sy : 0.f);
     const float g2 = gy_ * gy_ + gz_ * gz_;
@@ -207,6 +233,7 @@ __global__ void __launch_bounds__(LW * 32) lr_kernel(LrParams p) {
     const float xr = sqrtf(fmaxf(reach2 - g2, 0.f));
     const int lo = max(cx + (int)floorf((ox - xr) / sx), cx - KC);
     const int hi = min(cx + (int)floorf((ox + xr) / sx), cx + KC);
+#endif
     if (p.IMG) {
       // cells unwrapped: the cell and its image's shift (non-negative by whole periods first)
       const int OZ = KC / NZ + 1, OY = KC / NY + 1, OX = KC / NX + 1;
@@ -369,7 +396,34 @@ struct Lr3AtomA {
 struct Lr3BlockConst {
   Lr3Const C;
   float hx, hy, hz, inv_hx;
+#ifdef SO3LR_TRICLINIC
+  float hxy, hxz, hyz;                      // the cells' tilts
+#endif
 };
+
+// The row of cells dy_off, dz_off from the group's, relative to the group's first cell: where its
+// cells' corners are along x and y, and how far its atoms reach. In a tilted box the corners move
+// along x and y from row to row, and an atom lies past its cell's sides by up to the cell's tilts.
+struct LrRow {
+  float x, x_lo, x_hi, y, y_lo, y_hi;
+};
+__device__ __forceinline__ LrRow lr3_row(const Lr3BlockConst& B, int dy_off, int dz_off) {
+  LrRow r;
+#ifdef SO3LR_TRICLINIC
+  r.x = fmaf((float)dy_off, B.hxy, (float)dz_off * B.hxz);
+  r.x_lo = r.x + fminf(B.hxy, 0.f) + fminf(B.hxz, 0.f);
+  r.x_hi = r.x + fmaxf(B.hxy, 0.f) + fmaxf(B.hxz, 0.f);
+  r.y = fmaf((float)dy_off, B.hy, (float)dz_off * B.hyz);
+  r.y_lo = r.y + fminf(B.hyz, 0.f);
+  r.y_hi = r.y + B.hy + fmaxf(B.hyz, 0.f);
+#else
+  r.x = -0.f;                               // (adding it compiles to nothing)
+  r.x_lo = r.x_hi = 0.f;
+  r.y = r.y_lo = (float)dy_off * B.hy;
+  r.y_hi = r.y + B.hy;
+#endif
+  return r;
+}
 
 __device__ __forceinline__ float lr3_pow_1_7(float alp) {
   if (!(alp > 0.f)) return 0.f;
@@ -618,13 +672,11 @@ __global__ void lr3_pack_atoms(Lr3Params p) {
   const int cx = c % p.NX;
   const int cy = (c / p.NX) % p.NY;
   const int cz = c / (p.NX * p.NY);
-  const double hx = p.box[0] / (double)p.NX;
-  const double hy = p.box[1] / (double)p.NY;
-  const double hz = p.box[2] / (double)p.NZ;
+  const Cell g = Cell(p.box).grid(p.NX, p.NY, p.NZ);
   p.pos_c[wi] = make_float4(
-      (float)(p.px[wi] - (double)cx * hx),
-      (float)(p.py[wi] - (double)cy * hy),
-      (float)(p.pz[wi] - (double)cz * hz),
+      (float)(p.px[wi] - g.shift_x(cx, cy, cz)),
+      (float)(p.py[wi] - g.shift_y(cy, cz)),
+      (float)(p.pz[wi] - g.shift_z(cz)),
       __int_as_float(cx));
 }
 
@@ -839,15 +891,15 @@ __device__ __forceinline__ void lr3_run_group(
     const int shy = ty_c < 0 ? -1 : (ty_c >= NY ? 1 : 0);
     const int cy_w = ty_c - shy * NY;
     if (!sym && cz_w == g_cz && cy_w < g_cy) continue;
-    const float cy_lo = (float)dy_off * B.hy;
-    const float cy_hi = cy_lo + B.hy;
-    const float dyc = fmaxf(0.f, fmaxf(ymin - cy_hi, cy_lo - ymax) - 1e-3f);
+    const LrRow rw = lr3_row(B, dy_off, dz_off);
+    const float cy_lo = rw.y;
+    const float dyc = fmaxf(0.f, fmaxf(ymin - rw.y_hi, rw.y_lo - ymax) - 1e-3f);
     const float dyz2 = dyc * dyc + dzc2;
     if (dyz2 >= reach2) continue;
     const float dx_rem = sqrtf(reach2 - dyz2) + 1e-3f;
     const int x0_lim = (sym && same_pencil) ? cx_lo : (cx_lo - KC);
-    const int x0 = max(x0_lim, cx_lo + (int)floorf((xmin - dx_rem) * B.inv_hx));
-    const int x1 = min(cx_hi + KC, cx_lo + (int)floorf((xmax + dx_rem) * B.inv_hx));
+    const int x0 = max(x0_lim, cx_lo + (int)floorf((xmin - dx_rem - rw.x_hi) * B.inv_hx));
+    const int x1 = min(cx_hi + KC, cx_lo + (int)floorf((xmax + dx_rem - rw.x_lo) * B.inv_hx));
     if (x1 < x0) continue;
     const int shx_start = x0 < 0 ? -1 : 0;
     const int shx_end = x1 >= NX ? 1 : 0;
@@ -871,7 +923,7 @@ __device__ __forceinline__ void lr3_run_group(
         bool cand_ok = false;
         if (in_range) {
           const float4 pk = __ldg(pos_c + kk);
-          bx = fmaf((float)(__float_as_int(pk.w) + bx_shift), B.hx, pk.x);
+          bx = fmaf((float)(__float_as_int(pk.w) + bx_shift), B.hx, pk.x) + rw.x;
           by = pk.y + cy_lo;
           bz = pk.z + cz_lo;
           const float dxb = fmaxf(0.f, fmaxf(xmin - bx, bx - xmax));
@@ -1025,15 +1077,15 @@ __device__ __forceinline__ void lr3_run_group_8x4(
     const int shy = ty_c < 0 ? -1 : (ty_c >= NY ? 1 : 0);
     const int cy_w = ty_c - shy * NY;
     if (!sym && cz_w == g_cz && cy_w < g_cy) continue;
-    const float cy_lo = (float)dy_off * B.hy;
-    const float cy_hi = cy_lo + B.hy;
-    const float dyc = fmaxf(0.f, fmaxf(ymin - cy_hi, cy_lo - ymax) - 1e-3f);
+    const LrRow rw = lr3_row(B, dy_off, dz_off);
+    const float cy_lo = rw.y;
+    const float dyc = fmaxf(0.f, fmaxf(ymin - rw.y_hi, rw.y_lo - ymax) - 1e-3f);
     const float dyz2 = dyc * dyc + dzc2;
     if (dyz2 >= reach2) continue;
     const float dx_rem = sqrtf(reach2 - dyz2) + 1e-3f;
     const int x0_lim = (sym && same_pencil) ? cx_lo : (cx_lo - KC);
-    const int x0 = max(x0_lim, cx_lo + (int)floorf((xmin - dx_rem) * B.inv_hx));
-    const int x1 = min(cx_hi + KC, cx_lo + (int)floorf((xmax + dx_rem) * B.inv_hx));
+    const int x0 = max(x0_lim, cx_lo + (int)floorf((xmin - dx_rem - rw.x_hi) * B.inv_hx));
+    const int x1 = min(cx_hi + KC, cx_lo + (int)floorf((xmax + dx_rem - rw.x_lo) * B.inv_hx));
     if (x1 < x0) continue;
     const int shx_start = x0 < 0 ? -1 : 0;
     const int shx_end = x1 >= NX ? 1 : 0;
@@ -1056,7 +1108,7 @@ __device__ __forceinline__ void lr3_run_group_8x4(
         bool cand_ok = false;
         if (kk < e) {
           const float4 pk = __ldg(pos_c + kk);
-          bx = fmaf((float)(__float_as_int(pk.w) + bx_shift), B.hx, pk.x);
+          bx = fmaf((float)(__float_as_int(pk.w) + bx_shift), B.hx, pk.x) + rw.x;
           by = pk.y + cy_lo;
           bz = pk.z + cz_lo;
           const float dxb = fmaxf(0.f, fmaxf(xmin - bx, bx - xmax));
@@ -1162,10 +1214,16 @@ lr3_tile_newton(Lr3Params p, int phn = 0) {
   const float4* __restrict__ pos_c = p.pos_c;
   if (threadIdx.x == 0) {
     B_sm.C = lr3_load_const(p.lrs);
-    B_sm.hx = (float)(p.box[0] / (double)p.NX);
-    B_sm.hy = (float)(p.box[1] / (double)p.NY);
-    B_sm.hz = (float)(p.box[2] / (double)p.NZ);
+    const Cell g = Cell(p.box).grid(p.NX, p.NY, p.NZ);
+    B_sm.hx = (float)g.Lx;
+    B_sm.hy = (float)g.Ly;
+    B_sm.hz = (float)g.Lz;
     B_sm.inv_hx = (float)((double)p.NX / p.box[0]);
+#ifdef SO3LR_TRICLINIC
+    B_sm.hxy = (float)g.xy;
+    B_sm.hxz = (float)g.xz;
+    B_sm.hyz = (float)g.yz;
+#endif
   }
 
   const bool ELEC = STATIC_FLAGS >= 0 ? ((STATIC_FLAGS & 1) != 0) : (p.ELEC != 0);
@@ -2533,6 +2591,18 @@ static ffi::Error PmeGather2BatchImpl(cudaStream_t stream, F64 px, F64 py, F64 p
   return launch_status();
 }
 
+// The wavevector of mesh frequencies (mx, my, mz): k . (a, b, c) = 2 pi (mx, my, mz); inv = 2 pi / the sides
+__device__ __forceinline__ void pme_wavevector(const double* __restrict__ L, double inv0, double inv1, double inv2,
+                                               int mx, int my, int mz, double& kx, double& ky, double& kz) {
+  kx = inv0 * (double)mx;
+  ky = inv1 * (double)my;
+  kz = inv2 * (double)mz;
+#ifdef SO3LR_TRICLINIC
+  ky -= L[3] * kx / L[1];
+  kz -= (L[4] * kx + L[5] * ky) / L[2];
+#endif
+}
+
 // Single-pass in-place k-space multiply & virial reduction (FP64 internal math for zero
 // cancellation in C6 dispersion erfc/exp; zero k2/K/dK/s2 HBM allocations!).
 __global__ void pme_kspace_virial_kernel(const float2* __restrict__ in_hat, float2* __restrict__ out_hat,
@@ -2570,9 +2640,8 @@ __global__ void pme_kspace_virial_kernel(const float2* __restrict__ in_hat, floa
     const int iy = y0 + iy_loc;
     const int mx = (ix <= hx) ? ix : (ix - n0);
     const int my = (iy <= hy) ? iy : (iy - n1);
-    const double kx = inv_l0 * (double)mx;
-    const double ky = inv_l1 * (double)my;
-    const double kz = inv_l2 * (double)iz;
+    double kx, ky, kz;
+    pme_wavevector(Lk, inv_l0, inv_l1, inv_l2, mx, my, iz, kx, ky, kz);
     const double kx2 = kx * kx, ky2 = ky * ky, kz2 = kz * kz;
     const double k2 = kx2 + ky2 + kz2;
     const float2 rh = in_hat[idx];
@@ -2721,7 +2790,8 @@ __global__ void pme_kspace_virial2_kernel(const float2* __restrict__ in_hat, flo
     }
     const double w = (iz == 0 || iz * 2 == n2) ? 1.0 : 2.0;
 
-    const double kxe = inv_le0 * (double)mx, kye = inv_le1 * (double)my, kze = inv_le2 * (double)iz;
+    double kxe, kye, kze;
+    pme_wavevector(Lk_el, inv_le0, inv_le1, inv_le2, mx, my, iz, kxe, kye, kze);
     const double kxe2 = kxe * kxe, kye2 = kye * kye, kze2 = kze * kze;
     const double k2e = kxe2 + kye2 + kze2;
     double Ke = (4.0 * PME_PI) * exp(-half_sme2 * k2e) / k2e;
@@ -2737,7 +2807,8 @@ __global__ void pme_kspace_virial2_kernel(const float2* __restrict__ in_hat, flo
     ve1 -= s2dKe * kye2 + s2Ke;
     ve2 -= s2dKe * kze2 + s2Ke;
 
-    const double kxd = inv_ld0 * (double)mx, kyd = inv_ld1 * (double)my, kzd = inv_ld2 * (double)iz;
+    double kxd, kyd, kzd;
+    pme_wavevector(Lk_dp, inv_ld0, inv_ld1, inv_ld2, mx, my, iz, kxd, kyd, kzd);
     const double kxd2 = kxd * kxd, kyd2 = kyd * kyd, kzd2 = kzd * kzd;
     const double k2d = kxd2 + kyd2 + kzd2;
     const double xd = half_smd2 * k2d;
