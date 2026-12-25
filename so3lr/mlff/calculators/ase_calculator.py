@@ -16,14 +16,16 @@ from so3lr.mlff.calculators.potential import PotentialSparse
 from so3lr.md_settings_validation import (
     available_precision, canonical_precision, model_precision, state_precision)
 from so3lr.mlff.nn.observable.dispersion_ref_data import check_atomic_numbers_supported
+from so3lr.mlff.utils.kspace_utils import setup_kspace_grid
 from so3lr.mlff.utils.param_utils import MAX_NUM_THEORY_LEVELS
-from so3lr.pbc import is_fully_periodic, lattice_rows
+from so3lr.pbc import cell_heights, is_fully_periodic, lattice_rows
 from so3lr.structure_info import info_changes, recorded_charge_and_unpaired, spin_key_note
 
 import glp.neighborlist
 from glp.calculators.utils import get_strain, strain_system
 from glp import System
 from glp.graph import system_to_graph
+from glp.neighborlist import cast, cell_dimensions, quadratic_neighbor_list
 
 SpatialPartitioning = namedtuple(
     "SpatialPartitioning",
@@ -418,7 +420,7 @@ class AseCalculatorSparse(Calculator):
         self.kspace_smearing = kspace_smearing
         self.kspace_spacing = kspace_spacing
         self._kspace_reported_source = None
-        self._k_grid_cell = None
+        self._k_grid_cell, self._k_args = None, {}
         self._spin_key_note = ''
 
         if self.kspace_electrostatics is not None:
@@ -508,8 +510,7 @@ class AseCalculatorSparse(Calculator):
                 kspace_source = 'kwargs.generated'
                 kspace_message = (f'Generating {self.kspace_electrostatics.upper()} k-space '
                                   'grid from ASE calculator kwargs.')
-                system = system._replace(k_grid=self._k_grid(cell.T),
-                                         k_smearing=np.array([self.kspace_smearing], dtype=self.dtype))
+                system = system._replace(**self._k_grid(cell))
 
         if kspace_source is not None and self._kspace_reported_source != kspace_source:
             logger.info(kspace_message)
@@ -531,17 +532,13 @@ class AseCalculatorSparse(Calculator):
             self.results['free_energy'] = self.results['energy']
 
     def _k_grid(self, cell):
-        """jaxpme's k-space grid (only its shape is read) of a cell with the lattice vectors as
-        rows, kept until the cell changes."""
-        if self._k_grid_cell is None or not np.array_equal(cell, self._k_grid_cell):
-            import jaxpme
-            k_spacing = jnp.array([self.kspace_spacing])
-            if self.kspace_electrostatics == 'ewald':
-                self._k_grid_of_cell = jaxpme.kspace.get_kgrid_ewald(cell, lr_wavelength=k_spacing)
-            else:
-                self._k_grid_of_cell = jaxpme.kspace.get_kgrid_mesh(cell, mesh_spacing=k_spacing)
-            self._k_grid_cell = cell
-        return self._k_grid_of_cell
+        """The k-space grid and smearing for this cell, set up again only when the cell changes."""
+        if not np.array_equal(cell, self._k_grid_cell):
+            k_grid, k_smearing = setup_kspace_grid(self.kspace_electrostatics, self.kspace_smearing,
+                                                   self.kspace_spacing, cell.T,
+                                                   k_grid=self._k_args.get('k_grid'), dtype=self.dtype)
+            self._k_grid_cell, self._k_args = cell, dict(k_grid=k_grid, k_smearing=k_smearing)
+        return self._k_args
 
     def _glp_neighbors(self, system, cell):
         """glp's minimum-image neighbour list, (re)allocated when it is incomplete, the
@@ -601,10 +598,9 @@ class AseCalculatorSparse(Calculator):
         cell = np.array(atoms.get_cell())
         if exact_neighbors.needs_exact(cell, self.cutoff, self._long_range_cutoff(), self.skin):
             return True
-        cell = cell.T.astype(self.dtype)
-        if (len(atoms) <= ALL_PAIRS_ATOMS
-                or (self._glp_natoms == len(atoms) and np.array_equal(cell, self._glp_cell))   # as the last call
-                or cell_list_is_complete(jnp.asarray(cell), self.cutoff, self.lr_cutoff, self.skin)):
+        # glp's cell list needs three cutoffs a side; without it glp compares all pairs.
+        rc = max(self.cutoff, self.lr_cutoff) + self.skin
+        if len(atoms) <= ALL_PAIRS_ATOMS or cell_heights(cell).min() > 3 * rc:
             return False
         if not self._large_box_reported:
             logger.info("%d atoms in a box too narrow for glp's cell list: using the exact neighbour list, "
@@ -665,7 +661,6 @@ glp.neighborlist.compute_hash_constants = _cell_numbers
 def cell_list_is_complete(cell, cutoff, lr_cutoff, skin=0.):
     """Whether glp's cell list finds every pair once in an orthorhombic cell: with fewer than three
     cells along an axis it counts pairs twice."""
-    from glp.neighborlist import cast, cell_dimensions
     # The counts as glp makes them: a float64 estimate can differ where a side is a multiple of the cutoff.
     cells_per_side = cell_dimensions(cell, cast(max(cutoff, lr_cutoff)) + cast(skin))[2]
     return bool(np.min(cells_per_side) >= 3)
@@ -694,11 +689,6 @@ def neighbor_list(
     Returns:
 
     """
-    try:
-        from glp.neighborlist import quadratic_neighbor_list
-    except ImportError:
-        raise ImportError('For neighborhood list, please install the glp package from ...')
-
     use_cell_list = cell is not None and cell_list_is_complete(cell, cutoff, lr_cutoff, skin)
     if not use_cell_list and len(positions) > MAX_ALL_PAIRS_ATOMS:
         raise ValueError(

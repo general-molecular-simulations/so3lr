@@ -1,3 +1,4 @@
+import copy
 import functools
 import jax
 import numpy as np
@@ -407,9 +408,8 @@ def test_ase_calculator_reused_across_structures_matches_a_fresh_one():
     from ase.build import molecule
     from so3lr import So3lrCalculator
 
-    new_calculator = functools.partial(
-        So3lrCalculator, model='so3lr-tauri-s-2606', precision='float64', lr_cutoff=4.6,
-        kspace_electrostatics='pme', kspace_smearing=1.5, kspace_spacing=1.5)
+    unused = So3lrCalculator(model='so3lr-tauri-s-2606', precision='float64', lr_cutoff=4.6,
+                             kspace_electrostatics='pme', kspace_smearing=1.5, kspace_spacing=1.5)
     free = molecule('CH3OH')
     ion = free.copy()
     ion.info.update(charge=1, multiplicity=2)
@@ -421,8 +421,7 @@ def test_ase_calculator_reused_across_structures_matches_a_fresh_one():
         boxes.append(box)
     override = boxes[0].copy()
     override.info.update(k_grid=np.ones((24, 24, 24)), k_smearing=np.array([1.5]))
-    pair = boxes[0].copy()
-    pair += Atoms('He', positions=[[6.0, 6.0, 6.0]])
+    pair = boxes[0] + Atoms('He', positions=[[6.0, 6.0, 6.0]])
 
     def results(atoms, calc):
         atoms = atoms.copy()
@@ -430,8 +429,8 @@ def test_ase_calculator_reused_across_structures_matches_a_fresh_one():
         return atoms.get_potential_energy(), atoms.get_forces()
 
     structures = [free, boxes[0], boxes[1], ion, boxes[2], override, pair]
-    fresh = [results(atoms, new_calculator()) for atoms in structures]
-    reused = new_calculator()
+    fresh = [results(atoms, copy.copy(unused)) for atoms in structures]
+    reused = copy.copy(unused)
     for i in (0, 1, 2, 3, 4, 5, 6, 1, 0):
         e, f = results(structures[i], reused)
         e_fresh, f_fresh = fresh[i]

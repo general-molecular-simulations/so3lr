@@ -159,10 +159,9 @@ def test_cell_counts_are_glps_own_where_a_side_is_a_multiple_of_the_cutoff():
 def test_large_boxes_do_not_compare_all_pairs(monkeypatch, caplog):
     """'auto' takes the exact list above ALL_PAIRS_ATOMS, unless the cell list is complete."""
     calc = glp_calculator()
-    calc.neighbor_backend, calc.dtype, calc._large_box_reported = 'auto', jnp.float32, False
-    calc._glp_cell = calc._glp_natoms = None
+    calc.neighbor_backend, calc._large_box_reported = 'auto', False
     narrow, wide = (Atoms('H60', positions=np.zeros((60, 3)), cell=np.diag(s), pbc=True)
-                    for s in ((7.0, 7.0, 7.0), (10.0, 10.0, 7.6)))
+                    for s in ((7.0, 7.0, 10.0), (10.0, 10.0, 7.6)))
     assert not calc._use_exact(narrow)
     monkeypatch.setattr(ase_calculator, 'ALL_PAIRS_ATOMS', 59)
     assert not calc._use_exact(wide)

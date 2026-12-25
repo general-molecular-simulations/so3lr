@@ -15,7 +15,6 @@ import numpy.testing as npt
 import pathlib
 import pytest
 import logging
-import sys
 import types
 
 from ase import Atoms
@@ -24,7 +23,7 @@ from ase.calculators.calculator import Calculator
 
 from so3lr.mlff.calculators.ase_calculator import AseCalculatorSparse
 from so3lr import So3lrCalculator, So3lrPotential, to_jax_md
-from so3lr.model_registry import resolve_model
+from so3lr.model_registry import DEFAULT_HEAD_INDEX, resolve_model
 
 # Original/legacy SO3LR model, resolved via the registry so the test is
 # decoupled from the on-disk layout (the model now lives under models/so3lr).
@@ -72,8 +71,8 @@ def make_stub_ase_calculator():
     calc.kspace_smearing = 4.0
     calc.kspace_spacing = 0.5
     calc._kspace_reported_source = None
-    calc._k_grid_cell = None
-    calc.head_index = 5
+    calc._k_grid_cell, calc._k_args = None, {}
+    calc.head_index = DEFAULT_HEAD_INDEX
     calc.supported_atomic_numbers = None
     return calc
 
@@ -422,14 +421,6 @@ class TestASECalculatorKSpaceReporting:
             lambda **kwargs: (dummy_neighbors, dummy_partitioning),
         )
 
-        fake_jaxpme = types.SimpleNamespace(
-            kspace=types.SimpleNamespace(
-                get_kgrid_ewald=lambda cell, lr_wavelength: np.ones((2, 2, 2)),
-                get_kgrid_mesh=lambda cell, mesh_spacing: np.ones((2, 2, 2)),
-            )
-        )
-        monkeypatch.setitem(sys.modules, 'jaxpme', fake_jaxpme)
-
         with caplog.at_level(logging.INFO, logger="SO3LR"):
             calc.calculate(atoms)
 
@@ -662,8 +653,8 @@ class TestCLIMDPotential:
         settings = _cli_md_settings(kspace_method, smearing, lr_cutoff)
 
         # Record every grid the method's builder makes: first the CLI side's, then
-        # the ASE calculator's (built in calculate(), not stored anywhere). Two
-        # converged but different grids could agree to the energy tolerance.
+        # the ASE calculator's. Two converged but different grids could agree to the
+        # energy tolerance.
         shapes = []
         name = 'get_kgrid_ewald' if kspace_method == 'ewald' else 'get_kgrid_mesh'
         build = getattr(jaxpme.kspace, name)
