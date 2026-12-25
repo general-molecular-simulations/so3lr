@@ -85,6 +85,31 @@ def without_net_force(R, masses=None, *, weights=None):
     return _without_net_force_weighted(R, weights)
 
 
+@partial(jax.custom_jvp, nondiff_argnums=(0,))
+def _call_full_float32(fn, args, closed_over):
+    with jax.default_matmul_precision('highest'):
+        return fn(*args, *closed_over)
+
+
+@_call_full_float32.defjvp
+def _call_full_float32_jvp(fn, primals, tangents):
+    with jax.default_matmul_precision('highest'):
+        return jax.jvp(lambda args, closed_over: fn(*args, *closed_over), primals, tangents)
+
+
+def _full_float32_geometry(fn):
+    """potential.full_float32 for a function that calls jax-md's space.transform, and for its
+    derivative: JAX traces transform's own rule where the derivative is taken, outside fn in
+    grad(jit(energy_fn)), so fn gets a rule that sets the precision itself."""
+    def wrapped(*args, **kwargs):
+        if jax.config.jax_default_matmul_precision is not None:  # the caller's choice
+            return fn(*args, **kwargs)
+        with jax.default_matmul_precision('highest'):  # a custom_jvp function may not close over a traced box
+            converted, closed_over = jax.closure_convert(lambda *args: fn(*args, **kwargs), *args)
+        return _call_full_float32(converted, args, closed_over)
+    return wrapped
+
+
 def neighbor_list_featurizer(
         displacement_fn,
         species,
@@ -106,7 +131,9 @@ def neighbor_list_featurizer(
             the model. ``None`` leaves the graph in ``R.dtype`` (PotentialSparse
             casts it to its own dtype).
     """
-    from so3lr.mlff.calculators.potential import cast_float_params
+    from so3lr.mlff.calculators.potential import cast_float_params, full_float32
+    displacement_fn = _full_float32_geometry(displacement_fn)
+    to_real = _full_float32_geometry(transform)
 
     def featurize(R, neighbor, neighbor_lr, **kwargs):
         idx_i = neighbor[0]  # shape: P
@@ -139,7 +166,7 @@ def neighbor_list_featurizer(
         # Cartesian positions are needed by real-space observables (dipole_vec)
         # too, not only by the k-space solvers.
         if fractional_coordinates and box is not None:
-            positions = transform(box, R)
+            positions = to_real(box, R)
         else:
             positions = R
 
@@ -155,11 +182,11 @@ def neighbor_list_featurizer(
         if 'perturbation' in kwargs:
             pert = kwargs.get('perturbation')
             if positions is not None:
-                positions = transform(pert, positions)
+                positions = to_real(pert, positions)
             if box is not None:
                 # box is columns, so strain acts from the left; isotropic NPT
                 # passes a scalar perturbation.
-                box = pert * box if jnp.ndim(pert) == 0 else pert @ box
+                box = pert * box if jnp.ndim(pert) == 0 else full_float32(jnp.matmul)(pert, box)
 
         d = jax.vmap(partial(displacement_fn, **kwargs))
         dR = d(Ra, Rb)
@@ -224,7 +251,12 @@ def to_jax_md(
     * ``capacity_multiplier=<float>``: a single capacity multiplier is applied to
       both lists and the per-list values are forwarded as ``buffer_size_multiplier``
       (the legacy behaviour of this helper).
+
+    Matrix products run in full float32, as in so3lr's MD, unless the caller has set
+    ``jax_default_matmul_precision`` ('tensorfloat32' is faster on GPU, and rounds distances).
     """
+    from so3lr.mlff.calculators.potential import cast_float_params, full_float32
+
     # Handle vacuum systems (box_size=None) by using a large effective box
     # JAX-MD doesn't accept None for box_size, so we use a very large value
     if box_size is None:
@@ -240,7 +272,7 @@ def to_jax_md(
             cap = capacity_multiplier
             extra['buffer_size_multiplier'] = buffer_mult
         return partition.neighbor_list(
-            displacement_or_metric,
+            full_float32(displacement_or_metric),
             effective_box_size,
             r_cutoff=r_cutoff,
             dr_threshold=dr_threshold,
@@ -272,8 +304,6 @@ def to_jax_md(
         fractional_coordinates=fractional_coordinates,
         num_unpaired_electrons=num_unpaired_electrons,
     )
-
-    from so3lr.mlff.calculators.potential import cast_float_params
 
     net_weights = None
     if remove_net_force and masses is not None:
