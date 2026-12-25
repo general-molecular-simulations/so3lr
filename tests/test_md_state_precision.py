@@ -138,9 +138,9 @@ def test_the_box_may_be_captured_from_outside():
     R = jnp.asarray(np.random.default_rng(0).random((8, 3)), jnp.float32)
     pairs = jnp.array([[0, 1, 2, 5], [1, 0, 7, 6]])
 
-    def energy(box, **kwargs):
-        displacement = space.periodic_general(box, fractional_coordinates=True)[0]
-        return to_jax_md(Potential(), displacement, box, species=jnp.ones(8, int),
+    def energy(outer_box, **kwargs):
+        displacement = space.periodic_general(outer_box, fractional_coordinates=True)[0]
+        return to_jax_md(Potential(), displacement, outer_box, species=jnp.ones(8, int),
                          disable_cell_list=True)[2](R, pairs, pairs, **kwargs)
     with jax.default_matmul_precision(None):
         captured = jax.grad(energy)(BOX)
