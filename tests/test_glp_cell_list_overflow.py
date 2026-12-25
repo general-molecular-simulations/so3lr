@@ -4,6 +4,9 @@ The default (glp) backend uses a cell list whose per-cell capacity is fixed at a
 later crowd into one cell beyond that capacity (relaxations, MD near ions), glp must flag it and the
 calculator must reallocate; otherwise pairs are silently dropped. No model is needed: the
 calculator's glp neighbour list is compared with ASE's after squeezing waters together.
+
+The cell list also loses pairs in a box with different numbers of cells along x and z; the
+calculator must not use it there.
 """
 import jax
 import jax.numpy as jnp
@@ -14,7 +17,8 @@ from ase.calculators.calculator import Calculator
 from ase.neighborlist import neighbor_list as ase_neighbor_list
 from glp import atoms_to_system
 
-from so3lr.mlff.calculators.ase_calculator import AseCalculatorSparse
+from so3lr.mlff.calculators import ase_calculator
+from so3lr.mlff.calculators.ase_calculator import AseCalculatorSparse, cell_list_is_complete
 
 CUTOFF, LR_CUTOFF = 2.0, 2.5     # short cutoffs give a 4x4x4 cell list on the 10 A box
 
@@ -67,17 +71,17 @@ def cell_of(atoms):
 
 
 def glp_pairs(calc, atoms):
-    """Short- and long-range (i, j) pairs of the calculator's glp list, padding removed."""
+    """Short- and long-range (i, j) pairs of the calculator's glp list, repeats kept, padding removed."""
     nb = calc._glp_neighbors(atoms_to_system(atoms), cell_of(atoms))
     n = len(atoms)
 
     def pairs(i, j):
-        return {p for p in zip(np.asarray(i).tolist(), np.asarray(j).tolist()) if p[0] != n}
+        return sorted(p for p in zip(np.asarray(i).tolist(), np.asarray(j).tolist()) if p[0] != n)
     return pairs(nb.centers, nb.others), pairs(nb.idx_i_lr, nb.idx_j_lr)
 
 
 def exact_pairs(atoms, cutoff):
-    return set(zip(*ase_neighbor_list('ij', atoms, cutoff)))
+    return sorted(zip(*ase_neighbor_list('ij', atoms, cutoff)))
 
 
 def test_overfilled_cell_is_reallocated():
@@ -94,3 +98,51 @@ def test_overfilled_cell_is_reallocated():
     assert calc.spatial_partitioning is not allocated, 'the over-full cell list was not reallocated'
     assert sr == exact_pairs(squeezed, CUTOFF)
     assert lr == exact_pairs(squeezed, LR_CUTOFF)
+
+
+@pytest.mark.parametrize('sides, complete', [
+    ((10.0, 10.0, 10.0), True),      # 4 x 4 x 4 cells
+    ((10.0, 12.6, 10.0), True),      # 4 x 5 x 4: only x and z matter
+    ((7.6, 7.6, 10.0), False),       # 3 x 3 x 4
+    ((12.6, 10.0, 7.6), False),      # 5 x 4 x 3
+    ((7.0, 10.0, 7.0), False),       # 2 x 4 x 2: glp would use its cell list all the same
+])
+def test_every_pair_is_listed_whatever_the_box_shape(sides, complete):
+    """On allocation and after an update; glp's own cell list misses pairs, or with two cells
+    along an axis lists them twice."""
+    rng = np.random.default_rng(0)
+    atoms = Atoms('H120', positions=rng.random((120, 3)) * sides, cell=np.diag(sides), pbc=True)
+    assert cell_list_is_complete(cell_of(atoms), CUTOFF, LR_CUTOFF) is complete
+    calc = glp_calculator()
+    for step in range(2):
+        sr, lr = glp_pairs(calc, atoms)
+        assert (calc.neighbors.cell_list is not None) is complete
+        assert sr == exact_pairs(atoms, CUTOFF), f'step {step}'
+        assert lr == exact_pairs(atoms, LR_CUTOFF), f'step {step}'
+        atoms.positions += rng.normal(0, 0.1, atoms.positions.shape)
+
+
+def test_cell_counts_are_glps_own_where_a_side_is_a_multiple_of_the_cutoff():
+    """A z side 1e-7 A short of 4 cutoffs is 4 cells in float32, 3 in float64."""
+    sides = np.diag([7.6, 7.6, 10.0 - 1e-7])
+    assert not cell_list_is_complete(jnp.asarray(sides, jnp.float32), CUTOFF, LR_CUTOFF)
+    with jax.enable_x64(True):
+        assert cell_list_is_complete(jnp.asarray(sides, jnp.float64), CUTOFF, LR_CUTOFF)
+
+
+def test_large_boxes_do_not_compare_all_pairs(monkeypatch, caplog):
+    """'auto' takes the exact list above ALL_PAIRS_ATOMS, unless the cell list is complete."""
+    calc = glp_calculator()
+    calc.neighbor_backend, calc.dtype, calc._large_box_reported = 'auto', jnp.float32, False
+    uneven, cube = (Atoms('H60', positions=np.zeros((60, 3)), cell=np.diag(s), pbc=True)
+                    for s in ((7.6, 7.6, 10.0), (10.0, 10.0, 10.0)))
+    assert not calc._use_exact(uneven)
+    monkeypatch.setattr(ase_calculator, 'ALL_PAIRS_ATOMS', 59)
+    assert not calc._use_exact(cube)
+    with caplog.at_level('INFO', logger=ase_calculator.logger.name):
+        assert calc._use_exact(uneven) and calc._use_exact(uneven)
+    assert len(caplog.records) == 1
+
+    monkeypatch.setattr(ase_calculator, 'MAX_ALL_PAIRS_ATOMS', 59)
+    with pytest.raises(ValueError, match="neighbor_backend='exact'"):
+        glp_pairs(glp_calculator(), uneven)

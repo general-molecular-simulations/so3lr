@@ -39,9 +39,9 @@ def _supercell(atoms):
     return atoms.repeat(reps)
 
 
-def _calc(backend, kspace, **kw):
+def _calc(backend, kspace, lr_cutoff=LR, **kw):
     from so3lr import So3lrCalculator
-    return So3lrCalculator(model='so3lr-tauri-s', dtype=np.float64, lr_cutoff=LR,
+    return So3lrCalculator(model='so3lr-tauri-s', dtype=np.float64, lr_cutoff=lr_cutoff,
                            neighbor_backend=backend, **(PME if kspace else {}), **kw)
 
 
@@ -99,6 +99,20 @@ def test_exact_matches_glp_where_auto_keeps_glp(kspace):
     npt.assert_allclose(e_x, e_g, rtol=1e-10)
     npt.assert_allclose(f_x, f_g, rtol=0, atol=1e-8)
     npt.assert_allclose(s_x, s_g, rtol=0, atol=1e-9)
+
+
+def test_auto_matches_exact_in_a_box_with_unequal_cell_counts():
+    """3 x 3 x 4 cells of glp's list, whose pairs glp loses: energies were wrong without a warning."""
+    atoms = Atoms('OH2', positions=[[0.0, 0.0, 0.0], [0.757, 0.586, 0.0], [-0.757, 0.586, 0.0]],
+                  cell=[4.6, 4.6, 4.6], pbc=True).repeat((3, 3, 4))
+    atoms.rattle(0.05, seed=0)
+    assert not needs_exact(atoms.get_cell(), 4.5, 4.5)
+    (e_a, f_a, s_a), (e_x, f_x, s_x) = (
+        _efs(atoms, _calc(backend, False, lr_cutoff=4.5, calculate_stress=True))
+        for backend in ('auto', 'exact'))
+    npt.assert_allclose(e_a, e_x, rtol=1e-10)
+    npt.assert_allclose(f_a, f_x, rtol=0, atol=1e-8)
+    npt.assert_allclose(s_a, s_x, rtol=0, atol=1e-9)
 
 
 def test_exact_forces_and_stress_match_finite_differences():
