@@ -633,14 +633,14 @@ class TestTiltedCellStress:
     @pytest.mark.parametrize('kspace_method, nodes', [('pme', 4)] + [('p3m', n) for n in range(1, 6)])
     def test_kspace_energy_gradient(self, kspace_method, nodes):
         """The jitted strain gradient of the k-space module alone, for random charges."""
-        from jaxpme.kspace import get_kgrid_mesh
         from so3lr.mlff.nn.observable.observable_sparse import ElectrostaticEnergyKspace
+        from so3lr.mlff.utils.kspace_utils import setup_kspace_grid
         rng = np.random.default_rng(0)
         positions = rng.random((64, 3)) @ self.CELL
         charges = jnp.array(rng.normal(size=64))
         module = ElectrostaticEnergyKspace(prop_keys={}, partial_charges=None,
                                            kspace_method=kspace_method, interpolation_nodes=nodes)
-        k_grid = get_kgrid_mesh(jnp.array(self.CELL), mesh_spacing=jnp.array([1.55]))
+        k_grid, k_smearing = setup_kspace_grid(kspace_method, 2.0, 1.55, jnp.array(self.CELL))
 
         @jax.jit
         @jax.value_and_grad
@@ -648,16 +648,13 @@ class TestTiltedCellStress:
             deformation = jnp.eye(3) + (strain + strain.T) / 2
             return module.apply({}, dict(
                 positions=positions @ deformation, cell=self.CELL @ deformation, k_grid=k_grid,
-                k_smearing=jnp.array([2.0]), node_mask=jnp.ones(64, bool), partial_charges=charges,
+                k_smearing=k_smearing, node_mask=jnp.ones(64, bool), partial_charges=charges,
             ))['electrostatic_energy_kspace'].sum()
 
         h = 1e-5
-        numeric = np.zeros((3, 3))
-        for i, j in np.ndindex(3, 3):
-            step = np.zeros((3, 3))
-            step[i, j] = h
-            numeric[i, j] = (energy_and_gradient(step)[0] - energy_and_gradient(-step)[0]) / (2 * h)
-        npt.assert_allclose(energy_and_gradient(np.zeros((3, 3)))[1], numeric, rtol=0, atol=1e-4)
+        numeric = [(energy_and_gradient(h * e)[0] - energy_and_gradient(-h * e)[0]) / (2 * h)
+                   for e in np.eye(9).reshape(9, 3, 3)]
+        npt.assert_allclose(energy_and_gradient(np.zeros((3, 3)))[1].ravel(), numeric, rtol=0, atol=1e-4)
 
     def test_so3lr_calculator_p3m_stress(self):
         from ase.calculators.fd import calculate_numerical_stress
