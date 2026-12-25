@@ -656,17 +656,18 @@ def test_unrolled_chains_reach_jaxmd_integrators(integrator):
     def loops(f, x):
         return jax.jit(f).lower(x).as_text().count("stablehlo.while")
 
-    def step_loops():
+    def step():
         if integrator == "nvt":
             shift = jax_md.space.periodic(box)[1]
             init, apply = jax_md.simulate.nvt_nose_hoover(energy, shift, 0.01, 0.1, chain_length=3)
-            return loops(apply, init(jax.random.PRNGKey(0), R))
+            return apply, init(jax.random.PRNGKey(0), R)
         shift = jax_md.space.periodic_general(box, fractional_coordinates=True)[1]
         init, apply = npt_nose_hoover_for(integrator)[0](energy, shift, 0.01, pressure=0.0, kT=0.1)
-        return loops(apply, init(jax.random.PRNGKey(0), R, box=box))
+        return apply, init(jax.random.PRNGKey(0), R, box=box)
 
     # the semi-isotropic step inverts its cell, a loop of its own on some backends
     others = loops(jnp.linalg.inv, jnp.eye(3)) if integrator == "semi-isotropic" else 0
     with R_int.unrolled_chains():
-        assert step_loops() == others
-    assert step_loops() > others
+        fast = step()
+    assert loops(*fast) == others                    # traced after it, as flash's steps are
+    assert loops(*step()) > others
