@@ -20,6 +20,7 @@ from so3lr.mlff.utils.param_utils import MAX_NUM_THEORY_LEVELS
 from so3lr.pbc import is_fully_periodic, lattice_rows
 from so3lr.structure_info import info_changes, recorded_charge_and_unpaired, spin_key_note
 
+import glp.neighborlist
 from glp.calculators.utils import get_strain, strain_system
 from glp import System
 from glp.graph import system_to_graph
@@ -600,11 +601,13 @@ class AseCalculatorSparse(Calculator):
         cell = np.array(atoms.get_cell())
         if exact_neighbors.needs_exact(cell, self.cutoff, self._long_range_cutoff(), self.skin):
             return True
-        if len(atoms) <= ALL_PAIRS_ATOMS or cell_list_is_complete(
-                jnp.asarray(cell, self.dtype), self.cutoff, self.lr_cutoff, self.skin):
+        cell = cell.T.astype(self.dtype)
+        if (len(atoms) <= ALL_PAIRS_ATOMS
+                or (self._glp_natoms == len(atoms) and np.array_equal(cell, self._glp_cell))   # as the last call
+                or cell_list_is_complete(jnp.asarray(cell), self.cutoff, self.lr_cutoff, self.skin)):
             return False
         if not self._large_box_reported:
-            logger.info("%d atoms in a box glp's cell list gets wrong: using the exact neighbour list, "
+            logger.info("%d atoms in a box too narrow for glp's cell list: using the exact neighbour list, "
                         "which is rebuilt on the CPU every call (about a second for 10,000 atoms).", len(atoms))
             self._large_box_reported = True
         return True
@@ -648,15 +651,24 @@ ALL_PAIRS_ATOMS = 10_000
 MAX_ALL_PAIRS_ATOMS = 46_340
 
 
+def _cell_numbers(cells_per_side):
+    """Multipliers that number glp's cells z-fastest, the order in which it reads them back. Its own
+    are x-fastest, which loses pairs unless x and z hold equally many cells."""
+    _, n_y, n_z = cells_per_side
+    return jnp.array([n_y * n_z, n_z, 1], dtype=jnp.int32)
+
+
+# To go once the pinned glp numbers its cells this way.
+glp.neighborlist.compute_hash_constants = _cell_numbers
+
+
 def cell_list_is_complete(cell, cutoff, lr_cutoff, skin=0.):
-    """Whether glp's cell list finds every pair in an orthorhombic cell. It numbers its cells
-    x-fastest but reads them back z-fastest, so atoms land in the wrong cells unless x and z hold
-    equally many; with fewer than three along an axis it counts pairs twice. Once the pinned glp
-    numbers its cells z-fastest, the comparison of x and z can go."""
+    """Whether glp's cell list finds every pair once in an orthorhombic cell: with fewer than three
+    cells along an axis it counts pairs twice."""
     from glp.neighborlist import cast, cell_dimensions
     # The counts as glp makes them: a float64 estimate can differ where a side is a multiple of the cutoff.
-    n_x, n_y, n_z = np.asarray(cell_dimensions(cell, cast(max(cutoff, lr_cutoff)) + cast(skin))[2])
-    return bool(n_x == n_z and min(n_x, n_y, n_z) >= 3)
+    cells_per_side = cell_dimensions(cell, cast(max(cutoff, lr_cutoff)) + cast(skin))[2]
+    return bool(np.min(cells_per_side) >= 3)
 
 
 def neighbor_list(
