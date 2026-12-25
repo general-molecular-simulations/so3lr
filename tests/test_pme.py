@@ -598,6 +598,74 @@ class TestPMEJaxMD:
         npt.assert_allclose(float(analytic), float(numeric), rtol=1e-4, atol=1e-6)
 
 
+def _tilted_water():
+    """64 waters with the cell sheared out of its box, each molecule moved rigidly."""
+    atoms = read(pathlib.Path(__file__).parent / 'test_data' / 'water_64.xyz')
+    sides = np.diag(atoms.get_cell().array)
+    molecules = atoms.get_positions().reshape(-1, 3, 3)          # O, H, H
+    bonds = molecules - molecules[:, :1]
+    bonds -= sides * np.round(bonds / sides)
+    cell = np.array([[1.0, 0.0, 0.0], [0.3, 1.0, 0.0], [0.2, -0.35, 1.0]]) @ np.diag(sides)
+    oxygens = (molecules[:, 0] / sides) @ cell
+    return Atoms(atoms.numbers, (oxygens[:, None] + bonds).reshape(-1, 3), cell=cell, pbc=True)
+
+
+class TestTiltedCellStress:
+    """The stress of a tilted cell matches finite differences of the energy.
+
+    Regression test for the strain derivative of the P3M influence function (see p3m_solver
+    in observable_sparse.py): under jit on CPU the xx, yy and xy stress of the water cell
+    below was wrong by 3-4 %.
+    """
+
+    CELL = np.array([[13.1, 0.0, 0.0], [4.2, 11.7, 0.0], [-5.0, 3.3, 14.9]])
+
+    @pytest.mark.parametrize('nodes', [1, 2, 3, 4, 5])
+    def test_p3m_influence_matches_jaxpme(self, nodes):
+        """The influence of the integer modes, also Flash's, is jaxpme's at the k-vectors."""
+        from jaxpme.kspace import generate_kvectors, get_reciprocal, p3m_influence as reference
+        from so3lr.mlff.nn.observable.observable_sparse import p3m_influence
+        cell, shape = jnp.array(self.CELL), (16, 8, 32)
+        kvectors = generate_kvectors(get_reciprocal(cell), shape, dtype=DTYPE, for_ewald=False)
+        npt.assert_allclose(p3m_influence(shape, nodes, DTYPE),
+                            reference(kvectors, cell, jnp.array(shape), nodes), rtol=1e-12)
+
+    @pytest.mark.parametrize('kspace_method, nodes', [('pme', 4)] + [('p3m', n) for n in range(1, 6)])
+    def test_kspace_energy_gradient(self, kspace_method, nodes):
+        """The jitted strain gradient of the k-space module alone, for random charges."""
+        from so3lr.mlff.nn.observable.observable_sparse import ElectrostaticEnergyKspace
+        from so3lr.mlff.utils.kspace_utils import setup_kspace_grid
+        rng = np.random.default_rng(0)
+        positions = rng.random((64, 3)) @ self.CELL
+        charges = jnp.array(rng.normal(size=64))
+        module = ElectrostaticEnergyKspace(prop_keys={}, partial_charges=None,
+                                           kspace_method=kspace_method, interpolation_nodes=nodes)
+        k_grid, k_smearing = setup_kspace_grid(kspace_method, 2.0, 1.55, jnp.array(self.CELL))
+
+        @jax.jit
+        @jax.value_and_grad
+        def energy_and_gradient(strain):
+            deformation = jnp.eye(3) + (strain + strain.T) / 2
+            return module.apply({}, dict(
+                positions=positions @ deformation, cell=self.CELL @ deformation, k_grid=k_grid,
+                k_smearing=k_smearing, node_mask=jnp.ones(64, bool), partial_charges=charges,
+            ))['electrostatic_energy_kspace'].sum()
+
+        h = 1e-5
+        numeric = [(energy_and_gradient(h * e)[0] - energy_and_gradient(-h * e)[0]) / (2 * h)
+                   for e in np.eye(9).reshape(9, 3, 3)]
+        npt.assert_allclose(energy_and_gradient(np.zeros((3, 3)))[1].ravel(), numeric, rtol=0, atol=1e-4)
+
+    def test_so3lr_calculator_p3m_stress(self):
+        from ase.calculators.fd import calculate_numerical_stress
+        atoms = _tilted_water()
+        atoms.calc = So3lrCalculator(model=PME_JAXMD_MODEL, lr_cutoff=12.0, dtype=np.float64,
+                                     calculate_stress=True, kspace_electrostatics='p3m',
+                                     kspace_smearing=2.0, kspace_spacing=1.55)
+        npt.assert_allclose(atoms.get_stress(voigt=False),
+                            calculate_numerical_stress(atoms, eps=1e-4, voigt=False), rtol=0, atol=1e-6)
+
+
 class TestCLIMDPotential:
     """The potential the CLI MD path integrates agrees with So3lrCalculator.
 
