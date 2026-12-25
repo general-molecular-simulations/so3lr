@@ -8,6 +8,7 @@ from functools import partial
 from typing import Optional, Sequence
 
 from ase.calculators.calculator import Calculator
+from ase.geometry import wrap_positions
 
 from so3lr.graph import Graph as So3lrGraph
 from so3lr.mlff.calculators import exact_neighbors
@@ -420,7 +421,7 @@ class AseCalculatorSparse(Calculator):
         self.kspace_smearing = kspace_smearing
         self.kspace_spacing = kspace_spacing
         self._kspace_reported_source = None
-        self._k_grid_cell, self._k_args = None, {}
+        self._k_grid_key, self._k_args = None, {}
         self._spin_key_note = ''
 
         if self.kspace_electrostatics is not None:
@@ -532,12 +533,13 @@ class AseCalculatorSparse(Calculator):
             self.results['free_energy'] = self.results['energy']
 
     def _k_grid(self, cell):
-        """The k-space grid and smearing for this cell, set up again only when the cell changes."""
-        if not np.array_equal(cell, self._k_grid_cell):
-            k_grid, k_smearing = setup_kspace_grid(self.kspace_electrostatics, self.kspace_smearing,
-                                                   self.kspace_spacing, cell.T,
-                                                   k_grid=self._k_args.get('k_grid'), dtype=self.dtype)
-            self._k_grid_cell, self._k_args = cell, dict(k_grid=k_grid, k_smearing=k_smearing)
+        """The k-space grid and smearing for this cell, set up again only when the cell or a setting changes."""
+        settings = self.kspace_electrostatics, self.kspace_smearing, self.kspace_spacing
+        key = cell.tobytes(), settings
+        if key != self._k_grid_key:
+            k_grid, k_smearing = setup_kspace_grid(*settings, cell.T, k_grid=self._k_args.get('k_grid'),
+                                                   dtype=self.dtype)
+            self._k_grid_key, self._k_args = key, dict(k_grid=k_grid, k_smearing=k_smearing)
         return self._k_args
 
     def _glp_neighbors(self, system, cell):
@@ -560,8 +562,12 @@ class AseCalculatorSparse(Calculator):
                 self.neighbors, self._glp_cell = neighbors, cell
                 return neighbors
             logger.info('Re-allocating neighbours.')
+        # glp sizes its cells by the atoms in each, without wrapping atoms from other images.
+        R = system.R
+        if cell is not None:
+            R = wrap_positions(np.asarray(R), np.asarray(cell).T).astype(R.dtype)
         neighbors, spatial_partitioning = neighbor_list(
-            positions=jnp.asarray(system.R),
+            positions=jnp.asarray(R),
             cell=None if cell is None else jnp.asarray(cell),
             cutoff=self.cutoff,
             skin=self.skin,
@@ -598,12 +604,12 @@ class AseCalculatorSparse(Calculator):
         cell = np.array(atoms.get_cell())
         if exact_neighbors.needs_exact(cell, self.cutoff, self._long_range_cutoff(), self.skin):
             return True
-        # glp's cell list needs three cutoffs a side; without it glp compares all pairs.
-        rc = max(self.cutoff, self.lr_cutoff) + self.skin
-        if len(atoms) <= ALL_PAIRS_ATOMS or cell_heights(cell).min() > 3 * rc:
+        # Where cell_list_is_complete says no, glp compares all pairs.
+        cells = cell_heights(cell) / (max(self.cutoff, self.lr_cutoff) + self.skin)
+        if len(atoms) <= ALL_PAIRS_ATOMS or (cells.min() > 3 and np.prod(cells) <= len(atoms)):
             return False
         if not self._large_box_reported:
-            logger.info("%d atoms in a box too narrow for glp's cell list: using the exact neighbour list, "
+            logger.info("%d atoms in a box glp's cell list does not fit: using the exact neighbour list, "
                         "which is rebuilt on the CPU every call (about a second for 10,000 atoms).", len(atoms))
             self._large_box_reported = True
         return True
@@ -658,12 +664,12 @@ def _cell_numbers(cells_per_side):
 glp.neighborlist.compute_hash_constants = _cell_numbers
 
 
-def cell_list_is_complete(cell, cutoff, lr_cutoff, skin=0.):
+def cell_list_is_complete(cell, n_atoms, cutoff, lr_cutoff, skin=0.):
     """Whether glp's cell list finds every pair once in an orthorhombic cell: with fewer than three
-    cells along an axis it counts pairs twice."""
+    cells along an axis it counts pairs twice, with more cells than atoms it leaves atoms out."""
     # The counts as glp makes them: a float64 estimate can differ where a side is a multiple of the cutoff.
     cells_per_side = cell_dimensions(cell, cast(max(cutoff, lr_cutoff)) + cast(skin))[2]
-    return bool(np.min(cells_per_side) >= 3)
+    return bool(np.min(cells_per_side) >= 3 and np.prod(cells_per_side) <= n_atoms)
 
 
 def neighbor_list(
@@ -689,7 +695,8 @@ def neighbor_list(
     Returns:
 
     """
-    use_cell_list = cell is not None and cell_list_is_complete(cell, cutoff, lr_cutoff, skin)
+    use_cell_list = cell is not None and cell_list_is_complete(
+        cell, len(positions), cutoff, lr_cutoff, skin)
     if not use_cell_list and len(positions) > MAX_ALL_PAIRS_ATOMS:
         raise ValueError(
             f"glp's neighbour list would compare all pairs of {len(positions)} atoms, more than the "
@@ -703,9 +710,19 @@ def neighbor_list(
         lr_cutoff=lr_cutoff,
         buffer_size_multiplier=buffer_size_multiplier
     )
+    # glp's overflow flag leaves out the long-range pairs: it drops those without room. Two slots more
+    # than it allocates, so that the last but one is taken only when the list is full.
+    n_atoms = len(positions)
     neighbors = allocate(positions)
+    neighbors = neighbors._replace(**{
+        k: jnp.pad(getattr(neighbors, k), (0, 2), constant_values=n_atoms) for k in ('idx_i_lr', 'idx_j_lr')})
+
+    def update_fn(*args, **kwargs):
+        new = update(*args, **kwargs)
+        return new._replace(overflow=new.overflow | (new.idx_i_lr[-2] != n_atoms))
+
     return neighbors, SpatialPartitioning(allocate_fn=allocate,
-                                          update_fn=jax.jit(update),
+                                          update_fn=jax.jit(update_fn),
                                           cutoff=cutoff,
                                           skin=skin,
                                           capacity_multiplier=capacity_multiplier,

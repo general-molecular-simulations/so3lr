@@ -71,7 +71,7 @@ def make_stub_ase_calculator():
     calc.kspace_smearing = 4.0
     calc.kspace_spacing = 0.5
     calc._kspace_reported_source = None
-    calc._k_grid_cell, calc._k_args = None, {}
+    calc._k_grid_key, calc._k_args = None, {}
     calc.head_index = DEFAULT_HEAD_INDEX
     calc.supported_atomic_numbers = None
     return calc

@@ -438,6 +438,21 @@ def test_ase_calculator_reused_across_structures_matches_a_fresh_one():
         npt.assert_allclose(f, f_fresh, rtol=0, atol=1e-9)
 
 
+def test_changed_kspace_settings_are_used():
+    """In an unchanged cell, for which the grid and the smearing are kept."""
+    from so3lr import So3lrCalculator
+    atoms = read(pathlib.Path(__file__).parent / 'test_data' / 'water_64.xyz')
+    calc = So3lrCalculator(model='so3lr-tauri-s-2606', precision='float64', lr_cutoff=4.6,
+                           kspace_electrostatics='pme', kspace_smearing=1.5, kspace_spacing=1.5)
+    cell = np.array(atoms.get_cell()).T
+    before = calc._k_grid(cell)
+    assert calc._k_grid(cell) is before
+    calc.kspace_smearing, calc.kspace_spacing = 1.0, 0.7
+    after = calc._k_grid(cell)
+    assert after['k_smearing'].tolist() == [1.0]
+    assert after['k_grid'].shape > before['k_grid'].shape
+
+
 def test_ase_calculator_rejects_stress_on_non_periodic_atoms():
     """Requesting calculate_stress=True on a non-periodic structure raises ValueError."""
     from ase.build import molecule
