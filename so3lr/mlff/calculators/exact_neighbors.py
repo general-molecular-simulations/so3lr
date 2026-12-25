@@ -86,9 +86,8 @@ def needs_exact(cell, cutoff: float, lr_cutoff: Optional[float], skin: float = 0
     """True when a periodic cell takes the exact list whatever its number of atoms.
 
     glp keeps one image per pair, so it is right only for an orthorhombic cell whose
-    heights all exceed 2 * rc. A cell with heights on both sides of 3 * rc goes here too:
-    glp's cell list would have fewer than three cells along an axis. For the other cells
-    ase_calculator.cell_list_is_complete decides whether glp may use its cell list.
+    heights all exceed 2 * rc. ase_calculator.cell_list_is_complete decides whether it
+    may use its cell list there or has to compare all pairs.
     """
     cell = np.asarray(cell, float)
     # Off-diagonals at file/round-off level (e.g. 1e-7 A from a CIF) are not a
@@ -96,6 +95,4 @@ def needs_exact(cell, cutoff: float, lr_cutoff: Optional[float], skin: float = 0
     if not np.allclose(cell, np.diag(np.diag(cell)), atol=1e-6):
         return True
     rc = max(cutoff, lr_cutoff or 0.0) + skin
-    h = cell_heights(cell)
-    cell_list_on = bool(np.any(h > 3.0 * rc))
-    return bool(h.min() <= 2.0 * rc or (cell_list_on and h.min() <= 3.0 * rc))
+    return bool(cell_heights(cell).min() <= 2.0 * rc)

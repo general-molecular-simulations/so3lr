@@ -1,3 +1,4 @@
+import copy
 import functools
 import jax
 import numpy as np
@@ -398,6 +399,58 @@ def test_float32_products_are_full_float32(neighbor_backend):
         forces = atoms.get_forces()
     assert ran_under == ['highest']
     npt.assert_allclose(forces, reference.get_forces(), rtol=0, atol=2e-3)
+
+
+def test_ase_calculator_reused_across_structures_matches_a_fresh_one():
+    """Nothing kept between calls (neighbour lists, the k-space grid) leaks into the next
+    structure: free space, boxes with their own meshes, a skewed cell, another charge and spin."""
+    from ase import Atoms
+    from ase.build import molecule
+    from so3lr import So3lrCalculator
+
+    unused = So3lrCalculator(model='so3lr-tauri-s-2606', precision='float64', lr_cutoff=4.6,
+                             kspace_electrostatics='pme', kspace_smearing=1.5, kspace_spacing=1.5)
+    free = molecule('CH3OH')
+    ion = free.copy()
+    ion.info.update(charge=1, multiplicity=2)
+    boxes = []
+    for cell in (np.eye(3) * 12.0, np.eye(3) * 30.0, [[12.0, 0, 0], [3.0, 12.0, 0], [0, 2.0, 13.0]]):
+        box = free.copy()
+        box.set_cell(cell)
+        box.set_pbc(True)
+        boxes.append(box)
+    override = boxes[0].copy()
+    override.info.update(k_grid=np.ones((24, 24, 24)), k_smearing=np.array([1.5]))
+    pair = boxes[0] + Atoms('He', positions=[[6.0, 6.0, 6.0]])
+
+    def results(atoms, calc):
+        atoms = atoms.copy()
+        atoms.calc = calc
+        return atoms.get_potential_energy(), atoms.get_forces()
+
+    structures = [free, boxes[0], boxes[1], ion, boxes[2], override, pair]
+    fresh = [results(atoms, copy.copy(unused)) for atoms in structures]
+    reused = copy.copy(unused)
+    for i in (0, 1, 2, 3, 4, 5, 6, 1, 0):
+        e, f = results(structures[i], reused)
+        e_fresh, f_fresh = fresh[i]
+        assert e == pytest.approx(e_fresh, rel=1e-12, abs=1e-10)
+        npt.assert_allclose(f, f_fresh, rtol=0, atol=1e-9)
+
+
+def test_changed_kspace_settings_are_used():
+    """In an unchanged cell, for which the grid and the smearing are kept."""
+    from so3lr import So3lrCalculator
+    atoms = read(pathlib.Path(__file__).parent / 'test_data' / 'water_64.xyz')
+    calc = So3lrCalculator(model='so3lr-tauri-s-2606', precision='float64', lr_cutoff=4.6,
+                           kspace_electrostatics='pme', kspace_smearing=1.5, kspace_spacing=1.5)
+    cell = np.array(atoms.get_cell()).T
+    before = calc._k_grid(cell)
+    assert calc._k_grid(cell) is before
+    calc.kspace_smearing, calc.kspace_spacing = 1.0, 0.7
+    after = calc._k_grid(cell)
+    assert after['k_smearing'].tolist() == [1.0]
+    assert after['k_grid'].shape > before['k_grid'].shape
 
 
 def test_ase_calculator_rejects_stress_on_non_periodic_atoms():
