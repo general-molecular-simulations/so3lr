@@ -358,7 +358,8 @@ class So3lrEngine:
             from so3lr import So3lrCalculator
             self._calc = So3lrCalculator(model=self.model, lr_cutoff=self.lr_cutoff,
                                          dispersion_energy_cutoff_lr_damping=self.dispersion_damping,
-                                         neighbor_backend="exact", precision=self.precision, **self._kspace)
+                                         neighbor_backend="exact", precision=self.precision,
+                                         matmul_precision=self.matmul_precision, **self._kspace)
         atoms = self._ase_atoms(positions, box)
         atoms.calc = self._calc
         return float(atoms.get_potential_energy()), np.asarray(atoms.get_forces(), np.float64)

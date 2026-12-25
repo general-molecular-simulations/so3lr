@@ -84,6 +84,33 @@ def exact_pairs(atoms, cutoff):
     return sorted(zip(*ase_neighbor_list('ij', atoms, cutoff)))
 
 
+@pytest.mark.parametrize('side, new_side', [(10.0, 10.8), (10.8, 10.0), (7.0, 6.4), (6.4, 7.0)])
+def test_new_cell_around_unmoved_atoms_updates_the_list(side, new_side):
+    """With a cell list (over 7.5 A) and without: the pairs across the boundary change although no
+    atom moves, and glp's update looks at the atoms' movement alone."""
+    atoms = Atoms('H120', positions=np.random.default_rng(0).random((120, 3)) * min(side, new_side),
+                  cell=[side] * 3, pbc=True)
+    calc = glp_calculator()
+    glp_pairs(calc, atoms)
+    atoms.set_cell([new_side] * 3, scale_atoms=False)
+    sr, lr = glp_pairs(calc, atoms)
+    assert sr == exact_pairs(atoms, CUTOFF)
+    assert lr == exact_pairs(atoms, LR_CUTOFF)
+
+
+def test_failed_allocation_is_not_reused():
+    """A second call after the error, as when a notebook cell is run again, must not get the
+    incomplete list. All atoms are in one cell, but glp counts the half written one box length
+    away in another and makes the cells too small."""
+    atoms = Atoms('H160', positions=np.random.default_rng(0).random((160, 3)) * 2.4,
+                  cell=[10.0] * 3, pbc=True)
+    atoms.positions[80:, 0] += 10.0
+    calc = glp_calculator()
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="neighbor_backend='exact'"):
+            glp_pairs(calc, atoms)
+
+
 def test_overfilled_cell_is_reallocated():
     box = _water_box()
     calc = glp_calculator()

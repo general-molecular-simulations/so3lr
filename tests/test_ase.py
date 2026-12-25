@@ -1,4 +1,5 @@
 import functools
+import jax
 import numpy as np
 import numpy.testing as npt
 import pathlib
@@ -372,6 +373,31 @@ def test_ase_calculator_reused_across_varying_atom_counts():
 
     assert np.isfinite(e_ch4)
     assert e_h2o_second == pytest.approx(e_h2o_first, rel=1e-12, abs=1e-12)
+
+
+@pytest.mark.parametrize('neighbor_backend', ['glp', 'exact'])
+def test_float32_products_are_full_float32(neighbor_backend):
+    """Outside this test session JAX may run float32 products in TF32 on GPU, which put periodic
+    distances off by up to 0.03 A. On CPU the forces cannot show it, so the precision the model
+    ran under is checked too."""
+    from so3lr import So3lrCalculator
+    atoms = read(pathlib.Path(__file__).parent / 'test_data' / 'water_64.xyz')
+    kwargs = dict(model='so3lr-tauri-s-2606', lr_cutoff=6.0, neighbor_backend=neighbor_backend)
+    reference = atoms.copy()
+    reference.calc = So3lrCalculator(precision='mixed', **kwargs)
+
+    calc = So3lrCalculator(precision='float32', **kwargs)
+    ran_under, calculate_fn = [], calc.calculate_fn
+
+    def recorded(system, neighbors):
+        ran_under.append(jax.config.jax_default_matmul_precision)
+        return calculate_fn(system, neighbors)
+    calc.calculate_fn = recorded
+    atoms.calc = calc
+    with jax.default_matmul_precision(None):      # JAX's own default, not conftest's 'highest'
+        forces = atoms.get_forces()
+    assert ran_under == ['highest']
+    npt.assert_allclose(forces, reference.get_forces(), rtol=0, atol=2e-3)
 
 
 def test_ase_calculator_rejects_stress_on_non_periodic_atoms():

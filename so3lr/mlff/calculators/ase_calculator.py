@@ -90,9 +90,8 @@ _INFO_STATE_KEYS = ('charge', 'multiplicity', 'spin', 'k_grid', 'k_smearing')
 class AseCalculatorSparse(Calculator):
     implemented_properties = ['energy', 'forces', 'stress', 'free_energy', 'hessian']
     calculate_stress = False
-    _glp_periodic = None
-    _glp_natoms = None
     _spin_key_note = ''
+    matmul_precision = 'highest'
 
     @classmethod
     def create_from_workdir(
@@ -121,6 +120,7 @@ class AseCalculatorSparse(Calculator):
             charge_equilibration_total_charge: Optional[float] = None,
             neighbor_backend: str = 'auto',
             precision: Optional[str] = None,
+            matmul_precision: str = 'highest',
             **kwargs
     ):
         # before the model loads; the older default: a float64 model
@@ -184,6 +184,7 @@ class AseCalculatorSparse(Calculator):
                    kspace_spacing=kspace_spacing,
                    neighbor_backend=neighbor_backend,
                    precision=precision,
+                   matmul_precision=matmul_precision,
                    )
 
     def __init__(
@@ -204,6 +205,7 @@ class AseCalculatorSparse(Calculator):
             kspace_spacing: Optional[float] = None,
             neighbor_backend: str = 'auto',
             precision: Optional[str] = None,
+            matmul_precision: str = 'highest',
             *args,
             **kwargs
     ):
@@ -223,10 +225,15 @@ class AseCalculatorSparse(Calculator):
         precision: the run's, as in so3lr's MD: float32 or float64 throughout, or mixed, a float32
         model whose positions, displacements, energy sum and results are float64
         (calculator_precision, which also reads dtype, the model's).
+
+        matmul_precision: what float32 matrix products run in, as in so3lr's MD. 'highest' is full
+        float32; JAX's 'default' may use TF32 on GPU, which is faster but rounds the products of the
+        cell and the positions too: in a float32 run periodic distances are off by up to 0.03 A.
         """
         if neighbor_backend not in ('auto', 'glp', 'exact'):
             raise ValueError(f"neighbor_backend must be 'auto', 'glp' or 'exact', got {neighbor_backend!r}.")
         self.neighbor_backend = neighbor_backend
+        self.matmul_precision = matmul_precision
         self._exact_nb = None
         self._exact_nb_natoms = None
         self._large_box_reported = False
@@ -356,7 +363,7 @@ class AseCalculatorSparse(Calculator):
         self.calculate_stress = calculate_stress
         self.neighbors = None
         self.spatial_partitioning = None
-        self._glp_periodic = None   # whether glp's list was allocated with a cell
+        self._glp_cell = None   # the cell of glp's list; None in free space
         self._glp_natoms = None
         self.capacity_multiplier = capacity_multiplier
         self.buffer_size_multiplier = buffer_size_multiplier
@@ -528,12 +535,14 @@ class AseCalculatorSparse(Calculator):
             # edges of a pbc=False molecule that carries a bounding box.
             system = system._replace(cell=None)
 
-        if pbc_periodic and self._use_exact(atoms):
-            neighbors = self._exact_neighbors(atoms)
-        else:
-            neighbors = self._glp_neighbors(system, cell)
+        with jax.default_matmul_precision(self.matmul_precision):
+            if pbc_periodic and self._use_exact(atoms):
+                neighbors = self._exact_neighbors(atoms)
+            else:
+                neighbors = self._glp_neighbors(system, cell)
 
-        output = self.calculate_fn(system, neighbors)
+            output = self.calculate_fn(system, neighbors)
+
         def _to_numpy(x):
             arr = np.array(x, self.dtype)
             return arr.item() if arr.ndim == 0 else arr
@@ -546,20 +555,23 @@ class AseCalculatorSparse(Calculator):
         """glp's minimum-image neighbour list, (re)allocated when it is incomplete, the
         atom count changes, or the structure goes between free space and a box (glp's
         update keeps the periodicity of the allocation: a list allocated without a cell
-        takes no periodic images)."""
+        takes no periodic images). glp's update looks at the atoms' movement alone, so a new
+        cell around unmoved atoms has to force it."""
         n_atoms = int(system.R.shape[0])
         if (
             self.spatial_partitioning is not None
-            and self._glp_periodic == (cell is not None)
+            and (self._glp_cell is None) == (cell is None)
             and self._glp_natoms == n_atoms
         ):
-            neighbors = self.spatial_partitioning.update_fn(system.R, self.neighbors, new_cell=cell)
+            cell_changed = cell is not None and not np.array_equal(cell, self._glp_cell)
+            neighbors = self.spatial_partitioning.update_fn(
+                system.R, self.neighbors, new_cell=cell, force_update=cell_changed)
             # On update glp folds an over-full or too-small cell list into overflow.
             if not neighbors.overflow:
-                self.neighbors = neighbors
+                self.neighbors, self._glp_cell = neighbors, cell
                 return neighbors
             logger.info('Re-allocating neighbours.')
-        self.neighbors, self.spatial_partitioning = neighbor_list(
+        neighbors, spatial_partitioning = neighbor_list(
             positions=system.R,
             cell=cell,
             cutoff=self.cutoff,
@@ -568,15 +580,16 @@ class AseCalculatorSparse(Calculator):
             buffer_size_multiplier=self.buffer_size_multiplier,
             lr_cutoff=self.lr_cutoff,
         )
-        self._glp_periodic = cell is not None
-        self._glp_natoms = n_atoms
         # On allocation it does not, so check the cell list here as well.
-        cell_list = self.neighbors.cell_list
-        if self.neighbors.overflow or (cell_list is not None and cell_list.reallocate):
+        cell_list = neighbors.cell_list
+        if neighbors.overflow or (cell_list is not None and cell_list.reallocate):
             raise RuntimeError(
                 'glp could not allocate a complete neighbour list (cell too small for the cutoffs, or a '
                 "cell over-full at allocation). Use neighbor_backend='exact'.")
-        return self.neighbors
+        # Kept only when complete: the next call would reuse it as it is if no atom moves.
+        self.neighbors, self.spatial_partitioning = neighbors, spatial_partitioning
+        self._glp_cell, self._glp_natoms = cell, n_atoms
+        return neighbors
 
     # ------------------------------------------------------------------ exact PBC
     def _long_range_cutoff(self):
