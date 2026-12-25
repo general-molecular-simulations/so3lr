@@ -90,8 +90,6 @@ _INFO_STATE_KEYS = ('charge', 'multiplicity', 'spin', 'k_grid', 'k_smearing')
 class AseCalculatorSparse(Calculator):
     implemented_properties = ['energy', 'forces', 'stress', 'free_energy', 'hessian']
     calculate_stress = False
-    _glp_cell = None
-    _glp_natoms = None
     _spin_key_note = ''
     matmul_precision = 'highest'
 
@@ -565,15 +563,15 @@ class AseCalculatorSparse(Calculator):
             and (self._glp_cell is None) == (cell is None)
             and self._glp_natoms == n_atoms
         ):
-            new_cell = cell is not None and not np.array_equal(cell, self._glp_cell)
+            cell_changed = cell is not None and not np.array_equal(cell, self._glp_cell)
             neighbors = self.spatial_partitioning.update_fn(
-                system.R, self.neighbors, new_cell=cell, force_update=new_cell)
+                system.R, self.neighbors, new_cell=cell, force_update=cell_changed)
             # On update glp folds an over-full or too-small cell list into overflow.
             if not neighbors.overflow:
                 self.neighbors, self._glp_cell = neighbors, cell
                 return neighbors
             logger.info('Re-allocating neighbours.')
-        self.neighbors, self.spatial_partitioning = neighbor_list(
+        neighbors, spatial_partitioning = neighbor_list(
             positions=system.R,
             cell=cell,
             cutoff=self.cutoff,
@@ -582,15 +580,16 @@ class AseCalculatorSparse(Calculator):
             buffer_size_multiplier=self.buffer_size_multiplier,
             lr_cutoff=self.lr_cutoff,
         )
-        self._glp_cell = cell
-        self._glp_natoms = n_atoms
         # On allocation it does not, so check the cell list here as well.
-        cell_list = self.neighbors.cell_list
-        if self.neighbors.overflow or (cell_list is not None and cell_list.reallocate):
+        cell_list = neighbors.cell_list
+        if neighbors.overflow or (cell_list is not None and cell_list.reallocate):
             raise RuntimeError(
                 'glp could not allocate a complete neighbour list (cell too small for the cutoffs, or a '
                 "cell over-full at allocation). Use neighbor_backend='exact'.")
-        return self.neighbors
+        # Kept only when complete: the next call would reuse it as it is if no atom moves.
+        self.neighbors, self.spatial_partitioning = neighbors, spatial_partitioning
+        self._glp_cell, self._glp_natoms = cell, n_atoms
+        return neighbors
 
     # ------------------------------------------------------------------ exact PBC
     def _long_range_cutoff(self):

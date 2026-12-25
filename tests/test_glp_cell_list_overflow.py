@@ -98,6 +98,19 @@ def test_new_cell_around_unmoved_atoms_updates_the_list(side, new_side):
     assert lr == exact_pairs(atoms, LR_CUTOFF)
 
 
+def test_failed_allocation_is_not_reused():
+    """A second call after the error, as when a notebook cell is run again, must not get the
+    incomplete list. All atoms are in one cell, but glp counts the half written one box length
+    away in another and makes the cells too small."""
+    atoms = Atoms('H160', positions=np.random.default_rng(0).random((160, 3)) * 2.4,
+                  cell=[10.0] * 3, pbc=True)
+    atoms.positions[80:, 0] += 10.0
+    calc = glp_calculator()
+    for _ in range(2):
+        with pytest.raises(RuntimeError, match="neighbor_backend='exact'"):
+            glp_pairs(calc, atoms)
+
+
 def test_overfilled_cell_is_reallocated():
     box = _water_box()
     calc = glp_calculator()
