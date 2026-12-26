@@ -2,8 +2,9 @@
 what earlier ones compiled. (Not `so3lr eval`: each structure it reads would add its own.)
 
 On by default, in ~/.cache/so3lr/xla (``$XDG_CACHE_HOME``), at most ``MAX_BYTES``.
-``SO3LR_COMPILE_CACHE=<dir>`` puts it elsewhere and ``SO3LR_COMPILE_CACHE=0`` turns it off. A
-cache of the user's own (``JAX_COMPILATION_CACHE_DIR``, ``SO3LR_CPU_COMPILE_CACHE``) is left alone.
+``SO3LR_COMPILE_CACHE=<dir>`` puts it elsewhere and ``SO3LR_COMPILE_CACHE=0`` (or no, off, false)
+turns it off. A cache of the user's own (``JAX_COMPILATION_CACHE_DIR``,
+``SO3LR_CPU_COMPILE_CACHE``) is left alone.
 """
 import hashlib
 import os
@@ -60,9 +61,11 @@ def enable(environ=None):
     Returns its directory, or None where it stays off."""
     environ = os.environ if environ is None else environ
     choice = environ.get('SO3LR_COMPILE_CACHE', '').strip()
-    if choice == '0' or environ.get('JAX_COMPILATION_CACHE_DIR') or environ.get('SO3LR_CPU_COMPILE_CACHE'):
+    if (choice.lower() in ('0', 'false', 'no', 'off') or environ.get('JAX_COMPILATION_CACHE_DIR')
+            or environ.get('SO3LR_CPU_COMPILE_CACHE')):
         return None
-    root = cache_path(environ, 'xla') if choice in ('', '1') else Path(choice).expanduser()
+    default = choice.lower() in ('', '1', 'true', 'yes', 'on')
+    root = cache_path(environ, 'xla') if default else Path(choice).expanduser()
     path = root / f'so3lr-{hashlib.sha256(_cpu().encode()).hexdigest()[:12]}'
     try:
         path.mkdir(parents=True, exist_ok=True)

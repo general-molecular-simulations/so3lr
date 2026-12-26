@@ -20,7 +20,7 @@ def _entry(root, name, size, used):
     return path
 
 
-@pytest.mark.parametrize('choice', [{}, {'SO3LR_COMPILE_CACHE': '1'}])
+@pytest.mark.parametrize('choice', [{}, {'SO3LR_COMPILE_CACHE': '1'}, {'SO3LR_COMPILE_CACHE': 'on'}])
 def test_on_by_default_under_the_cache_directory(tmp_path, choice):
     env = {'XDG_CACHE_HOME': str(tmp_path), **choice}
     path = compile_cache.enable(env)
@@ -47,6 +47,8 @@ def test_a_folder_for_each_number_of_cpus(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize('env', [
     {'SO3LR_COMPILE_CACHE': '0'},
+    {'SO3LR_COMPILE_CACHE': 'off'},
+    {'SO3LR_COMPILE_CACHE': 'False'},
     {'JAX_COMPILATION_CACHE_DIR': '/theirs'},
     {'SO3LR_CPU_COMPILE_CACHE': '/theirs'},
 ])
