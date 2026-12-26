@@ -18,14 +18,18 @@ OWN = 'so3lr-' + '[0-9a-f]' * 12    # the folders enable makes: other programs' 
 
 
 def _cpu():
-    """The CPU's model and features: programs for the CPU run on its kind alone, and the
-    machines of a cluster share a home directory."""
+    """The CPU's model and features, and how many CPUs this process may use. JAX's keys hold none of
+    it, and the machines of a cluster share a home directory: programs for the CPU run on its kind
+    alone, and with their loops split for the CPUs they were compiled on (MD from programs
+    compiled on 1 CPU was up to 1.7x slower on 32)."""
+    cpus = len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else os.cpu_count()
     try:
         first = Path('/proc/cpuinfo').read_text().split('\n\n')[0]
     except OSError:
-        return platform.machine()
-    return '\n'.join(line for line in first.splitlines()
-                     if line.split(':')[0].strip() in ('model name', 'flags', 'CPU part', 'Features'))
+        first = ''
+    return '\n'.join([platform.machine(), str(cpus)] + [
+        line for line in first.splitlines()
+        if line.split(':')[0].strip() in ('model name', 'flags', 'CPU part', 'Features')])
 
 
 def prune(root, max_bytes=MAX_BYTES):

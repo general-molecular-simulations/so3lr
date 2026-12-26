@@ -35,6 +35,16 @@ def test_elsewhere_on_request(tmp_path):
     assert path.is_dir() and path.parent == tmp_path / 'mine'
 
 
+def test_a_folder_for_each_number_of_cpus(tmp_path, monkeypatch):
+    """JAX would take a program compiled on 1 CPU for a run on 32, where it is slower."""
+    env = {'XDG_CACHE_HOME': str(tmp_path)}
+    paths = []
+    for cpus in (1, 32, 32):
+        monkeypatch.setattr(os, 'sched_getaffinity', lambda pid, cpus=cpus: set(range(cpus)), raising=False)
+        paths.append(compile_cache.enable(dict(env)))
+    assert paths[0] != paths[1] == paths[2]
+
+
 @pytest.mark.parametrize('env', [
     {'SO3LR_COMPILE_CACHE': '0'},
     {'JAX_COMPILATION_CACHE_DIR': '/theirs'},
