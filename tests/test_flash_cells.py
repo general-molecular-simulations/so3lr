@@ -329,6 +329,40 @@ def test_cpu_engine_refuses_a_tilted_cell(tmp_path):
     assert check.cpu_structure_problem(dict(ensemble="nvt"), atoms, 4.5) is None
 
 
+@pytest.mark.parametrize("to_tilted", [True, False], ids=["to tilted", "to orthorhombic"])
+def test_failed_kernel_build_leaves_the_engine_as_it_was(to_tilted, monkeypatch):
+    """The first box of the other kind builds other CUDA kernels. Where that fails (a full disk) or is
+    interrupted (Ctrl-C), the engine and its kernels stay as they were and the same box again builds
+    them: the kernels for boxes of one kind never run on the other."""
+    from so3lr.flash import cuda
+    fails = {}
+
+    def prefix(kernels, tilted):
+        if kernels in fails:
+            raise fails.pop(kernels)
+        return f"{kernels}, {'tilted' if tilted else 'orthorhombic'}"
+    monkeypatch.setattr(cuda, "ffi_prefix", lambda var, prec, qk16, tilted: prefix("all", tilted))
+    monkeypatch.setattr(cuda, "layer0_prefix", lambda var, elements, tilted: prefix("layer 0", tilted))
+    monkeypatch.setattr(cuda.CudaKernels, "replan", lambda self: None)
+    cells = [np.eye(3) * 26.0, C.box_matrix([28.0, 29.0, 30.0, 13.0, 6.0, 5.0]) @ _rotation(3).T]
+    old, new = cells if to_tilted else cells[::-1]
+    eng = E.FlashSO3LR(*_params("float32"), np.full(300, 8), old, kernels="pallas", layer0_tables=True, **PME)
+    ck = eng.cuda_kernels = cuda.CudaKernels.__new__(cuda.CudaKernels)
+    vars(ck).update(eng=eng, variant=None, precision="strict", use_qk16=False, _chunk=32)
+    ck.use_box(eng.tilted)
+    was = {**vars(eng), **vars(ck)}
+    for kernels, error in (("all", cuda.BuildError), ("all", KeyboardInterrupt), ("layer 0", KeyboardInterrupt)):
+        fails[kernels] = error
+        with pytest.raises(error):
+            eng.set_box(new, exact_mesh=True)
+        now = {**vars(eng), **vars(ck)}
+        assert now.keys() == was.keys() and [k for k in now if now[k] is not was[k]] == []
+    eng.set_box(new, exact_mesh=True)
+    kind = "tilted" if to_tilted else "orthorhombic"
+    assert (ck.prefix, ck.l0_prefix) == (f"all, {kind}", f"layer 0, {kind}")
+    assert eng.tilted == ck.tilted == to_tilted and eng.builds == was["builds"] + 1
+
+
 def test_long_range_walk_reads_within_its_tables(monkeypatch):
     """The Pallas long range (engine._lr_kernel) run by numpy, in a long cell with the largest tilts,
     where a row's range of cells may lie past the row: it finds every partner and reads nothing past

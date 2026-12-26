@@ -917,13 +917,15 @@ class CudaKernels:
         system's elements, do not build or load, layer 0 runs on the Pallas ones (l0_prefix None)."""
         if tilted == self.tilted:
             return
-        self.tilted, self.l0_prefix = tilted, None
-        self.prefix = ffi_prefix(self.variant, self.precision, qk16=self.use_qk16, tilted=tilted)
+        prefix, l0_prefix = ffi_prefix(self.variant, self.precision, qk16=self.use_qk16, tilted=tilted), None
         if self.eng._l0 is not None:
             try:
-                self.l0_prefix = layer0_prefix(self.variant, self.eng._l0.TP, tilted)
+                l0_prefix = layer0_prefix(self.variant, self.eng._l0.TP, tilted)
             except (BuildError, OSError) as e:
                 logger.warning("Flash: layer 0's CUDA kernels not built (%s); Pallas ones", str(e).splitlines()[0][:160])
+        # together, and only once built: a build that fails or is interrupted is tried again at the
+        # next call, not taken for these boxes' kernels
+        self.tilted, self.prefix, self.l0_prefix = tilted, prefix, l0_prefix
 
     def _sides(self, L):
         """A box's three sides in float64, for the mesh's spread and gather: they take a tilted

@@ -2045,6 +2045,11 @@ class FlashSO3LR:
         if problem:
             raise ValueError(problem + (" (an atom far from the rest? free space takes a box around all of them)"
                                         if self.vacuum else ""))
+        meshes = check_pme_meshes(self._meshes(L))
+        if self.cuda_kernels is not None:
+            # may build kernels (minutes), so before anything changes: if that fails or is interrupted,
+            # the engine stays as it was, laid out for the box it had
+            self.cuda_kernels.use_box(len(L) == 6)
         self.L, self.L_lo = L, small
         self._rot, self._basis = frame
         self.box = jnp.asarray(L, jnp.float64 if jax.config.jax_enable_x64 else self.dtype)
@@ -2054,9 +2059,8 @@ class FlashSO3LR:
         # images as many as the density gives within the reach (more than n - 1 in a box
         # smaller than the reach)
         self.maxh = max(self.maxh, self.lr_scratch) if self.images else min(self.maxh, self.n)
-        self.mesh_el, self.mesh_disp = check_pme_meshes(self._meshes(L))
+        self.mesh_el, self.mesh_disp = meshes
         if self.cuda_kernels is not None:
-            self.cuda_kernels.use_box(self.tilted)
             self._plan_halo()
             self.cuda_kernels.replan()
 
