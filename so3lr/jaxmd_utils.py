@@ -86,15 +86,14 @@ def without_net_force(R, masses=None, *, weights=None):
 
 
 @partial(jax.custom_jvp, nondiff_argnums=(0,))
-def _call_full_float32(fn, args, closed_over):
-    with jax.default_matmul_precision('highest'):
-        return fn(*args, *closed_over)
+def _call_geometry(fn, *args):
+    return fn(*args)
 
 
-@_call_full_float32.defjvp
-def _call_full_float32_jvp(fn, primals, tangents):
+@_call_geometry.defjvp
+def _call_geometry_jvp(fn, primals, tangents):
     with jax.default_matmul_precision('highest'):
-        return jax.jvp(lambda args, closed_over: fn(*args, *closed_over), primals, tangents)
+        return jax.jvp(fn, primals, tangents)
 
 
 def _full_float32_geometry(fn):
@@ -104,9 +103,10 @@ def _full_float32_geometry(fn):
     def wrapped(*args, **kwargs):
         if jax.config.jax_default_matmul_precision is not None:  # the caller's choice
             return fn(*args, **kwargs)
-        with jax.default_matmul_precision('highest'):  # a custom_jvp function may not close over a traced box
-            converted, closed_over = jax.closure_convert(lambda *args: fn(*args, **kwargs), *args)
-        return _call_full_float32(converted, args, closed_over)
+        with jax.default_matmul_precision('highest'):
+            # what fn captures (a traced box) has to be an argument of a custom_jvp function
+            traced, captured = jax.closure_convert(partial(fn, **kwargs), *args)
+        return _call_geometry(traced, *args, *captured)
     return wrapped
 
 
