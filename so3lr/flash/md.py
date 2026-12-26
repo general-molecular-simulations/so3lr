@@ -740,8 +740,8 @@ def _setup_constraints(s, cmode, mc, atoms, geo, position, state, bx, ef, start,
     max_start_err = max(10.0 * cons.tol, 1e-6)
     if not float(err) <= max_start_err:
         raise RuntimeError(f"Constraints: the starting positions could not be put on the constraints "
-                           f"(relative error {float(err):.2e}): check the structure (hydrogens within "
-                           f"{C.H_BOND_CUTOFF} A of their heavy atom)")
+                           f"(relative error {float(err):.2e}): check the structure's bonds to "
+                           f"hydrogen")
     if move > 1e-9:
         start = ef(R_p)
         if state is None:
@@ -898,6 +898,10 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
     start = position if state is None else (state.position * box if frac else state.position)
     state, atoms = set_run_masses(s, atoms, input_atoms.get_masses(), geo, state, np.asarray(start),
                                   None if vacuum else np.asarray(box, np.float64), restart)
+
+    if mc:          # before anything compiles (_setup_constraints finds the bonds the run uses)
+        C.refuse_frameworks(C.Topology(atoms.get_atomic_numbers(), np.asarray(start, np.float64),
+                                       np.asarray(box, np.float64)))
 
     # the engine and its first evaluation, where the run starts: a failure up to here (a
     # kernel that does not compile on this GPU, too little memory) has written nothing

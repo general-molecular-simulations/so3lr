@@ -162,6 +162,59 @@ def test_topology_and_degrees_of_freedom():
     assert none.n_constraints == 0 and not none.groups and none.dof() == 573
 
 
+def test_s_h_bonds_are_constrained(caplog):
+    """An S-H bond (1.34 A) is found and held at the starting structure's length, with a warning."""
+    import ase
+    from ase.build import molecule
+    atoms = molecule("CH3SH")
+    atoms = ase.Atoms(atoms.numbers, atoms.positions + 6.0, cell=[12.0] * 3, pbc=True)
+    s, = np.flatnonzero(atoms.numbers == 16)
+    with caplog.at_level("WARNING", logger="SO3LR"):
+        cons, topo = _constraints(atoms, "h_bonds")
+    h, = topo.hydrogens[s]
+    assert cons.n_constraints == 4 and topo.n_molecules == 1 and not len(topo.loose_h)
+    assert cons.lengths_used["S-H"] == pytest.approx(atoms.get_distance(s, h)) and atoms.get_distance(s, h) > 1.3
+    assert "no table length for S-H" in caplog.text and "left free" not in cons.describe()
+
+
+def _chain(units, turns=1):
+    """A zigzag of carbons 1.33 A apart along x, ``units`` pairs per box length, that closes on its
+    own periodic image after ``turns`` box lengths (2: a helix, its two strands 6 A apart)."""
+    import ase
+    k = np.arange(2 * units * turns)
+    angle = 2 * np.pi * k / len(k)
+    yz = 10.0 + np.stack([0.2 * (-1.0) ** k, 0.0 * k], 1)
+    if turns > 1:
+        yz += 3.0 * np.stack([np.cos(angle), np.sin(angle)], 1)
+    dx = np.sqrt(1.33 ** 2 - ((np.roll(yz, -1, axis=0) - yz) ** 2).sum(1))      # equal steps
+    x, Lx = np.cumsum(dx) - dx, dx.sum() / turns
+    return ase.Atoms("C" * len(k), positions=np.column_stack([x % Lx, yz]), cell=[Lx, 30.0, 30.0], pbc=True)
+
+
+def test_frameworks_are_found_and_refused_by_the_mc_barostat():
+    """Molecules bonded to their own periodic image: a volume move of rigid molecules would stretch
+    their bonds across the box, so the Monte Carlo barostat refuses them."""
+    from ase.build import bulk
+    diamond = bulk("C", "diamond", a=3.567, cubic=True)
+    # down to a cell whose atoms bond to several images of one another, and a chain that crosses
+    # the box twice before it closes
+    for atoms in (diamond.repeat(3), diamond, _chain(6), _chain(1), _chain(12, turns=2)):
+        topo = C.Topology(atoms.numbers, atoms.positions, np.diag(atoms.cell[:]))
+        assert topo.n_molecules == 1 and topo.frameworks.tolist() == [0], atoms
+        with pytest.raises(ValueError, match="bonded to their own periodic image"):
+            C.Molecules(topo, atoms.get_masses(), jnp.float64)
+    assert len(topo.heavy_bonds) == len(atoms)          # (the strands of the last one do not touch)
+    # molecules across the boundary, and a chain that ends, are not
+    benzoic = _benzoic()
+    benzoic.positions += 12.0
+    benzoic.wrap()
+    cut = _chain(6)
+    del cut[[3, 4]]
+    for atoms in (benzoic, _water64(), cut):
+        topo = C.Topology(atoms.numbers, atoms.positions, np.diag(atoms.cell[:]))
+        assert not len(topo.frameworks)
+
+
 def test_settings_normalisation():
     from so3lr.md_settings_validation import flash_only_md, normalize_constraints, normalize_npt_barostat
     assert normalize_constraints(None) == normalize_constraints("none") == normalize_constraints(False) == "none"
@@ -607,6 +660,40 @@ def test_md_driver_constrains_a_flexible_restart(tmp_path, monkeypatch):
     assert int(_final(d2)["thermostat_degrees_of_freedom"]) == 576
 
 
+def test_a_constrained_restart_continues_flexible_on_the_standard_engine(tmp_path, monkeypatch):
+    """The neighbour-list engine's thermostat counts 3N again (with the constrained run's 381 of 576
+    it held 198 K instead of 300 K): without forces it scales the momenta to the target."""
+    from types import SimpleNamespace
+    from jax_md import partition
+    from so3lr.cli import so3lr_md
+    from so3lr.cli.so3lr_cli import YAML_DEFAULTS
+    d, _ = _md(tmp_path, "rigid", monkeypatch, _water64(), md_cycles=1)
+    saved = _final(d)
+    assert int(saved["thermostat_degrees_of_freedom"]) == 381
+    monkeypatch.setattr(so3lr_md, "load_model", lambda *a, **k: SimpleNamespace(cutoff=4.5, lr_cutoff=10.0))
+    monkeypatch.setattr(so3lr_md, "nbrs_cutoff", lambda pot: 4.5)
+
+    def no_forces(**kw):
+        neighbors = partition.neighbor_list(
+            kw["displacement"], kw["box"], r_cutoff=4.5, dr_threshold=0.0,
+            fractional_coordinates=kw["fractional_coordinates"],
+            format=partition.NeighborListFormat.Sparse, disable_cell_list=True)
+        return neighbors, neighbors, lambda R, **k: jnp.sum(R * 0.0)
+    monkeypatch.setattr(so3lr_md, "process_model", no_forces)
+    so3lr_md.perform_md(dict(
+        YAML_DEFAULTS, input_file=str(DATA / "water_64.xyz"), output_file=str(d / "flex.extxyz"),
+        output_format="extxyz", ensemble="nvt", md_T=300.0, md_dt=0.002, md_cycles=40, md_steps=50, save_buffer=40,
+        lr_cutoff=10.0, precision="mixed", restart_load_path=str(d / "r.npz"), restart_save_path=str(d / "flex.npz")),
+        restart=True)
+    z = np.load(d / "flex.npz")
+    assert int(z["thermostat_degrees_of_freedom"]) == 576
+    from ase.io import read as read_frames
+    T = [f.get_kinetic_energy() * 2 / (576 * units.metal_unit_system()["temperature"])
+         for f in read_frames(d / "flex.extxyz", ":")]
+    assert len(T) == 40
+    assert np.mean(T[10:]) == pytest.approx(300.0, rel=0.05)
+
+
 def test_md_driver_flexible_mc_barostat_and_mtk_restart(tmp_path, monkeypatch):
     """npt_barostat mc without constraints runs (3N - 3 degrees of freedom), and a restart
     from the MTK barostat's file into the MC barostat re-initialises the barostat."""
@@ -617,6 +704,14 @@ def test_md_driver_flexible_mc_barostat_and_mtk_restart(tmp_path, monkeypatch):
     assert "saved with the mtk barostat; loading into the mc barostat" in log
     assert "volume moves accepted" in log
     assert str(_final(d1)["npt_barostat"]) == "mc"
+
+
+def test_md_driver_refuses_the_mc_barostat_for_a_framework_before_it_starts(tmp_path, monkeypatch):
+    from ase.build import bulk
+    atoms = bulk("C", "diamond", a=3.567, cubic=True).repeat(4)
+    monkeypatch.setattr(_ToyEngine, "__init__", lambda *a, **k: pytest.fail("an engine was built"))
+    with pytest.raises(ValueError, match="bonded to their own periodic image"):
+        _md(tmp_path, "mof", monkeypatch, atoms, constraints="none", ensemble="npt", md_P=1.0, npt_barostat="mc")
 
 
 # ---- the CLI flags ------------------------------------------------------------------
@@ -1040,7 +1135,7 @@ def test_md_driver_respa_with_skin_constraints_and_restart(tmp_path, monkeypatch
     - 2 + 2 restarted cycles reproduce 4 continuous cycles to <1e-9."""
     atoms = _water64()
     if extra.get("constraints") == "none":
-        atoms.set_momenta(None)  # start at 300 K so flexible O-H stays within H_BOND_CUTOFF across restart
+        atoms.set_momenta(None)  # start at 300 K so every flexible water is still found at the restart
     factory = lambda a, kp: _RespaSkinToyEngine(a, reference=atoms)                      # noqa: E731
     cfg = dict(ensemble=ensemble, respa_lr=2, verlet_skin=0.8, md_cycles=4, md_steps=8)
     cfg.update(extra)

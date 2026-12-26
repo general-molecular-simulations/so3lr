@@ -10,8 +10,9 @@ that every constrained bond length stays constant. Neither position nor velocity
 use a dynamic ``while_loop``, so XLA fuses each projection without device-host synchronization.
 
 Topology. SO3LR has none, so it is found once at the start: each hydrogen is bonded to its
-nearest heavy atom within ``H_BOND_CUTOFF``; a water is an oxygen with exactly two such
-hydrogens and no other covalent neighbour. ``h_bonds`` constrains every X-H bond (water O-H
+nearest heavy atom within the sum of their covalent radii + 0.4 A (``so3lr.bonds``, as for
+hydrogen mass repartitioning); a water is an oxygen with exactly two hydrogens, both within
+1.3 A, and no other covalent neighbour. ``h_bonds`` constrains every X-H bond (water O-H
 too, its angle stays flexible), ``water`` makes the waters rigid (O-H, O-H and H-H) and leaves
 everything else flexible, ``h_bonds_water`` does both. The constraints of one heavy atom and its
 hydrogens (or of one water) form a cluster that shares no atom with any other, so every cluster
@@ -36,7 +37,9 @@ Ferguson 1995; Aqvist et al. 2004, as OpenMM's MonteCarloBarostat) on top of the
 Nose-Hoover step: every ``mc_barostat_interval`` steps a random volume change scales the box and
 every molecule's centre of mass (molecules translate rigidly, so constraints are kept), and is
 accepted with min(1, exp(-(dU + P dV - N_mol kT ln(V'/V)) / kT)). The largest volume change
-adapts to keep the acceptance between 25 and 75 %.
+adapts to keep the acceptance between 25 and 75 %. A structure bonded to its own periodic image
+(a framework, a covalent crystal, an infinite chain) is refused (``Molecules``): moving it as one
+rigid molecule would stretch only its bonds across the box.
 
 Proton transfer is impossible with X-H constraints (the bond cannot break).
 
@@ -70,8 +73,6 @@ from .respa import (
 
 logger = logging.getLogger("SO3LR")
 
-# a hydrogen is bonded to its nearest heavy atom closer than this (A)
-H_BOND_CUTOFF = 1.3
 # relative tolerance on |r|^2 - d^2, and unrolled M-SHAKE iteration counts (quadratic convergence)
 TOLERANCE = {np.dtype(np.float64): 1e-10, np.dtype(np.float32): 1e-6}
 MSHAKE_ITERATIONS = {np.dtype(np.float64): 8, np.dtype(np.float32): 5}
@@ -127,8 +128,7 @@ class Topology:
         self.n, self.numbers = len(numbers), numbers
         self.box = None if box is None else np.asarray(box, np.float64).reshape(-1)[:3]
         bonds = Bonds(numbers, positions, self.box)
-        self.heavy_bonds, self.waters = bonds.heavy_bonds, bonds.waters
-        self.h_parent = np.where(bonds.h_distance < H_BOND_CUTOFF, bonds.h_parent, -1)
+        self.heavy_bonds, self.waters, self.h_parent = bonds.heavy_bonds, bonds.waters, bonds.h_parent
         self.loose_h = np.flatnonzero((numbers == 1) & (self.h_parent < 0))
         h = np.flatnonzero(self.h_parent >= 0)
         x = self.h_parent[h]
@@ -148,6 +148,15 @@ class Topology:
         adj = coo_matrix((np.ones(len(a)), (a, b)), shape=(self.n + 1, self.n + 1)).tocsr()
         parent = breadth_first_order(adj, self.n, directed=False)[1][:self.n]
         self.parent = np.where(parent == self.n, np.arange(self.n), parent)
+        # the first atom of each molecule bonded to its own periodic image: a molecule unwrapped along its
+        # tree has every bond's vector, except where a closed path of bonds crosses the box
+        R = np.asarray(positions, np.float64).reshape(self.n, 3)
+        U, anc = _min_image(R - R[self.parent], self.box), self.parent
+        while np.any(anc[anc] != anc):
+            U, anc = U + U[anc], anc[anc]
+        i, j, v = bonds.image_bonds
+        crossing = np.abs(U[j] - U[i] - v).max(axis=1, initial=0.0) > 0.1
+        self.frameworks = roots[np.unique(self.molecule[i[crossing]])]
 
 
 class _Group:
@@ -345,7 +354,7 @@ class Constraints:
                     continue
                 if len(hs) > 4:
                     raise ValueError(f"constraints: atom {x} ({chemical_symbols[numbers[x]]}) has {len(hs)} "
-                                     f"hydrogens within {H_BOND_CUTOFF} A; at most 4 are supported")
+                                     f"bonded hydrogens; at most 4 are supported")
                 by_n.setdefault(len(hs), []).append([x] + hs)
             for n_h, clusters in sorted(by_n.items()):
                 clusters = np.asarray(clusters, np.int64)
@@ -394,7 +403,7 @@ class Constraints:
         return (f"Constraints: {self.mode}: {self.n_constraints} constraints in "
                 f"{'; '.join(parts) or 'no clusters'}; lengths (A) {lengths or '-'}{note}; "
                 f"degrees of freedom {self.dof()} (3N - {self.n_constraints} - 3)"
-                + (f"; {loose} hydrogens with no heavy atom within {H_BOND_CUTOFF} A left free" if loose else ""))
+                + (f"; {loose} hydrogens not bonded to a heavy atom left free" if loose else ""))
 
     # ---- geometry -------------------------------------------------------------------
     def vectors(self, R, box):
@@ -582,12 +591,24 @@ class MCNPTState:
         return jdc.replace(self, **kwargs)
 
 
+def refuse_frameworks(topology):
+    """ValueError where a molecule is bonded to its own periodic image (``Topology.frameworks``)."""
+    if len(topology.frameworks):
+        raise ValueError(
+            f"the Monte Carlo barostat cannot run this structure: {len(topology.frameworks)} of its "
+            f"{topology.n_molecules} molecules are bonded to their own periodic image (a framework, a covalent "
+            f"crystal or an infinite chain; e.g. the one of atom {topology.frameworks[0]}). Its volume moves shift "
+            f"whole molecules, which would stretch only the bonds across the box. Run npt with npt_barostat mtk and "
+            f"no constraints, or constraints at fixed volume (nvt).")
+
+
 class Molecules:
     """Rigid translation of every molecule (MC volume moves): each atom unwrapped across the box
     along its molecule's bond tree (pointer jumping), molecule centres of mass scaled with the
-    box."""
+    box. ValueError for a structure bonded to its own periodic image, which no such move scales."""
 
     def __init__(self, topology, masses, dtype):
+        refuse_frameworks(topology)
         self.n_molecules = int(topology.n_molecules)
         self.mol = jnp.asarray(topology.molecule, jnp.int32)
         self.parent = jnp.asarray(topology.parent, jnp.int32)

@@ -1874,6 +1874,18 @@ def sync_thermostat_to_mobile(
     return state
 
 
+def free_thermostat(state):
+    """A restarted state whose thermostat counts every atom's 3 degrees of freedom: a checkpoint of a
+    run with constraints (flash) or fixed atoms counts fewer, and continued without them the
+    thermostat would hold the temperature too low by that ratio."""
+    chain = getattr(state, 'chain', None) or getattr(state, 'thermostat', None)
+    dof = int(state.position.size)
+    if chain is None or int(chain.degrees_of_freedom) == dof:
+        return state
+    logger.info(f"Thermostat degrees of freedom {int(chain.degrees_of_freedom)} -> {dof}")
+    return sync_thermostat_to_mobile(state, dof)
+
+
 def wrap_energy_fn_with_frozen_atoms(
     energy_fn: Callable,
     mobile_mask: jnp.ndarray,
@@ -2345,6 +2357,8 @@ def perform_md(
                 validate_npt_restart_coupling(state, box, npt_coupling)
             if com_free_restart:
                 state = remove_restart_com_motion(state)
+            if mobile_mask is None:
+                state = free_thermostat(state)
             position = state.position
         except RestartInNewEnsembleError as e:
             check_pysages_restart_ensemble(e, restart_pysages, ensemble)
