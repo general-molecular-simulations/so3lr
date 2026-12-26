@@ -121,8 +121,10 @@ def init_lora(params, rank: int, seed: int) -> Dict:
         r = min(rank, n_rows, n_cols)
         dtype = jnp.asarray(flat[path]).dtype
         key, sub = jax.random.split(key)
+        # float(): a numpy float64 scalar would make A, and with it the merged matrix, float64
+        # when x64 is on, as it is in every run with PySAGES installed.
         factors[path[1:] + ('lora_a',)] = (
-            jax.random.normal(sub, (*lead, n_rows, r), dtype=dtype) / np.sqrt(n_rows)
+            jax.random.normal(sub, (*lead, n_rows, r), dtype=dtype) / float(np.sqrt(n_rows))
         )
         factors[path[1:] + ('lora_b',)] = jnp.zeros((*lead, r, n_cols), dtype=dtype)
     return {**params, LORA_COLLECTION: traverse_util.unflatten_dict(factors)}

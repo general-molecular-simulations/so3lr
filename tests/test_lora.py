@@ -222,3 +222,14 @@ def test_a_merged_lora_model_stays_equivariant(tmp_path, x64):
     # and the update did change the model
     atoms.calc = So3lrCalculator(model=MODEL, dtype=np.float64)
     assert abs(atoms.get_potential_energy() - e) > 1e-3
+
+
+@pytest.mark.parametrize('dtype', [np.float32, np.float64])
+def test_lora_keeps_the_dtype_of_the_model_with_x64_on(dtype, x64):
+    """x64 is on in `so3lr finetune` whenever PySAGES is installed; the factors of a float32
+    model, and so the weights it saved, then came out float64."""
+    params = jax.tree_util.tree_map(lambda v: np.asarray(v, dtype), _load(MODEL)[0])
+    with_lora = lora_utils.init_lora(params, rank=8, seed=0)
+    merged = lora_utils.merge_lora(with_lora, scale=2.0)
+    for tree in (with_lora[lora_utils.LORA_COLLECTION], merged):
+        assert {v.dtype for v in jax.tree_util.tree_leaves(tree)} == {np.dtype(dtype)}
