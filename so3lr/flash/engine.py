@@ -1111,7 +1111,8 @@ def _lr_kernel(px, py, pz, z, q, a0r, c6r, alphas, c6tab, order, cell_start, cel
                 # branches as traced ints: where(c, 0, 1) with two literals is rewritten
                 # into boolean arithmetic that Pallas-Triton lowers as an i1 - i32 subtract
                 zero = lo * 0
-                c0 = jnp.where(part == 0, jnp.maximum(lo, zero),
+                # (a tilted cell's range may lie past the row's cells: capped, not to read past cell_start)
+                c0 = jnp.where(part == 0, jnp.minimum(jnp.maximum(lo, zero), zero + NX),
                                jnp.where(lo < 0, lo + NX, jnp.where(hi >= NX, zero, zero + 1)))
                 c1 = jnp.where(part == 0, jnp.minimum(hi, zero + NX - 1),
                                jnp.where(lo < 0, zero + NX - 1, jnp.where(hi >= NX, hi - NX, zero)))

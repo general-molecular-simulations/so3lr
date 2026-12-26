@@ -329,6 +329,65 @@ def test_cpu_engine_refuses_a_tilted_cell(tmp_path):
     assert check.cpu_structure_problem(dict(ensemble="nvt"), atoms, 4.5) is None
 
 
+def test_long_range_walk_reads_within_its_tables(monkeypatch):
+    """The Pallas long range (engine._lr_kernel) run by numpy, in a long cell with the largest tilts,
+    where a row's range of cells may lie past the row: it finds every partner and reads nothing past
+    the end of a table (which on a GPU goes unnoticed)."""
+    from types import SimpleNamespace
+
+    class At:
+        def __init__(self, table):
+            self.table = table
+
+        def __getitem__(self, i):
+            return self.table, i if isinstance(i, tuple) else (i,)
+
+    class Table(np.ndarray):
+        at = property(At)
+
+    def load(ref, mask, other):
+        return np.where(mask, ref[0][tuple(np.where(mask, i, 0) for i in ref[1])], other)
+
+    def store(ref, values, mask):
+        ref[0][tuple(np.broadcast_to(i, mask.shape)[mask] for i in ref[1])] = values[mask]
+
+    def fori_loop(lo, hi, body, value):
+        for k in range(lo, hi):
+            value = body(np.int32(k), value)
+        return value
+    monkeypatch.setattr(E, "jnp", np)
+    monkeypatch.setattr(E, "lax", SimpleNamespace(rem=np.fmod, div=np.floor_divide, fori_loop=fori_loop))
+    monkeypatch.setattr(E, "pl", SimpleNamespace(program_id=lambda _: 0, num_programs=lambda _: 1))
+    monkeypatch.setattr(E, "plgpu", SimpleNamespace(load=load, store=store, debug_barrier=lambda: None))
+
+    n, reach, L = 100, 12.0, [110.0, 33.0, 33.0, 55.0, 55.0, 0.0]
+    (NX, NY, NZ), kc, images, _ = check.layout(L, 4.5, reach)
+    assert not images
+    frac, H = np.random.default_rng(0).random((n, 3)), C.box_matrix(L)
+    cx, cy, cz = (frac * [NX, NY, NZ]).astype(int).T
+    cell_of = (cz * NY + cy) * NX + cx
+    order = np.argsort(cell_of)
+    start = np.searchsorted(cell_of[order], np.arange(NX * NY * NZ + 1))
+
+    def table(values, dtype=np.float32):
+        return np.array(values, dtype).view(Table)
+    zeros, one = lambda *shape: table(np.zeros(shape)), table(np.ones(n))
+    index = lambda values: table(values, np.int32)
+    most, partners, sums = index([0]), zeros(n), [zeros(n) for _ in range(E.NFW)]
+    # with unit charges and phi(r) = 1, dE/dq is the number of partners
+    E._lr_kernel(*table((frac @ H).T, np.float64), index(one), one, one, one, table([1.0]), table([1.0]),
+                 index(order), index(start), index(cell_of), table(np.ones(65)), zeros(65),
+                 table([reach, reach / 64, 64, 1, 1, 1, 1, 1, 1, reach, reach]), zeros(n), sums, None,
+                 table(L, np.float64), None, None, index([0]), None, zeros(n), partners, zeros(n), zeros(n), sums,
+                 index(np.zeros((1, n))), most, None, N=n, NX=NX, NY=NY, NZ=NZ, KC=kc, MAXH=n, ELEC=True,
+                 DISP=False, DPME=False, FAR=False, EL_SWITCH=False, DISP_SWITCH=False)
+    shifts = np.stack(np.meshgrid(*[[-1, 0, 1]] * 3), -1).reshape(-1, 3)
+    d = (frac[:, None, None] - frac[None, :, None] + shifts) @ H
+    count = (np.linalg.norm(d, axis=-1) < reach).sum((1, 2)) - 1             # (without the atom itself)
+    np.testing.assert_allclose(partners, count, rtol=1e-6)
+    assert most[0] == count.max()
+
+
 # ---- on a GPU -------------------------------------------------------------------------------
 STRUCTURES = {
     "water": lambda: _water((3, 3, 3), (0.31, -0.22, 0.17)),                       # minimum images
