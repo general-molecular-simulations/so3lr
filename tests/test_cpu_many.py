@@ -1,8 +1,12 @@
 """so3lr.flash.many: the workers' CPU sets, the order structures are given out in, the MD
 integrator, a whole run (two pinned worker processes, through the script's entry point)
-against the same work done in this process, and a failing one through `so3lr many`."""
+against the same work done in this process, a failing one through `so3lr many`, and what a run
+refuses: structures, settings and models it cannot run."""
+import glob
 import json
 import os
+import shutil
+import sys
 
 import numpy as np
 import pytest
@@ -110,6 +114,96 @@ def test_md_velocity_verlet_and_langevin(tmp_path):
     assert 200 < hot["temperature_mean"] < 500     # 15 springs over 3N - 3 dof: ~375 K
 
 
+@pytest.mark.parametrize("bad", [
+    dict(md=dict(dt=0.0)), dict(md=dict(dt=float("nan"))), dict(md=dict(temperature=-300.0)),
+    dict(md=dict(friction=-0.01)), dict(opt=dict(fmax=0.0)), dict(opt=dict(optimizer="fire")),
+    dict(opt=dict(optimizer="lbfgs")), dict(lr_cutoff=float("inf"))], ids=str)
+def test_impossible_settings_are_refused(tmp_path, monkeypatch, bad):
+    """Before any worker starts; an optimizer in lower case is one of ase.optimize's modules."""
+    from ase.build import molecule
+    from so3lr.flash import many
+    monkeypatch.setattr(many.subprocess, "Popen", lambda *a, **k: pytest.fail("a worker was started"))
+    with pytest.raises(ValueError, match="so3lr many: .*received"):
+        many.run_many([molecule("H2O")], str(tmp_path / "out"), workers=1, **bad)
+    assert not (tmp_path / "out").exists()
+
+
+def test_unsupported_model_is_refused(tmp_path, monkeypatch):
+    """A model with another cutoff function than the kernels': as `so3lr opt --engine cpu`, not its
+    results under the kernels' own function."""
+    from pathlib import Path
+    import so3lr
+    from ase.build import molecule
+    from so3lr.flash import many
+    model = tmp_path / "model"
+    shutil.copytree(Path(so3lr.__file__).parent / "models" / "so3lr-tauri-s-2606", model)
+    for name in ("hyperparameters.json", "hyperparameters.yaml"):
+        text = (model / name).read_text()
+        assert "phys" in text
+        (model / name).write_text(text.replace("phys", "cosine"))
+    monkeypatch.setattr(many.subprocess, "Popen", lambda *a, **k: pytest.fail("a worker was started"))
+    with pytest.raises(ValueError, match="cannot run this model.*cutoff"):
+        many.run_many([molecule("H2O")], str(tmp_path / "out"), model=str(model), workers=1)
+
+
+@pytest.fixture
+def fake_workers(tmp_path, monkeypatch):
+    """run_many's worker processes with run_structure replaced (no engine): by the structure's name
+    they answer with its info, kill themselves, or sleep; with $FAKE_START they exit at their start."""
+    (tmp_path / "worker.py").write_text(f"""
+import os, sys, time
+sys.path.insert(0, {os.getcwd()!r})
+from so3lr.flash import many
+if os.environ.get("FAKE_START"):
+    sys.exit(3)
+def run_structure(engines, atoms, index, out, opt=None, md=None):
+    if atoms.info["name"] == "kill":
+        os.kill(os.getpid(), 9)
+    if atoms.info["name"] == "sleep":
+        open(os.path.join(out, f"pid_{{os.getpid()}}"), "w").close()
+        time.sleep(600)
+    return dict(index=index, info=atoms.info, opt=dict(calls=1, converged=True), md=dict(steps=1, calls=1))
+many.Engines, many.run_structure = lambda *a: None, run_structure
+many._worker(sys.argv[-2], int(sys.argv[-1]))
+""")
+    python = tmp_path / "python"
+    python.write_text(f"#!/bin/sh\nexec {sys.executable} {tmp_path / 'worker.py'} \"$@\"\n")
+    python.chmod(0o755)
+    monkeypatch.setattr(sys, "executable", str(python))
+    return python
+
+
+def _named(*names):
+    from ase.build import molecule
+    mols = [molecule("H2O") for _ in names]
+    for m, name in zip(mols, names):
+        m.info["name"] = name
+    return mols
+
+
+def _rows(out):
+    return {r["index"]: r for r in map(json.loads, open(os.path.join(out, "results.jsonl")))}
+
+
+def test_structures_many_cannot_run(tmp_path, fake_workers):
+    """spin= is read as everywhere (OMol25's multiplicity); a charge that is no integer, fixed atoms, own
+    masses or a position that is not finite fail their structure only, and never run as another one."""
+    from ase.constraints import FixAtoms
+    from so3lr.flash.many import run_many
+    mols = _named("spin", "charge", "fixed", "masses", "nan", "ok")
+    mols[0].info["spin"] = 3
+    mols[1].info["charge"] = "one"
+    mols[2].set_constraint(FixAtoms([0]))
+    mols[3].set_masses([16.0, 2.014, 2.014])
+    mols[4].positions[0, 0] = np.nan
+    out = str(tmp_path / "out")
+    rows = run_many(mols, out, workers=1, compile_cache=None)
+    assert rows[0]["info"]["multiplicity"] == 3 and rows[5]["info"]["multiplicity"] == 1
+    for r, why in zip(rows[1:5], ("charge", "fixed atoms", "masses", "finite")):
+        assert why in r["error"], r
+    assert sorted(_rows(out)) == list(range(6))
+
+
 @pytest.fixture
 def _cpp():
     from so3lr.flash import cpp
@@ -141,7 +235,6 @@ def test_run_many_matches_in_process(tmp_path, _cpp, x64):
     assert [rows[0]["charge"], rows[1]["charge"]] == [0.0, 1.0] and rows[1]["name"] == "H4N"
     summary = json.load(open(tmp_path / "out" / "summary.json"))
     assert summary["done"] == 2 and summary["workers"] == 2
-    import glob
     assert not glob.glob(f"/dev/shm/so3lr_tab_{os.getpid()}_*")      # the workers' shared tables removed
     engines = Engines(precision="float64")
     for i, m in enumerate(mols):

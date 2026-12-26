@@ -19,7 +19,8 @@ structure, its energy and forces), ``<out>/md/<i>_<name>.extxyz`` (MD frames eve
 and the last one, with velocities), a line of ``<out>/results.jsonl`` per structure as it finishes
 (energies, steps, timings), ``<out>/summary.json`` at the end (throughput: structures an hour, MD
 steps a second) and ``<out>/logs/``, each worker's log. A structure that fails is reported in
-results.jsonl and makes the command exit 1.
+results.jsonl and makes the command exit 1; so is one with constraints (fixed atoms) or masses of its
+own, which many does not run.
 
 Workers: by default one per physical core, each pinned to its core and running one single-threaded
 engine; the cores are dealt out round-robin over the sockets and their L3 caches. Why: a small
@@ -54,6 +55,7 @@ from __future__ import annotations
 # library starts threads, and imports them after
 import gc
 import json
+import math
 import os
 import re
 import shutil
@@ -207,16 +209,46 @@ class TaskQueue:
 def _info(atoms):
     """atoms.info's plain values (numbers, strings, bools; numpy scalars as Python's: ASE's extxyz
     reader gives numpy ones, e.g. charge as numpy.int64), the charge as a float and the multiplicity
-    as an int (So3lrCalculator's defaults 0 and 1)."""
+    as an int (structure_info's reading; default 0 and 1). ValueError for a structure many would run
+    as another one: a charge or multiplicity that is no integer, what the workers are not given
+    (constraints, masses of its own), positions that are not finite."""
+    import numpy as np
+    from ase.data import atomic_masses
+    from so3lr.structure_info import recorded_charge_and_unpaired
+    charge, unpaired = recorded_charge_and_unpaired(atoms)
+    for key, value in (("charge", charge), ("multiplicity", unpaired)):
+        if value is None and atoms.info.get(key) is not None:
+            raise ValueError(f"its {key} ({atoms.info[key]!r}) is not one: an integer is needed")
+    if atoms.constraints:
+        raise ValueError("it has constraints (fixed atoms), and so3lr many moves every atom")
+    if atoms.has("masses") and not np.allclose(atoms.get_masses(), atomic_masses[atoms.numbers], rtol=1e-3):
+        raise ValueError("it has masses of its own, and so3lr many runs with the standard ones")
+    if not np.isfinite(atoms.positions).all():
+        raise ValueError("its positions are not all finite")
     out = {}
     for k, v in atoms.info.items():
         if hasattr(v, "item") and getattr(v, "ndim", 1) == 0:
             v = v.item()
         if isinstance(v, (int, float, str, bool)):
             out[k] = v
-    out["charge"] = float(atoms.info.get("charge", 0.0))
-    out["multiplicity"] = int(atoms.info.get("multiplicity", 1))
+    out["charge"], out["multiplicity"] = float(charge or 0), (unpaired or 0) + 1
     return out
+
+
+def _settings(opt, md, lr_cutoff):
+    """opt and md with their defaults (OPT, MD); ValueError for values no run can use."""
+    opt, md = {**OPT, **(opt or {})}, {**MD, **(md or {})}
+    unknown = sorted((set(opt) - set(OPT)) | (set(md) - set(MD)))
+    if unknown:
+        raise ValueError(f"so3lr many: unknown opt or md settings {', '.join(unknown)}")
+    for name, value in (("fmax", opt["fmax"]), ("dt", md["dt"]), ("lr_cutoff", lr_cutoff)):
+        if not 0 < value < math.inf:
+            raise ValueError(f"so3lr many: {name} must be positive and finite (received {value!r})")
+    for name, value in (("opt steps", opt["steps"]), ("md steps", md["steps"]), ("temperature", md["temperature"]),
+                        ("friction", md["friction"]), ("seed", md["seed"])):
+        if not 0 <= value < math.inf:
+            raise ValueError(f"so3lr many: {name} must be finite and not negative (received {value!r})")
+    return opt, md
 
 
 def _safe(name):
@@ -258,6 +290,10 @@ def _optimizer(name):
     without BFGS's dense 3N x 3N eigh a step (ASE's overhead 0.7-1.0 ms a step against 1.3-1.8 ms, the
     engine's call 1.9-2.7 ms); FIRE took more steps on 7 of the 12 and stopped higher."""
     from ase import optimize
+    from ase.optimize.optimize import Optimizer
+    names = [n for n in optimize.__all__ if issubclass(getattr(optimize, n), Optimizer)]
+    if name not in names:           # ase.optimize also holds modules named like them (fire, lbfgs)
+        raise ValueError(f"so3lr many: optimizer must be one of ASE's {', '.join(names)} (received {name!r})")
     return getattr(optimize, name)
 
 
@@ -534,7 +570,8 @@ def run_many(structures, out, *, model=None, opt=None, md=None, cores_per_worker
     smt: two workers a core); results under ``out`` (module docstring). opt: optimizer (an
     ase.optimize name, default LBFGS: _optimizer), fmax (eV/A), steps; md: steps, dt (fs),
     temperature (K), friction (1/fs; 0: velocity Verlet), traj_every, seed (+ the structure's
-    index). precision: mixed (float32 model, float64 positions and sums), float32 or float64;
+    index); values no run can use, and a model the engine does not implement, raise ValueError before any
+    worker starts. precision: mixed (float32 model, float64 positions and sums), float32 or float64;
     lr_cutoff: the long range's in A (100: so3lr's gas-phase default); compile_cache: JAX's persistent
     cache directory (auto: default_compile_cache(); None: off); hoist_constants: the workers' compiled
     programs take the engine's arrays as arguments (_worker_env); wait_all: no structure given out
@@ -544,24 +581,44 @@ def run_many(structures, out, *, model=None, opt=None, md=None, cores_per_worker
     for i, a in enumerate(structures):
         if a.pbc.any():
             raise ValueError(f"run_many: structure {i} is periodic (free space only: atoms.pbc False)")
-    opt, md = {**OPT, **(opt or {})}, {**MD, **(md or {})}
-    _optimizer(opt["optimizer"] or OPT["optimizer"])     # an unknown optimizer fails before any worker starts
+    from so3lr.flash.check import model_problem
+    from so3lr.md_settings_validation import canonical_precision
+    opt, md = _settings(opt, md, lr_cutoff)
+    _optimizer(opt["optimizer"] or OPT["optimizer"])
+    precision = canonical_precision(precision)
+    problem = model_problem(model)
+    if problem:
+        raise ValueError(f"so3lr many: the CPU engine cannot run this model: {problem}")
     if cores_per_worker == "auto":
         cores_per_worker = auto_cores_per_worker([len(a) for a in structures], len(physical_cores()), workers)
     groups = worker_cpus(cores_per_worker, workers, smt)
     if not groups:
         raise ValueError("run_many: no CPUs for the workers")
     k = max(1, int(cores_per_worker))
-    groups = groups[:max(1, len(structures))]
     cache = default_compile_cache() if compile_cache == "auto" else compile_cache
     os.makedirs(os.path.join(out, "logs"), exist_ok=True)
     settings = dict(model=model, precision=precision, lr_cutoff=float(lr_cutoff),
                     dispersion_damping=float(dispersion_damping), kernels=kernels, out=os.path.abspath(out),
                     opt=opt, md=md)
-    infos = [_info(a) for a in structures]
-    items = [(i, composition(a.numbers, info["charge"], info["multiplicity"]), shape(a.numbers), len(a))
-             for i, (a, info) in enumerate(zip(structures, infos))]
-    queue = TaskQueue(items)
+    results, ready = {}, {}
+    jsonl = open(os.path.join(out, "results.jsonl"), "w")
+
+    def record(i, r):
+        results[i] = r
+        jsonl.write(json.dumps(r) + "\n")
+        jsonl.flush()
+
+    tasks = {}                              # per structure to run: its info, and the queue's keys
+    for i, a in enumerate(structures):
+        try:
+            info = _info(a)
+        except ValueError as exc:
+            record(i, dict(index=i, error=f"structure {i} is not run: {exc}"))
+            log(f"many: {results[i]['error']}")
+            continue
+        tasks[i] = info, composition(a.numbers, info["charge"], info["multiplicity"]), shape(a.numbers)
+    queue = TaskQueue([(i, comp, shp, len(structures[i])) for i, (_, comp, shp) in tasks.items()])
+    groups = groups[:len(tasks)]
     taskset = shutil.which("taskset")
     share = _share_dir() if len(groups) > 1 else None
     from multiprocessing.connection import Connection, wait
@@ -581,9 +638,7 @@ def run_many(structures, out, *, model=None, opt=None, md=None, cores_per_worker
         c.send(settings)
         conns[c] = wid
         state[wid] = dict(cpus=cpus, task=None, comp=None, shape=None)
-    results, ready = {}, {}
     live, waiting = set(conns), []
-    jsonl = open(os.path.join(out, "results.jsonl"), "w")
 
     def give(c):
         """The next structure to the worker at c, or its stop."""
@@ -596,14 +651,9 @@ def run_many(structures, out, *, model=None, opt=None, md=None, cores_per_worker
             st["task"] = None
             live.discard(c)
             return
-        a = structures[i]
-        st.update(task=i, comp=items[i][1], shape=items[i][2], t=time.perf_counter() - t0)
-        c.send(("task", i, dict(numbers=[int(z) for z in a.numbers], positions=a.positions.tolist(), info=infos[i])))
-
-    def record(i, r):
-        results[i] = r
-        jsonl.write(json.dumps(r) + "\n")
-        jsonl.flush()
+        a, (info, comp, shp) = structures[i], tasks[i]
+        st.update(task=i, comp=comp, shape=shp, t=time.perf_counter() - t0)
+        c.send(("task", i, dict(numbers=[int(z) for z in a.numbers], positions=a.positions.tolist(), info=info)))
 
     while live:
         for c in wait(live):

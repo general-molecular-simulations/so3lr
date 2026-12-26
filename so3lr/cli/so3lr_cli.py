@@ -1770,13 +1770,16 @@ def many_command(inputs, out, model_path, precision, lr_cutoff, cores_per_worker
     if cores_per_worker != 'auto' and not str(cores_per_worker).isdigit():
         raise click.BadParameter("an integer, or auto", param_hint="'--cores-per-worker'")
     from ..flash import many
-    many.run_files(inputs, out, limit=limit, model=model_path,
-                   cores_per_worker=cores_per_worker if cores_per_worker == 'auto' else int(cores_per_worker),
-                   workers=workers, smt=smt, opt=dict(optimizer=optimizer, fmax=fmax, steps=opt_steps),
-                   md=dict(steps=0 if opt_only else md_steps, dt=dt, temperature=temperature, friction=friction,
-                           traj_every=traj_every, seed=seed),
-                   precision=precision, lr_cutoff=lr_cutoff,
-                   compile_cache=None if compile_cache == 'none' else compile_cache)
+    try:
+        many.run_files(inputs, out, limit=limit, model=model_path,
+                       cores_per_worker=cores_per_worker if cores_per_worker == 'auto' else int(cores_per_worker),
+                       workers=workers, smt=smt, opt=dict(optimizer=optimizer, fmax=fmax, steps=opt_steps),
+                       md=dict(steps=0 if opt_only else md_steps, dt=dt, temperature=temperature, friction=friction,
+                               traj_every=traj_every, seed=seed),
+                       precision=precision, lr_cutoff=lr_cutoff,
+                       compile_cache=None if compile_cache == 'none' else compile_cache)
+    except (OSError, ValueError) as exc:        # refused before any worker started: one line, no traceback
+        raise click.ClickException(str(exc)) from exc
 
 
 # Define the 'eval' subcommand

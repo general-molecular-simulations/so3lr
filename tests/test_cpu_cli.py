@@ -472,7 +472,7 @@ def test_so3lr_many_maps_its_options(tmp_path, monkeypatch):
     monkeypatch.undo()
     write(tmp_path / "box.extxyz", [_water()])
     result = CliRunner().invoke(so3lr_cli.cli, ["many", str(tmp_path / "box.extxyz"), "--out", str(tmp_path / "b")])
-    assert result.exit_code != 0 and "free space only" in str(result.exception), (result.output, result.exception)
+    assert result.exit_code == 1 and "free space only" in result.output, (result.output, result.exception)
 
 
 @pytest.mark.skipif(not __import__("sys").platform.startswith("linux"), reason="glibc's malloc arenas: Linux")
