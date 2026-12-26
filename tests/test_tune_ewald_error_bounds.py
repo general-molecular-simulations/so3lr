@@ -237,18 +237,19 @@ def test_unsupported_interpolation_orders_are_refused_up_front(method, nodes, mo
         tune_ewald.tune(settings)
 
 
-@pytest.mark.parametrize("model,disp_scale,legacy", [
-    ("so3lr-tauri-s-2602", 1.2, False), ("so3lr-tauri-m-2602", 1.0, False),
-    ("so3lr-tauri-l-2602", 1.2, False), ("so3lr-tauri-s-2606", 1.0, False),
-    ("so3lr-tauri-m-2606", 1.0, False), ("so3lr-tauri-l-2606", 1.0, False),
-    ("so3lr", 1.2, True)])
-def test_error_estimates_take_the_models_pair_settings(model, disp_scale, legacy):
+@pytest.mark.parametrize("model,disp_scale,dispersion_ref", [
+    ("so3lr-tauri-s-2602", 1.2, "vv"), ("so3lr-tauri-m-2602", 1.0, "vv"),
+    ("so3lr-tauri-l-2602", 1.2, "vv"), ("so3lr-tauri-s-2606", 1.0, "vv"),
+    ("so3lr-tauri-m-2606", 1.0, "vv"), ("so3lr-tauri-l-2606", 1.0, "vv"),
+    ("so3lr", 1.2, "ts")])
+def test_error_estimates_take_the_models_pair_settings(model, disp_scale, dispersion_ref):
     """The error estimates evaluate the model's own pair functions, so they take its
     electrostatic and dispersion widths (the dispersion width differs between models,
-    even within one Tauri generation) and the legacy so3lr's free-atom tables."""
+    even within one Tauri generation) and its free-atom table."""
     from so3lr.cli.tune_ewald import model_pair_settings
     assert model_pair_settings(model) == dict(electrostatic_energy_scale=4.0,
-                                              dispersion_energy_scale=disp_scale, legacy=legacy)
+                                              dispersion_energy_scale=disp_scale,
+                                              dispersion_ref=dispersion_ref)
 
 
 # --- Fast mocked / unit coverage for tune_ewald.py -------------------------
@@ -279,22 +280,22 @@ def test_dispersion_vdw_qdo_energy_switching_and_legacy_modes():
     idx_j = jnp.array([1, 0], dtype=jnp.int32)
 
     r_near = jnp.array([3.0, 3.0], dtype=jnp.float32)
-    e_raw = dispersion_vdw_QDO_energy(ratios, r_near, idx_i, idx_j, z, 1.0, None, None, c6_ratios=c6, legacy=False)
+    e_raw = dispersion_vdw_QDO_energy(ratios, r_near, idx_i, idx_j, z, 1.0, None, None, c6_ratios=c6)
     assert np.all(np.isfinite(e_raw)) and np.all(np.asarray(e_raw) < 0.0)
 
     # Inside the damping window (cutoff_lr=5.0, damping=2.0 -> x_on=3.0, x_off=5.0)
     r_mid = jnp.array([4.0, 4.0], dtype=jnp.float32)
-    e_mid_raw = dispersion_vdw_QDO_energy(ratios, r_mid, idx_i, idx_j, z, 1.0, None, None, c6_ratios=c6, legacy=False)
-    e_mid_sw = dispersion_vdw_QDO_energy(ratios, r_mid, idx_i, idx_j, z, 1.0, 5.0, 2.0, c6_ratios=c6, legacy=False)
+    e_mid_raw = dispersion_vdw_QDO_energy(ratios, r_mid, idx_i, idx_j, z, 1.0, None, None, c6_ratios=c6)
+    e_mid_sw = dispersion_vdw_QDO_energy(ratios, r_mid, idx_i, idx_j, z, 1.0, 5.0, 2.0, c6_ratios=c6)
     assert np.all(np.abs(np.asarray(e_mid_sw)) < np.abs(np.asarray(e_mid_raw)))
 
     # Past cutoff_lr, switching function zeroes dispersion energy
     r_far = jnp.array([5.5, 6.0], dtype=jnp.float32)
-    e_far = dispersion_vdw_QDO_energy(ratios, r_far, idx_i, idx_j, z, 1.0, 5.0, 2.0, c6_ratios=c6, legacy=False)
+    e_far = dispersion_vdw_QDO_energy(ratios, r_far, idx_i, idx_j, z, 1.0, 5.0, 2.0, c6_ratios=c6)
     np.testing.assert_allclose(e_far, 0.0, atol=1e-7)
 
-    # Legacy table branch
-    e_legacy = dispersion_vdw_QDO_energy(ratios, r_near, idx_i, idx_j, z, 1.2, None, None, c6_ratios=ratios, legacy=True)
+    # The legacy so3lr's table
+    e_legacy = dispersion_vdw_QDO_energy(ratios, r_near, idx_i, idx_j, z, 1.2, None, None, c6_ratios=ratios, dispersion_ref="ts")
     assert np.all(np.isfinite(e_legacy)) and np.all(np.asarray(e_legacy) < 0.0)
 
 
@@ -393,7 +394,6 @@ def test_native_error_bounds_electrostatics_and_dispersion_with_caching(monkeypa
         atomic_numbers=np.array([1, 1]),
         dispersion_energy_scale=1.0,
         c6_ratios=jnp.ones(2),
-        legacy=False,
     )
     e1 = d_bounds(cutoff=10.0, cutoff_lr_damping=2.0)
     e2 = d_bounds(cutoff=10.0, cutoff_lr_damping=3.0)
@@ -462,7 +462,7 @@ def test_tune_helpers_build_expected_candidate_grids(monkeypatch):
         nbrs_lr_distances=jnp.ones(1), time_fn=time_fn,
         cutoff_lo=10.0, cutoff_hi=12.0, cutoff_it=2.0,
         damp_lo=2.0, damp_hi=3.0, damp_it=1.0, accuracy=1e-2,
-        model_kwargs={"dispersion_energy_scale": 1.0, "legacy": False, "atomic_numbers": np.ones(4, int)},
+        model_kwargs={"dispersion_energy_scale": 1.0, "atomic_numbers": np.ones(4, int)},
         c6_ratios=jnp.ones(4),
     )
     assert len(cands_disp) == 4
@@ -558,7 +558,7 @@ def test_tune_orchestration_modes_and_infeasible_fallback(
     monkeypatch.setattr(te, "setup_logger", lambda *_: None)
     monkeypatch.setattr(
         te, "model_pair_settings",
-        lambda *_: {"electrostatic_energy_scale": 4.0, "dispersion_energy_scale": 1.0, "legacy": False},
+        lambda *_: {"electrostatic_energy_scale": 4.0, "dispersion_energy_scale": 1.0, "dispersion_ref": "vv"},
     )
 
     geom_path = tmp_path / "box.extxyz"
@@ -624,7 +624,7 @@ def test_tune_box_shape_handling(tmp_path, monkeypatch, shape_kind):
     monkeypatch.setattr(te, "setup_logger", lambda *_: None)
     monkeypatch.setattr(
         te, "model_pair_settings",
-        lambda *_: {"electrostatic_energy_scale": 4.0, "dispersion_energy_scale": 1.0, "legacy": False},
+        lambda *_: {"electrostatic_energy_scale": 4.0, "dispersion_energy_scale": 1.0, "dispersion_ref": "vv"},
     )
     monkeypatch.setattr(te, "_flash_setup", lambda *a, **k: None)
     monkeypatch.setattr(te, "SamplePairs", lambda *a, **k: SimpleNamespace(n=2, r=jnp.ones(2)))

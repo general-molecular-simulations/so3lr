@@ -4,7 +4,7 @@ import numpy as np
 from ase.units import alpha as FINE_STRUCTURE
 
 from so3lr.mlff.nn.observable.dispersion_ref_data import (
-    NLH_AA, NLH_BB, get_dispersion_ref_tables)
+    NLH_AA, NLH_BB, dispersion_ref_for_config, get_dispersion_ref_tables)
 from so3lr.mlff.calculators.potential import cast_float_params
 from so3lr.mlff.utils.checkpoint_utils import load_params_from_workdir
 from so3lr.mlff.utils.training_utils import expand_observables_to_theory_levels
@@ -29,13 +29,12 @@ def load_params(model=None, *, precision="float32", lr_cutoff=12.0, dispersion_d
     """(params, statics) for ``FlashSO3LR``, read the way ``load_model`` reads them:
     params.pkl (or the checkpoint) expanded to all theory levels, the energy from
     ``spec.head_index``, the repulsion's tables (NLH, or the legacy so3lr's ZBL in their
-    form) and the free-atom dispersion tables of ``dispersion_ref_data`` (the legacy
-    so3lr's own for it)."""
+    form) and the free-atom dispersion tables the model names (``dispersion_ref_for_config``)."""
     spec = resolve_model(model)
     cfg = load_model_config(spec.dir)
     m = cfg["model"]
     legacy = m.get("legacy_so3lr_bool", False) is True
-    disp_alphas, disp_c6 = get_dispersion_ref_tables(m.get("dispersion_ref"), legacy=legacy)
+    disp_alphas, disp_c6 = get_dispersion_ref_tables(dispersion_ref_for_config(m))
     raw = expand_observables_to_theory_levels(load_params_from_workdir(spec.dir))["params"]
     dt = jnp.float64 if precision == "float64" else jnp.float32
     params = cast_float_params(raw, dt)

@@ -2465,13 +2465,13 @@ def perform_md(
 
         # Log per-element diagnostics
         import numpy as _np
-        from so3lr.mlff.nn.observable.dispersion_ref_data import get_dispersion_ref_tables
+        from so3lr.mlff.nn.observable.dispersion_ref_data import (
+            dispersion_ref_for_config, get_dispersion_ref_tables)
         from so3lr.model_config import load_model_config
         from so3lr.model_registry import resolve_model
-        _model_cfg = load_model_config(resolve_model(selected_model).dir)['model']
-        _legacy_disp = _model_cfg.get('legacy_so3lr_bool', False) is True
-        _disp_ref = _model_cfg.get('dispersion_ref', None)
-        _, _C6_ref = get_dispersion_ref_tables(_disp_ref, legacy=_legacy_disp)
+        _dispersion_ref = dispersion_ref_for_config(
+            load_model_config(resolve_model(selected_model).dir)['model'])
+        _, _C6_ref = get_dispersion_ref_tables(_dispersion_ref)
         for _z in _np.unique(_np.asarray(_species)):
             _mask = _np.asarray(_species) == _z
             _hr = _np.asarray(_hirshfeld_ratios)[_mask]
@@ -2486,8 +2486,7 @@ def perform_md(
             )
 
         C6_avg, C8_avg, C10_avg = compute_avg_dispersion_coefficients(
-            _species, _hirshfeld_ratios, _c6_ratios,
-            legacy=_legacy_disp, dispersion_ref=_disp_ref,
+            _species, _hirshfeld_ratios, _c6_ratios, _dispersion_ref
         )
         logger.info(f'Tail correction coefficients (a.u.): C6_avg={C6_avg:.2f}, C8_avg={C8_avg:.2f}, C10_avg={C10_avg:.2f}')
 
