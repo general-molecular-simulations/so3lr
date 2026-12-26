@@ -9,6 +9,7 @@ import hashlib
 import os
 from pathlib import Path
 import platform
+import uuid
 
 from .updates import cache_path
 
@@ -29,10 +30,11 @@ def _cpu():
 
 def prune(root, max_bytes=MAX_BYTES):
     """Delete the entries unused the longest until those left take ``max_bytes``. Only files named
-    as JAX names its entries, in so3lr's own folders: ``root`` may be a directory the user keeps
-    other things in, another program's JAX cache among them."""
+    as JAX names its entries, or the parts of one a killed run left, in so3lr's own folders:
+    ``root`` may be a directory the user keeps other things in, another program's JAX cache among
+    them."""
     entries = []
-    for path in Path(root).glob(OWN + '/*-' + '[0-9a-f]' * 64 + '-cache'):
+    for path in Path(root).glob(OWN + '/*-' + '[0-9a-f]' * 64 + '-cache*'):
         try:
             stat = path.stat()
         except OSError:             # another run deleted it
@@ -72,3 +74,30 @@ def enable(environ=None):
     # JAX keeps only what took a second to compile; a start is mostly programs faster than that
     environ.setdefault('JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS', '0')
     return path
+
+
+def write_whole_entries():
+    """Have JAX write each entry of so3lr's cache beside its place and move it there complete. JAX
+    writes in place and never replaces an entry, so one that a full disk or a killed run cut short
+    would stay: every later run would fail to read it and compile its program again. An entry that
+    is broken all the same is replaced by the first run that cannot read it. Call this before
+    jax_md is imported, which compiles programs."""
+    import jax
+    from jax._src.lru_cache import LRUCache
+    if not Path(jax.config.jax_compilation_cache_dir or '').match(OWN):
+        return
+    in_place = LRUCache.put
+
+    def put(self, key, value):
+        if self.eviction_enabled:       # $JAX_COMPILATION_CACHE_MAX_SIZE: JAX keeps books on its entries
+            return in_place(self, key, value)
+        entry = Path(self.path) / f'{key}-cache'
+        part = entry.with_name(f'{entry.name}.{uuid.uuid4().hex[:8]}')
+        try:
+            part.write_bytes(value)
+            part.replace(entry)
+        except BaseException:
+            part.unlink(missing_ok=True)
+            raise
+
+    LRUCache.put = put

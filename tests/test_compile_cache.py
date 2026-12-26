@@ -89,20 +89,51 @@ def test_prune_counts_what_another_run_deleted(tmp_path, monkeypatch):
     assert not first.exists() and second.exists()
 
 
-def test_md_turns_it_on_before_jax_starts(tmp_path):
-    """JAX reads the setting when it is imported: `so3lr nvt` fills the cache, and a second start
-    adds nothing to it."""
+def _start(tmp_path, before=''):
+    """Start `so3lr nvt` without its simulation; the cache's files and what the terminal showed."""
     code = ('import sys\n'
             'from so3lr.cli import so3lr_cli as app\n'
+            f'{before}'
             'app.run = lambda settings: None\n'
             f'sys.argv = ["so3lr", "nvt", "--input", {str(WATER)!r}, "--output", "a.xyz", "--overwrite"]\n'
             'app.main()\n')
     env = {**os.environ, 'SO3LR_COMPILE_CACHE': str(tmp_path / 'cc'), 'JAX_PLATFORMS': 'cpu',
            'PYTHONPATH': os.pathsep.join([str(ROOT), os.environ.get('PYTHONPATH', '')])}
     env.pop('JAX_COMPILATION_CACHE_DIR', None)
-    entries = []
-    for _ in range(2):
-        out = subprocess.run([sys.executable, '-c', code], cwd=tmp_path, env=env, capture_output=True, text=True)
-        assert out.returncode == 0, out.stderr[-3000:]
-        entries.append(set((tmp_path / 'cc').glob('*/*-cache')))
-    assert entries[0] and entries[1] == entries[0]
+    out = subprocess.run([sys.executable, '-c', code], cwd=tmp_path, env=env, capture_output=True, text=True)
+    assert out.returncode == 0, out.stderr[-3000:]
+    return set((tmp_path / 'cc').glob('*/*')), out.stdout + out.stderr
+
+
+def test_md_turns_it_on_before_jax_starts(tmp_path):
+    """JAX reads the setting when it is imported: `so3lr nvt` fills the cache, and a second start
+    adds nothing to it."""
+    first, second = _start(tmp_path)[0], _start(tmp_path)[0]
+    assert first and second == first
+
+
+def test_a_full_disk_leaves_no_broken_entries_and_broken_ones_are_replaced(tmp_path):
+    """The programs of jax_md's import, with room for the first 4,000 bytes of each file alone:
+    the entries that do not fit are left out, not cut short. Entries broken in another way are
+    written again by the next start. The terminal shows nothing of it."""
+    full = ('import resource\n'
+            'soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)\n'
+            'setup = app.setup_logger\n'
+            'def full_disk(*args):\n'
+            '    resource.setrlimit(resource.RLIMIT_FSIZE, (4000, hard))\n'
+            '    import so3lr.cli.so3lr_md\n'
+            '    resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))\n'
+            '    return setup(*args)\n'
+            'app.setup_logger = full_disk\n')
+    from jax._src.compilation_cache import decompress_executable
+    some, shown = _start(tmp_path, before=full)
+    entries, shown_later = _start(tmp_path)
+    assert some and some < entries
+    empty, cut, *_ = sorted(entries)
+    empty.write_bytes(b'')
+    cut.write_bytes(cut.read_bytes()[:-50])
+    healed, shown_last = _start(tmp_path)
+    assert healed == entries
+    for path in healed:
+        assert decompress_executable(path.read_bytes())
+    assert 'persistent compilation cache' not in shown + shown_later + shown_last

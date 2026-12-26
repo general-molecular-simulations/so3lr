@@ -120,7 +120,7 @@ def log_banner():
 # Ignore FutureWarnings or warnings that do not affect the model's performance
 warnings.filterwarnings("ignore", message="scatter inputs have incompatible types")
 warnings.filterwarnings("ignore", message="Explicitly requested dtype.*truncated")
-warnings.filterwarnings("ignore", message="Error writing persistent compilation cache")    # one per program
+warnings.filterwarnings("ignore", message="Error (reading|writing) persistent compilation cache")  # one per program
 warnings.filterwarnings("ignore", category=SyntaxWarning)
 warnings.filterwarnings("ignore", category=DeprecationWarning)
 
