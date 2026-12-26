@@ -71,6 +71,7 @@ OPT = dict(optimizer="LBFGS", fmax=0.05, steps=500)
 MD = dict(steps=1000, dt=0.5, temperature=300.0, friction=0.01, traj_every=10, seed=0)
 ENGINES_KEPT = 4            # engines a worker keeps for reuse (structures of fewer than LARGE_ATOMS atoms)
 LARGE_ATOMS = 1000          # from here a worker keeps one engine only
+RUNAWAY = 2e4               # K: MD hotter than this (and than 30 times its temperature) has diverged
 
 
 # ---- cores ------------------------------------------------------------------------------
@@ -256,17 +257,23 @@ def _safe(name):
 
 
 class _Counted:
-    """An engine's energy_forces, the calls counted and timed."""
+    """An engine's energy_forces, the calls counted and timed; RuntimeError for positions (which the
+    kernels would index their cells and tables with), an energy or forces that are not finite."""
 
     def __init__(self, engine):
         self.engine, self.calls, self.seconds = engine, 0, 0.0
 
     def energy_forces(self, x):
+        import numpy as np
+        if not np.isfinite(x).all():
+            raise RuntimeError(f"the positions are not finite after {self.calls} force calls")
         t = time.perf_counter()
-        out = self.engine.energy_forces(x)
+        e, f = self.engine.energy_forces(x)
         self.seconds += time.perf_counter() - t
         self.calls += 1
-        return out
+        if not (np.isfinite(e) and np.isfinite(f).all()):
+            raise RuntimeError(f"the energy or forces are not finite at force call {self.calls}")
+        return e, f
 
 
 def CpuCalculator(engine):
@@ -320,8 +327,9 @@ def run_md(atoms, engine, *, steps=1000, dt=0.5, temperature=300.0, friction=0.0
            path=None):
     """MD from atoms' positions: velocity Verlet (friction 0) or Langevin (BAOAB, friction in 1/fs),
     dt in fs, velocities drawn at temperature (K; no net momentum). Frames every traj_every steps
-    and the last one appended to path (extxyz, with velocities). A dict of what it did, and the last
-    frame (Atoms)."""
+    and the last one appended to path (extxyz, with velocities and the charge and multiplicity of
+    atoms.info). A dict of what it did, and the last frame (Atoms); RuntimeError where it diverges
+    (RUNAWAY)."""
     import numpy as np
     from ase import Atoms, units
     from ase.calculators.singlepoint import SinglePointCalculator
@@ -337,7 +345,9 @@ def run_md(atoms, engine, *, steps=1000, dt=0.5, temperature=300.0, friction=0.0
     gamma = friction / units.fs
     c1 = np.exp(-gamma * h)
     c2 = np.sqrt((1.0 - c1 * c1) * kT / m)
-    dof = max(3 * n - 3, 1)
+    dof = 3 * n if gamma > 0 else max(3 * n - 3, 1)     # Langevin thermalises the centre of mass too
+    limit = max(RUNAWAY, 30 * temperature)
+    state = {k: atoms.info[k] for k in ("charge", "multiplicity") if k in atoms.info}
     fh = open(path, "w") if path else None
 
     def kinetic():
@@ -347,8 +357,8 @@ def run_md(atoms, engine, *, steps=1000, dt=0.5, temperature=300.0, friction=0.0
         return 2 * ek / (dof * units.kB)
 
     def frame(step):
-        a = Atoms(numbers=atoms.numbers, positions=x, info=dict(step=step, time_fs=step * dt, kinetic_energy=ek,
-                                                                temperature=kelvin(ek)))
+        a = Atoms(numbers=atoms.numbers, positions=x, info=dict(state, step=step, time_fs=step * dt,
+                                                                kinetic_energy=ek, temperature=kelvin(ek)))
         a.set_velocities(v)
         a.calc = SinglePointCalculator(a, energy=e, forces=f)
         if fh is not None:
@@ -374,6 +384,9 @@ def run_md(atoms, engine, *, steps=1000, dt=0.5, temperature=300.0, friction=0.0
         v += (0.5 * h) * f / m
         ek = kinetic()
         temps.append(kelvin(ek))
+        if not temps[-1] < limit:
+            raise RuntimeError(f"the MD diverged: {temps[-1]:.3g} K at step {step} (target {temperature:g} K). "
+                               f"Check the timestep ({dt:g} fs) and the starting structure")
         if step % max(int(traj_every), 1) == 0 or step == steps:
             last = frame(step)
     wall = time.perf_counter() - t
@@ -434,6 +447,7 @@ def run_structure(engines, atoms, index, out, opt=None, md=None):
     info = _info(atoms)
     charge, mult = info["charge"], info["multiplicity"]
     a = atoms.copy()
+    a.info.update(info)
     a.calc = None
     from so3lr.mlff.nn.observable.dispersion_ref_data import check_atomic_numbers_supported
     check_atomic_numbers_supported(a.numbers, engines.supported)     # before a build and compile

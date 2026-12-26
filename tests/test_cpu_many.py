@@ -111,7 +111,39 @@ def test_md_velocity_verlet_and_langevin(tmp_path):
     assert [f.info["step"] for f in frames] == [0, 100, 200, 300, 400] and frames[-1].get_velocities() is not None
     assert np.allclose(frames[-1].positions, last.positions)
     hot = run_md(a, eng, steps=4000, dt=0.5, temperature=300.0, friction=0.05, traj_every=4000, seed=2)[0]
-    assert 200 < hot["temperature_mean"] < 500     # 15 springs over 3N - 3 dof: ~375 K
+    assert 260 < hot["temperature_mean"] < 340     # over all 3N dof: Langevin moves the centre of mass too
+
+
+def test_md_frames_keep_charge_and_multiplicity(tmp_path):
+    from ase.build import molecule
+    from ase.io import read
+    from so3lr.flash.many import run_md
+    a = molecule("CH3")
+    a.info.update(charge=1.0, multiplicity=3)
+    last = run_md(a, _Harmonic(a.positions), steps=2, traj_every=1, path=str(tmp_path / "md.extxyz"))[1]
+    for f in read(tmp_path / "md.extxyz", ":") + [last]:
+        assert (f.info["charge"], f.info["multiplicity"]) == (1, 3)
+
+
+def test_diverged_runs_fail(tmp_path):
+    """MD that runs away or meets a force that is not finite, and an optimisation that does, raise
+    (a failed row) instead of ending as done."""
+    from ase.build import molecule
+    from so3lr.flash.many import optimize, run_md
+    a = molecule("CH4")
+    with pytest.raises(RuntimeError, match="the MD diverged.*timestep"):
+        run_md(a, _Harmonic(a.positions), steps=1000, dt=20.0)          # past the springs' stability limit
+
+    class Broken(_Harmonic):
+        def energy_forces(self, x):
+            e, f = super().energy_forces(x)
+            return e, f * (np.nan if np.abs(x - self.x0).max() > 0 else 1.0)
+    with pytest.raises(RuntimeError, match="not finite"):
+        run_md(a, Broken(a.positions), steps=10)
+    b = a.copy()
+    b.positions[0] += 0.1
+    with pytest.raises(RuntimeError, match="not finite"):
+        optimize(b, Broken(a.positions))
 
 
 @pytest.mark.parametrize("bad", [
