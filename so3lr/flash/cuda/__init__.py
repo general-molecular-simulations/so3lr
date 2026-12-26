@@ -432,27 +432,6 @@ def _register(prefix, var, prec, qk16=False):
         "verlet_step": (libs["geom"], "VerletStep"),
         "qk_pack_f32": (libs["geom"], "FusedQKNormPackF32"),
         "qk_bwd": (libs["geom"], "FusedQKNormBwd"),
-        "post_fwd_fp16x3": (libs["post"], "FusedPostFwdFP16X3"),
-        "post_bwd_fp16x3": (libs["post"], "FusedPostBwdFP16X3"),
-        "post_fwd_saved_fp16x3": (libs["post"], "FusedPostFwdSavedFP16X3"),
-        "post_bwd_saved_fp16x3": (libs["post"], "FusedPostBwdSavedFP16X3"),
-        "post_bwd_saved_fp16x3_g16": (libs["post"], "FusedPostBwdSavedFP16X3_G16"),
-        "post_fwd_v2_fp16x3": (libs["post"], "FusedPostFwdV2FP16X3"),
-        "post_bwd_v2_fp16x3": (libs["post"], "FusedPostBwdV2FP16X3"),
-        "post_bwd_v2_fp16x3_g16": (libs["post"], "FusedPostBwdV2FP16X3_G16"),
-        "heads_fwd_fp16x3": (libs["post"], "FusedHeadsFwdFP16X3"),
-        "heads_bwd_fp16x3": (libs["post"], "FusedHeadsBwdFP16X3"),
-        "post_fwd_v2_256_fp16x3": (libs["post"], "FusedPostFwdV2_256_FP16X3"),
-        "post_bwd_v2_256_fp16x3": (libs["post"], "FusedPostBwdV2_256_FP16X3"),
-        "post_bwd_v2_256_fp16x3_g16": (libs["post"], "FusedPostBwdV2_256_FP16X3_G16"),
-        "heads_fwd_v2_256_fp16x3": (libs["post"], "FusedHeadsFwdV2_256_FP16X3"),
-        "heads_bwd_v2_256_fp16x3": (libs["post"], "FusedHeadsBwdV2_256_FP16X3"),
-        "post_fwd_256": (libs["post"], "FusedPostFwd256"),
-        "post_bwd_256": (libs["post"], "FusedPostBwd256"),
-        "heads_fwd_128": (libs["post"], "FusedHeadsFwd128"),
-        "heads_bwd_128": (libs["post"], "FusedHeadsBwd128"),
-        "heads_fwd_256": (libs["post"], "FusedHeadsFwd256"),
-        "heads_bwd_256": (libs["post"], "FusedHeadsBwd256"),
         "proj_fwd_tf32x3_f32": (libs["post"], "FusedProjectFwdTF32X3_F32"),
         "proj_bwd_tf32x3_f32": (libs["post"], "FusedProjectBwdTF32X3_F32"),
         "proj_fwd_fp16x3_qk16_v16": (libs["post"], "FusedProjectFwdFP16X3_QK16_V16"),
@@ -481,6 +460,35 @@ def _register(prefix, var, prec, qk16=False):
         "pme_kspace_virial": (libs["lr"], "PmeKspaceVirial"),
         "pme_kspace_virial2": (libs["lr"], "PmeKspaceVirial2"),
     })
+    # post.cu holds the blocks and heads of the model's width alone (POST_F)
+    post = {
+        128: {
+            "post_fwd_fp16x3": (libs["post"], "FusedPostFwdFP16X3"),
+            "post_bwd_fp16x3": (libs["post"], "FusedPostBwdFP16X3"),
+            "post_fwd_saved_fp16x3": (libs["post"], "FusedPostFwdSavedFP16X3"),
+            "post_bwd_saved_fp16x3": (libs["post"], "FusedPostBwdSavedFP16X3"),
+            "post_bwd_saved_fp16x3_g16": (libs["post"], "FusedPostBwdSavedFP16X3_G16"),
+            "post_fwd_v2_fp16x3": (libs["post"], "FusedPostFwdV2FP16X3"),
+            "post_bwd_v2_fp16x3": (libs["post"], "FusedPostBwdV2FP16X3"),
+            "post_bwd_v2_fp16x3_g16": (libs["post"], "FusedPostBwdV2FP16X3_G16"),
+            "heads_fwd_fp16x3": (libs["post"], "FusedHeadsFwdFP16X3"),
+            "heads_bwd_fp16x3": (libs["post"], "FusedHeadsBwdFP16X3"),
+            "heads_fwd_128": (libs["post"], "FusedHeadsFwd128"),
+            "heads_bwd_128": (libs["post"], "FusedHeadsBwd128"),
+        },
+        256: {
+            "post_fwd_v2_256_fp16x3": (libs["post"], "FusedPostFwdV2_256_FP16X3"),
+            "post_bwd_v2_256_fp16x3": (libs["post"], "FusedPostBwdV2_256_FP16X3"),
+            "post_bwd_v2_256_fp16x3_g16": (libs["post"], "FusedPostBwdV2_256_FP16X3_G16"),
+            "heads_fwd_v2_256_fp16x3": (libs["post"], "FusedHeadsFwdV2_256_FP16X3"),
+            "heads_bwd_v2_256_fp16x3": (libs["post"], "FusedHeadsBwdV2_256_FP16X3"),
+            "post_fwd_256": (libs["post"], "FusedPostFwd256"),
+            "post_bwd_256": (libs["post"], "FusedPostBwd256"),
+            "heads_fwd_256": (libs["post"], "FusedHeadsFwd256"),
+            "heads_bwd_256": (libs["post"], "FusedHeadsBwd256"),
+        },
+    }
+    _register_targets(prefix, post.get(var[0], {}))
     fn = libs["post"].PostSmemSizes
     fn.argtypes = [ctypes.POINTER(ctypes.c_int)]
     fn.restype = None

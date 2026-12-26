@@ -2015,6 +2015,7 @@ def test_cuda_fast_tiles_smem_budget(monkeypatch, limits, var, expect_fit, expec
         assert f"-DBWD_DU16={want_du16}" in flags["bwd"][1]
     assert f"-DSMEM={t['bwd'].smem}" in flags["bwd"][1]
     assert f"-DSMEM={t['fwd'].smem}" in flags["fwd"][1]
+    assert f"-DPOST_F={var[0]}" in flags["post"][1]      # the kernels of this width alone
 
 
 def test_cuda_build_preserves_umask_mode(tmp_path, monkeypatch):
@@ -4742,6 +4743,12 @@ def test_cuda_replan_and_build_helpers(monkeypatch):
     for cc, expected_arch in (("8.0", "sm_80"), ("9.0", "sm_90a"), ("10.0", "sm_100")):
         monkeypatch.setattr(jax, "local_devices", lambda cc=cc: [SimpleNamespace(compute_capability=cc)])
         assert build.arch() == expected_arch
+        # machine code alone where every GPU is this one; PTX too for another kind beside it
+        assert build.target(expected_arch) == [f"--gpu-architecture={expected_arch.replace('sm_', 'compute_')}",
+                                               f"--gpu-code={expected_arch}"]
+        monkeypatch.setattr(jax, "local_devices", lambda cc=cc: [SimpleNamespace(compute_capability=c)
+                                                                 for c in (cc, "12.0")])
+        assert build.target(expected_arch) == [f"-arch={expected_arch}"]
 
     # build.problem: every branch (clearing @cache before & after)
     try:

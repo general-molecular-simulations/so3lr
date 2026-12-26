@@ -111,6 +111,12 @@ def _no_update_check_by_default(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_compile_cache_by_default(monkeypatch):
+    # Tests compile their programs, and leave the user's cache alone.
+    monkeypatch.setenv('SO3LR_COMPILE_CACHE', '0')
+
+
+@pytest.fixture(autouse=True)
 def _restore_so3lr_logger():
     """Give every test the "SO3LR" logger it found.
 
