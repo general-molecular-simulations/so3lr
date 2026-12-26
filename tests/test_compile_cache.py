@@ -149,3 +149,14 @@ def test_a_full_disk_leaves_no_broken_entries_and_broken_ones_are_replaced(tmp_p
     for path in healed:
         assert decompress_executable(path.read_bytes())
     assert 'persistent compilation cache' not in shown + shown_later + shown_last
+
+
+def test_a_jax_that_moved_its_private_cache_class_still_starts(tmp_path):
+    moved = ('setup = app.setup_logger\n'
+             'def without_the_class(*args):\n'
+             '    import jax._src.compilation_cache\n'
+             '    sys.modules["jax._src.lru_cache"] = None\n'
+             '    return setup(*args)\n'
+             'app.setup_logger = without_the_class\n')
+    entries, _ = _start(tmp_path, before=moved)
+    assert entries          # written by JAX's own class

@@ -90,10 +90,13 @@ def write_whole_entries():
     is broken all the same is replaced by the first run that cannot read it. Call this before
     jax_md is imported, which compiles programs."""
     import jax
-    from jax._src.lru_cache import LRUCache
     if not Path(jax.config.jax_compilation_cache_dir or '').match(OWN):
         return
-    in_place = LRUCache.put
+    try:
+        from jax._src.lru_cache import LRUCache     # not public: JAX as it is where it has moved
+        in_place = LRUCache.put
+    except (ImportError, AttributeError):
+        return
 
     def put(self, key, value):
         if self.eviction_enabled:       # $JAX_COMPILATION_CACHE_MAX_SIZE: JAX keeps books on its entries
