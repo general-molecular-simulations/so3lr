@@ -150,6 +150,13 @@ def test_periodic_setup_rejects_a_flat_cell_before_ensemble_selection(tmp_path):
         setup.inspect_structure(source)
 
 
+def test_periodic_setup_rejects_a_box_with_a_negative_side(tmp_path):
+    source = tmp_path / 'negative-side.xyz'
+    source.write_text('2\nLattice="-30 0 0 0 30 0 0 0 30" pbc="T T T"\nH 0 0 0\nH 0 0 0.74\n')
+    with pytest.raises(ValueError, match='sides must be positive'):
+        setup.inspect_structure(source)
+
+
 @pytest.mark.parametrize('cell', [
     '30 0 0 1e-12 30 0 0 0 30',  # a tilted cell, however slightly
     '0 30 0 30 0 0 0 0 30',  # sides not along x, y and z

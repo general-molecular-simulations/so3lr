@@ -100,6 +100,7 @@ def inspect_structure(path, frame_index=None):
     # wizard or displaying command help must not initialize a numerical model.
     import numpy as np
     from ase.io import iread
+    from so3lr.flash.cell import standard_cell
     from so3lr.pbc import is_fully_periodic, minimum_cell_height
 
     frames = iread(str(path), format='extxyz', index=':')
@@ -127,6 +128,8 @@ def inspect_structure(path, frame_index=None):
     periodic = is_fully_periodic(first.pbc, context='SO3LR MD setup')
     if periodic and abs(np.linalg.det(cell)) < 1e-6:
         raise ValueError('Periodic MD requires a cell with three independent vectors.')
+    if periodic:
+        standard_cell(cell)     # raises for a box with a negative side, which no engine takes
     # Without a GPU, MD requires a positive, axis-aligned orthorhombic cell. Match check_cell's
     # exact off-diagonal check; accepting tiny tilts here would still fail after saving and launching.
     orthorhombic = not periodic or not (np.any(np.diag(cell) <= 0) or np.any(cell != np.diag(np.diag(cell))))
