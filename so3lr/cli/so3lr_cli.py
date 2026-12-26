@@ -21,7 +21,8 @@ from .. import __version__
 from ..finetuning_strategies import FINETUNING_STRATEGY_NAMES, REMOVED_FINETUNING_STRATEGIES
 from ..md_observables import MD_OBSERVABLES
 from ..md_settings_validation import (
-    DEFAULT_PRECISION, DEFAULT_PRESSURE, PRECISIONS, load_settings_yaml, normalize_respa_lr,
+    DEFAULT_PRECISION, DEFAULT_PRESSURE, HYDROGEN_MASS_SCOPES, MIN_HYDROGEN_MASS, PRECISIONS,
+    load_settings_yaml, normalize_hydrogen_mass_scope, normalize_respa_lr,
     normalize_verlet_skin, resolve_ensemble, validate_md_counts)
 from ..flash.check import ENGINES, FLASH_MODES, KERNELS, prepare_cpu_engine, reserve_gpu
 # Import-cheap (standard library only); the --model help is built from it so the
@@ -378,6 +379,15 @@ def common_md_options(f: Callable) -> Callable:
                      help='Path to load restart data from a previous run.')(f)
     f = click.option('--relax/--no-relax', default=True,
                      help='Perform geometry relaxation before MD. [default: enabled]')(f)
+    f = click.option('--hydrogen-mass', 'hydrogen_mass', default=None,
+                     type=click.FloatRange(min=MIN_HYDROGEN_MASS),
+                     help='Hydrogen mass repartitioning: every H gets this mass in amu (e.g. 3.024 or '
+                          '4.032), taken from its bonded heavy atom, so total mass is unchanged and '
+                          '--dt 1.5-2.0 fs is stable without bond constraints. [default: off]')(f)
+    f = click.option('--hydrogen-mass-scope', 'hydrogen_mass_scope', default=None,
+                     type=click.Choice(list(HYDROGEN_MASS_SCOPES)),
+                     help='With --hydrogen-mass: all (every H, water H included) or solute (water H keep '
+                          '1.008 amu). [default: all]')(f)
     f = click.option('--force-conv', default=None, type=float,
                      help='Force convergence criterion in eV/Å for initial relaxation. [default: None]')(f)
     f = click.option('--seed', default=DEFAULT_SEED, type=int,
@@ -709,6 +719,8 @@ KNOWN_YAML_KEYS_EXTRA: set = {
     'energy_drift_threshold', 'drift_warmup_ps', 'dispersion_tail_correction',
     # Ensemble-specific
     'md_T', 'md_P', 'init_T', 'npt_coupling', 'num_unpaired_electrons',
+    # Hydrogen mass repartitioning (amu; null: off; so3lr.hydrogen_mass)
+    'hydrogen_mass', 'hydrogen_mass_scope',
     # Enhanced sampling (PySAGES)
     'do_enhanced_sampling', 'enforce_cartesian_coordinates', 'pysages_input',
     'restart_pysages_save_path', 'restart_pysages_load_path',
@@ -1294,6 +1306,9 @@ def log_simulation_settings(s: Dict[str, Any], long_range_note: str = '') -> Non
     logger.info(f"MD cycles:                 {s.get('md_cycles', DEFAULT_MD_CYCLES)}")
     logger.info(f"Steps per cycle:           {s.get('md_steps', DEFAULT_MD_STEPS_PER_CYCLE)}")
     logger.info(f"Timestep:                  {dt_fs:.4g} fs")
+    if s.get('hydrogen_mass') is not None:
+        logger.info(f"Hydrogen mass:             {s['hydrogen_mass']:g} amu (repartitioned from bonded heavy atoms; "
+                    f"{normalize_hydrogen_mass_scope(s.get('hydrogen_mass_scope'))} H)")
     logger.info(f"Saving buffer size:        {s.get('save_buffer', DEFAULT_SAVE_BUFFER)}")
     if ensemble in ('nvt', 'npt'):
         logger.info(f"NHC chain length:          {s.get('nhc_chain_length', DEFAULT_NHC_CHAIN_LENGTH)}")
@@ -1413,6 +1428,9 @@ def run_md_simulation(
     flash_mixed: Optional[bool] = None,
     flash_devices: int = 1,
     flash_kernels: str = 'auto',
+    # hydrogen mass repartitioning (amu; None: off)
+    hydrogen_mass: Optional[float] = None,
+    hydrogen_mass_scope: Optional[str] = None,
     # flash exact Verlet skin and symplectic r-RESPA long-range splitting
     verlet_skin: Optional[float] = None,
     respa_lr: Optional[int] = None,
@@ -1474,7 +1492,10 @@ def run_md_simulation(
         'flash_mixed': flash_mixed,
         'flash_devices': flash_devices,
         'flash_kernels': flash_kernels,
+        'hydrogen_mass': hydrogen_mass,
     }
+    if hydrogen_mass_scope is not None:
+        settings['hydrogen_mass_scope'] = hydrogen_mass_scope
 
     # Only insert kspace_npt_cycles when the user explicitly passed
     # --kspace-npt-cycles on the command line. The Click default is None,

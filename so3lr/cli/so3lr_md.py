@@ -2190,6 +2190,12 @@ def perform_md(
     enforce_cartesian_coordinates = all_settings.get('enforce_cartesian_coordinates', False)
 
     validate_md_counts(all_settings)
+    hydrogen_mass = all_settings.get('hydrogen_mass')
+    if hydrogen_mass is not None and do_enhanced_sampling:
+        raise ValueError(
+            "hydrogen_mass (hydrogen mass repartitioning) is not supported with enhanced "
+            "sampling (do_enhanced_sampling) yet"
+        )
 
     pysages_set_dict, restart_pysages = check_enhanced_sampling(all_settings, ensemble, restart)
 
@@ -2294,6 +2300,8 @@ def perform_md(
     hdf5_store = None
 
     current_cycle = 0
+    was_restart = bool(restart)
+    input_masses = initial_geometry.get_masses().copy()
     # a restarted PySAGES state keeps the momenta its snapshot holds
     com_free_restart = restart_removes_com_motion(
         all_settings, restart_pysages, mobile_mask is not None and bool(jnp.any(mobile_mask == 0)))
@@ -2352,6 +2360,30 @@ def perform_md(
 
         if restart_pysages:
             restart_data_pysages = load_pysages_restart(restart_pysages_load_path, dtype)
+
+    # Hydrogen mass repartitioning (before cylinder restraints, mass-weighted k-space
+    # net-force removal, state initialization, and trajectory writers).
+    from so3lr.hydrogen_mass import apply_to_masses, apply_to_state, log_kept_masses, write_hdf5_masses
+    hmr_numbers = initial_geometry.get_atomic_numbers()
+    hmr_box = None if cell is None else np.asarray(lattice_rows(box), np.float64)
+    hmr_pos = np.asarray(positions_to_cartesian(position, box, fractional_coordinates), np.float64)
+    hmr_scope = all_settings.get('hydrogen_mass_scope')
+    if restart:
+        if hydrogen_mass is None:
+            log_kept_masses(state.mass, input_masses, hmr_numbers)
+        state = apply_to_state(state, hydrogen_mass, hmr_numbers, hmr_pos, hmr_box, scope=hmr_scope)
+        run_masses = np.asarray(state.mass, np.float64).reshape(-1)
+    else:
+        if was_restart and hydrogen_mass is None:
+            log_kept_masses(initial_geometry_dict['masses'], input_masses, hmr_numbers)
+        initial_geometry_dict['masses'], initial_geometry_dict['momenta'] = apply_to_masses(
+            hydrogen_mass, hmr_numbers, initial_geometry_dict['masses'], initial_geometry_dict.get('momenta'),
+            hmr_pos, hmr_box, source='restart' if was_restart else 'input', scope=hmr_scope)
+        run_masses = np.asarray(initial_geometry_dict['masses'], np.float64).reshape(-1)
+    hmr_masses_changed = not np.allclose(run_masses, input_masses, rtol=0, atol=1e-6)
+    if not np.allclose(run_masses, initial_geometry.get_masses(), rtol=0, atol=1e-6):
+        initial_geometry = initial_geometry.copy()
+        initial_geometry.set_masses(run_masses)
 
     # Baked constants for the cylindrical / funnel restraint, after restart loading so
     # mass weights come from the live checkpoint while a default axis origin stays
@@ -2823,6 +2855,11 @@ def perform_md(
                 fractional_coordinates and not output_cartesian_positions
             ),
         )
+        if hmr_masses_changed:
+            write_hdf5_masses(
+                hdf5_store.datapath,
+                run_masses if output_atom_indices is None else run_masses[np.asarray(output_atom_indices)],
+            )
 
     sr_overflow_extra = 0
     lr_overflow_extra = 0

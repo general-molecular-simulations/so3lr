@@ -69,6 +69,8 @@ HANDLED = {
     "engine", "flash_mode", "flash_mixed", "flash_devices", "flash_kernels", "md_precision",
     "do_enhanced_sampling", "pysages_input", "restart_pysages_load_path", "restart_pysages_save_path",
     "buffer_size_multiplier_sr", "buffer_sr",       # the coordinationnumber CV's neighbour list
+    "hydrogen_mass",       # md.py repartitions the masses (so3lr.hydrogen_mass)
+    "hydrogen_mass_scope",  # all H, or all but water's (so3lr.hydrogen_mass)
     "verlet_skin",         # exact Verlet neighbor-list skin on CUDA flash kernels (md.py / engine.py)
     "respa_lr",            # single-VJP symplectic r-RESPA long-range/PME splitting (md.py / engine.py)
 }
