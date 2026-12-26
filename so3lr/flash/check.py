@@ -20,7 +20,9 @@ import os
 
 import numpy as np
 
-from so3lr.md_settings_validation import normalize_npt_coupling, normalize_respa_lr, normalize_verlet_skin
+from so3lr.md_settings_validation import (
+    normalize_constraints, normalize_npt_barostat, normalize_npt_coupling,
+    normalize_respa_lr, normalize_verlet_skin)
 
 # NPT: the cell grid is laid out for a box this much smaller, so the box moves without
 # a compile (and is laid out again if it leaves the margin)
@@ -71,6 +73,8 @@ HANDLED = {
     "buffer_size_multiplier_sr", "buffer_sr",       # the coordinationnumber CV's neighbour list
     "hydrogen_mass",       # md.py repartitions the masses (so3lr.hydrogen_mass)
     "hydrogen_mass_scope",  # all H, or all but water's (so3lr.hydrogen_mass)
+    "constraints", "npt_barostat", "mc_barostat_interval",     # constraints.py (rules: settings_problem)
+    "mc_energy_kernels",   # the MC barostat's energies on strict kernels or the MD steps' (md.py)
     "verlet_skin",         # exact Verlet neighbor-list skin on CUDA flash kernels (md.py / engine.py)
     "respa_lr",            # single-VJP symplectic r-RESPA long-range/PME splitting (md.py / engine.py)
 }
@@ -357,6 +361,21 @@ def settings_problem(settings, task="md"):
             normalize_npt_coupling(s.get("npt_coupling") or "isotropic")    # isotropic or semi-isotropic
         except ValueError:
             return f"its NPT is isotropic or semi-isotropic, not {s.get('npt_coupling')}"
+    # constraints and the Monte Carlo barostat (md.py with constraints.py; the neighbour-list
+    # engine refuses them, so these are errors rather than a fall back): one GPU, no enhanced
+    # sampling or fixed atoms, an isotropic barostat
+    cmode = normalize_constraints(s.get("constraints")) if task == "md" else "none"
+    mc_baro = (task == "md" and ens == "npt" and normalize_npt_barostat(s) == "mc")
+    cons_or_mc = f"constraints {cmode}" if cmode != "none" else ("npt_barostat mc" if mc_baro else None)
+    if cons_or_mc:
+        if not _off(s.get("do_enhanced_sampling")):
+            return f"its {cons_or_mc} does not run with enhanced sampling"
+        if int(s.get("flash_devices") or 1) > 1:
+            return f"its {cons_or_mc} runs on one GPU (flash_devices 1)"
+        if not _off(s.get("fixed_atom_indices")):
+            return f"its {cons_or_mc} does not run with fixed atoms"
+        if ens == "npt" and normalize_npt_coupling(s.get("npt_coupling") or "isotropic") != "isotropic":
+            return f"its {cons_or_mc} runs isotropic NPT (the Monte Carlo barostat), not {s.get('npt_coupling')}"
     # exact Verlet neighbor-list skin (CUDA flash kernels, jitted fast mode, single or multi-GPU)
     skin = normalize_verlet_skin(s.get("verlet_skin")) if task == "md" else None
     if skin is not None:
@@ -377,8 +396,8 @@ def settings_problem(settings, task="md"):
             return "its respa_lr does not run with fixed atoms"
         if (s.get("flash_mode") or "auto") not in ("auto", "fast"):
             return f"its respa_lr runs flash_mode fast, not {s.get('flash_mode')}"
-        if ens == "npt":
-            return "its respa_lr does not run with MTK NPT (MTK needs the full virial every step)"
+        if ens == "npt" and not mc_baro:
+            return "its respa_lr in NPT requires npt_barostat mc (MTK needs the full virial every step)"
     for key, nodes, allowed in (("kspace_electrostatics", "kspace_interp_nodes", ("pme", "p3m")),
                                 ("kspace_dispersion", "kspace_dispersion_interp_nodes", ("pme",))):
         method = s.get(key)

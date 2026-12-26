@@ -2517,6 +2517,21 @@ def test_flash_precision_routing(monkeypatch):
         with pytest.raises(Stop):
             flash_md.build_engine(atoms, s, dtype)
         assert seen == [("pick", want[0]), ("eng", want)], (env, ens, dtype, seen)
+    # NPT with the Monte Carlo barostat (constraints, or npt_barostat mc): its MD steps on the
+    # thermostatted default (fast); its volume moves' energy engine asks for strict kernels, which
+    # the environment does not override
+    for extra in ({"constraints": "water"}, {"npt_barostat": "mc"}):
+        for env, asked, want in (({}, None, ("fast", "fast")), ({}, "strict", ("strict", "strict")),
+                                 ({"SO3LR_FLASH_PRECISION": "fast"}, "strict", ("strict", "strict")),
+                                 ({"SO3LR_FLASH_PRECISION": "strict"}, None, ("strict", "strict"))):
+            for var in env_vars:
+                monkeypatch.delenv(var, raising=False)
+            for k, v in env.items():
+                monkeypatch.setenv(k, v)
+            seen.clear()
+            with pytest.raises(Stop):
+                flash_md.build_engine(atoms, dict(base, ensemble="npt", **extra), jnp.float32, kernel_precision=asked)
+            assert seen == [("pick", want[0]), ("eng", want)], (extra, env, asked, seen)
 
 
 def test_jitted_npt_overflow_fallback_cpu(monkeypatch, tmp_path):
