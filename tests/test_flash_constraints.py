@@ -23,6 +23,7 @@ from jax_md import units
 jax.config.update("jax_enable_x64", True)
 
 from so3lr.flash import constraints as C  # noqa: E402
+from so3lr.flash.respa import FAIL_TOLERANCE
 from so3lr.hydrogen_mass import apply_to_masses, apply_to_state  # noqa: E402
 
 DATA = Path(__file__).parent / "test_data"
@@ -240,7 +241,7 @@ def test_settle_matches_mshake_to_machine_precision(hmr):
     # Infeasible out-of-plane displacement (> r_a) must report non-finite / > FAIL_TOLERANCE error
     Ru_bad = R0.at[topo.waters[0, 0]].add(jnp.array([4.0, -3.5, 4.5]))
     _, err_bad = cons.shake(R0, Ru_bad, L, use_settle=True)
-    assert not (float(err_bad) <= C.FAIL_TOLERANCE)
+    assert not (float(err_bad) <= FAIL_TOLERANCE)
 
 
 def test_an_mc_barostat_state_gets_the_masses_and_momenta():
@@ -249,7 +250,7 @@ def test_an_mc_barostat_state_gets_the_masses_and_momenta():
     cons, topo = _constraints(atoms, "water")
     R, m, L = _on_constraints(atoms, cons)
     mols = C.Molecules(topo, atoms.get_masses(), jnp.float64)
-    init, _, _, _ = C.mc_npt(None, cons, mols, _dt(1.0), _kT(300.0), 0.0, 10)
+    init, _, _, _ = C.mc_npt(cons, mols, _dt(1.0), _kT(300.0), 0.0)
     st0 = init(jax.random.PRNGKey(9), R, L, m, 0.0, jnp.zeros_like(R))
     ke0 = float(jax_md.quantity.kinetic_energy(momentum=st0.momentum, mass=st0.mass))
     p0 = np.asarray(st0.momentum.sum(0))
@@ -430,6 +431,16 @@ def test_molecule_scaling_keeps_molecules_rigid():
         np.testing.assert_allclose(np.linalg.norm(np.asarray(q), axis=-1), g.lengths, rtol=1e-10)
 
 
+def test_a_failed_constraint_step_raises_a_constraint_error():
+    """The two-call steps say what failed where a step's positions are NaN from finite ones."""
+    from types import SimpleNamespace
+    from so3lr.flash.md import _shake_checked
+    st = SimpleNamespace(position=jnp.zeros((3, 3)))
+    assert _shake_checked(lambda st: st.position)(st) is st.position
+    with pytest.raises(RuntimeError, match="bond lengths could not be restored"):
+        _shake_checked(lambda st: st.position * jnp.nan)(st)
+
+
 def test_mc_barostat_ideal_gas_volume(monkeypatch):
     """With no energy the Monte Carlo moves sample p(V) ~ V^N_mol exp(-P V / kT): the mean volume
     is (N_mol + 1) kT / P (the acceptance counts molecule centres, not atoms)."""
@@ -441,7 +452,7 @@ def test_mc_barostat_ideal_gas_volume(monkeypatch):
     kT = _kT(300.0)
     V0 = float(jnp.prod(L))
     P = (mols.n_molecules + 1) * kT / V0                       # <V> = V0
-    init, _, trial, decide = C.mc_npt(None, cons, mols, _dt(1.0), kT, P, 1)
+    init, _, trial, decide = C.mc_npt(cons, mols, _dt(1.0), kT, P)
     s = init(jax.random.PRNGKey(0), R, L, m, 0.0, jnp.zeros_like(R))
     s = s.set(mc_scale=jnp.asarray(0.1))
 
@@ -880,14 +891,14 @@ def test_constrained_respa_nve_reversibility_and_order():
     st0 = init_ref(jax.random.PRNGKey(3), R0, kT, mass)
     st_ref = jax.jit(lambda s: jax.lax.fori_loop(0, 10, lambda _, x: apply_ref(x), s))(st0)
     ef1, ec1 = make_evals(1)
-    macro1 = C.respa_nve(ef1, ec1, cons, dt, 1, box)
+    macro1 = C.respa_nve(ef1, ec1, dt, 1, box, cons=cons)
     st_r1, _, _ = jax.jit(lambda s: jax.lax.fori_loop(0, 10, lambda _, c: macro1(c[0], c[2]), (s, jnp.zeros(()), None)))(st0)
     np.testing.assert_allclose(st_r1.position, st_ref.position, atol=1e-11)
     np.testing.assert_allclose(st_r1.momentum, st_ref.momentum, atol=1e-11)
 
     # 2) Exact time-reversibility at n_respa=3
     ef3, ec3 = make_evals(3)
-    macro3 = C.respa_nve(ef3, ec3, cons, dt, 3, box)
+    macro3 = C.respa_nve(ef3, ec3, dt, 3, box, cons=cons)
     _, F_comb0, _ = ec3(st0.position, None)
     st_fwd0 = st0.set(force=F_comb0)
     run_n = jax.jit(lambda s, n: jax.lax.fori_loop(0, n, lambda _, c: macro3(c[0], c[2]), (s, jnp.zeros(()), None)))
@@ -902,7 +913,7 @@ def test_constrained_respa_nve_reversibility_and_order():
 
     # 3) Second-order energy conservation (halving dt cuts energy std by ~4x)
     def energy_std(dt_val, n_macro):
-        m_step = C.respa_nve(ef3, ec3, cons, dt_val, 3, box)
+        m_step = C.respa_nve(ef3, ec3, dt_val, 3, box, cons=cons)
 
         def scan_body(st, _):
             st1, pe, _ = m_step(st, None)

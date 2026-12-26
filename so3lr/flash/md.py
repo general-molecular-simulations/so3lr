@@ -86,8 +86,8 @@ from so3lr.cli.so3lr_pysages_interface import (
     discard_cv_rows, get_pysages_method, load_pysages_restart, reset_pysages_runner, run_pysages_cycle,
     update_so3lr_after_pysages, warn_restart_method_mismatch)
 from so3lr.md_settings_validation import (
-    normalize_mc_energy_kernels, normalize_npt_coupling, normalize_respa_lr, normalize_verlet_skin,
-    validate_md_counts)
+    normalize_constraints, normalize_mc_energy_kernels, normalize_npt_barostat, normalize_npt_coupling,
+    normalize_respa_lr, normalize_verlet_skin, validate_md_counts)
 from so3lr.mlff.nn.observable.dispersion_ref_data import (
     check_atomic_numbers_supported, supported_atomic_numbers_for_model)
 from so3lr.hydrogen_mass import set_run_masses, write_hdf5_masses
@@ -443,15 +443,20 @@ def _acc_over(acc, over, inputs_ok):
     return jnp.where((acc == 0) & inputs_ok, jnp.asarray(over, jnp.int32), acc)
 
 
-def _fallback_steps(eng, state, k, step_fn):
-    """Replay k steps a step at a time via ``step_fn(state) -> (state', pe, ok)`` after a
-    jitted loop overflows, logging the widened table sizes."""
+def _checked_steps(state, k, step_fn):
+    """k steps of ``step_fn(state) -> (state', pe, ok)``, one at a time; raises where one is not ok."""
     pe = None
     for _ in range(k):
         state, pe, ok = step_fn(state)
         if not ok:
             raise RuntimeError("Flash: non-finite positions or forces: the dynamics diverged. Check the "
                                "timestep, temperature and structure.")
+    return state, pe
+
+
+def _fallback_steps(eng, state, k, step_fn):
+    """``_checked_steps`` after a jitted loop overflows, logging the widened table sizes."""
+    state, pe = _checked_steps(state, k, step_fn)
     logger.info(f"Flash: a step overflowed; cycle repeated a step at a time (neighbour rows {eng.K}, "
                 f"scratch {eng.maxh}{'; ' + _free_space(eng) if eng.vacuum else ''})")
     return state, pe
@@ -707,12 +712,12 @@ def _mc_interval(settings, md_steps, respa_lr=1):
     return m
 
 
-def _setup_constraints(s, cmode, mc, atoms, geo, position, state, bx, strain, efw, sdt):
+def _setup_constraints(s, cmode, mc, atoms, geo, position, state, bx, ef, start, sdt):
     """The run's constraints (and molecules for the Monte Carlo barostat): the topology at the
     starting positions (after the relaxation, or the restart's), the positions put on the
-    constraints (energy, forces and dE/d(strain) there, which the start uses), and a restarted
+    constraints (energy and forces there, from ``ef``; ``start``: at the positions given), and a restarted
     state's momenta projected and its thermostat set to the constrained degrees of freedom.
-    Returns (constraints, molecules, positions, state, (e, F, W))."""
+    Returns (constraints, molecules, positions, state, (e, F))."""
     R_now = position if state is None else state.position
     box_now = bx if state is None or not mc else state.box
     m_now = np.asarray(geo["masses"] if state is None else state.mass, np.float64).reshape(-1)
@@ -725,7 +730,7 @@ def _setup_constraints(s, cmode, mc, atoms, geo, position, state, bx, strain, ef
     if not cons.groups:
         if state is not None and hasattr(state, "chain"):
             state = C.with_dof(state, cons.dof())
-        return cons, mols, position, state, efw
+        return cons, mols, position, state, start
     mass = jnp.asarray(m_now, sdt).reshape(-1, 1)
     R_p, err = jax.jit(cons.project_positions)(R_now, mass, box_now)
     R_p = R_p if box_now is None else jnp.mod(R_p, box_now)
@@ -738,13 +743,13 @@ def _setup_constraints(s, cmode, mc, atoms, geo, position, state, bx, strain, ef
                            f"(relative error {float(err):.2e}): check the structure (hydrogens within "
                            f"{C.H_BOND_CUTOFF} A of their heavy atom)")
     if move > 1e-9:
-        efw = strain(R_p)
+        start = ef(R_p)
         if state is None:
             position = R_p
         else:
-            state = state.set(position=R_p, force=jnp.asarray(efw[1], sdt))
+            state = state.set(position=R_p, force=jnp.asarray(start[1], sdt))
             if mc:
-                state = state.set(energy=jnp.asarray(efw[0], sdt))
+                state = state.set(energy=jnp.asarray(start[0], sdt))
     if state is not None:
         P_p = jax.jit(cons.project_momenta)(state.position, state.momentum, state.mass, box_now)
         changed = (float(jnp.max(jnp.abs(P_p - state.momentum)))
@@ -753,7 +758,7 @@ def _setup_constraints(s, cmode, mc, atoms, geo, position, state, bx, strain, ef
             state = state.set(momentum=P_p)
         if hasattr(state, "chain"):
             state = C.with_dof(state, cons.dof(), refresh_ke=changed)
-    return cons, mols, position, state, efw
+    return cons, mols, position, state, start
 
 
 def _shake_checked(predict):
@@ -763,7 +768,7 @@ def _shake_checked(predict):
         R = predict(st)
         if not bool(jnp.isfinite(R).all()) and bool(jnp.isfinite(st.position).all()):
             raise RuntimeError(f"Constraints: a step's bond lengths could not be restored (SETTLE/M-SHAKE left a "
-                               f"relative error above {C.FAIL_TOLERANCE:g}) or the step diverged. Check the "
+                               f"relative error above {R_int.FAIL_TOLERANCE:g}) or the step diverged. Check the "
                                f"timestep, temperature and structure.")
         return R
     return checked
@@ -805,22 +810,12 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
     # constraints (constraints.py: SETTLE/RATTLE in flash's own integrators) and the Monte Carlo
     # barostat (the only NPT with constraints); jax-md's NPT integrates fractional positions,
     # these integrate Cartesian ones
-    cmode = C.normalize_mode(s.get("constraints"))
-    mc = npt and C.barostat_for(s) == "mc"
+    cmode = normalize_constraints(s.get("constraints"))
+    mc = npt and normalize_npt_barostat(s) == "mc"
     frac = npt and not mc
     verlet_skin = normalize_verlet_skin(s.get("verlet_skin"))
     respa_lr = normalize_respa_lr(s.get("respa_lr"))
-    if cmode != "none" or mc:
-        what = f"constraints {cmode}" if cmode != "none" else "npt_barostat mc"
-        if int(s.get("flash_devices") or 1) > 1:
-            raise ValueError(f"flash: {what} runs on one GPU (flash_devices 1)")
-        if s.get("do_enhanced_sampling"):
-            raise ValueError(f"flash: {what} does not run with enhanced sampling")
-        if s.get("fixed_atom_indices"):
-            raise ValueError(f"flash: {what} does not run with fixed atoms")
-        if semi:
-            raise ValueError(f"flash: {what} runs isotropic NPT (the Monte Carlo barostat), not {coupling}")
-    if respa_lr > 1 and npt and not mc:
+    if respa_lr > 1 and frac:
         raise ValueError("flash: respa_lr in NPT requires npt_barostat mc (MTK needs the full virial every step)")
     # PySAGES: perform_md's checks, and its interface around the jitted step (check.py
     # admits nvt and nve in the fast mode)
@@ -915,7 +910,7 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
         # dE/d(strain) for the barostat: one number, or per axis for the flexible cell
         ef = eng.energy_forces_staged if staged else eng.energy_forces
         strain = partial(eng.energy_forces_strain_staged if staged else eng.energy_forces_strain, diag=semi)
-        if npt and not mc:
+        if frac:
             e0, F0, W0 = strain(start)
         else:
             e0, F0 = ef(start)
@@ -979,11 +974,10 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
         out = Path(s["output_file"])
         position = relax_flash(eng, staged, position, shift, box, s, atoms, start=(e0, F0),
                                opt_file=relaxation_output(out))
-        if npt and not mc:
+        if frac:
             e0, F0, W0 = strain(position)
         else:
             e0, F0 = ef(position)
-            W0 = None
         if pysages_set_dict is not None:
             # the CVs' reference structure (neutral H counts) is the relaxed one, as in
             # perform_md (its initial_geometry takes the relaxed positions)
@@ -993,9 +987,8 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
     cons = mols = None
     bx = None if vacuum else box                     # the box constraints.py takes (None: free space)
     if cmode != "none" or mc:
-        eval_start = strain if (npt and not mc) else (lambda R: (*ef(R), None))
-        cons, mols, position, state, (e0, F0, W0) = _setup_constraints(
-            s, cmode, mc, atoms, geo, position, state, bx, eval_start, (e0, F0, W0), sdt)
+        cons, mols, position, state, (e0, F0) = _setup_constraints(
+            s, cmode, mc, atoms, geo, position, state, bx, ef, (e0, F0), sdt)
     elif state is not None and ensemble == "nvt" and int(np.asarray(state.chain.degrees_of_freedom)) != 3 * len(atoms):
         state = C.with_dof(state, 3 * len(atoms))          # a restart of a constrained run, now flexible
 
@@ -1011,6 +1004,9 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
     thermo = s.get("langevin_thermo")
     if ensemble == "nvt-langevin" and (thermo is None or thermo <= 0):
         raise ValueError(f"--langevin-thermo must be > 0 (received {thermo})")
+    nhc = {} if ensemble not in ("nvt", "npt") else dict(
+        chain_length=s.get("nhc_chain_length"), chain_steps=s.get("nhc_steps"),
+        sy_steps=s.get("nhc_sy_steps"), tau=md_dt * s.get("nhc_thermo"))
 
     R_held = (position if state is None else state.position)[held]
     n_mobile = len(atoms) - int(held.size)
@@ -1048,14 +1044,12 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
             if ensemble == "nve":
                 init, apply = C.nve(force_fn, cons, md_dt, bx)
             elif ensemble == "nvt":
-                init, apply = C.nvt_nose_hoover(
-                    force_fn, cons, md_dt, kT, bx, chain_length=s.get("nhc_chain_length"),
-                    chain_steps=s.get("nhc_steps"), sy_steps=s.get("nhc_sy_steps"), tau=md_dt * s.get("nhc_thermo"))
+                init, apply = C.nvt_nose_hoover(force_fn, cons, md_dt, kT, bx, **nhc)
             else:
                 init, apply = C.nvt_langevin(
                     force_fn, cons, md_dt, kT, bx, gamma=1.0 / (md_dt * thermo),
                     remove_com=_langevin_com_free(s))
-            return init, hold(apply)
+            return init, apply                   # (settings_problem: no fixed atoms)
         if held.size:
             _base_force_fn = force_fn
 
@@ -1066,10 +1060,7 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
             init, apply = jax_md.simulate.nve(force_fn, shift, md_dt)
         elif ensemble == "nvt":
             with R_int.unrolled_chains():
-                init, apply = jax_md.simulate.nvt_nose_hoover(
-                    force_fn, shift, md_dt, kT, chain_length=s.get("nhc_chain_length"),
-                    chain_steps=s.get("nhc_steps"), sy_steps=s.get("nhc_sy_steps"),
-                    tau=md_dt * s.get("nhc_thermo"))
+                init, apply = jax_md.simulate.nvt_nose_hoover(force_fn, shift, md_dt, kT, **nhc)
         else:
             init, apply = jax_md.simulate.nvt_langevin(
                 force_fn, shift, md_dt, kT, gamma=1.0 / (md_dt * thermo),
@@ -1078,34 +1069,25 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
     # NPT: jax-md's isotropic barostat, or its flexible cell with x and y coupled (semi-isotropic),
     # as perform_md runs them; or the Monte Carlo barostat when constrained / requested
     npt_fn, npt_box, npt_invariant = npt_nose_hoover_for(coupling) if frac else (None, None, None)
-    P = (sdt(handle_units(units.metal_unit_system, md_dt_ps, md_T, s.get("md_P"))["P"])
-         if npt and s.get("md_P") is not None else None)
-    if mc and P is None:
+    if npt and s.get("md_P") is None:
         raise ValueError("npt needs a pressure (md_P / --pressure)")
+    P = sdt(handle_units(units.metal_unit_system, md_dt_ps, md_T, s.get("md_P"))["P"]) if npt else None
     if not npt:
         init_fn, apply_fn = integrator()
-    elif mc:
-        pass                                 # below: constrained Nose-Hoover steps and MC volume moves
-    else:
+    elif frac:
         # as perform_md: fractional positions, the box a vector of its sides
-        if P is None:
-            raise ValueError("npt needs a pressure (md_P / --pressure)")
         _, shift = jax_md.space.periodic_general(box, fractional_coordinates=True)
-        thermostat = dict(chain_length=s.get("nhc_chain_length"), chain_steps=s.get("nhc_steps"),
-                          sy_steps=s.get("nhc_sy_steps"), tau=md_dt * s.get("nhc_thermo"))
-        barostat = dict(thermostat, tau=md_dt * s.get("nhc_baro"))
+        barostat = dict(nhc, tau=md_dt * s.get("nhc_baro"))
         with R_int.unrolled_chains():
             init_fn, apply_fn = npt_fn(_surrogate, shift, md_dt, pressure=P, kT=kT, barostat_kwargs=barostat,
-                                       thermostat_kwargs=thermostat)
+                                       thermostat_kwargs=nhc)
 
     def cartesian(st):
         """Positions in A and the box sides of a state."""
-        if mc:
-            return st.position, st.box
-        if npt:
+        if frac:
             L1 = box_to_diag(npt_box(st))
             return st.position * L1, L1
-        return st.position, box
+        return st.position, st.box if mc else box
 
     key = jax.random.PRNGKey(s.get("seed", 0))
     zero_ov = jnp.zeros((), jnp.int32)
@@ -1141,6 +1123,11 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
                 eng.loops.pop(("respa_fns", skin), None)
                 return None
         return vl_cache[0]
+
+    def store_vl(vl):
+        """Keep the skin list a jitted loop returned."""
+        if active_skin[0] is not None and vl is not None:
+            vl_cache[0], vl_cache[1] = vl, eng.builds
 
     def get_respa_fns():
         skin = active_skin[0]
@@ -1182,75 +1169,49 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
         F_phys = ef(R_s)[1]
         return st.set(force=jnp.asarray(F_phys, sdt))
 
+    def evaluator(call, use_vl, any_box=False):
+        """call(R, L, aux) -> (e, F, overflow, _[, aux']) (aux: the skin list, with use_vl) as the
+        macrosteps' eval(R, L, (aux, overflow)) -> (e, F, carry): e and F NaN where a table
+        overflowed or (any_box: the box moves) the box left the one the engine is laid out for."""
+        L_lo = jnp.asarray(eng.L_lo, sdt) if any_box else None
+        L_hi = jnp.asarray([(1.0 + eng.box_margin) * b for b in eng.L], sdt) if any_box else None
+
+        def evaluate(R_in, L_in, car):
+            aux, over_acc = car
+            e1, F1, over, _, *aux_next = call(R_in, L_in, aux)
+            finite, ok = jnp.all(jnp.isfinite(R_in)), over == 0
+            if any_box:
+                finite, ok = finite & jnp.all(jnp.isfinite(L_in)), ok & jnp.all((L_in >= L_lo) & (L_in <= L_hi))
+            carry = (aux_next[0] if use_vl else aux, _acc_over(over_acc, over, finite))
+            return jnp.where(ok, e1, jnp.nan).astype(sdt), jnp.where(ok, F1, jnp.nan).astype(sdt), carry
+        return evaluate
+
+    def respa_evaluators(use_vl, any_box=False):
+        """(eval_fast(R, L, carry) -> (F, carry), eval_comb(R, L, carry) -> (e, F, carry)) for r-RESPA."""
+        mf = respa_mf[0]
+        fast, comb = (evaluator(lambda R_in, L_in, aux, fn=fn: fn(R_in, L_in, mf, aux), use_vl, any_box)
+                      for fn in get_respa_fns())
+        return lambda R_in, L_in, car: fast(R_in, L_in, car)[1:], comb
+
     if mc:
         interval = _mc_interval(s, md_steps, respa_lr=respa_lr)
-        nhc = dict(chain_length=s.get("nhc_chain_length"), chain_steps=s.get("nhc_steps"),
-                   sy_steps=s.get("nhc_sy_steps"), tau=md_dt * s.get("nhc_thermo"))
-        mc_init, mc_apply, mc_trial, mc_decide = C.mc_npt(None, cons, mols, md_dt, kT, P, interval, **nhc)
+        mc_init, mc_apply, mc_trial, mc_decide = C.mc_npt(cons, mols, md_dt, kT, P, **nhc)
         logger.info(f"Monte Carlo barostat: a volume move every {interval} steps, {mols.n_molecules} molecules "
                     f"scaled about their centres of mass, {s.get('md_P')} bar")
         mc_predict = jax.jit(lambda st: mc_apply(st, F=jnp.zeros_like(st.position), E=jnp.zeros((), sdt)).position)
-        if cons is not None and cons.groups:
+        if cons.groups:
             mc_predict = _shake_checked(mc_predict)
         mc_finish = jax.jit(lambda st, F, E: mc_apply(st, F=F, E=E))
         mc_trial_j, mc_decide_j = jax.jit(mc_trial), jax.jit(mc_decide)
 
         def _make_mc_step(use_vl):
-            L_lo = jnp.asarray(eng.L_lo, sdt)
-            L_hi = jnp.asarray([(1.0 + eng.box_margin) * b for b in eng.L], sdt)
-            eval_vl = eng.verlet_fn(skin=active_skin[0]) if use_vl else None
-
-            def eval_comb_box(R_in, L_in, car):
-                aux, over_acc = car
-                if use_vl:
-                    e1, F1, over, _, aux_next = eval_vl(R_in, L_in, aux)
-                else:
-                    e1, F1, over, _ = eng._energy_forces(R_in, L_in, perm=aux)
-                    aux_next = aux
-                over_acc = _acc_over(over_acc, over, jnp.all(jnp.isfinite(R_in)) & jnp.all(jnp.isfinite(L_in)))
-                ok = (over == 0) & jnp.all((L_in >= L_lo) & (L_in <= L_hi))
-                return (jnp.where(ok, e1, jnp.nan).astype(sdt),
-                        jnp.where(ok, F1, jnp.nan).astype(sdt),
-                        (aux_next, over_acc))
-
-            macro = C.respa_mc_npt(None, eval_comb_box, cons, md_dt, 1, kT, **nhc)
-
-            def step(carry):
-                st1, (aux1, ov1) = macro(carry[0], (carry[2], carry[3]))
-                return st1, st1.energy, aux1, ov1
-            return step
-
-        def _make_mc_respa_step(use_vl):
-            L_lo = jnp.asarray(eng.L_lo, sdt)
-            L_hi = jnp.asarray([(1.0 + eng.box_margin) * b for b in eng.L], sdt)
-            ef_r, ec_r = get_respa_fns()
-            mf = respa_mf[0]
-
-            def eval_fast_box(R_in, L_in, car):
-                aux, over_acc = car
-                if use_vl:
-                    _, F_f, over, _, aux_next = ef_r(R_in, L_in, mf, aux)
-                else:
-                    _, F_f, over, _ = ef_r(R_in, L_in, mf, aux)
-                    aux_next = aux
-                over_acc = _acc_over(over_acc, over, jnp.all(jnp.isfinite(R_in)) & jnp.all(jnp.isfinite(L_in)))
-                ok = (over == 0) & jnp.all((L_in >= L_lo) & (L_in <= L_hi))
-                return jnp.where(ok, F_f, jnp.nan).astype(sdt), (aux_next, over_acc)
-
-            def eval_comb_box(R_in, L_in, car):
-                aux, over_acc = car
-                if use_vl:
-                    e_c, F_c, over, _, aux_next = ec_r(R_in, L_in, mf, aux)
-                else:
-                    e_c, F_c, over, _ = ec_r(R_in, L_in, mf, aux)
-                    aux_next = aux
-                over_acc = _acc_over(over_acc, over, jnp.all(jnp.isfinite(R_in)) & jnp.all(jnp.isfinite(L_in)))
-                ok = (over == 0) & jnp.all((L_in >= L_lo) & (L_in <= L_hi))
-                return (jnp.where(ok, e_c, jnp.nan).astype(sdt),
-                        jnp.where(ok, F_c, jnp.nan).astype(sdt),
-                        (aux_next, over_acc))
-
-            macro = C.respa_mc_npt(eval_fast_box, eval_comb_box, cons, md_dt, respa_lr, kT, **nhc)
+            if respa_lr > 1:
+                eval_fast, eval_comb = respa_evaluators(use_vl, any_box=True)
+            else:
+                eval_vl = eng.verlet_fn(skin=active_skin[0]) if use_vl else None
+                eval_fast, eval_comb = None, evaluator(
+                    eval_vl or (lambda R_in, L_in, aux: eng._energy_forces(R_in, L_in, perm=aux)), use_vl, any_box=True)
+            macro = C.mc_npt_step(eval_fast, eval_comb, cons, md_dt, respa_lr, kT, **nhc)
 
             def step(carry):
                 st1, (aux1, ov1) = macro(carry[0], (carry[2], carry[3]))
@@ -1320,69 +1281,42 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
                 return new.set(energy=jnp.asarray(e1_md, sdt), force=jnp.asarray(F1_md, sdt))
             return new.set(energy=e_md)
 
+        def comb_state(st):
+            """(st with the energy and r-RESPA's combined force at its positions, their skin list)."""
+            e_c, F_c, vl_new = eval_comb_now(st.position, st.box, update_vl=True)
+            return st.set(energy=jnp.asarray(e_c, sdt), force=jnp.asarray(F_c, sdt)), vl_new
+
         def advance(st, k):
             """k steps, a volume move after every interval-th; the energy at the last positions."""
             done = 0
             while done < k:
                 n = min(k - done, interval - int(st.step) % interval)
+                if respa_lr > 1 and not staged and n % respa_lr:
+                    # steps one at a time up to a whole number of macrosteps
+                    rem = n % respa_lr
+                    st, _ = _checked_steps(physical_state(st), rem, mc_two_call_pe)
+                    st = comb_state(st)[0]
+                    done += rem
+                    n -= rem
                 if staged:
-                    for _ in range(n):
-                        st, _, ok = mc_two_call_pe(st)
-                        if not ok:
-                            raise RuntimeError("Flash: non-finite positions or forces: the dynamics diverged. "
-                                               "Check the timestep, temperature and structure.")
-                elif respa_lr > 1:
-                    if n % respa_lr != 0:
-                        rem = n % respa_lr
-                        eng.set_box(st.box)
-                        st = st.set(force=jnp.asarray(ef(st.position)[1], sdt))
-                        for _ in range(rem):
-                            st, _, ok = mc_two_call_pe(st)
-                            if not ok:
-                                raise RuntimeError("Flash: non-finite positions or forces: the dynamics diverged. "
-                                                   "Check the timestep, temperature and structure.")
-                        e_c, F_c, _ = eval_comb_now(st.position, st.box, update_vl=True)
-                        st = st.set(energy=jnp.asarray(e_c, sdt), force=jnp.asarray(F_c, sdt))
-                        done += rem
-                        n -= rem
-                    if n > 0:
-                        vl0 = ensure_vl(st.position, st.box) if active_skin[0] is not None else None
-                        use_vl = vl0 is not None
-
-                        def mc_respa_fb(carry, over_code, n_steps=n):
-                            recover_overflow(carry[0].position, over_code)
-                            st_fb = carry[0]
-                            eng.set_box(st_fb.box)
-                            st_fb = st_fb.set(force=jnp.asarray(ef(st_fb.position)[1], sdt))
-                            st_fb, _ = _fallback_steps(eng, st_fb, n_steps, mc_two_call_pe)
-                            vl_cache[0] = None
-                            e_c, F_c, vl_new = eval_comb_now(st_fb.position, st_fb.box, update_vl=True)
-                            st_fb = st_fb.set(energy=jnp.asarray(e_c, sdt), force=jnp.asarray(F_c, sdt))
-                            return st_fb, st_fb.energy, vl_new, zero_ov
-
-                        st, _, vl1, _ = _run_jitted_carry(
-                            eng, ("mc_respa", use_vl), lambda: _make_mc_respa_step(use_vl),
-                            (st, st.energy, vl0, zero_ov), n // respa_lr,
-                            mc_respa_fb, pos_box=cartesian)
-                        if active_skin[0] is not None and vl1 is not None:
-                            vl_cache[0], vl_cache[1] = vl1, eng.builds
-                else:
-                    vl0 = ensure_vl(st.position, st.box) if active_skin[0] is not None else None
+                    st, _ = _checked_steps(st, n, mc_two_call_pe)
+                elif n > 0:
+                    vl0 = ensure_vl(st.position, st.box)
                     use_vl = vl0 is not None
 
                     def mc_fb(carry, over_code, n_steps=n):
                         recover_overflow(carry[0].position, over_code)
-                        st_fb, e_fb = _fallback_steps(eng, carry[0], n_steps, mc_two_call_pe)
+                        st_fb, e_fb = _fallback_steps(eng, physical_state(carry[0]), n_steps, mc_two_call_pe)
                         vl_cache[0] = None
-                        vl_new = ensure_vl(st_fb.position, st_fb.box) if active_skin[0] is not None else None
-                        return st_fb, jnp.asarray(e_fb, sdt), vl_new, zero_ov
+                        if respa_lr > 1:
+                            st_fb, vl_new = comb_state(st_fb)
+                            return st_fb, st_fb.energy, vl_new, zero_ov
+                        return st_fb, jnp.asarray(e_fb, sdt), ensure_vl(st_fb.position, st_fb.box), zero_ov
 
                     st, _, vl1, _ = _run_jitted_carry(
-                        eng, ("mc", use_vl), lambda: _make_mc_step(use_vl),
-                        (st, st.energy, vl0, zero_ov), n,
-                        mc_fb, pos_box=cartesian)
-                    if active_skin[0] is not None and vl1 is not None:
-                        vl_cache[0], vl_cache[1] = vl1, eng.builds
+                        eng, ("mc", respa_lr, use_vl), lambda: _make_mc_step(use_vl),
+                        (st, st.energy, vl0, zero_ov), n // respa_lr, mc_fb, pos_box=cartesian)
+                    store_vl(vl1)
                 done += n
                 if int(st.step) % interval == 0:
                     st = mc_move(st)
@@ -1449,8 +1383,7 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
                 st, e, vl1, _ = _run_jitted_carry(
                     eng, ("npt", use_vl), lambda: _make_npt_step(use_vl), (st, zero, vl0, zero_ov), k,
                     npt_fb, pos_box=cartesian)
-                if active_skin[0] is not None and vl1 is not None:
-                    vl_cache[0], vl_cache[1] = vl1, eng.builds
+                store_vl(vl1)
                 eng.set_box(cartesian(st)[1])
                 return st, e
             for _ in range(k):
@@ -1468,39 +1401,30 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
             predict = _shake_checked(predict)
         zero_pe = jnp.zeros((), sdt)
 
+        def macrostep(eval_fast, eval_comb, n, L_box):
+            """The ensemble's step over n substeps of md_dt (respa.py), on a jitted loop's carry."""
+            fast = None if eval_fast is None else (lambda R_in, car: eval_fast(R_in, L_box, car))
+            evals = fast, lambda R_in, car: eval_comb(R_in, L_box, car)
+            if ensemble == "nve":
+                macro = R_int.respa_nve(*evals, md_dt, n, bx, cons=cons)
+            elif ensemble == "nvt":
+                macro = R_int.respa_nvt_nose_hoover(*evals, md_dt, n, kT, bx, **nhc, cons=cons)
+            else:
+                com_free = bool(s.get("langevin_removecmmotion")) if cons is None else _langevin_com_free(s)
+                macro = R_int.respa_nvt_langevin(*evals, md_dt, n, kT, bx, gamma=1.0 / (md_dt * thermo),
+                                                 remove_com=com_free, cons=cons)
+
+            def step(carry):
+                st1, e1, (aux1, ov1) = macro(carry[0], (carry[2], carry[3]))
+                return st1, e1, aux1, ov1
+            return step
+
         def _make_nv_step(use_vl):
             eval_vl = eng.verlet_fn(skin=active_skin[0]) if use_vl else None
             L_box = (eng.box if vacuum else box) if use_vl else None
-            if cons is not None and cons.groups and not held.size:
-                def eval_comb(R_in, car):
-                    aux, over_acc = car
-                    if use_vl:
-                        e1, F1, over, _, aux_next = eval_vl(R_in, L_box, aux)
-                    else:
-                        e1, F1, over, _ = eng._energy_forces(R_in, perm=aux)
-                        aux_next = aux
-                    over_acc = _acc_over(over_acc, over, jnp.all(jnp.isfinite(R_in)))
-                    ok = over == 0
-                    return (jnp.where(ok, e1, jnp.nan).astype(sdt),
-                            jnp.where(ok, F1, jnp.nan).astype(sdt),
-                            (aux_next, over_acc))
-
-                if ensemble == "nve":
-                    macro = R_int.respa_nve(None, eval_comb, md_dt, 1, bx, cons=cons)
-                elif ensemble == "nvt":
-                    macro = R_int.respa_nvt_nose_hoover(
-                        None, eval_comb, md_dt, 1, kT, bx,
-                        chain_length=s.get("nhc_chain_length"), chain_steps=s.get("nhc_steps"),
-                        sy_steps=s.get("nhc_sy_steps"), tau=md_dt * s.get("nhc_thermo"), cons=cons)
-                else:
-                    macro = R_int.respa_nvt_langevin(
-                        None, eval_comb, md_dt, 1, kT, bx,
-                        gamma=1.0 / (md_dt * thermo), remove_com=_langevin_com_free(s), cons=cons)
-
-                def step_cons(carry):
-                    st1, e1, (aux1, ov1) = macro(carry[0], (carry[2], carry[3]))
-                    return st1, e1, aux1, ov1
-                return step_cons
+            if cons is not None and cons.groups:
+                return macrostep(None, evaluator(
+                    eval_vl or (lambda R_in, L_in, aux: eng._energy_forces(R_in, perm=aux)), use_vl), 1, L_box)
 
             _, step_apply = integrator()
 
@@ -1520,47 +1444,7 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
             return step
 
         def make_respa_step(use_vl):
-            ef_r, ec_r = get_respa_fns()
-            mf = respa_mf[0]
-            L_box = eng.box if vacuum else box
-
-            def eval_fast(R_in, car):
-                aux, over_acc = car
-                if use_vl:
-                    _, F_f, over, _, aux = ef_r(R_in, L_box, mf, aux)
-                else:
-                    _, F_f, over, _ = ef_r(R_in, L_box, mf, aux)
-                over_acc = _acc_over(over_acc, over, jnp.all(jnp.isfinite(R_in)))
-                return jnp.where(over == 0, F_f, jnp.nan).astype(sdt), (aux, over_acc)
-
-            def eval_comb(R_in, car):
-                aux, over_acc = car
-                if use_vl:
-                    e_c, F_c, over, _, aux = ec_r(R_in, L_box, mf, aux)
-                else:
-                    e_c, F_c, over, _ = ec_r(R_in, L_box, mf, aux)
-                over_acc = _acc_over(over_acc, over, jnp.all(jnp.isfinite(R_in)))
-                ok = over == 0
-                return (jnp.where(ok, e_c, jnp.nan).astype(sdt),
-                        jnp.where(ok, F_c, jnp.nan).astype(sdt), (aux, over_acc))
-
-            if ensemble == "nve":
-                macro = R_int.respa_nve(eval_fast, eval_comb, md_dt, respa_lr, bx, cons=cons)
-            elif ensemble == "nvt":
-                macro = R_int.respa_nvt_nose_hoover(
-                    eval_fast, eval_comb, md_dt, respa_lr, kT, bx,
-                    chain_length=s.get("nhc_chain_length"), chain_steps=s.get("nhc_steps"),
-                    sy_steps=s.get("nhc_sy_steps"), tau=md_dt * s.get("nhc_thermo"), cons=cons)
-            else:
-                rem_com = bool(s.get("langevin_removecmmotion")) if cons is None else _langevin_com_free(s)
-                macro = R_int.respa_nvt_langevin(
-                    eval_fast, eval_comb, md_dt, respa_lr, kT, bx,
-                    gamma=1.0 / (md_dt * thermo), remove_com=rem_com, cons=cons)
-
-            def step(carry):
-                st1, e1, (aux1, ov1) = macro(carry[0], (carry[2], carry[3]))
-                return st1, e1, aux1, ov1
-            return step
+            return macrostep(*respa_evaluators(use_vl), respa_lr, eng.box if vacuum else box)
 
         def two_call_pe(st_cur):
             R1 = predict(st_cur)
@@ -1604,8 +1488,7 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
                             continue
                     st, e, vl1, _ = respa_vv_fb((st, zero_pe, vl0, zero_ov), codes[0])
                     break
-                if active_skin[0] is not None and vl1 is not None:
-                    vl_cache[0], vl_cache[1] = vl1, eng.builds
+                store_vl(vl1)
                 return st, e
             if not staged:
                 vl0 = ensure_vl(st.position, box)
@@ -1620,8 +1503,7 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
 
                 st, e, vl1, _ = _run_jitted_carry(
                     eng, ("nv", use_vl), lambda: _make_nv_step(use_vl), (st, zero_pe, vl0, zero_ov), k, nv_fb)
-                if active_skin[0] is not None and vl1 is not None:
-                    vl_cache[0], vl_cache[1] = vl1, eng.builds
+                store_vl(vl1)
                 return st, e
             for _ in range(k):
                 e, F = ef(predict(st))

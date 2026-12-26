@@ -54,9 +54,7 @@ References:
     Åqvist, Wennerström, Nervall, Bjelic & Brandsdal, Chem. Phys. Lett. 384, 288 (2004),
     https://doi.org/10.1016/j.cplett.2003.12.039
 """
-import dataclasses
 import logging
-import math
 
 import jax.numpy as jnp
 import jax_md
@@ -64,33 +62,20 @@ import numpy as np
 from jax import lax, random
 from jax_md import dataclasses as jdc
 
-from so3lr.md_settings_validation import CONSTRAINT_MODES as MODES  # noqa: F401
-from so3lr.md_settings_validation import normalize_constraints as normalize_mode
-from so3lr.md_settings_validation import normalize_npt_barostat as barostat_for  # noqa: F401
+from so3lr.bonds import Bonds
+from so3lr.md_settings_validation import normalize_constraints
 
 from .respa import (
-    nose_hoover_chain as nose_hoover_fns,
-    respa_nve as _respa_nve,
-    respa_nvt_langevin as _respa_nvt_langevin,
-    respa_nvt_nose_hoover as _respa_nvt_nose_hoover,
-    respa_vv as _respa_vv,
-)
+    _kinetic, _mass, _no_com, nose_hoover_chain, respa_nve, respa_nvt_langevin, respa_nvt_nose_hoover)
 
 logger = logging.getLogger("SO3LR")
 
 # a hydrogen is bonded to its nearest heavy atom closer than this (A)
 H_BOND_CUTOFF = 1.3
-# heavy atoms are bonded (for water detection and molecules) closer than this times the sum of
-# their covalent radii; alkali and alkaline-earth ions bond to nothing
-COVALENT_MULT = 1.15
-IONS = {3, 11, 19, 37, 55, 4, 12, 20, 38, 56}
-# relative tolerance on |r|^2 - d^2, unrolled M-SHAKE iteration counts (quadratic convergence),
-# and the error past which a step counts as failed (positions NaN: the dynamics diverged)
+# relative tolerance on |r|^2 - d^2, and unrolled M-SHAKE iteration counts (quadratic convergence)
 TOLERANCE = {np.dtype(np.float64): 1e-10, np.dtype(np.float32): 1e-6}
 MSHAKE_ITERATIONS = {np.dtype(np.float64): 8, np.dtype(np.float32): 5}
 PROJECT_ITERATIONS = 12
-MAX_ITERATIONS = 50              # kept for error-message compatibility
-FAIL_TOLERANCE = 1e-4
 MC_INITIAL_SCALE = 0.01          # largest relative volume change of the first MC moves
 MC_ADAPT_EVERY = 10              # MC moves between adaptations of the largest volume change
 
@@ -127,36 +112,8 @@ def table_for(model):
 
 # ---- topology (numpy, once) ------------------------------------------------------------
 
-def _wrapped(R, box):
-    R = np.mod(R, box)
-    return np.where(R >= box, 0.0, R)
-
-
-def _tree(R, box):
-    from scipy.spatial import cKDTree
-    return cKDTree(_wrapped(R, box), boxsize=box) if box is not None else cKDTree(R)
-
-
 def _min_image(d, box):
     return d if box is None else d - box * np.round(d / box)
-
-
-def _heavy_bonds(numbers, R, box):
-    """Covalent bonds between heavy atoms (no ions): index pairs (i < j)."""
-    from ase.data import covalent_radii
-    heavy = np.where(numbers != 1)[0]
-    if len(heavy) < 2:
-        return np.zeros((0, 2), np.int64)
-    rc = covalent_radii[numbers]
-    reach = min(2 * COVALENT_MULT * float(rc[heavy].max()), 3.5)
-    pairs = _tree(R[heavy], box).query_pairs(r=reach, output_type="ndarray")
-    if len(pairs) == 0:
-        return np.zeros((0, 2), np.int64)
-    i, j = heavy[pairs[:, 0]], heavy[pairs[:, 1]]
-    d = np.linalg.norm(_min_image(R[i] - R[j], box), axis=1)
-    ions = np.isin(numbers[i], list(IONS)) | np.isin(numbers[j], list(IONS))
-    keep = (d < COVALENT_MULT * (rc[i] + rc[j])) & ~ions
-    return np.stack([i[keep], j[keep]], 1)
 
 
 class Topology:
@@ -167,46 +124,30 @@ class Topology:
         from scipy.sparse import coo_matrix
         from scipy.sparse.csgraph import breadth_first_order, connected_components
         numbers = np.asarray(numbers)
-        R = np.asarray(positions, np.float64)
-        box = None if box is None else np.asarray(box, np.float64).reshape(-1)[:3]
-        self.n, self.numbers, self.box = len(numbers), numbers, box
-        H = np.where(numbers == 1)[0]
-        heavy = np.where(numbers != 1)[0]
-        self.h_parent = np.full(self.n, -1, np.int64)
-        if len(H) and len(heavy):
-            dist, j = _tree(R[heavy], box).query(_wrapped(R[H], box) if box is not None else R[H], k=1,
-                                                 distance_upper_bound=H_BOND_CUTOFF)
-            ok = np.isfinite(dist)
-            self.h_parent[H[ok]] = heavy[j[ok]]
-        self.loose_h = H[self.h_parent[H] < 0]
-        self.heavy_bonds = _heavy_bonds(numbers, R, box)
-        degree = np.bincount(self.heavy_bonds.reshape(-1), minlength=self.n)
-        hs = {}
-        for h in H[self.h_parent[H] >= 0]:
-            hs.setdefault(int(self.h_parent[h]), []).append(int(h))
-        self.hydrogens = {x: sorted(v) for x, v in sorted(hs.items())}
+        self.n, self.numbers = len(numbers), numbers
+        self.box = None if box is None else np.asarray(box, np.float64).reshape(-1)[:3]
+        bonds = Bonds(numbers, positions, self.box)
+        self.heavy_bonds, self.waters = bonds.heavy_bonds, bonds.waters
+        self.h_parent = np.where(bonds.h_distance < H_BOND_CUTOFF, bonds.h_parent, -1)
+        self.loose_h = np.flatnonzero((numbers == 1) & (self.h_parent < 0))
+        h = np.flatnonzero(self.h_parent >= 0)
+        x = self.h_parent[h]
+        order = np.argsort(x, kind="stable")
+        owners, first = np.unique(x[order], return_index=True)
+        self.hydrogens = {int(o): hs.tolist() for o, hs in zip(owners, np.split(h[order], first[1:]))}
         # neighbours of each atom (heavy-atom bonds and hydrogens): the length table's key
-        self.neighbours = degree + np.bincount(self.h_parent[self.h_parent >= 0], minlength=self.n)
-        self.waters = np.array([[x] + v for x, v in self.hydrogens.items()
-                                if numbers[x] == 8 and len(v) == 2 and degree[x] == 0], np.int64).reshape(-1, 3)
+        self.neighbours = bonds.degree + np.bincount(x, minlength=self.n)
         # molecules: connected components of all bonds, each with a BFS tree (parent of each atom,
-        # the root its own) for unwrapping across the box (MC barostat)
-        xh = np.stack([self.h_parent[H[self.h_parent[H] >= 0]], H[self.h_parent[H] >= 0]], 1) \
-            if len(H) else np.zeros((0, 2), np.int64)
-        edges = np.concatenate([self.heavy_bonds, xh.astype(np.int64)], 0)
-        adj = coo_matrix((np.ones(len(edges)), (edges[:, 0], edges[:, 1])), shape=(self.n, self.n)).tocsr()
+        # the root its own) for unwrapping across the box (MC barostat). One search finds every
+        # tree, from an extra atom n joined to the first atom of each molecule.
+        a, b = np.concatenate([self.heavy_bonds, np.stack([x, h], 1)]).T
+        adj = coo_matrix((np.ones(len(a)), (a, b)), shape=(self.n, self.n))
         self.n_molecules, self.molecule = connected_components(adj, directed=False)
-        self.parent = np.arange(self.n)
-        self.depth = 0
         roots = np.unique(self.molecule, return_index=True)[1]
-        for r in roots:
-            order, pred = breadth_first_order(adj, int(r), directed=False, return_predecessors=True)
-            if len(order) > 1:
-                self.parent[order[1:]] = pred[order[1:]]
-                level = np.zeros(self.n, np.int64)
-                for a in order[1:]:
-                    level[a] = level[pred[a]] + 1
-                self.depth = max(self.depth, int(level[order].max()))
+        a, b = np.append(a, np.full(len(roots), self.n)), np.append(b, roots)
+        adj = coo_matrix((np.ones(len(a)), (a, b)), shape=(self.n + 1, self.n + 1)).tocsr()
+        parent = breadth_first_order(adj, self.n, directed=False)[1][:self.n]
+        self.parent = np.where(parent == self.n, np.arange(self.n), parent)
 
 
 class _Group:
@@ -377,7 +318,7 @@ class Constraints:
     MD state's dtype, jit-able; box None in free space)."""
 
     def __init__(self, mode, topology, positions, masses, model=None, dtype=jnp.float64):
-        self.mode = normalize_mode(mode)
+        self.mode = normalize_constraints(mode)
         self.topology = topology
         self.dtype = jnp.dtype(dtype)
         self.tol = TOLERANCE.get(np.dtype(self.dtype), 1e-6)
@@ -467,67 +408,46 @@ class Constraints:
             out = out.at[g.idx].add(p)
         return out
 
-    def _mshake(self, R_ref, R_new, box, n_iter=None, groups=None):
-        """Unrolled cluster Newton M-SHAKE (Kräutler et al. 2001) across ``groups`` (default
-        ``self.groups``): returns list of per-group impulses ``[clusters, atoms, 3]`` and largest
-        relative squared-bond error."""
-        groups = self.groups if groups is None else groups
-        if not groups:
-            return [], jnp.zeros((), self.dtype)
-        n_it = self.n_mshake if n_iter is None else int(n_iter)
-        parts, err = [], jnp.zeros((), self.dtype)
-        for g in groups:
-            sg = _mi(R_ref[g.ia] - R_ref[g.ib], box)
-            qg = _mi(R_new[g.ia] - R_new[g.ib], box)
-            lam = jnp.zeros((g.count, g.C), self.dtype)
-            for _ in range(n_it):
-                q = qg + jnp.einsum("gkl,gl,glx->gkx", g.B, lam, sg)
-                sig = jnp.sum(q * q, -1) - g.d2
-                J = 2.0 * g.B * jnp.einsum("gkx,glx->gkl", q, sg)
-                lam = lam + _solve(J, -sig)
-            q = qg + jnp.einsum("gkl,gl,glx->gkx", g.B, lam, sg)
-            sig = jnp.sum(q * q, -1) - g.d2
-            ok = jnp.all(jnp.isfinite(lam)) & jnp.all(jnp.isfinite(sig))
-            g_err = jnp.where(ok, jnp.max(jnp.abs(sig) / g.d2), jnp.asarray(jnp.inf, self.dtype))
-            err = jnp.maximum(err, g_err)
-            parts.append(jnp.einsum("al,gl,glx->gax", g.inc, lam, sg))
-        return parts, err
+    def _mshake(self, g, R_ref, R_new, box, n_iter):
+        """Unrolled cluster Newton M-SHAKE (Kräutler et al. 2001) of one group: its impulse
+        ``[clusters, atoms, 3]`` and largest relative squared-bond error."""
+        sg = _mi(R_ref[g.ia] - R_ref[g.ib], box)
+        qg = _mi(R_new[g.ia] - R_new[g.ib], box)
+        lam = jnp.zeros((g.count, g.C), self.dtype)
 
-    def shake(self, R_ref, R_new, box, *, use_settle=True):
+        def moved(lam):
+            q = qg + jnp.einsum("gkl,gl,glx->gkx", g.B, lam, sg)
+            return q, jnp.sum(q * q, -1) - g.d2
+        for _ in range(n_iter):
+            q, sig = moved(lam)
+            J = 2.0 * g.B * jnp.einsum("gkx,glx->gkl", q, sg)
+            lam = lam + _solve(J, -sig)
+        _, sig = moved(lam)
+        ok = jnp.all(jnp.isfinite(lam)) & jnp.all(jnp.isfinite(sig))
+        err = jnp.where(ok, jnp.max(jnp.abs(sig) / g.d2), jnp.asarray(jnp.inf, self.dtype))
+        return jnp.einsum("al,gl,glx->gax", g.inc, lam, sg), err
+
+    def shake(self, R_ref, R_new, box, *, use_settle=True, n_iter=None):
         """Position constraint impulse ``G`` ``[N, 3]`` with ``R_new + G / m`` on the constraints
         (``G`` along the bonds of ``R_ref``; the momenta change by ``G / dt``), and the largest
         relative squared-bond error left. Symmetric rigid waters use analytical closed-form SETTLE
         (when ``use_settle=True``); X-H clusters use unrolled Newton M-SHAKE."""
-        n = R_new.shape[0]
-        if not self.groups:
-            return jnp.zeros_like(R_new), jnp.zeros((), self.dtype)
         parts, err = [], jnp.zeros((), self.dtype)
-        mshake_groups = []
         for g in self.groups:
             if use_settle and g.settle is not None:
-                G_w, w_err = _settle_group(g, R_ref, R_new, box, self.dtype)
-                parts.append((g, G_w))
-                err = jnp.maximum(err, w_err)
+                G, g_err = _settle_group(g, R_ref, R_new, box, self.dtype)
             else:
-                mshake_groups.append(g)
-        if mshake_groups:
-            ms_parts, ms_err = self._mshake(R_ref, R_new, box, groups=mshake_groups)
-            for g, p in zip(mshake_groups, ms_parts):
-                parts.append((g, p))
-            err = jnp.maximum(err, ms_err)
-        out = jnp.zeros((n, 3), self.dtype)
-        for g, p in parts:
-            out = out.at[g.idx].add(p)
-        return out, err
+                G, g_err = self._mshake(g, R_ref, R_new, box, n_iter or self.n_mshake)
+            parts.append(G)
+            err = jnp.maximum(err, g_err)
+        return self._scatter(R_new.shape[0], parts), err
 
     def project_positions(self, R, mass, box):
         """R moved onto the constraints (mass-weighted, along R's own bonds), not wrapped.
         Uses unrolled M-SHAKE so arbitrary off-manifold starting structures (e.g. flexible water
         before step 0) converge onto the target lengths."""
-        if not self.groups:
-            return R, jnp.zeros((), self.dtype)
-        parts, err = self._mshake(R, R, box, n_iter=PROJECT_ITERATIONS)
-        return R + self._scatter(R.shape[0], parts) / mass, err
+        G, err = self.shake(R, R, box, use_settle=False, n_iter=PROJECT_ITERATIONS)
+        return R + G / mass, err
 
     def project_momenta(self, R, P, mass, box):
         """P with every constrained bond's length constant (RATTLE's velocity step): the
@@ -559,115 +479,54 @@ class Constraints:
         rms = jnp.sqrt(jnp.mean(jnp.stack(ww))) + 1e-30
         return jnp.max(jnp.stack(dr)), jnp.max(jnp.stack(dv)) / rms
 
-    def lengths_now(self, R, box):
-        """Mean and largest deviation of the constrained lengths at R, per group (numpy, for logs)."""
-        out = {}
-        for g, q in zip(self.groups, self.vectors(jnp.asarray(R, self.dtype), box)):
-            r = np.asarray(jnp.linalg.norm(q, axis=-1))
-            out[g.name] = (float(np.max(np.abs(r - g.lengths))), r.mean(0).tolist())
-        return out
-
 
 # ---- the integrators -----------------------------------------------------------------
+# init_fn as jax-md's, on the constraints; the steps are respa.py's macrosteps of one substep.
 
-def _wrap(R, box):
-    return R if box is None else jnp.mod(R, box)
-
-
-def _momenta(key, R, mass, kT, momenta):
-    """Momenta as jax-md draws them (Maxwell-Boltzmann at kT, the mean removed) unless given."""
+def _start(cons, key, R, mass, kT, momenta, box, remove_com=True):
+    """(mass, momenta): momenta as jax-md draws them (Maxwell-Boltzmann at kT, the mean removed)
+    unless given, without total momentum and with the bond lengths constant."""
+    mass = _mass(mass, R)
     if momenta is None:
-        p = jnp.sqrt(mass * kT) * random.normal(key, R.shape, dtype=R.dtype)
-        return p - jnp.mean(p, axis=0, keepdims=True)
-    return jnp.asarray(momenta, R.dtype)
+        P = jnp.sqrt(mass * kT) * random.normal(key, R.shape, dtype=R.dtype)
+        P = P - jnp.mean(P, axis=0, keepdims=True)
+    else:
+        P = jnp.asarray(momenta, R.dtype)
+    P = _no_com(P, mass) if remove_com else P
+    return mass, cons.project_momenta(R, P, mass, box)
 
 
-def _no_com(P, mass):
-    return P - mass * (jnp.sum(P, 0) / jnp.sum(mass * jnp.ones_like(P[:, :1])))
+def _start_force(force_fn, R, F, kwargs):
+    return force_fn(R, **kwargs) if F is None else jnp.asarray(F, R.dtype)
 
 
-def _mass(mass, R):
-    m = jnp.asarray(mass, R.dtype)
-    return m.reshape(-1, 1) if m.ndim == 1 else m
-
-
-def _langevin_extra(remove_com):
-    if any(f.name == "fix_center_of_mass" for f in dataclasses.fields(jax_md.simulate.NVTLangevinState)):
-        return {"fix_center_of_mass": bool(remove_com)}
-    return {}
-
-
-def rattle_vv(cons, force, dt, R, P, F, mass, box):
-    """One velocity-Verlet step with SETTLE/RATTLE: (R', P', force(R') output, extra). force(R')
-    returns (F', extra)."""
-    P = P + 0.5 * dt * F
-    Ru = R + dt * P / mass
-    G, err = cons.shake(R, Ru, box)
-    R1 = _wrap(Ru + G / mass, box)
-    R1 = jnp.where(err <= FAIL_TOLERANCE, R1, jnp.nan)      # NaN (also for NaN err): diverged
-    P = P + G / dt
-    F1, extra = force(R1)
-    P = P + 0.5 * dt * F1
-    return R1, cons.project_momenta(R1, P, mass, box), F1, extra
-
-
-def _given_or(force_fn, kwargs):
-    """force(R) -> (F, None) from force_fn, or the F passed (a step run in two calls)."""
-    def force(R):
-        return force_fn(R, **kwargs), None
-    return force
+def _one_step(force_fn, macro, *args, **settings):
+    """jax-md's apply_fn(state, **kwargs) from one of respa.py's macrosteps (``macro(eval_fast,
+    eval_comb, *args)``, one substep); kwargs go to force_fn (F: the force at the step's end, for
+    a step run in two calls)."""
+    step = macro(None, lambda R, kwargs: (None, force_fn(R, **kwargs), kwargs), *args, **settings)
+    return lambda state, **kwargs: step(state, kwargs)[0]
 
 
 def nve(force_fn, cons, dt, box):
     """Constrained NVE (velocity Verlet + SETTLE/RATTLE): (init_fn, apply_fn) on jax-md's NVEState."""
-    dt = jnp.asarray(dt, cons.dtype)
-
-    def init_fn(key, R, kT, mass, momenta=None, **kwargs):
-        mass = _mass(mass, R)
-        P = _no_com(_momenta(key, R, mass, kT, momenta), mass)
-        P = cons.project_momenta(R, P, mass, box)
-        F = kwargs.pop("F", None)
-        F = force_fn(R, **kwargs) if F is None else jnp.asarray(F, R.dtype)
-        return jax_md.simulate.NVEState(R, P, F, mass)
-
-    def apply_fn(state, **kwargs):
-        R, P, F, _ = rattle_vv(cons, _given_or(force_fn, kwargs), dt, state.position, state.momentum,
-                               state.force, state.mass, box)
-        return state.set(position=R, momentum=P, force=F)
-    return init_fn, apply_fn
-
-
-def _kinetic(P, mass):
-    return jax_md.quantity.kinetic_energy(momentum=P, mass=mass)
+    def init_fn(key, R, kT, mass, momenta=None, F=None, **kwargs):
+        mass, P = _start(cons, key, R, mass, kT, momenta, box)
+        return jax_md.simulate.NVEState(R, P, _start_force(force_fn, R, F, kwargs), mass)
+    return init_fn, _one_step(force_fn, respa_nve, dt, 1, box, cons=cons)
 
 
 def nvt_nose_hoover(force_fn, cons, dt, kT, box, chain_length=3, chain_steps=2, sy_steps=3, tau=None):
     """Constrained NVT with Nose-Hoover chain on 3N - N_c - 3 degrees of freedom:
     (init_fn, apply_fn) on jax-md's NVTNoseHooverState (restart files unchanged)."""
-    dt = jnp.asarray(dt, cons.dtype)
-    tau = dt * 100 if tau is None else tau
-    chain = nose_hoover_fns(dt, chain_length, chain_steps, sy_steps, tau)
-    dof = cons.dof()
+    nhc = (chain_length, chain_steps, sy_steps, dt * 100 if tau is None else tau)
+    chain = nose_hoover_chain(dt, *nhc)
 
-    def init_fn(key, R, kT=kT, mass=1.0, momenta=None, **kwargs):
-        mass = _mass(mass, R)
-        P = _no_com(_momenta(key, R, mass, kT, momenta), mass)
-        P = cons.project_momenta(R, P, mass, box)
-        F = kwargs.pop("F", None)
-        F = force_fn(R, **kwargs) if F is None else jnp.asarray(F, R.dtype)
-        return jax_md.simulate.NVTNoseHooverState(R, P, F, mass,
-                                                  chain.initialize(dof, _kinetic(P, mass), kT))
-
-    def apply_fn(state, **kwargs):
-        _kT = kwargs.pop("kT", kT)
-        c = chain.update_mass(state.chain, _kT)
-        P, c = chain.half_step(state.momentum, c, _kT)
-        R, P, F, _ = rattle_vv(cons, _given_or(force_fn, kwargs), dt, state.position, P, state.force,
-                               state.mass, box)
-        c = c.set(kinetic_energy=_kinetic(P, state.mass))
-        P, c = chain.half_step(P, c, _kT)
-        return state.set(position=R, momentum=P, force=F, chain=c)
-    return init_fn, apply_fn
+    def init_fn(key, R, kT=kT, mass=1.0, momenta=None, F=None, **kwargs):
+        mass, P = _start(cons, key, R, mass, kT, momenta, box)
+        return jax_md.simulate.NVTNoseHooverState(R, P, _start_force(force_fn, R, F, kwargs), mass,
+                                                  chain.initialize(cons.dof(), _kinetic(P, mass), kT))
+    return init_fn, _one_step(force_fn, respa_nvt_nose_hoover, dt, 1, kT, box, *nhc, cons=cons)
 
 
 def with_dof(state, dof, refresh_ke=False):
@@ -689,42 +548,12 @@ def nvt_langevin(force_fn, cons, dt, kT, box, gamma, remove_com=True):
     """Constrained Langevin (g-BAOAB, Leimkuhler & Matthews 2016, one SETTLE/SHAKE per drift):
     the momenta are projected after each kick, drift and the friction-noise step; with remove_com
     the total momentum is removed after the noise. jax-md's NVTLangevinState."""
-    dt = jnp.asarray(dt, cons.dtype)
-    h = 0.5 * dt
-    extra_kw = _langevin_extra(remove_com)
-
-    def drift(R, P, mass):
-        Ru = R + h * P / mass
-        G, err = cons.shake(R, Ru, box)
-        R1 = jnp.where(err <= FAIL_TOLERANCE, _wrap(Ru + G / mass, box), jnp.nan)
-        return R1, cons.project_momenta(R1, P + G / h, mass, box)
-
-    def init_fn(key, R, kT=kT, mass=1.0, momenta=None, **kwargs):
-        mass = _mass(mass, R)
+    def init_fn(key, R, kT=kT, mass=1.0, momenta=None, F=None, **kwargs):
         key, split = random.split(key)
-        P = _momenta(split, R, mass, kT, momenta)
-        P = _no_com(P, mass) if remove_com else P
-        P = cons.project_momenta(R, P, mass, box)
-        F = kwargs.pop("F", None)
-        F = force_fn(R, **kwargs) if F is None else jnp.asarray(F, R.dtype)
-        return jax_md.simulate.NVTLangevinState(R, P, F, mass, key, **extra_kw)
-
-    def apply_fn(state, **kwargs):
-        _kT = kwargs.pop("kT", kT)
-        R, mass = state.position, state.mass
-        P = cons.project_momenta(R, state.momentum + h * state.force, mass, box)
-        R, P = drift(R, P, mass)
-        c1 = jnp.exp(-gamma * dt)
-        c2 = jnp.sqrt(_kT * (1 - c1 ** 2))
-        key, split = random.split(state.rng)
-        P = c1 * P + c2 * jnp.sqrt(mass) * random.normal(split, P.shape, dtype=P.dtype)
-        P = _no_com(P, mass) if remove_com else P
-        P = cons.project_momenta(R, P, mass, box)
-        R, P = drift(R, P, mass)
-        F = force_fn(R, **kwargs)
-        P = cons.project_momenta(R, P + h * F, mass, box)
-        return state.set(position=R, momentum=P, force=F, rng=key)
-    return init_fn, apply_fn
+        mass, P = _start(cons, split, R, mass, kT, momenta, box, remove_com)
+        return jax_md.simulate.NVTLangevinState(R, P, _start_force(force_fn, R, F, kwargs), mass, key,
+                                                fix_center_of_mass=bool(remove_com))
+    return init_fn, _one_step(force_fn, respa_nvt_langevin, dt, 1, kT, box, gamma, remove_com, cons=cons)
 
 
 # ---- Monte Carlo barostat ------------------------------------------------------------
@@ -762,7 +591,10 @@ class Molecules:
         self.n_molecules = int(topology.n_molecules)
         self.mol = jnp.asarray(topology.molecule, jnp.int32)
         self.parent = jnp.asarray(topology.parent, jnp.int32)
-        self.jumps = max(1, int(math.ceil(math.log2(topology.depth + 1))) + 1)
+        # pointer jumps until every atom has reached its molecule's root
+        self.jumps, anc = 0, topology.parent
+        while np.any(anc[anc] != anc):
+            self.jumps, anc = self.jumps + 1, anc[anc]
         m = np.asarray(masses, np.float64).reshape(-1)
         self.m = jnp.asarray(m, dtype)[:, None]
         self.M = jnp.asarray(np.bincount(topology.molecule, weights=m, minlength=self.n_molecules), dtype)[:, None]
@@ -781,44 +613,24 @@ class Molecules:
         return jnp.mod(U - com[self.mol] + com[self.mol] * (new_box / box), new_box)
 
 
-def mc_npt(energy_fn, cons, mols, dt, kT, pressure, interval,
-           chain_length=3, chain_steps=2, sy_steps=3, tau=None):
+def mc_npt(cons, mols, dt, kT, pressure, **nhc):
     """Constrained NPT with the Monte Carlo barostat (Chow & Ferguson 1995; Åqvist et al. 2004):
-    ``(init_fn, apply_fn, trial_fn, decide_fn)``. ``apply_fn(st)`` runs one Nose-Hoover +
-    SETTLE/RATTLE step in ``st.box`` (with ``F, E`` when given, for two-call steps; else
-    ``energy_fn(R, box) -> (e, F, ok)``). Every ``interval`` steps the caller proposes a volume
+    ``(init_fn, apply_fn, trial_fn, decide_fn)``. ``apply_fn(st, F, E)`` runs one Nose-Hoover
+    (``nhc``: chain_length, chain_steps, sy_steps, tau) + SETTLE/RATTLE step in ``st.box``, F and E
+    the force and energy at its end (two-call steps). Every few steps the caller proposes a volume
     move with ``trial_fn(st) -> (st, box1, R1, dV, logu)``, evaluates ``(E1, F1)`` at
     ``(R1, box1)``, and calls ``decide_fn(st, box1, R1, dV, logu, E1, F1)``, which accepts or
     rejects the move and adapts the move size."""
-    dt = jnp.asarray(dt, cons.dtype)
-    tau = dt * 100 if tau is None else tau
-    chain = nose_hoover_fns(dt, chain_length, chain_steps, sy_steps, tau)
-    dof = cons.dof()
-
     def init_fn(key, R, box, mass, E, F, momenta=None):
-        mass = _mass(mass, R)
         key, split = random.split(key)
-        P = _no_com(_momenta(split, R, mass, kT, momenta), mass)
-        P = cons.project_momenta(R, P, mass, box)
+        st = nvt_nose_hoover(None, cons, dt, kT, box, **nhc)[0](split, R, mass=mass, momenta=momenta, F=F)
         z = jnp.zeros((2,), jnp.int32)
-        return MCNPTState(R, P, F, mass, chain.initialize(dof, _kinetic(P, mass), kT), jnp.asarray(box, R.dtype),
+        return MCNPTState(st.position, st.momentum, st.force, st.mass, st.chain, jnp.asarray(box, R.dtype),
                           jnp.asarray(E, R.dtype), key, jnp.asarray(MC_INITIAL_SCALE, R.dtype), z, z,
                           jnp.zeros((), jnp.int32))
 
-    def apply_fn(st, F=None, E=None):
-        box = st.box
-
-        def force(R):
-            if F is not None:
-                return F.astype(R.dtype), jnp.asarray(E, R.dtype)
-            e, f, ok = energy_fn(R, box)
-            return jnp.where(ok, f, jnp.nan).astype(R.dtype), jnp.where(ok, e, jnp.nan).astype(R.dtype)
-        c = chain.update_mass(st.chain, kT)
-        P, c = chain.half_step(st.momentum, c, kT)
-        R, P, F1, E1 = rattle_vv(cons, force, dt, st.position, P, st.force, st.mass, box)
-        c = c.set(kinetic_energy=_kinetic(P, st.mass))
-        P, c = chain.half_step(P, c, kT)
-        return st.set(position=R, momentum=P, force=F1, chain=c, energy=E1, step=st.step + 1)
+    def apply_fn(st, F, E):
+        return mc_npt_step(None, lambda R, box, carry: (E, F, carry), cons, dt, 1, kT, **nhc)(st, None)[0]
 
     def trial_fn(st):
         key, k1, k2 = random.split(st.rng, 3)
@@ -857,57 +669,13 @@ def mc_invariant(st, kT, pressure):
     return h + pressure * jnp.prod(st.box)
 
 
-# ---- symplectic single-VJP r-RESPA (flexible and SETTLE/RATTLE-constrained) ----------
-
-def respa_vv(cons, eval_fast, eval_comb, dt, n_respa, R, P, F_comb, mass, box, carry,
-             fail_tolerance=FAIL_TOLERANCE):
-    return _respa_vv(eval_fast, eval_comb, dt, n_respa, R, P, F_comb, mass, box, carry,
-                     cons=cons, fail_tolerance=fail_tolerance)
-
-
-def respa_nve(eval_fast, eval_comb, cons, dt, n_respa, box, fail_tolerance=FAIL_TOLERANCE):
-    return _respa_nve(eval_fast, eval_comb, dt, n_respa, box, cons=cons, fail_tolerance=fail_tolerance)
-
-
-def respa_nvt_nose_hoover(eval_fast, eval_comb, cons, dt, n_respa, kT, box,
-                          chain_length=3, chain_steps=2, sy_steps=3, tau=None,
-                          fail_tolerance=FAIL_TOLERANCE):
-    return _respa_nvt_nose_hoover(eval_fast, eval_comb, dt, n_respa, kT, box,
-                                  chain_length=chain_length, chain_steps=chain_steps,
-                                  sy_steps=sy_steps, tau=tau,
-                                  cons=cons, fail_tolerance=fail_tolerance)
-
-
-def respa_nvt_langevin(eval_fast, eval_comb, cons, dt, n_respa, kT, box, gamma, remove_com=True,
-                       fail_tolerance=FAIL_TOLERANCE):
-    return _respa_nvt_langevin(eval_fast, eval_comb, dt, n_respa, kT, box, gamma,
-                               remove_com=remove_com, cons=cons, fail_tolerance=fail_tolerance)
-
-
-def respa_mc_npt(eval_fast_box, eval_comb_box, cons, dt, n_respa, kT,
-                 chain_length=3, chain_steps=2, sy_steps=3, tau=None):
-    """One r-RESPA-n MC-NPT dynamics macrostep ``(state, carry) -> (state', carry')`` on
-    ``MCNPTState`` (between Monte Carlo volume moves). ``eval_fast_box(R, box, carry)`` and
-    ``eval_comb_box(R, box, carry)`` evaluate at the state's current box."""
-    outer_dt = n_respa * dt
-    tau = dt * 100 if tau is None else tau
-    chain = nose_hoover_fns(outer_dt, chain_length, chain_steps, sy_steps, tau)
-
+def mc_npt_step(eval_fast, eval_comb, cons, dt, n_respa, kT, **nhc):
+    """The constrained dynamics between volume moves, ``n_respa`` steps of ``dt`` (r-RESPA; 1: plain
+    steps, ``eval_fast`` unused): ``(state, carry) -> (state', carry')`` on ``MCNPTState``.
+    ``eval_fast(R, box, carry)`` and ``eval_comb(R, box, carry)`` are ``respa_vv``'s, at the state's box."""
     def macro_step(st, carry):
-        dt_s = jnp.asarray(dt, st.position.dtype)
-        box = st.box
-        c = chain.update_mass(st.chain, kT)
-        P, c = chain.half_step(st.momentum, c, kT)
-        R, P, E1, F_comb1, carry = _respa_vv(
-            lambda R_in, car: eval_fast_box(R_in, box, car),
-            lambda R_in, car: eval_comb_box(R_in, box, car),
-            dt_s, n_respa, st.position, P, st.force, st.mass, box, carry,
-            cons=cons, fail_tolerance=FAIL_TOLERANCE)
-        c = c.set(kinetic_energy=_kinetic(P, st.mass))
-        P, c = chain.half_step(P, c, kT)
-        return st.set(position=R, momentum=P, force=F1_or(F_comb1), chain=c, energy=E1,
-                      step=st.step + n_respa), carry
-
-    def F1_or(F_c):
-        return F_c
+        step = respa_nvt_nose_hoover(lambda R, c: eval_fast(R, st.box, c), lambda R, c: eval_comb(R, st.box, c),
+                                     dt, n_respa, kT, st.box, cons=cons, **nhc)
+        new, E, carry = step(st, carry)
+        return new.set(energy=E, step=st.step + n_respa), carry
     return macro_step

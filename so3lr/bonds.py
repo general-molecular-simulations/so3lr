@@ -1,5 +1,6 @@
 """Covalent bonds found from a structure (SO3LR itself needs none): each H's heavy atom, the
-heavy-atom bonds and the waters. Used once at the start of a run, by ``so3lr.hydrogen_mass``."""
+heavy-atom bonds and the waters. Used once at the start of a run, by ``so3lr.hydrogen_mass`` and
+``so3lr.flash.constraints``."""
 import itertools
 
 import numpy as np
@@ -45,7 +46,7 @@ class Bonds:
     free space, 3 box sides, or the 3x3 lattice rows of any periodic cell.
 
     ``h_parent``: per atom, the heavy atom an H is bonded to (the nearest one), -1 for an H with
-    none and for heavy atoms. ``heavy_bonds``: index pairs (i < j) without ions. ``degree``: per
+    none and for heavy atoms; ``h_distance``: that bond's length (inf: none). ``heavy_bonds``: index pairs (i < j) without ions. ``degree``: per
     atom, its number of heavy_bonds. ``waters``: (O, H, H) index rows."""
 
     def __init__(self, numbers, positions, box=None):
@@ -60,6 +61,7 @@ class Bonds:
         hydrogens, others = np.flatnonzero(is_h), np.flatnonzero(~is_h)
         heavy = others[~np.isin(numbers[others], IONS)]
         self.h_parent = np.full(n, -1, np.int64)
+        self.h_distance = np.full(n, np.inf)
         self.heavy_bonds = np.zeros((0, 2), np.int64)
         h = x = np.zeros(0, np.int64)
         dist = np.zeros(0)
@@ -70,7 +72,7 @@ class Bonds:
             h, x, dist = (v[bonded][order] for v in (h, x, dist))
             h, nearest = np.unique(h, return_index=True)
             x, dist = x[nearest], dist[nearest]
-            self.h_parent[h] = x
+            self.h_parent[h], self.h_distance[h] = x, dist
         if len(heavy) > 1:
             i, j, d = _pairs(R, heavy, heavy, cell, min(2 * COVALENT_MULT * r[heavy].max(), MAX_HEAVY_BOND))
             bonded = (i < j) & (d < COVALENT_MULT * (r[i] + r[j]))
