@@ -218,8 +218,8 @@ class AseCalculatorSparse(Calculator):
         ASE calculator given a StackNet and parameters.
 
         neighbor_backend:
-            'glp'   glp's minimum-image neighbour list. Exact only for orthorhombic
-                    cells whose heights all exceed 2 * (lr_cutoff + skin).
+            'glp'   glp's minimum-image neighbour list, for cells whose heights are all
+                    at least 2 * (lr_cutoff + skin); in others it raises.
             'exact' explicit periodic images (matscipy/ASE ``neighbor_list('ijS')``),
                     exact for any cell size and shape, rebuilt every call.
             'auto'  (default) 'exact' whenever the minimum image would be wrong
@@ -549,6 +549,12 @@ class AseCalculatorSparse(Calculator):
         takes no periodic images). glp's update looks at the atoms' movement alone, so a new
         cell around unmoved atoms has to force it."""
         R, cell, n_atoms = system.R, system.cell, len(system.R)
+        # glp itself looks at the diagonal of the cell, which in a skewed one exceeds the heights.
+        # The margin is for rounding: a box of exactly two cutoffs is wide enough.
+        needed = 2 * (max(self.cutoff, self.lr_cutoff) + self.skin)
+        if cell is not None and cell_heights(cell.T).min() < needed - 1e-4:
+            raise RuntimeError(f"The cell is too narrow for glp's neighbour list, which needs heights of at least "
+                               f"{needed:g} A. Use neighbor_backend='exact'.")
         if (
             self.spatial_partitioning is not None
             and (self._glp_cell is None) == (cell is None)
@@ -663,11 +669,12 @@ glp.neighborlist.compute_hash_constants = _cell_numbers
 
 
 def cell_list_is_complete(cell, n_atoms, cutoff, lr_cutoff, skin=0.):
-    """Whether glp's cell list finds every pair once in an orthorhombic cell: with fewer than three
-    cells along an axis it counts pairs twice, with more cells than atoms it leaves atoms out."""
+    """Whether glp's cell list finds every pair once: in a skewed cell it loses pairs, with fewer
+    than three cells along an axis it counts them twice, with more cells than atoms it leaves atoms out."""
     cells_per_side = cell_heights(cell) / (max(cutoff, lr_cutoff) + skin)
     # A little over 3: glp counts in float32, which can put two cells in a side of three cutoffs.
-    return bool(cells_per_side.min() > 3 + 1e-5 and np.prod(cells_per_side) <= n_atoms)
+    return exact_neighbors.is_orthorhombic(cell) and bool(
+        cells_per_side.min() > 3 + 1e-5 and np.prod(cells_per_side) <= n_atoms)
 
 
 def neighbor_list(

@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 from ase import Atoms
 from ase.calculators.calculator import Calculator
+from ase.geometry import cellpar_to_cell
 from ase.neighborlist import neighbor_list as ase_neighbor_list
 from glp import atoms_to_system
 
@@ -148,6 +149,21 @@ def test_atoms_in_other_images_and_boxes_of_more_cells_than_atoms(sides):
         assert (calc.neighbors.cell_list is not None) is (n == 120)
         assert sr == exact_pairs(atoms, CUTOFF)
         assert lr == exact_pairs(atoms, LR_CUTOFF)
+
+
+@pytest.mark.parametrize('c', [8.3, 12.6])
+def test_skewed_cells(c):
+    """neighbor_backend='glp' in hexagonal cells: glp's cell list would lose pairs across the 120
+    degrees, and in one narrower than two cutoffs glp only notices when the diagonal is too."""
+    rng = np.random.default_rng(0)
+    atoms = Atoms('H400', cell=cellpar_to_cell([10.0, 10.0, c, 90, 90, 120]), pbc=True)
+    atoms.set_scaled_positions(rng.random((400, 3)))
+    sr, lr = glp_pairs(glp_calculator(), atoms)
+    assert sr == exact_pairs(atoms, CUTOFF)
+    assert lr == exact_pairs(atoms, LR_CUTOFF)
+    atoms.set_cell(cellpar_to_cell([5.5, 5.8, c, 90, 90, 120]), scale_atoms=True)
+    with pytest.raises(RuntimeError, match="neighbor_backend='exact'"):
+        glp_pairs(glp_calculator(), atoms)
 
 
 @pytest.mark.parametrize('sides, complete', [
