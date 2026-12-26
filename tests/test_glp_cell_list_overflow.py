@@ -8,7 +8,6 @@ calculator's glp neighbour list is compared with ASE's after squeezing waters to
 glp's own cell list also loses pairs in a box with different numbers of cells along x and z.
 """
 import jax
-import jax.numpy as jnp
 import numpy as np
 import pytest
 from ase import Atoms
@@ -65,21 +64,11 @@ def glp_calculator():
     return calc
 
 
-def cell_of(atoms):
-    return jnp.asarray(np.array(atoms.get_cell())).T   # glp takes lattice vectors as columns
-
-
 def glp_pairs(calc, atoms):
     """Short- and long-range (i, j) pairs of the calculator's glp list, repeats kept, padding removed."""
-    return listed(calc._glp_neighbors(atoms_to_system(atoms), cell_of(atoms)), len(atoms))
+    nb = calc._glp_neighbors(atoms_to_system(atoms))
+    n = len(atoms)
 
-
-def free_pairs(calc, atoms):
-    """The same in free space."""
-    return listed(calc._glp_neighbors(atoms_to_system(atoms), None), len(atoms))
-
-
-def listed(nb, n):
     def pairs(i, j):
         return sorted(p for p in zip(np.asarray(i).tolist(), np.asarray(j).tolist()) if p[0] != n)
     return pairs(nb.centers, nb.others), pairs(nb.idx_i_lr, nb.idx_j_lr)
@@ -117,18 +106,18 @@ def test_failed_allocation_is_not_reused():
 def test_overfilled_cell_is_reallocated():
     box = _water_box()
     calc = glp_calculator()
-    calc.lr_cutoff = 3.0                           # 27 cells: glp needs no more cells than atoms
+    calc.lr_cutoff = 3.3                           # 27 cells: glp needs no more cells than atoms
     glp_pairs(calc, box)                           # allocated on the original box
     allocated = calc.spatial_partitioning
 
     squeezed = squeeze(box, 6)                     # one cell now exceeds its allocated capacity
-    update = calc.spatial_partitioning.update_fn(atoms_to_system(squeezed).R, calc.neighbors,
-                                                 new_cell=cell_of(squeezed))
+    system = atoms_to_system(squeezed)
+    update = calc.spatial_partitioning.update_fn(system.R, calc.neighbors, new_cell=system.cell)
     assert update.cell_list.reallocate, 'glp did not flag the over-full cell list'
     sr, lr = glp_pairs(calc, squeezed)
     assert calc.spatial_partitioning is not allocated, 'the over-full cell list was not reallocated'
     assert sr == exact_pairs(squeezed, CUTOFF)
-    assert lr == exact_pairs(squeezed, 3.0)
+    assert lr == exact_pairs(squeezed, 3.3)
 
 
 @pytest.mark.parametrize('sides', [(10.0, 10.0, 10.0), (7.0, 7.0, 10.0), None])
@@ -140,10 +129,9 @@ def test_more_long_range_pairs_than_allocated(sides):
     atoms = Atoms('H20', positions=positions, cell=sides, pbc=sides is not None)
     calc = glp_calculator()
     calc.capacity_multiplier = 1.25
-    pairs = glp_pairs if sides else free_pairs
-    assert pairs(calc, atoms)[1] == exact_pairs(atoms, LR_CUTOFF)
+    assert glp_pairs(calc, atoms)[1] == exact_pairs(atoms, LR_CUTOFF)
     atoms.positions[10:, 2] -= 2.65
-    sr, lr = pairs(calc, atoms)
+    sr, lr = glp_pairs(calc, atoms)
     assert sr == exact_pairs(atoms, CUTOFF)
     assert lr == exact_pairs(atoms, LR_CUTOFF)
 
@@ -168,13 +156,14 @@ def test_atoms_in_other_images_and_boxes_of_more_cells_than_atoms(sides):
     ((7.6, 7.6, 10.0), True),        # 3 x 3 x 4: glp's own numbering of the cells loses pairs
     ((12.6, 10.0, 7.6), True),       # 5 x 4 x 3
     ((7.0, 10.0, 7.0), False),       # 2 x 4 x 2: glp would use its cell list all the same
+    ((10.0, 10.0, 7.5 + 1e-7), False),   # three cutoffs: whether glp counts 3 or 2 is up to rounding
 ])
 def test_every_pair_is_listed_whatever_the_box_shape(sides, complete):
     """On allocation and after an update; glp's own cell list misses pairs, or with two cells
     along an axis lists them twice."""
     rng = np.random.default_rng(0)
     atoms = Atoms('H120', positions=rng.random((120, 3)) * sides, cell=np.diag(sides), pbc=True)
-    assert cell_list_is_complete(cell_of(atoms), len(atoms), CUTOFF, LR_CUTOFF) is complete
+    assert cell_list_is_complete(atoms.get_cell(), len(atoms), CUTOFF, LR_CUTOFF) is complete
     calc = glp_calculator()
     for step in range(2):
         sr, lr = glp_pairs(calc, atoms)
@@ -182,14 +171,6 @@ def test_every_pair_is_listed_whatever_the_box_shape(sides, complete):
         assert sr == exact_pairs(atoms, CUTOFF), f'step {step}'
         assert lr == exact_pairs(atoms, LR_CUTOFF), f'step {step}'
         atoms.positions += rng.normal(0, 0.1, atoms.positions.shape)
-
-
-def test_cell_counts_are_glps_own_where_a_side_is_a_multiple_of_the_cutoff():
-    """A z side 1e-7 A short of 3 cutoffs is 3 cells in float32, 2 in float64."""
-    sides = np.diag([10.0, 10.0, 7.5 - 1e-7])
-    assert cell_list_is_complete(jnp.asarray(sides, jnp.float32), 100, CUTOFF, LR_CUTOFF)
-    with jax.enable_x64(True):
-        assert not cell_list_is_complete(jnp.asarray(sides, jnp.float64), 100, CUTOFF, LR_CUTOFF)
 
 
 def test_large_boxes_do_not_compare_all_pairs(monkeypatch, caplog):

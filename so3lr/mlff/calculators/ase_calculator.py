@@ -26,7 +26,7 @@ import glp.neighborlist
 from glp.calculators.utils import get_strain, strain_system
 from glp import System
 from glp.graph import system_to_graph
-from glp.neighborlist import cast, cell_dimensions, quadratic_neighbor_list
+from glp.neighborlist import quadratic_neighbor_list
 
 SpatialPartitioning = namedtuple(
     "SpatialPartitioning",
@@ -521,7 +521,7 @@ class AseCalculatorSparse(Calculator):
             if pbc_periodic and self._use_exact(atoms):
                 neighbors = self._exact_neighbors(atoms)
             else:
-                neighbors = self._glp_neighbors(system, cell)
+                neighbors = self._glp_neighbors(system)
 
             output = jax.device_get(self.calculate_fn(system, neighbors))
 
@@ -542,13 +542,13 @@ class AseCalculatorSparse(Calculator):
             self._k_grid_key, self._k_args = key, dict(k_grid=k_grid, k_smearing=k_smearing)
         return self._k_args
 
-    def _glp_neighbors(self, system, cell):
+    def _glp_neighbors(self, system):
         """glp's minimum-image neighbour list, (re)allocated when it is incomplete, the
         atom count changes, or the structure goes between free space and a box (glp's
         update keeps the periodicity of the allocation: a list allocated without a cell
         takes no periodic images). glp's update looks at the atoms' movement alone, so a new
         cell around unmoved atoms has to force it."""
-        n_atoms = int(system.R.shape[0])
+        R, cell, n_atoms = system.R, system.cell, len(system.R)
         if (
             self.spatial_partitioning is not None
             and (self._glp_cell is None) == (cell is None)
@@ -556,19 +556,18 @@ class AseCalculatorSparse(Calculator):
         ):
             cell_changed = cell is not None and not np.array_equal(cell, self._glp_cell)
             neighbors = self.spatial_partitioning.update_fn(
-                system.R, self.neighbors, new_cell=cell, force_update=cell_changed)
+                R, self.neighbors, new_cell=cell, force_update=cell_changed)
             # On update glp folds an over-full or too-small cell list into overflow.
             if not neighbors.overflow:
                 self.neighbors, self._glp_cell = neighbors, cell
                 return neighbors
             logger.info('Re-allocating neighbours.')
         # glp sizes its cells by the atoms in each, without wrapping atoms from other images.
-        R = system.R
         if cell is not None:
-            R = wrap_positions(np.asarray(R), np.asarray(cell).T).astype(R.dtype)
+            R = wrap_positions(R, cell.T).astype(R.dtype)
         neighbors, spatial_partitioning = neighbor_list(
             positions=jnp.asarray(R),
-            cell=None if cell is None else jnp.asarray(cell),
+            cell=cell,
             cutoff=self.cutoff,
             skin=self.skin,
             capacity_multiplier=self.capacity_multiplier,
@@ -604,9 +603,8 @@ class AseCalculatorSparse(Calculator):
         cell = np.array(atoms.get_cell())
         if exact_neighbors.needs_exact(cell, self.cutoff, self._long_range_cutoff(), self.skin):
             return True
-        # Where cell_list_is_complete says no, glp compares all pairs.
-        cells = cell_heights(cell) / (max(self.cutoff, self.lr_cutoff) + self.skin)
-        if len(atoms) <= ALL_PAIRS_ATOMS or (cells.min() > 3 and np.prod(cells) <= len(atoms)):
+        if len(atoms) <= ALL_PAIRS_ATOMS or cell_list_is_complete(
+                cell, len(atoms), self.cutoff, self.lr_cutoff, self.skin):
             return False
         if not self._large_box_reported:
             logger.info("%d atoms in a box glp's cell list does not fit: using the exact neighbour list, "
@@ -667,9 +665,9 @@ glp.neighborlist.compute_hash_constants = _cell_numbers
 def cell_list_is_complete(cell, n_atoms, cutoff, lr_cutoff, skin=0.):
     """Whether glp's cell list finds every pair once in an orthorhombic cell: with fewer than three
     cells along an axis it counts pairs twice, with more cells than atoms it leaves atoms out."""
-    # The counts as glp makes them: a float64 estimate can differ where a side is a multiple of the cutoff.
-    cells_per_side = cell_dimensions(cell, cast(max(cutoff, lr_cutoff)) + cast(skin))[2]
-    return bool(np.min(cells_per_side) >= 3 and np.prod(cells_per_side) <= n_atoms)
+    cells_per_side = cell_heights(cell) / (max(cutoff, lr_cutoff) + skin)
+    # A little over 3: glp counts in float32, which can put two cells in a side of three cutoffs.
+    return bool(cells_per_side.min() > 3 + 1e-5 and np.prod(cells_per_side) <= n_atoms)
 
 
 def neighbor_list(
