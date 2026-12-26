@@ -1369,7 +1369,7 @@ def fit(
     ckpt_mngr = checkpoint_utils.make_checkpoint_manager(
         ckpt_dir=ckpt_dir,
         ckpt_mngr_options=checkpoint_utils.make_training_checkpoint_options(ckpt_manager_options),
-        **({} if checkpointing is None else {'item_names': checkpointing.item_names}),
+        item_names=('params',) if checkpointing is None else checkpointing.item_names,
     )
 
     training_step_fn = make_training_step_fn(

@@ -914,8 +914,7 @@ def run_fine_tuning(
     if long_range_overrides:
         fine_tuning_record['long_range'] = long_range_overrides
 
-    # LoRA (--strategy lora): low-rank factors on the message-passing blocks, merged into
-    # every saved checkpoint; see so3lr/mlff/utils/lora_utils.py.
+    # --strategy lora: see so3lr/mlff/utils/lora_utils.py.
     use_lora = strategy == LORA_STRATEGY
     lora_settings = config.training.get('lora', None)
     if lora_settings and not use_lora:
@@ -973,12 +972,11 @@ def run_fine_tuning(
     params = training_utils.expand_observables_to_theory_levels(params)
 
     if use_lora:
-        params, adapted = lora_utils.init_lora(params, rank=lora_rank, seed=config.training.model_seed)
-        for path, shape, rank in adapted:
-            logger.debug('LoRA rank %d on %s %s', rank, '/'.join(path), shape)
-        n_factors = sum(int(np.prod(v.shape)) for v in jax.tree_util.tree_leaves(params[lora_utils.LORA_COLLECTION]))
-        say(f'LoRA: rank {lora_rank}, alpha {lora_alpha:g} (scale {lora_scale:g}) on {len(adapted)} matrices '
-            f'of {len({p[1] for p, _, _ in adapted})} message-passing blocks; {n_factors:,} factor parameters.')
+        params = lora_utils.init_lora(params, rank=lora_rank, seed=config.training.model_seed)
+        factors = params[lora_utils.LORA_COLLECTION]
+        n_matrices = len(jax.tree_util.tree_leaves(factors)) // 2
+        say(f'LoRA: rank {lora_rank}, alpha {lora_alpha:g} (scale {lora_scale:g}) on {n_matrices} matrices '
+            f'of {len(factors)} message-passing blocks; {count_params(factors):,} factor parameters.')
 
     # A selection key that matches nothing is never intentional. As a whitelist
     # it contributes no trainable parameters -- and if NO key matches, every
@@ -1094,7 +1092,6 @@ def run_fine_tuning(
 
     obs_fn = get_energy_and_force_fn_sparse(net)
     if use_lora:
-        # Training and validation both differentiate/evaluate W0 + scale * A @ B.
         obs_fn = lora_utils.with_merged_lora(obs_fn, lora_scale)
 
     loss_fn = training_utils.make_loss_fn(
@@ -1213,7 +1210,6 @@ def run_fine_tuning(
             )
 
     if anchor_weights:
-        # The teacher is the pretrained model: the weights without the LoRA factors.
         _graph_to_batch_fn = _with_long_range_anchor(
             _graph_to_batch_fn, net, lora_utils.strip_lora(params), list(anchor_weights)
         )

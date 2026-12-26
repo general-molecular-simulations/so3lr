@@ -18,10 +18,9 @@ workdir: null  # Working directory, i.e., for saving the checkpoints and log. Du
 #      into data.extxyz as partial_charges / a0_ratios / c6_ratios and set
 #      loss_weights partial_charges, hirshfeld_ratios and c6_ratios to 1.0.
 #   4. LoRA + anchors: --strategy lora + training.long_range_anchor_weights (and
-#      training.lora below). Same forces as recipe 1 and less drift; out-of-domain dipoles
-#      degraded on average less than half as much as with recipe 1 on one of two test sets (slightly
-#      less on the other), but small non-covalent dimers came out 0.25-0.4 kcal/mol worse
-#      on average (3 seeds each).
+#      training.lora below). Same forces as recipe 1 and less drift. Out-of-domain dipoles
+#      degraded less than half as much on one test set and slightly less on another, but
+#      small non-covalent dimers came out 0.25-0.4 kcal/mol worse (means of 3 seeds).
 # The labels must treat dispersion like SO3LR does: SO3LR keeps its own dispersion term,
 # so fitting dispersion-free energies (plain DFT without D3/D4/MBD) teaches every
 # recipe to underbind non-covalent complexes.
@@ -106,10 +105,9 @@ training:
   #   c6_ratios: 1.0  # not predicted by the legacy so3lr model
   #   dipole_vec: 0.1  # optional; the three above were enough in our tests
   # --strategy lora: low-rank updates W0 + (alpha / rank) * A @ B of the message-passing
-  # blocks (every Dense kernel and attention matrix), with the energy readout (and the
-  # residual readout, if set) trained in full. The embeddings and long-range heads stay
-  # frozen, but they read the adapted features, so add long_range_anchor_weights (recipe 4).
-  # Saved checkpoints hold the merged weights: the result is an ordinary model.
+  # blocks, with the energy readout (and the residual readout, if set) trained in full.
+  # Embeddings and long-range heads stay frozen, but the heads read the adapted features,
+  # so add long_range_anchor_weights (recipe 4). Checkpoints hold the merged, ordinary model.
   # lora:
   #   rank: 8
   #   alpha: 16  # default 2 * rank

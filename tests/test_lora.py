@@ -18,13 +18,13 @@ import pytest
 from flax import traverse_util
 
 from so3lr.finetuning_strategies import LORA_STRATEGY, resolve_finetuning_strategy
-from so3lr.mlff.utils import lora_utils
+from so3lr.mlff.utils import checkpoint_utils, lora_utils
 from so3lr.mlff.utils.param_utils import count_trainable_params
 
 MODELS_DIR = pathlib.Path(__file__).resolve().parent.parent / 'so3lr' / 'models'
-TAURI_MODELS = sorted(p.name for p in MODELS_DIR.glob('so3lr-tauri-*') if (p / 'params.pkl').exists())
-# --strategy lora is offered for the original so3lr model too.
-ALL_MODELS = TAURI_MODELS + (['so3lr'] if (MODELS_DIR / 'so3lr' / 'params.pkl').exists() else [])
+# The Tauri models and the original `so3lr`: --strategy lora is offered for all of them.
+MODELS = sorted(p.parent.name for p in MODELS_DIR.glob('*/params.pkl'))
+MODEL = 'so3lr-tauri-s-2606'  # for the tests that need just one
 DATAFILE = pathlib.Path(__file__).resolve().parent / 'test_data' / 'ac.xyz'
 
 
@@ -37,12 +37,18 @@ def _load(model_name):
     return params, num_layers
 
 
-def _flat(tree):
-    return traverse_util.flatten_dict(tree)
+_flat = traverse_util.flatten_dict
+
+
+def _assert_same_weights(tree, reference):
+    flat, ref = _flat(tree), _flat(reference)
+    assert flat.keys() == ref.keys()
+    for path, value in ref.items():
+        np.testing.assert_array_equal(np.asarray(flat[path]), np.asarray(value), err_msg=str(path))
 
 
 def _random_factors(params, seed=1, size=0.05):
-    """`params`' LoRA factors with B random as well, so the merge changes the model."""
+    """`params` with its LoRA B factors random as well, so the merge changes the model."""
     lora = _flat(params[lora_utils.LORA_COLLECTION])
     key = jax.random.PRNGKey(seed)
     for path in lora:
@@ -52,69 +58,62 @@ def _random_factors(params, seed=1, size=0.05):
     return {**params, lora_utils.LORA_COLLECTION: traverse_util.unflatten_dict(lora)}
 
 
-@pytest.mark.parametrize('model_name', ALL_MODELS)
+@pytest.mark.parametrize('model_name', MODELS)
 def test_lora_adapts_exactly_the_message_passing_matrices(model_name):
     params, num_layers = _load(model_name)
     targets = lora_utils.lora_target_paths(params)
-    blocks = {path[1] for path, _ in targets}
-    assert blocks == {f'layers_{i}' for i in range(num_layers)}
-    names = {path[-1] for path, _ in targets}
-    assert 'kernel' in names and names <= {'kernel', 'Wq1', 'Wk1', 'Wq2', 'Wk2', 'Wv1'}
-    if model_name in TAURI_MODELS:
-        assert names == {'kernel', 'Wq1', 'Wk1', 'Wq2', 'Wk2', 'Wv1'}
-    # The same number of matrices in every block, and nothing from the charge/spin
-    # embedding, whose MLP layers are also called 'layers_0'/'layers_1'.
-    per_block = [sum(p[1] == b for p, _ in targets) for b in sorted(blocks)]
-    assert len(set(per_block)) == 1 and per_block[0] >= 10, per_block
-    assert all(path[0] == 'params' and len(path) > 3 for path, _ in targets)
+    # Nothing from the charge/spin embedding, whose MLP layers are also called
+    # 'layers_0'/'layers_1', and the same matrices in every block.
+    assert all(path[0] == 'params' for path in targets)
+    per_block = {}
+    for path in targets:
+        per_block.setdefault(path[1], set()).add(path[2:])
+    assert per_block.keys() == {f'layers_{i}' for i in range(num_layers)}
+    assert all(matrices == per_block['layers_0'] for matrices in per_block.values())
+    assert {path[-1] for path in targets} == {'kernel', 'Wq1', 'Wk1', 'Wq2', 'Wk2', 'Wv1'}
 
 
-@pytest.mark.parametrize('model_name', ALL_MODELS)
+@pytest.mark.parametrize('model_name', MODELS)
 def test_lora_starts_from_the_pretrained_model_bit_for_bit(model_name):
     params, _ = _load(model_name)
-    with_lora, adapted = lora_utils.init_lora(params, rank=8, seed=0)
-    assert all(r == min(8, *shape[-2:]) for _, shape, r in adapted)
-    merged = lora_utils.merge_lora(with_lora, scale=2.0)
-    assert lora_utils.LORA_COLLECTION not in merged
-    flat, ref = _flat(merged), _flat(params)
-    assert flat.keys() == ref.keys()
-    for path in ref:
-        np.testing.assert_array_equal(np.asarray(flat[path]), np.asarray(ref[path]), err_msg=str(path))
+    with_lora = lora_utils.init_lora(params, rank=8, seed=0)
+    lora = _flat(with_lora[lora_utils.LORA_COLLECTION])
+    for path in lora_utils.lora_target_paths(params):  # the rank is capped by the matrix
+        rows, cols = _flat(params)[path].shape[-2:]
+        assert lora[path[1:] + ('lora_a',)].shape[-1] == min(8, rows, cols)
+    _assert_same_weights(lora_utils.merge_lora(with_lora, scale=2.0), params)
 
 
 def test_merge_adds_the_scaled_low_rank_update_per_head():
-    params, _ = _load(TAURI_MODELS[0])
-    with_lora = _random_factors(lora_utils.init_lora(params, rank=4, seed=0)[0])
-    merged = lora_utils.merge_lora(with_lora, scale=0.5)
+    params, _ = _load(MODEL)
+    with_lora = _random_factors(lora_utils.init_lora(params, rank=4, seed=0))
+    merged = _flat(lora_utils.merge_lora(with_lora, scale=0.5))
     lora = _flat(with_lora[lora_utils.LORA_COLLECTION])
     path = ('params', 'layers_0', 'attention_block', 'Wq1')
     a, b = lora[path[1:] + ('lora_a',)], lora[path[1:] + ('lora_b',)]
     w0 = np.asarray(_flat(params)[path])
     expected = w0 + 0.5 * np.einsum('hir,hrj->hij', np.asarray(a), np.asarray(b))
-    np.testing.assert_allclose(np.asarray(_flat(merged)[path]), expected, rtol=1e-6, atol=1e-7)
-    # untouched: biases, the embeddings, every observable
+    np.testing.assert_allclose(np.asarray(merged[path]), expected, rtol=1e-6, atol=1e-7)
+    # everything LoRA does not adapt is untouched: biases, the embeddings, every observable
+    adapted = set(lora_utils.lora_target_paths(params))
     for p, v in _flat(params).items():
-        if p[-1] == 'bias' or p[1].startswith(('observables', 'feature_embeddings', 'geometry_embeddings')):
-            np.testing.assert_array_equal(np.asarray(_flat(merged)[p]), np.asarray(v), err_msg=str(p))
+        if p not in adapted:
+            np.testing.assert_array_equal(np.asarray(merged[p]), np.asarray(v), err_msg=str(p))
 
 
-@pytest.mark.parametrize('model_name', TAURI_MODELS)
+@pytest.mark.parametrize('model_name', MODELS)
 def test_the_lora_strategy_trains_the_factors_and_the_energy_readout(model_name):
     params, num_layers = _load(model_name)
-    with_lora = lora_utils.init_lora(params, rank=8, seed=0)[0]
-    trainable_keys, frozen_keys = resolve_finetuning_strategy(LORA_STRATEGY, num_layers)
-    n_factors = sum(v.size for v in jax.tree_util.tree_leaves(with_lora[lora_utils.LORA_COLLECTION]))
-    readout = count_trainable_params(params, trainable_keys=trainable_keys)
-    assert 0 < readout < 0.1 * sum(v.size for v in jax.tree_util.tree_leaves(params))
-    assert count_trainable_params(with_lora, trainable_keys=trainable_keys) == n_factors + readout
+    with_lora = lora_utils.init_lora(params, rank=8, seed=0)
+    trainable_keys, _ = resolve_finetuning_strategy(LORA_STRATEGY, num_layers)
     # Of the pretrained weights only the per-atom energy readout trains: not the backbone,
     # not the charge (observables_0/electrostatic_energy), a0 or C6 heads.
-    for path, value in _flat(params).items():
+    for path, value in _flat(with_lora).items():
         trains = count_trainable_params(
             traverse_util.unflatten_dict({path: value}), trainable_keys=trainable_keys) > 0
         is_readout = path[1] == 'observables_0' and (
             path[2] in ('atomic_scales', 'energy_offset') or path[2].startswith('energy_dense'))
-        assert trains == is_readout, path
+        assert trains == (path[0] == lora_utils.LORA_COLLECTION or is_readout), path
 
 
 def test_lora_settings_default_and_refuse_bad_values():
@@ -137,86 +136,62 @@ def test_lora_refuses_a_weight_it_does_not_classify():
         lora_utils.lora_target_paths(params)
 
 
-def test_lora_checkpoint_saves_the_merged_model_and_restores_the_training_state(tmp_path):
-    from so3lr.mlff.utils import checkpoint_utils
+def _manager(ckpt_dir, item_names):
+    return checkpoint_utils.make_checkpoint_manager(
+        ckpt_dir, checkpoint_utils.make_training_checkpoint_options(), item_names=item_names)
 
-    params, _ = _load(TAURI_MODELS[0])
-    start = lora_utils.init_lora(params, rank=4, seed=0)[0]
+
+def _save(ckpt_dir, step, items):
+    """A manager on `ckpt_dir` that has saved `items` at `step`, as fit() does."""
+    mngr = _manager(ckpt_dir, tuple(items))
+    mngr.save(step, args=ocp.args.Composite(**{k: ocp.args.StandardSave(v) for k, v in items.items()}),
+              metrics={'loss': 1.0})
+    mngr.wait_until_finished()
+    return mngr
+
+
+def test_lora_checkpoint_saves_the_merged_model_and_restores_the_training_state(tmp_path):
+    params, _ = _load(MODEL)
+    start = lora_utils.init_lora(params, rank=4, seed=0)
     checkpointing = lora_utils.LoraCheckpointing(start, scale=2.0)
     # a trained state: new factors and a changed energy readout
-    trained = _random_factors(start)
-    flat = _flat(trained)
+    flat = _flat(_random_factors(start))
     readout = ('params', 'observables_0', 'energy_offset')
     flat[readout] = flat[readout] + 0.1
     trained = traverse_util.unflatten_dict(flat)
-
-    mngr = checkpoint_utils.make_checkpoint_manager(
-        tmp_path / 'checkpoints', checkpoint_utils.make_training_checkpoint_options(),
-        item_names=checkpointing.item_names)
-    mngr.save(7, args=ocp.args.Composite(**{
-        k: ocp.args.StandardSave(v) for k, v in checkpointing.items(trained).items()}), metrics={'loss': 1.0})
-    mngr.wait_until_finished()
+    mngr = _save(tmp_path / 'checkpoints', 7, checkpointing.items(trained))
 
     # What every reader loads is the merged model ...
-    deployed = checkpoint_utils.load_params_from_checkpoint(tmp_path / 'checkpoints')
-    expected = lora_utils.merge_lora(trained, 2.0)
-    assert lora_utils.LORA_COLLECTION not in deployed
-    for path, value in _flat(expected).items():
-        np.testing.assert_allclose(np.asarray(_flat(deployed)[path]), np.asarray(value), rtol=0, atol=0)
+    _assert_same_weights(checkpoint_utils.load_params_from_checkpoint(tmp_path / 'checkpoints'),
+                         lora_utils.merge_lora(trained, 2.0))
     # ... and a restart continues from the exact training state.
-    restored = checkpointing.restore(mngr, 7)
-    assert _flat(restored).keys() == _flat(trained).keys()
-    for path, value in _flat(trained).items():
-        np.testing.assert_array_equal(np.asarray(_flat(restored)[path]), np.asarray(value), err_msg=str(path))
+    _assert_same_weights(checkpointing.restore(mngr, 7), trained)
 
 
 def test_a_lora_restart_refuses_another_rank_scale_model_or_strategy(tmp_path):
     """A resumed run must continue from the model it saved: changing training.lora or
     --model between runs, or resuming a non-LoRA checkpoint, is refused."""
-    from so3lr.mlff.utils import checkpoint_utils
-
-    params, _ = _load(TAURI_MODELS[0])
-    start = lora_utils.init_lora(params, rank=4, seed=0)[0]
+    params, _ = _load(MODEL)
+    start = lora_utils.init_lora(params, rank=4, seed=0)
     checkpointing = lora_utils.LoraCheckpointing(start, scale=2.0)
-    mngr = checkpoint_utils.make_checkpoint_manager(
-        tmp_path / 'lora', checkpoint_utils.make_training_checkpoint_options(),
-        item_names=checkpointing.item_names)
-    mngr.save(7, args=ocp.args.Composite(**{
-        k: ocp.args.StandardSave(v) for k, v in checkpointing.items(_random_factors(start)).items()}),
-        metrics={'loss': 1.0})
-    mngr.wait_until_finished()
+    mngr = _save(tmp_path / 'lora', 7, checkpointing.items(_random_factors(start)))
 
-    rank8 = lora_utils.init_lora(params, rank=8, seed=0)[0]
-    with pytest.raises(RuntimeError, match='holds rank-4 factors'):
+    rank8 = lora_utils.init_lora(params, rank=8, seed=0)
+    with pytest.raises(RuntimeError, match='another training.lora.rank or model'):
         lora_utils.LoraCheckpointing(rank8, scale=2.0).restore(mngr, 7)
     with pytest.raises(RuntimeError, match='does not match this run'):
         lora_utils.LoraCheckpointing(start, scale=1.0).restore(mngr, 7)
     flat = _flat(params)
     path = ('params', 'layers_0', 'attention_block', 'Wq1')
     flat[path] = flat[path] + 0.1
-    other_model = lora_utils.init_lora(traverse_util.unflatten_dict(flat), rank=4, seed=0)[0]
+    other_model = lora_utils.init_lora(traverse_util.unflatten_dict(flat), rank=4, seed=0)
     with pytest.raises(RuntimeError, match='does not match this run'):
         lora_utils.LoraCheckpointing(other_model, scale=2.0).restore(mngr, 7)
 
     # A checkpoint written by another strategy holds the params item alone.
-    full = checkpoint_utils.make_checkpoint_manager(
-        tmp_path / 'full', checkpoint_utils.make_training_checkpoint_options())
-    full.save(3, args=ocp.args.Composite(params=ocp.args.StandardSave(params)), metrics={'loss': 1.0})
-    full.wait_until_finished()
-    as_lora = checkpoint_utils.make_checkpoint_manager(
-        tmp_path / 'full', checkpoint_utils.make_training_checkpoint_options(),
-        item_names=checkpointing.item_names)
+    _save(tmp_path / 'full', 3, {'params': params})
     with pytest.raises(RuntimeError, match='not written by a --strategy lora'):
-        checkpointing.restore(as_lora, 3)
-
-
-def _write_model(tmp_path, model_name, params):
-    model_dir = tmp_path / 'model'
-    model_dir.mkdir()
-    shutil.copy(MODELS_DIR / model_name / 'hyperparameters.json', model_dir)
-    with open(model_dir / 'params.pkl', 'wb') as fp:
-        pickle.dump(jax.tree_util.tree_map(np.asarray, params), fp)
-    return model_dir
+        checkpointing.restore(_manager(tmp_path / 'full', checkpointing.item_names), 3)
 
 
 def test_a_merged_lora_model_stays_equivariant(tmp_path, x64):
@@ -226,11 +201,11 @@ def test_a_merged_lora_model_stays_equivariant(tmp_path, x64):
     from scipy.spatial.transform import Rotation
     from so3lr import So3lrCalculator
 
-    model_name = TAURI_MODELS[0]
-    params, _ = _load(model_name)
-    merged = lora_utils.merge_lora(_random_factors(lora_utils.init_lora(params, rank=8, seed=0)[0], size=0.2), 2.0)
-    calc = So3lrCalculator(model=str(_write_model(tmp_path, model_name, merged)), dtype=np.float64)
-    reference = So3lrCalculator(model=model_name, dtype=np.float64)
+    params, _ = _load(MODEL)
+    merged = lora_utils.merge_lora(_random_factors(lora_utils.init_lora(params, rank=8, seed=0), size=0.2), 2.0)
+    shutil.copy(MODELS_DIR / MODEL / 'hyperparameters.json', tmp_path)
+    with open(tmp_path / 'params.pkl', 'wb') as fp:
+        pickle.dump(jax.tree_util.tree_map(np.asarray, merged), fp)
 
     atoms = read(DATAFILE, index=0)
     atoms.cell, atoms.pbc = None, False
@@ -238,13 +213,12 @@ def test_a_merged_lora_model_stays_equivariant(tmp_path, x64):
     rotated = atoms.copy()
     rotated.positions = atoms.positions @ rotation.T
 
-    atoms.calc = calc
+    atoms.calc = rotated.calc = So3lrCalculator(model=str(tmp_path), dtype=np.float64)
     e, f = atoms.get_potential_energy(), atoms.get_forces()
-    rotated.calc = calc
     # float64 rounding only (the bounds of test_model_invariance.py); a broken symmetry
     # from these O(0.1) weight updates would be off by far more than meV.
     np.testing.assert_allclose(rotated.get_potential_energy(), e, rtol=1e-12, atol=1e-10)
     np.testing.assert_allclose(rotated.get_forces(), f @ rotation.T, rtol=0, atol=1e-9)
     # and the update did change the model
-    atoms.calc = reference
+    atoms.calc = So3lrCalculator(model=MODEL, dtype=np.float64)
     assert abs(atoms.get_potential_energy() - e) > 1e-3
