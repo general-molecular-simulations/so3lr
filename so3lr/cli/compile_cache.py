@@ -41,7 +41,7 @@ def prune(root, max_bytes=MAX_BYTES):
         if excess <= 0:
             return
         try:
-            path.unlink()
+            path.unlink(missing_ok=True)    # deleted by another run: as good
         except OSError:
             continue
         excess -= size
@@ -54,7 +54,7 @@ def enable(environ=None):
     choice = environ.get('SO3LR_COMPILE_CACHE', '').strip()
     if choice == '0' or environ.get('JAX_COMPILATION_CACHE_DIR') or environ.get('SO3LR_CPU_COMPILE_CACHE'):
         return None
-    root = Path(choice).expanduser() if choice else cache_path(environ, 'xla')
+    root = cache_path(environ, 'xla') if choice in ('', '1') else Path(choice).expanduser()
     path = root / hashlib.sha256(_cpu().encode()).hexdigest()[:12]
     try:
         path.mkdir(parents=True, exist_ok=True)
@@ -64,6 +64,9 @@ def enable(environ=None):
     except OSError:                 # no home directory, or a full or read-only one
         return None
     environ['JAX_COMPILATION_CACHE_DIR'] = str(path)
+    # not XLA's own autotuning files beside JAX's entries: a run stops where it cannot write them
+    # (a full disk), and JAX's entries hold their results already
+    environ.setdefault('JAX_PERSISTENT_CACHE_ENABLE_XLA_CACHES', 'none')
     # JAX keeps only what took a second to compile; a start is mostly programs faster than that
     environ.setdefault('JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS', '0')
     return path

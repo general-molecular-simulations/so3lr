@@ -20,12 +20,14 @@ def _entry(root, name, size, used):
     return path
 
 
-def test_on_by_default_under_the_cache_directory(tmp_path):
-    env = {'XDG_CACHE_HOME': str(tmp_path)}
+@pytest.mark.parametrize('choice', [{}, {'SO3LR_COMPILE_CACHE': '1'}])
+def test_on_by_default_under_the_cache_directory(tmp_path, choice):
+    env = {'XDG_CACHE_HOME': str(tmp_path), **choice}
     path = compile_cache.enable(env)
     assert path.is_dir() and path.parent == tmp_path / 'so3lr' / 'xla'
     assert env['JAX_COMPILATION_CACHE_DIR'] == str(path)
     assert env['JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS'] == '0'
+    assert env['JAX_PERSISTENT_CACHE_ENABLE_XLA_CACHES'] == 'none'
 
 
 def test_elsewhere_on_request(tmp_path):
@@ -61,6 +63,19 @@ def test_prune_deletes_the_entries_unused_longest_and_nothing_else(tmp_path):
     assert old.exists()
     compile_cache.prune(tmp_path, max_bytes=250)
     assert not old.exists() and mid.exists() and new.exists() and other.exists()
+
+
+def test_prune_counts_what_another_run_deleted(tmp_path, monkeypatch):
+    first, second = (_entry(tmp_path, name, 100, used) for name, used in (('a', 10), ('b', 20)))
+    unlink = Path.unlink
+
+    def after_another_run(path, **kw):
+        os.remove(path)
+        unlink(path, **kw)
+
+    monkeypatch.setattr(Path, 'unlink', after_another_run)
+    compile_cache.prune(tmp_path, max_bytes=100)
+    assert not first.exists() and second.exists()
 
 
 def test_md_turns_it_on_before_jax_starts(tmp_path):
