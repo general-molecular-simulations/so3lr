@@ -101,8 +101,16 @@ def test_impossible_repartitions_raise():
         hmr.repartition(h2.numbers, h2.get_masses(), h2.positions, None, 3.024)
     ch4 = ase.Atoms("CH4", positions=[[0, 0, 0], [0.63, 0.63, 0.63], [-0.63, -0.63, 0.63],
                                       [-0.63, 0.63, -0.63], [0.63, -0.63, -0.63]])
-    with pytest.raises(ValueError, match="would be left with"):
-        hmr.repartition(ch4.numbers, ch4.get_masses(), ch4.positions, None, 4.032)
+    # C ends at -0.09, 0.04 and 0.98 amu: below 1 amu it would be lighter than a normal H
+    for mass in (4.032, 4.0, 3.766):
+        with pytest.raises(ValueError, match="would be left with"):
+            hmr.repartition(ch4.numbers, ch4.get_masses(), ch4.positions, None, mass)
+    masses, _ = hmr.repartition(ch4.numbers, ch4.get_masses(), ch4.positions, None, 3.75)
+    assert masses[0] == pytest.approx(1.043)
+    # a C already below that gets its mass back
+    light = np.array([0.043, 4.0, 4.0, 4.0, 4.0])
+    masses, _ = hmr.repartition(ch4.numbers, light, ch4.positions, None, 3.9)
+    assert masses[0] == pytest.approx(0.443)
     masses, report = hmr.repartition(ch4.numbers, ch4.get_masses(), ch4.positions, None, 3.024)
     assert masses[0] == pytest.approx(MC - 4 * (3.024 - MH)) and report["n_heavy_below_h"] == 0
     # at 4.032 a methyl carbon (2.94 amu) ends lighter than its H: allowed, and counted for the log
@@ -325,12 +333,21 @@ def test_hdf5_masses_falls_back_to_dataset_for_large_systems(tmp_path):
     m_small = np.full(192, 4.032, dtype=np.float64)
     m_large = np.full(12288, 4.032, dtype=np.float64)
     for path, m in ((small, m_small), (large, m_large)):
-        hmr.write_hdf5_masses(path, ase.Atoms(numbers=np.ones(len(m), int), masses=m), np.full(len(m), MH))
+        hmr.write_hdf5_masses(path, ase.Atoms(numbers=np.ones(len(m), int), masses=m))
     with h5py.File(small, "r") as f:
         np.testing.assert_array_equal(f.attrs["masses"], m_small)
     with h5py.File(large, "r") as f:
         assert "masses" not in f.attrs
         np.testing.assert_array_equal(f["masses"][:], m_large)
+    # the elements' masses, which a reader assumes, are not written; of the atoms saved only
+    normal, some = tmp_path / "normal.hdf5", tmp_path / "some.hdf5"
+    water = ase.Atoms("OH2", positions=np.eye(3))
+    hmr.write_hdf5_masses(normal, water)
+    assert not normal.exists()
+    water.set_masses([11.967, 3.024, 3.024])
+    hmr.write_hdf5_masses(some, water, [0, 2])
+    with h5py.File(some, "r") as f:
+        np.testing.assert_array_equal(f.attrs["masses"], [11.967, 3.024])
 
 
 def test_flash_and_standard_drivers_pass_repartitioned_masses_to_engine_and_outputs(tmp_path, monkeypatch):
@@ -390,6 +407,19 @@ def test_flash_and_standard_drivers_pass_repartitioned_masses_to_engine_and_outp
     with np.load(ckpt) as z:
         np.testing.assert_allclose(z["mass"].reshape(-1), want_m)
 
+    # an input that already carries the masses (a frame of an HMR run): the HDF5 file has them too
+    frame = atoms.copy()
+    frame.set_masses(want_m)
+    hmr_inp = tmp_path / "hmr.xyz"
+    ase.io.write(hmr_inp, frame, format="extxyz")
+    np.testing.assert_allclose(ase.io.read(hmr_inp).get_masses(), want_m)
+    from_hmr = {"input_file": str(hmr_inp), "output_format": "hdf5", "ensemble": "nve", "init_T": 300.0,
+                "md_dt": 0.002, "md_cycles": 1, "md_steps": 2, "save_buffer": 1, "relax_before_run": False,
+                "lr_cutoff": 10.0, "precision": "mixed"}
+    flash_md.perform_md_flash(dict(YAML_DEFAULTS, **from_hmr, output_file=str(tmp_path / "flash_hmr.hdf5")))
+    with h5py.File(tmp_path / "flash_hmr.hdf5", "r") as f:
+        np.testing.assert_allclose(f.attrs["masses"], want_m)
+
     # 2. standard perform_md: process_model and extxyz receive repartitioned masses
     pm_masses = []
     monkeypatch.setattr(so3lr_md, "load_model", lambda *a, **k: SimpleNamespace(cutoff=4.5, lr_cutoff=10.0))
@@ -414,3 +444,6 @@ def test_flash_and_standard_drivers_pass_repartitioned_masses_to_engine_and_outp
     np.testing.assert_allclose(pm_masses[-1], want_m)
     saved_frame = ase.io.read(xyz_out)
     np.testing.assert_allclose(saved_frame.get_masses(), want_m)
+    so3lr_md.perform_md(dict(YAML_DEFAULTS, **from_hmr, output_file=str(tmp_path / "std_hmr.hdf5")))
+    with h5py.File(tmp_path / "std_hmr.hdf5", "r") as f:
+        np.testing.assert_allclose(f.attrs["masses"], want_m)

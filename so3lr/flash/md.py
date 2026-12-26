@@ -1337,7 +1337,7 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
             cell_a0=(np.zeros((3, 3)) if vacuum else np.diag(np.asarray(box))).astype(odt),
             input_file=s.get("input_file"),
             model_path=s.get("model_path"), dtype=odt, fractional_coordinates=frac_out)
-        write_hdf5_masses(hdf5_store.datapath, atoms, input_atoms.get_masses(), out_idx)
+        write_hdf5_masses(hdf5_store.datapath, atoms, out_idx)
 
     # perform_md's watchdog on the drift rate of the conserved quantity (meV/atom/ps),
     # measured from drift_warmup_ps on over at least drift_warmup_ps; warns once

@@ -2833,7 +2833,7 @@ def perform_md(
                 fractional_coordinates and not output_cartesian_positions
             ),
         )
-        write_hdf5_masses(hdf5_store.datapath, initial_geometry, input_masses, output_atom_indices)
+        write_hdf5_masses(hdf5_store.datapath, initial_geometry, output_atom_indices)
 
     sr_overflow_extra = 0
     lr_overflow_extra = 0

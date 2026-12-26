@@ -42,6 +42,9 @@ logger = logging.getLogger("SO3LR")
 
 # masses that differ by less than this (amu) are the same
 MASS_TOL = 1e-6
+# no heavy atom may give mass away and end below this (amu): lighter than a normal H, it would
+# move faster than the bonds that repartitioning is there to slow
+MIN_HEAVY_MASS = 1.0
 
 
 def _heavy_partners(bonds, hydrogens):
@@ -60,7 +63,7 @@ def repartition(numbers, masses, positions, box, hydrogen_mass, scope="all"):
     """(new masses, report): every H at ``hydrogen_mass`` (scope ``solute``: every H but water's,
     which go to the element mass), the difference taken from its bonded heavy atom
     (``so3lr.bonds``; needed only for H whose mass changes). masses: (N,) or (N, 1),
-    returned as float64 (N,). Raises ValueError if a heavy atom would be left with no mass."""
+    returned as float64 (N,). Raises ValueError if a heavy atom would be left below MIN_HEAVY_MASS."""
     from ase.data import atomic_masses, chemical_symbols
     numbers = np.asarray(numbers)
     m = np.asarray(masses, np.float64).reshape(-1)
@@ -84,15 +87,15 @@ def repartition(numbers, masses, positions, box, hydrogen_mass, scope="all"):
         partner = _heavy_partners(bonds or Bonds(numbers, positions, box), H[change])
         new[H[change]] = target[change]
         np.subtract.at(new, partner, delta[change])
-        heavy = numbers != 1
-        bad = np.flatnonzero(heavy & (new <= 0.0))
+        bad = np.flatnonzero((numbers != 1) & (new < m) & (new < MIN_HEAVY_MASS))
         if bad.size:
             k = bad[0]
             n_bonded = int(np.sum(partner == k))
             raise ValueError(
                 f"hydrogen_mass {hm}: heavy atom {k} ({chemical_symbols[numbers[k]]}, {m[k]:.3f} amu) would be "
-                f"left with {new[k]:.3f} amu after giving mass to its {n_bonded} H atoms (e.g. a CH4 or NH4+ "
-                f"carbon or nitrogen). Use a smaller hydrogen_mass (3.024 is the usual choice).")
+                f"left with {new[k]:.3f} amu (at least {MIN_HEAVY_MASS:g} is needed) after giving mass to its "
+                f"{n_bonded} H atoms (e.g. a CH4 or NH4+ carbon or nitrogen). Use a smaller hydrogen_mass (3.024 "
+                f"is the usual choice).")
         report["n_donors"] = int(np.unique(partner).size)
     heavy = np.flatnonzero(numbers != 1)
     if heavy.size:
@@ -232,13 +235,14 @@ def set_run_masses(settings, atoms, input_masses, geometry, state, positions, bo
     return state, atoms
 
 
-def write_hdf5_masses(path, atoms, input_masses, atom_indices=None):
+def write_hdf5_masses(path, atoms, atom_indices=None):
     """The run's masses (``atoms``'), of ``atom_indices`` if given, on an HDF5 trajectory where they
-    are not the input structure's: a root attribute when <= 60 KiB, else a root dataset (HDF5
-    attributes cap at 64 KiB, ~8k float64 atoms)."""
+    are not the elements' standard ones, which a reader would assume: a root attribute when
+    <= 60 KiB, else a root dataset (HDF5 attributes cap at 64 KiB, ~8k float64 atoms)."""
     import h5py
+    from ase.data import atomic_masses
     m = atoms.get_masses()
-    if np.allclose(m, input_masses, rtol=0, atol=MASS_TOL):
+    if np.allclose(m, atomic_masses[atoms.numbers], rtol=0, atol=MASS_TOL):
         return
     m = m if atom_indices is None else m[np.asarray(atom_indices)]
     with h5py.File(path, "a") as h5f:
