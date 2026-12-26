@@ -24,38 +24,29 @@ results.jsonl and makes the command exit 1.
 Workers: by default one per physical core, each pinned to its core and running one single-threaded
 engine; the cores are dealt out round-robin over the sockets and their L3 caches. Why: a small
 molecule's call takes ~2 ms on one core (SPICE molecules of 40-50 atoms, so3lr-tauri-m float32
-with float64 positions) and the engine's own team (a thread per 16 atoms) makes it only ~1.5x
-faster on 3 threads, so independent single-core engines give ~10x the throughput of one engine
-taking the structures one after another on all the cores. The workers do slow each other
-down (shared L3 and memory bandwidth): a call takes ~2x as long with every core busy as alone.
-``cores_per_worker`` k > 1 gives each worker k cores (one engine with a k-thread team); "auto"
-(default) takes one core a worker unless there are fewer structures than cores, then shares the
-cores out (no more than the engine's team takes: a thread per 16 atoms of the largest structure). More cores a worker only pay where
-there are fewer structures than cores: for large molecules (thousands of atoms) the MD steps a
+with float64 positions) and a team of 3 threads makes it only ~1.5x faster, so independent
+single-core engines give ~10x the throughput of one engine taking the structures one after
+another on all the cores, although a call takes ~2x as long with every core busy as alone (shared
+L3 and memory bandwidth). ``cores_per_worker`` k > 1 gives each worker k cores (one engine with a
+k-thread team): it only pays where there are fewer structures than cores, which is when "auto"
+(default) does it (auto_cores_per_worker). For large molecules (thousands of atoms) the MD steps a
 second per core stay within ~10% from one core a worker to four, and fall beyond that. ``smt``: a
 worker on each hardware thread (two a core; slower than one a core where measured).
 
 Each worker is started once (a new Python, JAX and the model: a few seconds; much longer when
 hundreds start at once from a networked file system) and asks the parent for one structure at a
 time. Its CPUs are set before it starts (taskset where there is one, else at its first line, from
-``$SO3LR_MANY_CPUS``: before numpy's or JAX's threads exist), and its environment holds
-``SO3LR_CPU_THREADS``, ``OMP_NUM_THREADS``, ``OPENBLAS_NUM_THREADS`` and ``MKL_NUM_THREADS`` = its
-cores, ``MALLOC_ARENA_MAX=1`` (cpp.single_arena: glibc reads it at exec), ``JAX_PLATFORMS=cpu``,
-``SO3LR_CPU_COMPILE_CACHE`` (JAX's persistent compilation cache, default a node-local directory)
-and, for one core, XLA's own thread pool off.
+``$SO3LR_MANY_CPUS``: before numpy's or JAX's threads exist); its threads, malloc, JAX flags and
+caches come from its environment (_worker_env).
 
-Fixed costs a structure (one core, so3lr-tauri-m float32, ~40 atoms): building an engine compiles
-~63 small XLA programs for its number of distinct elements (~2 s; ~0.15 s where the process has
-built an engine with as many elements before), and its first call compiles the energy and forces
-(~0.35 s). So: an engine is kept and used again for the same atoms in the same order, charge and
-multiplicity (conformers: nothing is built or compiled again; the last few engines are kept); a
-worker is given structures of its last structure's composition first, then of its element count,
-then the largest left of a composition no other worker is on (TaskQueue); the workers' programs
-take the engine's arrays as arguments, not as constants (_worker_env: the first call ~0.1 s); and
-the persistent compilation cache lets an element count or a first call another worker has compiled
-load instead. Padding molecules to shared sizes would not be exact: the charge equilibration
-spreads the total charge over all atoms and the charge and spin embedding weights each element by
-its count, so ghost atoms change both.
+Fixed costs a structure (one core, so3lr-tauri-m float32, ~40 atoms): building an engine ~2 s for
+a number of distinct elements this process has not built for, else ~0.15 s (shape); its first call
+~0.35 s of compiling (~0.1 s with hoist_constants: _worker_env). So an engine is kept and used
+again for the same atoms in the same order, charge and multiplicity (conformers); TaskQueue gives a
+worker the structures that need no new engine or build first; and the persistent compilation cache
+lets a worker load what another has compiled. Padding molecules to shared sizes would not be exact:
+the charge equilibration spreads the total charge over all atoms and the charge and spin embedding
+weights each element by its count, so ghost atoms change both.
 """
 from __future__ import annotations
 
@@ -71,7 +62,8 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections import OrderedDict, defaultdict, deque
+from collections import OrderedDict, defaultdict
+from itertools import zip_longest
 
 OPT = dict(optimizer="LBFGS", fmax=0.05, steps=500)
 MD = dict(steps=1000, dt=0.5, temperature=300.0, friction=0.01, traj_every=10, seed=0)
@@ -105,17 +97,23 @@ def physical_cores(cpus=None):
         if pkg is None or core is None:
             pkg, core = 0, c
         key = (int(pkg), int(core))
-        if key not in cores:
-            l3 = None
-            for idx in ("index3", "index2"):
-                v = _read(f"{base}/cache/{idx}/shared_cpu_list")
-                if v is not None:
-                    l3 = v
-                    break
-            cores[key] = dict(cpu=c, cpus=[c], socket=key[0], core=key[1], l3=l3 or f"s{key[0]}c{key[1]}")
-        else:
+        if key in cores:
             cores[key]["cpus"].append(c)
+        else:
+            l3 = _read(f"{base}/cache/index3/shared_cpu_list") or _read(f"{base}/cache/index2/shared_cpu_list")
+            cores[key] = dict(cpu=c, cpus=[c], socket=key[0], core=key[1], l3=l3 or f"s{key[0]}c{key[1]}")
     return [cores[k] for k in sorted(cores)]
+
+
+def _chunks(cpus, k):
+    """cpus in groups of k, and what is left over."""
+    full = len(cpus) // k * k
+    return [cpus[i:i + k] for i in range(0, full, k)], cpus[full:]
+
+
+def _in_turn(lists):
+    """One item of each list, then the next of each, ... (a list that runs out drops out)."""
+    return [g for turn in zip_longest(*lists) for g in turn if g is not None]
 
 
 def worker_cpus(cores_per_worker=1, workers=None, smt=False, cores=None):
@@ -127,40 +125,25 @@ def worker_cpus(cores_per_worker=1, workers=None, smt=False, cores=None):
     workers: at most this many (default: all the groups)."""
     k = max(1, int(cores_per_worker))
     cores = physical_cores() if cores is None else cores
+    groups = defaultdict(lambda: defaultdict(list))         # [socket][cache domain]: its groups
     if smt and k == 1:
-        groups = [([c], core["socket"], core["l3"]) for core in cores for c in core["cpus"]]
+        for core in cores:
+            groups[core["socket"]][core["l3"]] += [[c] for c in core["cpus"]]
     else:
-        groups = []
         by_socket = defaultdict(lambda: defaultdict(list))
         for core in cores:
             by_socket[core["socket"]][core["l3"]].append(core["cpu"])
         spare = []
         for s, doms in sorted(by_socket.items()):
             rest = []
-            for dom, cs in doms.items():
-                full = len(cs) // k * k
-                groups += [(cs[i:i + k], s, dom) for i in range(0, full, k)]
-                rest += cs[full:]
-            full = len(rest) // k * k
-            groups += [(rest[i:i + k], s, "rest") for i in range(0, full, k)]
-            spare += rest[full:]
-        if not groups:              # k larger than any socket: across the sockets (one engine on all cores)
-            groups = [(spare[i:i + k], -1, "rest") for i in range(0, len(spare) // k * k, k)]
-    # round-robin: sockets in turn, within each its cache domains in turn
-    lanes = defaultdict(lambda: defaultdict(deque))
-    for g, s, dom in groups:
-        lanes[s][dom].append(g)
-    order = []
-    socks = {s: deque(sorted(d)) for s, d in lanes.items()}
-    while any(lanes[s][d] for s in lanes for d in lanes[s]):
-        for s in sorted(lanes):
-            doms = socks[s]
-            for _ in range(len(doms)):
-                d = doms[0]
-                doms.rotate(-1)
-                if lanes[s][d]:
-                    order.append(lanes[s][d].popleft())
-                    break
+            for dom, cpus in doms.items():
+                groups[s][dom], left = _chunks(cpus, k)
+                rest += left
+            groups[s]["rest"], left = _chunks(rest, k)
+            spare += left
+        if len(spare) == len(cores):        # k larger than any socket: across the sockets (one engine on all cores)
+            groups[-1]["rest"], _ = _chunks(spare, k)
+    order = _in_turn([_in_turn([doms[d] for d in sorted(doms)]) for _, doms in sorted(groups.items())])
     if workers is not None:
         order = order[:max(0, int(workers))]
     return order
@@ -184,9 +167,8 @@ def composition(numbers, charge=0.0, multiplicity=1):
 
 def shape(numbers):
     """What building a new engine compiles for: its number of distinct elements (the element
-    tables; ~63 small XLA programs, 1.4-2.7 s on one core). A process that has built an engine with
-    as many elements builds the next in 0.15 s whatever its atoms (47 atoms after 42, five elements
-    each). The first call compiles anew for every engine (0.33-0.38 s)."""
+    tables' ~63 small XLA programs, 1.4-2.7 s on one core; 0.15 s where this process has built an
+    engine with as many elements, whatever its atoms)."""
     return len(set(int(z) for z in numbers))
 
 
@@ -198,51 +180,26 @@ class TaskQueue:
 
     def __init__(self, items):
         """items: (index, composition key, shape key, atoms)."""
-        items = sorted(items, key=lambda t: (-t[3], t[0]))
-        self._order = [t[0] for t in items]
-        self._key = {t[0]: t[1] for t in items}
-        self._comp, self._shape = defaultdict(deque), defaultdict(deque)
-        for i, c, s, _ in items:
-            self._comp[c].append(i)
-            self._shape[s].append(i)
-        self._taken = set()
-        self._pos = 0
+        self._key, self._left = {}, {}                  # dicts as ordered sets: every one largest first
+        self._comp, self._shape = defaultdict(dict), defaultdict(dict)
+        for i, comp, shp, _ in sorted(items, key=lambda t: (-t[3], t[0])):
+            self._key[i] = comp, shp
+            self._left[i] = self._comp[comp][i] = self._shape[shp][i] = True
 
     def __len__(self):
-        return len(self._order) - len(self._taken)
-
-    def _pop(self, dq, busy=()):
-        for i in list(dq):
-            if i in self._taken:
-                dq.remove(i)
-            elif self._key[i] not in busy:
-                dq.remove(i)
-                self._taken.add(i)
-                return i
-        return None
+        return len(self._left)
 
     def next(self, comp=None, shp=None, busy=()):
         """The next structure's index for a worker whose last was of composition comp and shape
         shp (None: no preference), other workers being on the compositions busy; None when all are
         given out."""
-        dq = self._comp.get(comp)
-        i = self._pop(dq) if dq else None
-        if i is None and self._shape.get(shp):
-            i = self._pop(self._shape[shp], busy)
-        if i is not None:
-            return i
-        while self._pos < len(self._order) and self._order[self._pos] in self._taken:
-            self._pos += 1
-        for j in range(self._pos, len(self._order)):           # the largest left not on a busy composition
-            i = self._order[j]
-            if i not in self._taken and self._key[i] not in busy:
-                self._taken.add(i)
-                return i
-        for j in range(self._pos, len(self._order)):           # else the largest left
-            i = self._order[j]
-            if i not in self._taken:
-                self._taken.add(i)
-                return i
+        for group, avoid in ((self._comp.get(comp, ()), ()), (self._shape.get(shp, ()), busy),
+                             (self._left, busy), (self._left, ())):
+            for i in group:
+                c, s = self._key[i]
+                if c not in avoid:
+                    del self._left[i], self._comp[c][i], self._shape[s][i]
+                    return i
         return None
 
 
@@ -266,31 +223,33 @@ def _safe(name):
     return re.sub(r"[^A-Za-z0-9_.+-]+", "_", str(name))[:80] or "structure"
 
 
-_CALC = {}
+class _Counted:
+    """An engine's energy_forces, the calls counted and timed."""
+
+    def __init__(self, engine):
+        self.engine, self.calls, self.seconds = engine, 0, 0.0
+
+    def energy_forces(self, x):
+        t = time.perf_counter()
+        out = self.engine.energy_forces(x)
+        self.seconds += time.perf_counter() - t
+        self.calls += 1
+        return out
 
 
 def CpuCalculator(engine):
-    """A thin ASE calculator (energy, forces) on a CpuSO3LR engine; its engine calls counted and
-    timed (.calls, .seconds). (The class is made at the first call: no ASE import at module level.)"""
-    if "cls" not in _CALC:
-        from ase.calculators.calculator import Calculator, all_changes
+    """A thin ASE calculator (energy, forces) on a CpuSO3LR engine. (The class is made here: no ASE
+    import at module level.)"""
+    from ase.calculators.calculator import Calculator, all_changes
 
-        class _CpuCalculator(Calculator):
-            implemented_properties = ["energy", "free_energy", "forces"]
+    class _CpuCalculator(Calculator):
+        implemented_properties = ["energy", "free_energy", "forces"]
 
-            def __init__(self, eng):
-                super().__init__()
-                self.engine, self.calls, self.seconds = eng, 0, 0.0
-
-            def calculate(self, atoms=None, properties=("energy",), system_changes=all_changes):
-                super().calculate(atoms, properties, system_changes)
-                t = time.perf_counter()
-                e, f = self.engine.energy_forces(self.atoms.positions)
-                self.seconds += time.perf_counter() - t
-                self.calls += 1
-                self.results = dict(energy=e, free_energy=e, forces=f)
-        _CALC["cls"] = _CpuCalculator
-    return _CALC["cls"](engine)
+        def calculate(self, atoms=None, properties=("energy",), system_changes=all_changes):
+            super().calculate(atoms, properties, system_changes)
+            e, f = engine.energy_forces(self.atoms.positions)
+            self.results = dict(energy=e, free_energy=e, forces=f)
+    return _CpuCalculator()
 
 
 def _optimizer(name):
@@ -299,26 +258,26 @@ def _optimizer(name):
     without BFGS's dense 3N x 3N eigh a step (ASE's overhead 0.7-1.0 ms a step against 1.3-1.8 ms, the
     engine's call 1.9-2.7 ms); FIRE took more steps on 7 of the 12 and stopped higher."""
     from ase import optimize
-    return name, getattr(optimize, name)
+    return getattr(optimize, name)
 
 
 def optimize(atoms, engine, *, optimizer="LBFGS", fmax=0.05, steps=500):
     """ASE's optimizer on atoms (changed in place) with the engine's forces, to fmax (eV/A) or
     steps; a dict of what it did."""
     import numpy as np
-    calc = CpuCalculator(engine)
-    atoms.calc = calc
-    name, cls = _optimizer(optimizer or "LBFGS")
+    engine = _Counted(engine)
+    atoms.calc = CpuCalculator(engine)
+    name = optimizer or OPT["optimizer"]
     t = time.perf_counter()
     e0 = atoms.get_potential_energy()
-    opt = cls(atoms, logfile=None)
+    opt = _optimizer(name)(atoms, logfile=None)
     if steps > 0:
         opt.run(fmax=fmax, steps=steps)
     wall = time.perf_counter() - t
     f = atoms.get_forces()
     fm = float(np.sqrt((f * f).sum(1)).max())
     return dict(optimizer=name, steps=int(opt.nsteps), converged=bool(fm < fmax), fmax=fm, energy_start=float(e0),
-                energy=float(atoms.get_potential_energy()), time=wall, calls=calc.calls, call_time=calc.seconds)
+                energy=float(atoms.get_potential_energy()), time=wall, calls=engine.calls, call_time=engine.seconds)
 
 
 def run_md(atoms, engine, *, steps=1000, dt=0.5, temperature=300.0, friction=0.01, traj_every=10, seed=0,
@@ -345,28 +304,28 @@ def run_md(atoms, engine, *, steps=1000, dt=0.5, temperature=300.0, friction=0.0
     dof = max(3 * n - 3, 1)
     fh = open(path, "w") if path else None
 
-    def frame(step, e, f):
-        ek = 0.5 * float((m * v * v).sum())
+    def kinetic():
+        return 0.5 * float((m * v * v).sum())
+
+    def kelvin(ek):
+        return 2 * ek / (dof * units.kB)
+
+    def frame(step):
         a = Atoms(numbers=atoms.numbers, positions=x, info=dict(step=step, time_fs=step * dt, kinetic_energy=ek,
-                                                                temperature=2 * ek / (dof * units.kB)))
+                                                                temperature=kelvin(ek)))
         a.set_velocities(v)
         a.calc = SinglePointCalculator(a, energy=e, forces=f)
         if fh is not None:
             write(fh, a, format="extxyz")
             fh.flush()
-        return a, ek
+        return a
 
     t = time.perf_counter()
-    calls = 0
-    call_time = 0.0
-    tc = time.perf_counter()
+    engine = _Counted(engine)
     e, f = engine.energy_forces(x)
-    call_time += time.perf_counter() - tc
-    calls += 1
-    e_first = e
-    first, ek = frame(0, e, f)
-    etot0 = e + ek
-    temps, last = [], first
+    ek = kinetic()
+    e_first, etot0 = e, e + ek
+    last, temps = frame(0), []
     for step in range(1, steps + 1):
         v += (0.5 * h) * f / m
         if gamma > 0:
@@ -375,21 +334,17 @@ def run_md(atoms, engine, *, steps=1000, dt=0.5, temperature=300.0, friction=0.0
             x += (0.5 * h) * v
         else:
             x += h * v
-        tc = time.perf_counter()
         e, f = engine.energy_forces(x)
-        call_time += time.perf_counter() - tc
-        calls += 1
         v += (0.5 * h) * f / m
-        ek = 0.5 * float((m * v * v).sum())
-        temps.append(2 * ek / (dof * units.kB))
+        ek = kinetic()
+        temps.append(kelvin(ek))
         if step % max(int(traj_every), 1) == 0 or step == steps:
-            last, ek = frame(step, e, f)
+            last = frame(step)
     wall = time.perf_counter() - t
     if fh is not None:
         fh.close()
-    ek = 0.5 * float((m * v * v).sum())
     return dict(steps=int(steps), dt=dt, temperature=temperature, friction=friction, time=wall,
-                step_time=wall / max(steps, 1), calls=calls, call_time=call_time, energy_first=float(e_first),
+                step_time=wall / max(steps, 1), calls=engine.calls, call_time=engine.seconds, energy_first=float(e_first),
                 energy_last=float(e), total_energy_drift=float(e + ek - etot0),
                 temperature_mean=float(np.mean(temps)) if temps else None), last
 
@@ -440,8 +395,8 @@ def run_structure(engines, atoms, index, out, opt=None, md=None):
     opt = {**OPT, **(opt or {})}
     md = {**MD, **(md or {})}
     name = _safe(atoms.info.get("name", atoms.get_chemical_formula()))
-    charge = float(atoms.info.get("charge", 0.0))
-    mult = int(atoms.info.get("multiplicity", 1))
+    info = _info(atoms)
+    charge, mult = info["charge"], info["multiplicity"]
     a = atoms.copy()
     a.calc = None
     from so3lr.mlff.nn.observable.dispersion_ref_data import check_atomic_numbers_supported
@@ -518,24 +473,22 @@ def _worker(fd, wid):
 
 def _share_dir():
     """A new directory on /dev/shm for the workers' shared read-only tables (cpp/shro.h:
-    $SO3LR_SHARE_TABLES), removed at exit; None where there is no /dev/shm or
-    $SO3LR_SHARE_TABLES=0. With every core busy, each worker's own radial tables (~8 MB a layer at
-    T-M's width) evict the others' from a shared L3."""
+    $SO3LR_SHARE_TABLES), as a tempfile.TemporaryDirectory (removed at exit at the latest); None
+    where there is no /dev/shm or $SO3LR_SHARE_TABLES=0. With every core busy, each worker's own
+    radial tables (~8 MB a layer at T-M's width) evict the others' from a shared L3."""
     if os.environ.get("SO3LR_SHARE_TABLES", "") == "0" or not os.path.isdir("/dev/shm"):
         return None
     try:
-        d = tempfile.mkdtemp(prefix=f"so3lr_tab_{os.getpid()}_", dir="/dev/shm")
+        return tempfile.TemporaryDirectory(prefix=f"so3lr_tab_{os.getpid()}_", dir="/dev/shm",
+                                           ignore_cleanup_errors=True)
     except OSError:
         return None
-    import atexit
-    atexit.register(shutil.rmtree, d, True)
-    return d
 
 
-def _worker_env(k, cpus, compile_cache, hoist_constants=True, env=None, share=None):
+def _worker_env(k, cpus, compile_cache, hoist_constants=True, share=None):
     """A worker's environment: its threads, malloc, JAX's platform, flags and caches; share: the
     directory of the read-only tables its kernels share with the other workers (_share_dir)."""
-    e = dict(os.environ if env is None else env)
+    e = dict(os.environ)
     if share:
         e["SO3LR_SHARE_TABLES"] = share
     else:
@@ -548,22 +501,19 @@ def _worker_env(k, cpus, compile_cache, hoist_constants=True, env=None, share=No
     if k == 1:
         flags = e.get("XLA_FLAGS", "")
         if "xla_cpu_multi_thread_eigen" not in flags:
-            e["XLA_FLAGS"] = (flags + " --xla_cpu_multi_thread_eigen=false intra_op_parallelism_threads=1").strip()
+            e["XLA_FLAGS"] = (flags + " --xla_cpu_multi_thread_eigen=false").strip()
     if compile_cache:
         e["SO3LR_CPU_COMPILE_CACHE"] = compile_cache
     else:
         e.pop("SO3LR_CPU_COMPILE_CACHE", None)
     if hoist_constants:
-        # the engine's arrays (the model's parameters, the molecule's tables) arguments of its
-        # compiled programs instead of constants in them (JAX's simplified constants, every
-        # non-scalar one): the first call compiles in 0.12 s instead of 0.34 (22 MB of constants
-        # less to lower), the persistent cache's entries small (six molecules' 692 KB against 139 MB:
-        # ~23 MB each first call) and shared by molecules of the same atoms, element count and rows;
-        # the same bits, float32 and float64, a call ~1% slower (6 SPICE molecules on one core; float32
-        # bits also on two proteins, one and 8 threads, and on the kernel server; float64 within 1e-14
-        # eV/A). The 0.2 s it saves a structure is ~2k-10k calls' 1%:
-        # for longer runs, hoist_constants=False. Our own processes: JAX's transition flag
-        # (docs.jax.dev internals/constants) is not set anywhere else.
+        # the engine's arrays (parameters, tables) as arguments of its compiled programs instead of
+        # constants in them (JAX's simplified constants, every non-scalar one): the first call
+        # compiles in 0.12 s instead of 0.34, and the persistent cache's entries are small (six
+        # molecules' 692 KB against 139 MB) and shared by molecules of the same atoms, element count
+        # and rows. The same bits, a call ~1% slower: the 0.2 s saved a structure is ~2k-10k calls'
+        # 1%, so hoist_constants=False for longer runs. JAX's transition flag (docs.jax.dev
+        # internals/constants), set for these processes only.
         e["JAX_USE_SIMPLIFIED_JAXPR_CONSTANTS"] = "true"
         e["JAX_EMBEDDED_CONSTANTS_MAX_BYTES"] = "0"
     return e
@@ -572,7 +522,7 @@ def _worker_env(k, cpus, compile_cache, hoist_constants=True, env=None, share=No
 def default_compile_cache():
     """A node-local directory for JAX's persistent compilation cache ($SO3LR_CPU_COMPILE_CACHE if set)."""
     return os.environ.get("SO3LR_CPU_COMPILE_CACHE") or os.path.join(
-        tempfile.gettempdir(), f"so3lr_many_{os.getuid() if hasattr(os, 'getuid') else 0}", "jax_cache")
+        tempfile.gettempdir(), f"so3lr_many_{os.getuid()}", "jax_cache")
 
 
 def run_many(structures, out, *, model=None, opt=None, md=None, cores_per_worker="auto", workers=None, smt=False,
@@ -584,18 +534,18 @@ def run_many(structures, out, *, model=None, opt=None, md=None, cores_per_worker
     smt: two workers a core); results under ``out`` (module docstring). opt: optimizer (an
     ase.optimize name, default LBFGS: _optimizer), fmax (eV/A), steps; md: steps, dt (fs),
     temperature (K), friction (1/fs; 0: velocity Verlet), traj_every, seed (+ the structure's
-    index). precision: mixed (float32 model, float64 positions
-    and sums), float32 or float64; lr_cutoff: the long range's in A (100: so3lr's gas-phase
-    default); compile_cache: JAX's persistent cache directory (auto: default_compile_cache(); None:
-    off); hoist_constants: the workers' compiled programs take the engine's arrays as arguments
-    (_worker_env); wait_all: no structure given out before every worker has started (for timings:
-    all of them then run at once). Returns the result dicts in the structures' order (failed ones: {index,
-    error})."""
+    index). precision: mixed (float32 model, float64 positions and sums), float32 or float64;
+    lr_cutoff: the long range's in A (100: so3lr's gas-phase default); compile_cache: JAX's persistent
+    cache directory (auto: default_compile_cache(); None: off); hoist_constants: the workers' compiled
+    programs take the engine's arrays as arguments (_worker_env); wait_all: no structure given out
+    before every worker has started (for timings: all of them then run at once). Returns the result
+    dicts in the structures' order (failed ones: {index, error})."""
     structures = list(structures)
     for i, a in enumerate(structures):
         if a.pbc.any():
             raise ValueError(f"run_many: structure {i} is periodic (free space only: atoms.pbc False)")
-    _optimizer({**OPT, **(opt or {})}["optimizer"] or "LBFGS")     # an unknown optimizer fails before any worker starts
+    opt, md = {**OPT, **(opt or {})}, {**MD, **(md or {})}
+    _optimizer(opt["optimizer"] or OPT["optimizer"])     # an unknown optimizer fails before any worker starts
     if cores_per_worker == "auto":
         cores_per_worker = auto_cores_per_worker([len(a) for a in structures], len(physical_cores()), workers)
     groups = worker_cpus(cores_per_worker, workers, smt)
@@ -607,9 +557,10 @@ def run_many(structures, out, *, model=None, opt=None, md=None, cores_per_worker
     os.makedirs(os.path.join(out, "logs"), exist_ok=True)
     settings = dict(model=model, precision=precision, lr_cutoff=float(lr_cutoff),
                     dispersion_damping=float(dispersion_damping), kernels=kernels, out=os.path.abspath(out),
-                    opt={**OPT, **(opt or {})}, md={**MD, **(md or {})})
-    items = [(i, composition(a.numbers, float(a.info.get("charge", 0.0)), int(a.info.get("multiplicity", 1))),
-              shape(a.numbers), len(a)) for i, a in enumerate(structures)]
+                    opt=opt, md=md)
+    infos = [_info(a) for a in structures]
+    items = [(i, composition(a.numbers, info["charge"], info["multiplicity"]), shape(a.numbers), len(a))
+             for i, (a, info) in enumerate(zip(structures, infos))]
     queue = TaskQueue(items)
     taskset = shutil.which("taskset")
     share = _share_dir() if len(groups) > 1 else None
@@ -622,84 +573,73 @@ def run_many(structures, out, *, model=None, opt=None, md=None, cores_per_worker
         if taskset:
             cmd = [taskset, "-c", ",".join(str(c) for c in cpus)] + cmd
         logf = open(os.path.join(out, "logs", f"worker_{wid:03d}.log"), "w")
-        procs[wid] = subprocess.Popen(cmd, env=_worker_env(k, cpus, cache, hoist_constants, share=share), stdout=logf,
-                                      stderr=subprocess.STDOUT, pass_fds=(b.fileno(),), close_fds=True)
+        procs[wid] = subprocess.Popen(cmd, env=_worker_env(k, cpus, cache, hoist_constants, share and share.name),
+                                      stdout=logf, stderr=subprocess.STDOUT, pass_fds=(b.fileno(),), close_fds=True)
         logf.close()
         b.close()
         c = Connection(a.detach())
         c.send(settings)
         conns[c] = wid
         state[wid] = dict(cpus=cpus, task=None, comp=None, shape=None)
-    results = {}
+    results, ready = {}, {}
+    live, waiting = set(conns), []
     jsonl = open(os.path.join(out, "results.jsonl"), "w")
-    ready = {}
 
     def give(c):
+        """The next structure to the worker at c, or its stop."""
         wid = conns[c]
         st = state[wid]
-        busy = {state[w]["comp"] for w in state if w != wid and state[w]["task"] is not None}
+        busy = {other["comp"] for w, other in state.items() if w != wid and other["task"] is not None}
         i = queue.next(st["comp"], st["shape"], busy)
         if i is None:
             c.send(("stop",))
             st["task"] = None
-            return False
+            live.discard(c)
+            return
         a = structures[i]
         st.update(task=i, comp=items[i][1], shape=items[i][2], t=time.perf_counter() - t0)
-        c.send(("task", i, dict(numbers=[int(z) for z in a.numbers], positions=a.positions.tolist(), info=_info(a))))
-        return True
+        c.send(("task", i, dict(numbers=[int(z) for z in a.numbers], positions=a.positions.tolist(), info=infos[i])))
 
-    live = set(conns)
-    waiting = []
+    def record(i, r):
+        results[i] = r
+        jsonl.write(json.dumps(r) + "\n")
+        jsonl.flush()
+
     while live:
-        for c in wait(list(live), timeout=5.0):
+        for c in wait(live):
             wid = conns[c]
             try:
                 msg = c.recv()
             except (EOFError, OSError):
                 live.discard(c)
+                ready.pop(wid, None)
                 i = state[wid]["task"]
                 code = procs[wid].wait()
                 if i is not None:
-                    results[i] = dict(index=i, worker=wid, error=f"worker {wid} exited ({code}): see logs/")
-                    jsonl.write(json.dumps(results[i]) + "\n")
-                    jsonl.flush()
+                    record(i, dict(index=i, worker=wid, error=f"worker {wid} exited ({code}): see logs/"))
                 log(f"many: worker {wid} exited ({code})")
-                ready.pop(wid, None)
-                if waiting and len(ready) >= len(live):     # the others were waiting for this one
-                    for w in waiting:
-                        if not give(w):
-                            live.discard(w)
-                    waiting.clear()
-                continue
-            if msg[0] == "ready":
-                ready[wid] = dict(msg[2], at=time.perf_counter() - t0)
-                if wait_all:
-                    waiting.append(c)
-                    if len(ready) < len(live):
-                        continue
-                    for w in waiting[:-1]:            # all started: every worker its first structure
-                        if not give(w):
-                            live.discard(w)
-                    waiting.clear()
             else:
-                kind, i, r = msg
-                r.update(t_given=state[wid]["t"], t_done=time.perf_counter() - t0)
-                results[i] = r
-                jsonl.write(json.dumps(r) + "\n")
-                jsonl.flush()
-                if kind == "fail":
-                    log(f"many: structure {i} failed on worker {wid}:\n{r['error']}")
-            if not give(c):
-                live.discard(c)
-        if not live:
-            break
+                if msg[0] == "ready":
+                    ready[wid] = dict(msg[2], at=time.perf_counter() - t0)
+                    waiting.append(c)
+                else:
+                    kind, i, r = msg
+                    r.update(t_given=state[wid]["t"], t_done=time.perf_counter() - t0)
+                    record(i, r)
+                    if kind == "fail":
+                        log(f"many: structure {i} failed on worker {wid}:\n{r['error']}")
+                    give(c)
+            if not wait_all or len(ready) >= len(live):         # wait_all: every worker alive has started
+                for w in waiting:
+                    give(w)
+                waiting.clear()
     for wid, p in procs.items():
         try:
             p.wait(timeout=60)
         except subprocess.TimeoutExpired:
             p.kill()
     if share:
-        shutil.rmtree(share, ignore_errors=True)
+        share.cleanup()
     jsonl.close()
     wall = time.perf_counter() - t0
     done = [r for r in results.values() if "error" not in r]

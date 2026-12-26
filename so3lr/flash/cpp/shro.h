@@ -2,10 +2,10 @@
 // sets for its workers: a directory on tmpfs, removed when it ends). Each worker has the same
 // radial tables (attn.cc's tab, [nodes, 4, F]: ~8 MB a layer at T-M's width) in a buffer of its
 // own, and four workers on one 16 MB L3 evict each other's rows: with tables a quarter the size,
-// a 45-atom molecule's call on every core of a 2x 64-core node took 4.2 ms against 5.1. share() gives the kernels one copy a NUMA node instead: a file in <dir> named by the
-// table's contents (FNV-1a) and the node, written once under a temporary name and renamed (a
-// reader sees whole files only), compared byte for byte with the process's own buffer once, then
-// mapped read-only.
+// a 45-atom molecule's call on every core of a 2x 64-core node took 4.2 ms against 5.1. share()
+// gives the kernels one copy a NUMA node instead: a file in <dir> named by the table's contents
+// (FNV-1a) and the node, written once under a temporary name and renamed (a reader sees whole files
+// only), compared byte for byte with the process's own buffer once, then mapped read-only.
 // The same values: the same bits. Any failure: the process's own buffer, as without it.
 #pragma once
 

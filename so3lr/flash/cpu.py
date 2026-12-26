@@ -97,6 +97,7 @@ Developer knobs (the defaults are the measured best; for experiments and the tes
   SO3LR_CPU_PROJ=xla, SO3LR_CPU_FFT=xla
                            XLA's projections, XLA's FFTs
   SO3LR_CPU_FLAGS          extra compiler flags (a library of their own)
+  SO3LR_SHARE_TABLES=0     so3lr.flash.many: each worker keeps its own radial tables (cpp/shro.h)
   SO3LR_MANY_CPUS          internal: so3lr.flash.many's worker CPU sets
 """
 from __future__ import annotations
