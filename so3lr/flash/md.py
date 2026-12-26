@@ -89,7 +89,7 @@ from so3lr.md_settings_validation import (
     normalize_npt_coupling, normalize_respa_lr, normalize_verlet_skin, validate_md_counts)
 from so3lr.mlff.nn.observable.dispersion_ref_data import (
     check_atomic_numbers_supported, supported_atomic_numbers_for_model)
-from so3lr.hydrogen_mass import apply_to_masses, apply_to_state, log_kept_masses, write_hdf5_masses
+from so3lr.hydrogen_mass import set_run_masses, write_hdf5_masses
 from so3lr.pbc import box_to_diag
 
 from . import respa as R_int
@@ -695,11 +695,6 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
         raise ValueError("flash: respa_lr does not run with MTK NPT (MTK needs the full virial every step)")
     # PySAGES: perform_md's checks, and its interface around the jitted step (check.py
     # admits nvt and nve in the fast mode)
-    hydrogen_mass = s.get("hydrogen_mass")
-    if hydrogen_mass is not None and s.get("do_enhanced_sampling"):
-        # PySAGES rebuilds the state from its snapshots' masses; not yet validated with HMR
-        raise ValueError("hydrogen_mass (hydrogen mass repartitioning) is not supported with enhanced "
-                         "sampling (do_enhanced_sampling) yet")
     pysages_set_dict, restart_pysages = check_enhanced_sampling(s, ensemble, restart)
     pysages_save_path = s.get("restart_pysages_save_path") if pysages_set_dict is not None else None
     pysages_result = None
@@ -774,34 +769,13 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
             logger.info("Restarting from previous PySAGES run.")
             pysages_result = load_pysages_restart(s["restart_pysages_load_path"], sdt)
 
-    # Hydrogen mass repartitioning on the masses the run starts from (the input's or the
-    # restart's; an H already at hydrogen_mass is left as it is), H bonded to its nearest heavy
-    # atom here; momenta given keep each atom's kinetic energy and the total momentum
-    # (hydrogen_mass_scope solute: water H at the element mass). Runs before build_engine so
-    # mass-weighted k-space net-force removal and trajectory writers use the repartitioned masses.
-    numbers = atoms.get_atomic_numbers()
-    hmr_box = None if vacuum else np.asarray(box, np.float64)
-    scope = s.get("hydrogen_mass_scope")
-    if state is None:
-        if restart and hydrogen_mass is None:
-            log_kept_masses(geo["masses"], input_atoms.get_masses(), numbers)
-        geo["masses"], geo["momenta"] = apply_to_masses(
-            hydrogen_mass, numbers, geo["masses"], geo.get("momenta"), np.asarray(position), hmr_box,
-            source="restart" if restart else "input", scope=scope)
-    else:
-        if hydrogen_mass is None:
-            log_kept_masses(state.mass, input_atoms.get_masses(), numbers)
-        state = apply_to_state(state, hydrogen_mass, numbers,
-                               np.asarray(state.position) * (np.asarray(box) if npt else 1.0), hmr_box, scope=scope)
-    run_masses = np.asarray(geo["masses"] if state is None else state.mass, np.float64).reshape(-1)
-    masses_changed = not np.allclose(run_masses, input_atoms.get_masses(), rtol=0, atol=1e-6)
-    if not np.allclose(run_masses, atoms.get_masses(), rtol=0, atol=1e-6):
-        atoms = atoms.copy()
-        atoms.set_masses(run_masses)
+    # hydrogen mass repartitioning (before build_engine: mass-weighted k-space net-force removal)
+    start = position if state is None else (state.position * box if npt else state.position)
+    state, atoms = set_run_masses(s, atoms, input_atoms.get_masses(), geo, state, np.asarray(start),
+                                  None if vacuum else np.asarray(box, np.float64), restart)
 
     # the engine and its first evaluation, where the run starts: a failure up to here (a
     # kernel that does not compile on this GPU, too little memory) has written nothing
-    start = position if state is None else (state.position * box if npt else state.position)
     try:
         eng, staged = build_engine(atoms, s, dtype, positions=np.asarray(start))
         if pysages_set_dict is not None and staged:
@@ -1363,8 +1337,7 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
             cell_a0=(np.zeros((3, 3)) if vacuum else np.diag(np.asarray(box))).astype(odt),
             input_file=s.get("input_file"),
             model_path=s.get("model_path"), dtype=odt, fractional_coordinates=frac_out)
-        if masses_changed:
-            write_hdf5_masses(hdf5_store.datapath, run_masses if out_idx is None else run_masses[np.asarray(out_idx)])
+        write_hdf5_masses(hdf5_store.datapath, atoms, input_atoms.get_masses(), out_idx)
 
     # perform_md's watchdog on the drift rate of the conserved quantity (meV/atom/ps),
     # measured from drift_warmup_ps on over at least drift_warmup_ps; warns once

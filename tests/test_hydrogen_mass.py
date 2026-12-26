@@ -14,6 +14,7 @@ import pytest
 from ase.data import atomic_masses
 
 from so3lr import hydrogen_mass as hmr
+from so3lr.bonds import Bonds
 
 pytestmark = pytest.mark.usefixtures("x64")
 
@@ -42,10 +43,11 @@ def test_every_h_takes_mass_from_its_bonded_heavy_atom():
     atoms = _waters_and_methylamine()
     numbers, L = atoms.numbers, np.diag(atoms.cell[:])
     assert atoms.positions[2, 0] > 9.0                      # wrapped across the boundary
-    partner = hmr.bonded_heavy_atoms(numbers, atoms.positions, L)
+    hydrogens = np.flatnonzero(numbers == 1)
+    partner = Bonds(numbers, atoms.positions, L).h_parent[hydrogens]
     assert partner.tolist() == [0, 0, 3, 3, 6, 6, 9, 9, 9, 10, 10]
     # 3x3 orthorhombic cell matrix gives the exact same assignment
-    assert hmr.bonded_heavy_atoms(numbers, atoms.positions, atoms.cell[:]).tolist() == partner.tolist()
+    assert Bonds(numbers, atoms.positions, atoms.cell[:]).h_parent[hydrogens].tolist() == partner.tolist()
     masses, report = hmr.repartition(numbers, atoms.get_masses(), atoms.positions, L, 3.024)
     d = 3.024 - MH
     np.testing.assert_allclose(masses[numbers == 1], 3.024)
@@ -57,12 +59,12 @@ def test_every_h_takes_mass_from_its_bonded_heavy_atom():
     assert report["heavy_min_symbol"] == "C" and report["heavy_min"] == pytest.approx(MC - 3 * d)
     # without the box the wrapped H is 9.5 A from its O: no heavy atom within bonding distance
     with pytest.raises(ValueError, match="no heavy atom within bonding distance"):
-        hmr.bonded_heavy_atoms(numbers, atoms.positions, None)
+        hmr.repartition(numbers, atoms.get_masses(), atoms.positions, None, 3.024)
 
 
 def test_triclinic_cell_wraps_bonds_and_water_detection():
-    """A tilted triclinic cell wraps an O-H bond across an oblique face; both bonded_heavy_atoms
-    and water_hydrogens resolve it under minimum image."""
+    """A tilted triclinic cell wraps an O-H bond across an oblique face; the H's heavy atom
+    and the water are found under minimum image."""
     cell = np.array([[10.0, 0.0, 0.0], [2.5, 10.0, 0.0], [1.5, 1.0, 10.0]])
     water = np.array([[0.15, 0.20, 0.20], [0.907, 0.786, 0.20], [-0.607, 0.786, 0.20]])
     c = np.array([5.0, 5.0, 5.0])
@@ -71,8 +73,9 @@ def test_triclinic_cell_wraps_bonds_and_water_detection():
     atoms = ase.Atoms(numbers=[8, 1, 1, 6, 1, 1, 1, 1], positions=list(water) + ch4, cell=cell, pbc=True)
     atoms.wrap()
     assert np.linalg.norm(atoms.positions[2] - atoms.positions[0]) > 5.0
-    assert hmr.bonded_heavy_atoms(atoms.numbers, atoms.positions, cell).tolist() == [0, 0, 3, 3, 3, 3]
-    assert hmr.water_hydrogens(atoms.numbers, atoms.positions, cell).tolist() == [1, 2]
+    bonds = Bonds(atoms.numbers, atoms.positions, cell)
+    assert bonds.h_parent.tolist() == [-1, 0, 0, -1, 3, 3, 3, 3]
+    assert bonds.waters.tolist() == [[0, 1, 2]]
     masses, _ = hmr.repartition(atoms.numbers, atoms.get_masses(), atoms.positions, cell, 3.024, scope="solute")
     np.testing.assert_allclose(masses[[1, 2]], MH)
     np.testing.assert_allclose(masses[[4, 5, 6, 7]], 3.024)
@@ -279,7 +282,7 @@ def test_cli_flags_reach_settings(tmp_path, monkeypatch):
 def test_solute_scope_keeps_water_h_and_converts_an_all_restart_back():
     atoms = _waters_and_methylamine()
     numbers, L, m0 = atoms.numbers, np.diag(atoms.cell[:]), atoms.get_masses()
-    assert hmr.water_hydrogens(numbers, atoms.positions, L).tolist() == [1, 2, 4, 5, 7, 8]
+    assert Bonds(numbers, atoms.positions, L).waters.tolist() == [[0, 1, 2], [3, 4, 5], [6, 7, 8]]
     d = 4.032 - MH
     sol, rep = hmr.repartition(numbers, m0, atoms.positions, L, 4.032, scope="solute")
     np.testing.assert_allclose(sol[[1, 2, 4, 5, 7, 8]], MH)
@@ -321,8 +324,8 @@ def test_hdf5_masses_falls_back_to_dataset_for_large_systems(tmp_path):
     large = tmp_path / "large.hdf5"
     m_small = np.full(192, 4.032, dtype=np.float64)
     m_large = np.full(12288, 4.032, dtype=np.float64)
-    hmr.write_hdf5_masses(small, m_small)
-    hmr.write_hdf5_masses(large, m_large)
+    for path, m in ((small, m_small), (large, m_large)):
+        hmr.write_hdf5_masses(path, ase.Atoms(numbers=np.ones(len(m), int), masses=m), np.full(len(m), MH))
     with h5py.File(small, "r") as f:
         np.testing.assert_array_equal(f.attrs["masses"], m_small)
     with h5py.File(large, "r") as f:

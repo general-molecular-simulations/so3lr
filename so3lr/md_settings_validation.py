@@ -243,6 +243,10 @@ def validate_md_counts(settings) -> None:
     if dt is not None and (isinstance(dt, bool) or not isinstance(dt, Real) or not math.isfinite(dt) or dt <= 0):
         raise ValueError(f"md_dt must be a positive, finite timestep (received {dt!r}).")
     validate_hydrogen_mass(settings.get('hydrogen_mass'))
+    if settings.get('hydrogen_mass') is not None and settings.get('do_enhanced_sampling'):
+        # PySAGES rebuilds the state from its snapshots' masses; not yet validated with HMR
+        raise ValueError("hydrogen_mass (hydrogen mass repartitioning) is not supported with enhanced "
+                         "sampling (do_enhanced_sampling) yet")
     normalize_hydrogen_mass_scope(settings.get('hydrogen_mass_scope'))
     normalize_verlet_skin(settings.get('verlet_skin'))
     respa = normalize_respa_lr(settings.get('respa_lr'))
