@@ -13,6 +13,7 @@ import platform
 from .updates import cache_path
 
 MAX_BYTES = 2 ** 30     # a system takes about 30 MB
+OWN = 'so3lr-' + '[0-9a-f]' * 12    # the folders enable makes: other programs' JAX caches may lie beside them
 
 
 def _cpu():
@@ -28,9 +29,10 @@ def _cpu():
 
 def prune(root, max_bytes=MAX_BYTES):
     """Delete the entries unused the longest until those left take ``max_bytes``. Only files named
-    as JAX names its entries: ``root`` may be a directory the user keeps other things in."""
+    as JAX names its entries, in so3lr's own folders: ``root`` may be a directory the user keeps
+    other things in, another program's JAX cache among them."""
     entries = []
-    for path in Path(root).glob('*/*-' + '[0-9a-f]' * 64 + '-cache'):
+    for path in Path(root).glob(OWN + '/*-' + '[0-9a-f]' * 64 + '-cache'):
         try:
             stat = path.stat()
         except OSError:             # another run deleted it
@@ -55,7 +57,7 @@ def enable(environ=None):
     if choice == '0' or environ.get('JAX_COMPILATION_CACHE_DIR') or environ.get('SO3LR_CPU_COMPILE_CACHE'):
         return None
     root = cache_path(environ, 'xla') if choice in ('', '1') else Path(choice).expanduser()
-    path = root / hashlib.sha256(_cpu().encode()).hexdigest()[:12]
+    path = root / f'so3lr-{hashlib.sha256(_cpu().encode()).hexdigest()[:12]}'
     try:
         path.mkdir(parents=True, exist_ok=True)
         if not os.access(path, os.W_OK):

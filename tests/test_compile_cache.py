@@ -13,7 +13,7 @@ WATER = ROOT / 'tests' / 'test_data' / 'water_64.xyz'
 
 
 def _entry(root, name, size, used):
-    path = root / 'cpu' / f'jit_{name}-{name * 64}-cache'
+    path = root / 'so3lr-0123456789ab' / f'jit_{name}-{name * 64}-cache'
     path.parent.mkdir(exist_ok=True)
     path.write_bytes(b'x' * size)
     os.utime(path, (used, 0))
@@ -56,13 +56,24 @@ def test_a_directory_that_cannot_be_made_leaves_it_off(tmp_path):
 
 def test_prune_deletes_the_entries_unused_longest_and_nothing_else(tmp_path):
     old, mid, new = (_entry(tmp_path, name, 100, used) for name, used in (('c', 10), ('b', 20), ('a', 30)))
-    other = tmp_path / 'cpu' / 'thesis-cache'
+    other = old.with_name('thesis-cache')
     other.write_bytes(b'x' * 1000)
     os.utime(other, (0, 0))
     compile_cache.prune(tmp_path, max_bytes=300)
     assert old.exists()
     compile_cache.prune(tmp_path, max_bytes=250)
     assert not old.exists() and mid.exists() and new.exists() and other.exists()
+
+
+def test_prune_leaves_another_programs_jax_cache_alone(tmp_path):
+    ours = _entry(tmp_path, 'a', 100, 20)
+    theirs = [tmp_path / folder / f'jit_train-{"b" * 64}-cache' for folder in ('training', '0123456789ab')]
+    for path in theirs:
+        path.parent.mkdir()
+        path.write_bytes(b'x' * 100)
+        os.utime(path, (10, 10))
+    compile_cache.prune(tmp_path, max_bytes=50)
+    assert not ours.exists() and all(path.exists() for path in theirs)
 
 
 def test_prune_counts_what_another_run_deleted(tmp_path, monkeypatch):
