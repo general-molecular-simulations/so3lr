@@ -29,7 +29,7 @@ _PRESETS = (('Example · Ala4 peptide · 42 atoms · gas phase', 'ala4.xyz'),
 REVIEW_ACTIONS = ('Save setup and start MD now', 'Save setup for later', 'Edit settings…', 'Cancel')
 # A settings bundle starts, or continues from its checkpoint when it has one.
 MD_COMMAND = 'exec so3lr resume --or-start .'
-NPT_CELL = 'NPT requires a fully periodic, positive, axis-aligned orthorhombic cell.'
+NPT_CELL = 'NPT requires a fully periodic cell.'
 START_LATER = 'Start later with sh run.sh (or sbatch run.sh) in an environment with SO3LR installed.'
 SAVE_FOR_LATER = 'Save for later writes {files} only. Start later with sh run.sh, or submit it with sbatch run.sh.'
 
@@ -74,6 +74,7 @@ class Structure:
     frame_count: int = 1
     cell_lengths: tuple = ()
     minimum_cell_height: float | None = None
+    orthorhombic: bool = True   # (or no cell)
     has_momenta: bool = False
     input_temperature: float | None = None
     keep_input_momenta: bool = True
@@ -124,18 +125,17 @@ def inspect_structure(path, frame_index=None):
     if not np.isfinite(cell).all():
         raise ValueError('Cell vectors must contain only finite numbers.')
     periodic = is_fully_periodic(first.pbc, context='SO3LR MD setup')
-    if periodic and (np.any(np.diag(cell) <= 0)
-                     or np.any(cell != np.diag(np.diag(cell)))):
-        # Both CLI engines require positive, axis-aligned orthorhombic cells
-        # for every ensemble. Match check_cell's exact off-diagonal check;
-        # accepting tiny tilts here would still fail after saving and launching.
-        raise ValueError('Periodic MD requires a positive, axis-aligned orthorhombic cell.')
+    if periodic and abs(np.linalg.det(cell)) < 1e-6:
+        raise ValueError('Periodic MD requires a cell with three independent vectors.')
+    # Without a GPU, MD requires a positive, axis-aligned orthorhombic cell. Match check_cell's
+    # exact off-diagonal check; accepting tiny tilts here would still fail after saving and launching.
+    orthorhombic = not periodic or not (np.any(np.diag(cell) <= 0) or np.any(cell != np.diag(np.diag(cell))))
     height = minimum_cell_height(cell) if periodic else None
     has_momenta = first.has('momenta') and bool(np.any(first.get_momenta()))
     charge, unpaired = recorded_charge_and_unpaired(first.info)  # as so3lr eval reads them
     return Structure(path, len(first), first.get_chemical_formula(),
                      periodic, _digest(path), frame_index or 0, count,
-                     tuple(float(length) for length in first.cell.lengths()), height,
+                     tuple(float(length) for length in first.cell.lengths()), height, orthorhombic,
                      has_momenta, float(first.get_temperature()) if has_momenta else None,
                      electrons=int(first.numbers.sum()), input_charge=charge, input_unpaired=unpaired,
                      spin_reading=spin_key_note(first.info))
@@ -435,6 +435,8 @@ def _select_structure(console, old):
              f'{"PBC: all three axes" if structure.periodic else "PBC: off (gas phase)"}')
         if structure.periodic:
             _say(console, 'Cell lengths: ' + ', '.join(f'{length:.6g}' for length in structure.cell_lengths) + ' Å')
+        if not structure.orthorhombic:
+            _say(console, 'This cell is not orthorhombic along x, y and z: MD runs on a GPU only.')
         if structure.frame_count > 1:
             _say(console, f'Copying frame {structure.frame_index + 1} of {structure.frame_count}; source stays unchanged.')
         return structure

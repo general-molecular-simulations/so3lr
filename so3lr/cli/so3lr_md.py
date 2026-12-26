@@ -908,7 +908,8 @@ def check_cell(
     cell: np.ndarray,
     lr_cutoff: float,
     kspace_electrostatics: str,
-    kspace_smearing: float = None
+    kspace_smearing: float = None,
+    any_shape: bool = False,
     ) -> np.ndarray:
     """
     Validate the provided cell matrix for compatibility with JAX-MD requirements.
@@ -918,6 +919,7 @@ def check_cell(
         lr_cutoff (float): The long-range cutoff distance.
         kspace_electrostatics (str): Type of k-space electrostatics to use.
         kspace_smearing (float): K-space smearing value.
+        any_shape (bool): Take cells that are not orthorhombic too (the flash engine).
 
     Returns:
         np.ndarray: The validated cell matrix if all checks pass, or None if the cell is zero.
@@ -934,8 +936,9 @@ def check_cell(
     
     # Create a mask with True only on the diagonal
     mask = np.eye(cell.shape[0], dtype=bool)
-    if np.any(cell[~mask] != 0):
-        raise ValueError(f'JAX-MD currently supports only orthogonal cells. Provided cell: {cell}') 
+    if np.any(cell[~mask] != 0) and not any_shape:
+        raise ValueError(f'JAX-MD currently supports only orthogonal cells (the flash engine takes '
+                         f'any cell, on one GPU). Provided cell: {cell}')
 
     return cell
 
@@ -959,15 +962,16 @@ def cell_from_atoms_boundary_conditions(
     lr_cutoff: float,
     kspace_electrostatics: str,
     kspace_smearing: float = None,
+    any_shape: bool = False,
 ) -> Optional[np.ndarray]:
     """Return the validated periodic cell, or None for a non-periodic system.
 
-    Mixed-axis PBC raises. With ``pbc=False`` any ASE cell is only a bounding
-    box, so the system runs in vacuum.
+    Mixed-axis PBC raises, and so does a cell that is not orthorhombic unless ``any_shape``.
+    With ``pbc=False`` any ASE cell is only a bounding box, so the system runs in vacuum.
     """
     cell = np.asarray(atoms.get_cell())
     if is_fully_periodic(atoms.get_pbc(), context='SO3LR MD'):
-        return check_cell(cell, lr_cutoff, kspace_electrostatics, kspace_smearing)
+        return check_cell(cell, lr_cutoff, kspace_electrostatics, kspace_smearing, any_shape)
     if np.any(cell):
         logger.info('Input has a cell but pbc=False: ignoring the cell and running in vacuum.')
     # Still run check_cell's cutoff validation.
@@ -1249,15 +1253,17 @@ def validate_orthorhombic_restart_box(box, label: str = 'box') -> None:
         )
 
 
-def validate_npt_restart_coupling(state, box, npt_coupling: str) -> None:
+def validate_npt_restart_coupling(state, box, npt_coupling: str, any_shape: bool = False) -> None:
     """Reject an NPT checkpoint whose barostat does not match ``npt_coupling``.
 
     The state class separates the isotropic from the flexible barostat, and the
     flexible barostat's degrees of freedom separate semi-isotropic (2) from
     anisotropic (6), so an anisotropic checkpoint cannot resume as semi-isotropic.
+    ``any_shape``: the engine takes cells that are not orthorhombic (flash).
     """
     is_flex = isinstance(state, jax_md.simulate.NPTNoseHooverFlexState)
-    validate_orthorhombic_restart_box(box)
+    if not any_shape:
+        validate_orthorhombic_restart_box(box)
     if is_flex != (normalize_npt_coupling(npt_coupling) == 'semi-isotropic'):
         raise ValueError(
             f"The NPT checkpoint contains a {'flexible' if is_flex else 'isotropic'} "
@@ -1265,7 +1271,8 @@ def validate_npt_restart_coupling(state, box, npt_coupling: str) -> None:
             "with the matching coupling or set restart_reset: true."
         )
     if is_flex:
-        validate_orthorhombic_restart_box(state.box_position, 'box_position')
+        if not any_shape:
+            validate_orthorhombic_restart_box(state.box_position, 'box_position')
         dof = int(np.asarray(state.barostat.degrees_of_freedom))
         if dof != 2:
             raise ValueError(
@@ -1279,7 +1286,8 @@ def validate_npt_restart_coupling(state, box, npt_coupling: str) -> None:
 def format_md_row(step, KE, PE, H, T, time_per_step, npt_state=None, box=None, *, metrics=None):
     """One MD log row, tab-separated like the header in perform_md. For NPT pass
     the state and box: a flexible-cell (semi-isotropic) state adds its
-    pressure-tensor diagonal, then the box lengths follow. An optional metrics
+    pressure-tensor diagonal, then the box lengths (a tilted cell's lattice vectors')
+    follow. An optional metrics
     dict receives the total energy, host-side cell data and pressure already
     evaluated for this row, so the monitor needs no extra model evaluations."""
     energy = KE + PE
@@ -1295,7 +1303,9 @@ def format_md_row(step, KE, PE, H, T, time_per_step, npt_state=None, box=None, *
             cols.append('({:.1f},{:.1f},{:.1f})'.format(*P))
             if metrics is not None:
                 metrics['pressure_diagonal'] = pressure_diagonal.tolist()
-        L = np.atleast_1d(np.asarray(box_to_diag(box)))
+        L = np.atleast_1d(np.asarray(box))
+        if L.ndim == 2:                          # jax-md's matrix, the lattice vectors as columns
+            L = np.linalg.norm(L, axis=0)
         cols.append(f'{L[0]:.3f}' if len(L) == 1 else f'({L[0]:.3f},{L[1]:.3f},{L[2]:.3f})')
     cols.append(f'{time_per_step:.2e}')
     if metrics is not None and box is not None:

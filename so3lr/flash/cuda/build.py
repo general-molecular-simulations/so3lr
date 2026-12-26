@@ -49,9 +49,10 @@ def cuda_precision(precision=None, default="strict"):
 # with enough shared memory, falling back to channel-split tiles on smaller-smem GPUs
 # (``fast_tiles``). Where the shared memory is smaller, the tiles are (``tiles``). The
 # gather: two warps per atom (four with eight heads). The long range: fast math.
-def kernel_flags(variant, precision=None, qk16=None):
+def kernel_flags(variant, precision=None, qk16=None, tilted=False):
     """{"geom", "post", "fwd", "bwd", "lr"}: (source, flags) for ``variant`` = (features,
-    heads, components, hidden units, degrees as nibbles, rank) on this GPU."""
+    heads, components, hidden units, degrees as nibbles, rank) on this GPU. tilted: for a box
+    that is not orthorhombic (cell.cuh), which the geometry and the long range alone see."""
     prec = cuda_precision(precision)
     extra = _extra_flags()
     if prec == "strict":
@@ -97,18 +98,22 @@ def kernel_flags(variant, precision=None, qk16=None):
             bwd_extra += ["-DGSPLIT=2"]
         bwd_f = vf + tf["bwd"].flags() + ["-DPREC=3", "-DWST_FMT=1"] + pack_f + bwd_extra + extra
     return {
-        "geom": ("geom.cu", extra),
+        "geom": ("geom.cu", _cell_flags(tilted) + extra),
         "post": ("post.cu", extra),
         "fwd": ("attn_pair7.cu", fwd_f),
         "bwd": ("attn_bwd7.cu", bwd_f),
-        "lr": ("lr.cu", ["--use_fast_math"] + extra),
+        "lr": ("lr.cu", ["--use_fast_math"] + _cell_flags(tilted) + extra),
     }
 
 
-def layer0_flags(variant, elements):
+def layer0_flags(variant, elements, tilted=False):
     """(source, flags) of layer 0's table kernels (layer0.cu) for ``variant`` and systems of up
     to ``elements`` elements (a power of two: the per-atom sums per element are registers)."""
-    return "layer0.cu", _variant_defines(variant) + [f"-DVT={elements}"] + _extra_flags()
+    return "layer0.cu", _variant_defines(variant) + [f"-DVT={elements}"] + _cell_flags(tilted) + _extra_flags()
+
+
+def _cell_flags(tilted):
+    return ["-DSO3LR_TRICLINIC"] if tilted else []
 
 
 def _variant_defines(variant):
@@ -352,12 +357,12 @@ def problem():
     return None
 
 
-def load_kernels(variant, precision=None, qk16=None):
+def load_kernels(variant, precision=None, qk16=None, tilted=False):
     """{"geom", "post", "fwd", "bwd", "lr"}: the loaded libraries of a model variant on this
     GPU, built where the cache has none: all at once, under a lock (processes starting together
     on an empty cache build once), each keyed on its own source and flags (the shared libraries
     are reused across variants)."""
-    libs = _load(kernel_flags(variant, precision, qk16=qk16))
+    libs = _load(kernel_flags(variant, precision, qk16=qk16, tilted=tilted))
     # Opt-in dynamic shared memory up front on JAX's local devices only (never touching
     # other visible GPUs) so CUDA Graph capture never calls cudaFuncSetAttribute.
     devs = sorted({d.local_hardware_id for d in jax.local_devices()})
@@ -373,9 +378,9 @@ def load_kernels(variant, precision=None, qk16=None):
     return libs
 
 
-def load_layer0(variant, elements):
+def load_layer0(variant, elements, tilted=False):
     """Layer 0's table kernels' library (layer0_flags), built where the cache has none."""
-    return _load({"l0": layer0_flags(variant, elements)})["l0"]
+    return _load({"l0": layer0_flags(variant, elements, tilted)})["l0"]
 
 
 def _load(specs):

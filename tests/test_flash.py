@@ -3183,6 +3183,7 @@ def test_run_jitted_pe_cycle_parity_and_overflow_fallback(sort_atoms):
 
     class _HarmonicEng:
         P, K, maxh, vacuum = 1, 16, 16, False
+        _rot = None                      # an orthorhombic box
 
         def __init__(self, sort_flag, overflow_once=False):
             self.box = box

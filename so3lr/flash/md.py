@@ -2,7 +2,7 @@
 FIRE with the flash engine.
 
 ``so3lr_md.run`` runs the flash engine whenever it computes what the settings ask for
-(``check.flash_problem`` is None: an NVIDIA GPU or an AMD MI355X, a periodic orthorhombic
+(``check.flash_problem`` is None: an NVIDIA GPU or an AMD MI355X, a periodic
 box or none (the gas phase), nve / nvt / nvt-langevin / isotropic or semi-isotropic npt, no
 k-space other than PME, so3lr-tauri-s, -m, -l or the legacy so3lr), else the neighbour-list
 potential of ``perform_md``; ``perform_min`` (``so3lr opt``) likewise runs ``perform_min_flash``.
@@ -32,7 +32,9 @@ runs all ``md_steps`` steps in one jitted loop, falling back to two-call steps i
 overflows or the box moves outside the cell grid's margin, and syncs ``set_box`` at the
 end of each cycle (every step runs in two calls when staged). Semi-isotropic NPT
 (``npt_coupling: semi-isotropic``, jax-md's flexible cell with x and y coupled, z on its
-own) takes the engine's per-axis dE/d(strain_aa) the same way.
+own) takes the engine's per-axis dE/d(strain_aa) the same way. A cell that is not
+orthorhombic keeps its shape (semi-isotropic: that of a and b, which must lie in the xy plane):
+the barostat scales jax-md's box matrix, and ``strained_box`` gives the kernels' numbers for it.
 """
 import gc
 import logging
@@ -76,7 +78,6 @@ from so3lr.cli.so3lr_md import (
     sync_thermostat_to_mobile,
     validate_and_log_input,
     validate_npt_restart_coupling,
-    validate_orthorhombic_restart_box,
     warn_legacy_kspace,
     write_to_extxyz,
     write_to_hdf5,
@@ -89,14 +90,15 @@ from so3lr.md_settings_validation import (
     normalize_npt_coupling, normalize_respa_lr, normalize_verlet_skin, validate_md_counts)
 from so3lr.mlff.nn.observable.dispersion_ref_data import (
     check_atomic_numbers_supported, supported_atomic_numbers_for_model)
-from so3lr.pbc import box_to_diag
+from so3lr.pbc import box_to_diag, lattice_rows
 
 from . import respa as R_int
+from .cell import is_orthorhombic, numbers_of, widths, wrapped
 from .check import (CpuBoxLimitError, NPT_BOX_MARGIN, cpu_problem, cpu_structure_problem, flash_problem, in_vacuum,
                     model_cutoff, structure_problem, vacuum_box, vacuum_size)
 from .engine import (
     MODES, FlashSO3LR, SkinLayoutError, lr_scratch_bytes, mode_kib, pick_mode, pme_bytes,
-    resolve_kernel_precision, spatial_order)
+    resolve_kernel_precision, spatial_order, _dot3)
 from .loader import load_params
 from so3lr.cli.presentation import get_reporter
 
@@ -172,14 +174,14 @@ def build_engine(atoms, settings, dtype, box_margin=None, positions=None):
     reporter.phase('Loading', 'Loading the Flash force field')
     params, statics, inputs = _engine_inputs(settings, dtype)
     n = len(atoms)
-    L = [float(v) for v in np.diag(np.asarray(atoms.cell[:]))]
-    pme_el, pme_disp = inputs["pme_electrostatics"], inputs["pme_dispersion"]
     vacuum = in_vacuum(atoms)
+    cell = np.asarray(atoms.cell[:], np.float64)
+    pme_el, pme_disp = inputs["pme_electrostatics"], inputs["pme_dispersion"]
     size = vacuum_size(np.asarray(atoms.get_positions() if positions is None else positions, np.float64)) \
         if vacuum else None
     # what the modes' KiB per atom leave out: PME's meshes, and in free space where the reach
     # takes every pair, the long range's scratch (a row of every atom per program)
-    reserve = pme_bytes(L, (pme_el, pme_disp), jnp.dtype(dtype).itemsize)
+    reserve = pme_bytes(np.zeros(3) if vacuum else numbers_of(cell), (pme_el, pme_disp), jnp.dtype(dtype).itemsize)
     if vacuum and vacuum_box(size, float(statics["cutoff"]), float(statics["long_range_cutoff"]))[1] > size:
         reserve += lr_scratch_bytes(n, n)
     devices = int(settings.get("flash_devices") or 1)
@@ -212,8 +214,7 @@ def build_engine(atoms, settings, dtype, box_margin=None, positions=None):
                                f"(flash_kernels auto or pallas)")
 
     def make(kw, staged, kernels):
-        # the sides only: structure_problem takes a cell with off-diagonals up to 1e-9 as orthorhombic
-        return FlashSO3LR(params, statics, atoms.get_atomic_numbers(), None if vacuum else np.diag(L), **inputs,
+        return FlashSO3LR(params, statics, atoms.get_atomic_numbers(), None if vacuum else cell, **inputs,
                           box_margin=box_margin, devices=devices,
                           size=size, **kw,
                           kernels=kernels, _default_precision=default_prec, staged=staged,
@@ -302,9 +303,11 @@ class CpuEngine:
         return self.cpu.meshes_for(L)
 
     def set_box(self, L, exact_mesh=False):
-        """The box of sides L for the next calls (an NPT step; exact_mesh: its own PME meshes, as
-        SinglePoints asks for): switches PME mesh shapes in place without rebuilding CpuSO3LR."""
-        L = np.asarray(L, np.float64).reshape(-1)[:3].copy()
+        """The box (its sides, or the lattice vectors of an orthorhombic one) for the next calls (an
+        NPT step; exact_mesh: its own PME meshes, as SinglePoints asks for): switches PME mesh
+        shapes in place without rebuilding CpuSO3LR."""
+        L = np.asarray(L, np.float64)
+        L = (np.diag(L) if L.ndim == 2 else L).copy()
         if exact_mesh or np.abs(L / self.L0 - 1.0).max() > NPT_BOX_MARGIN:
             meshes = self.cpu.meshes_for(L)
             if self.cpu._evictions != self._evictions:
@@ -369,12 +372,59 @@ def _free_space(eng):
 
 
 def _start_box(atoms, vacuum, dtype):
-    """perform_md's box: the sides of atoms' cell (the atoms wrapped into it), or [0] with
-    no box."""
+    """perform_md's box: atoms' cell (the atoms wrapped into it) as ``_md_box`` gives it, or [0]
+    with no box."""
     if vacuum:
         return jnp.zeros((1,), dtype)
     atoms.wrap()
-    return jnp.asarray(np.diag(np.asarray(atoms.cell[:])), dtype)
+    return _md_box(np.asarray(atoms.cell[:]).T, dtype)
+
+
+def _md_box(box, dtype):
+    """A box (its sides, or jax-md's matrix, the lattice vectors as columns) as the MD holds it:
+    the sides where it is orthorhombic along x, y and z, else the matrix."""
+    box = np.asarray(box)
+    return jnp.asarray(np.diag(box) if box.ndim == 2 and is_orthorhombic(box) else box, dtype)
+
+
+def _to_fractional(R, box):
+    """Positions R (A) in units of the box's lattice vectors."""
+    if np.ndim(box) < 2:
+        return R / box
+    return np.linalg.solve(np.asarray(box, np.float64), np.asarray(R, np.float64).T).T
+
+
+def _from_fractional(s, box):
+    """Positions in A from those in units of the box's lattice vectors."""
+    return s * box if jnp.ndim(box) < 2 else _dot3(s, box.T)
+
+
+def _periodic_shift(box):
+    """jax-md's shift function in a periodic box, for positions in A. In a tilted one an atom moves
+    by whole lattice vectors where it leaves the cell, so the others' positions take no rounding."""
+    if jnp.ndim(box) < 2:
+        return jax_md.space.periodic(box)[1]
+    rows = np.asarray(box, np.float64).T
+    inverse = np.linalg.inv(rows)
+
+    def shift(R, dR, **kwargs):
+        R = R + dR
+        return R - _dot3(jnp.floor(_dot3(R, inverse)), rows)
+    return shift
+
+
+def _fractional_shift(box):
+    """jax-md's shift function for NPT: fractional positions, displacements in A, and the step's box
+    as ``box=``."""
+    if jnp.ndim(box) < 2:
+        return jax_md.space.periodic_general(box, fractional_coordinates=True)[1]
+
+    def shift(R, dR, box, **kwargs):
+        # the matrix's inverse written out: jnp.linalg's is a solver call on the GPU
+        a, b, c = box.T
+        faces = jnp.stack([jnp.cross(b, c), jnp.cross(c, a), jnp.cross(a, b)])
+        return jnp.mod(R + _dot3(dR, faces.T / jnp.sum(a * faces[0])), 1.0)
+    return shift
 
 
 def _free_bytes():
@@ -490,6 +540,8 @@ def _run_jitted_carry(eng, key, make_step, carry, k, fallback, pos_box=None):
         def loop_fn(c):
             if use_perm:
                 R0, L0 = (c[0].position, eng.box) if pos_box is None else pos_box(c[0])
+                if eng._rot is not None:
+                    R0 = _dot3(R0, eng._rot)                 # the box is in the kernels' frame
                 c = (c[0], c[1], spatial_order(R0, L0.astype(R0.dtype)), c[3])
             return jax.lax.fori_loop(0, k, lambda _, x: step(x), c)
         eng.loops[key, k] = jax.jit(loop_fn)
@@ -570,7 +622,7 @@ def relax_flash(eng, staged, position, shift, box, settings, atoms, start, opt_f
                            f"convergence is required.")
     if opt_file is not None:
         reporter.phase('Saving', 'Writing the relaxed structure')
-        write_to_extxyz(opt_file, atoms, boxes=np.asarray(box), momenta=None, positions=frames,
+        write_to_extxyz(opt_file, atoms, boxes=np.asarray(lattice_rows(box)), momenta=None, positions=frames,
                         fractional_coordinates=False, append=False, overwrite=overwrite)
         reporter.update_info(optimization_output_file=str(opt_file))
         logger.info(f"Optimization trajectory with {len(frames)} frames saved to {opt_file}")
@@ -593,7 +645,7 @@ def perform_min_flash(all_settings, atoms):
         raise ValueError(problem)
     # perform_min's cell checks (None: no box)
     vacuum = cell_from_atoms_boundary_conditions(atoms, s.get("lr_cutoff", 12.0), s.get("kspace_electrostatics"),
-                                                 s.get("kspace_smearing")) is None
+                                                 s.get("kspace_smearing"), any_shape=True) is None
     atoms = atoms.copy()
     dtype, sdt = run_dtypes(s)
     resolve_kernel_precision(None, dtype)
@@ -607,7 +659,7 @@ def perform_min_flash(all_settings, atoms):
         raise FlashUnavailable(f"{type(exc).__name__}: {exc}") from exc
     logger.info(f"{_label(s)} precision: {s.get('precision', 'mixed')} (model {jnp.dtype(dtype).name}, "
                 f"positions {jnp.dtype(sdt).name})")
-    _, shift = jax_md.space.free() if vacuum else jax_md.space.periodic(box)
+    shift = jax_md.space.free()[1] if vacuum else _periodic_shift(box)
     # as perform_min: a trajectory only for an extxyz (or hdf5, renamed .xyz) output
     out = s.get("output_file")
     opt_file = Path(out) if out and s.get("output_format") in ("extxyz", "hdf5") else None
@@ -659,10 +711,9 @@ class SinglePoints:
                 self._ef = self.engine.energy_forces_staged if staged else self.engine.energy_forces
                 self._key, self._builds = key, 0
             elif box != self._box and not vacuum:
-                self.engine.set_box(np.diag(cell), exact_mesh=True)
+                self.engine.set_box(cell, exact_mesh=True)
             self._box = box
-            R = jnp.asarray(atoms.positions if vacuum else np.mod(atoms.positions, np.diag(cell)),
-                            self.position_dtype)
+            R = jnp.asarray(atoms.positions if vacuum else wrapped(atoms.positions, cell), self.position_dtype)
             e, F = self._ef(replicated(self.engine, R))
         compiled, self._builds = self.engine.builds != self._builds, self.engine.builds
         return float(e), np.asarray(F, np.float64), compiled
@@ -709,7 +760,7 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
                            num_unpaired_electrons=s.get("num_unpaired_electrons", 0), verbose=False)
     # perform_md's cell checks (e.g. a long-range cutoff below 10 A needs k-space; None: no box)
     vacuum = cell_from_atoms_boundary_conditions(atoms, s.get("lr_cutoff", 12.0), s.get("kspace_electrostatics"),
-                                                 s.get("kspace_smearing")) is None
+                                                 s.get("kspace_smearing"), any_shape=True) is None
     dtype, sdt = run_dtypes(s)
     resolve_kernel_precision(None, dtype)
     box = _start_box(atoms, vacuum, sdt)              # [0] in the trajectory and restart files
@@ -739,28 +790,27 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
                     if "respa_mf" in _ckpt.files:
                         saved_respa_mf = np.asarray(_ckpt["respa_mf"])
             if npt:
-                validate_npt_restart_coupling(state, rbox, coupling)
+                validate_npt_restart_coupling(state, rbox, coupling, any_shape=True)
             if com_free_restart:
                 state = remove_restart_com_motion(state)
             if not vacuum:                   # (structure_problem: a restart in free space has no box)
-                box = jnp.asarray(box_to_diag(rbox), sdt)
+                box = _md_box(rbox, sdt)
         except RestartInNewEnsembleError as e:
             check_pysages_restart_ensemble(e, restart_pysages, ensemble)
             logger.warning(e)
             loaded = e.loaded_state
             if loaded.get("box") is not None and np.any(np.asarray(loaded["box"]) != 0):
-                validate_orthorhombic_restart_box(loaded["box"])
-                box = jnp.asarray(box_to_diag(jnp.asarray(loaded["box"])), sdt)
+                box = _md_box(loaded["box"], sdt)
             position = jnp.asarray(loaded["position"], sdt)
             if bool(loaded.get("fractional_coordinates", True)) and not vacuum:
-                position = position * box
+                position = _from_fractional(position, box)
             geo["masses"] = jnp.asarray(loaded["mass"], sdt)
             geo["momenta"] = jnp.asarray(loaded["momentum"], sdt)
             if com_free_restart:
                 geo["momenta"] = remove_restart_com_momentum(geo["momenta"], geo["masses"])
         atoms = atoms.copy()
         if not vacuum:
-            atoms.set_cell(np.diag(np.asarray(box, np.float64)))      # the engine starts in this box
+            atoms.set_cell(np.asarray(lattice_rows(box), np.float64))        # the engine starts in this box
         ckpt_mass = np.asarray(geo["masses"] if state is None else state.mass, np.float64).reshape(-1)
         if ckpt_mass.shape == (len(atoms),):
             atoms.set_masses(ckpt_mass)
@@ -770,7 +820,7 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
 
     # the engine and its first evaluation, where the run starts: a failure up to here (a
     # kernel that does not compile on this GPU, too little memory) has written nothing
-    start = position if state is None else (state.position * box if npt else state.position)
+    start = position if state is None else (_from_fractional(state.position, box) if npt else state.position)
     try:
         eng, staged = build_engine(atoms, s, dtype, positions=np.asarray(start))
         if pysages_set_dict is not None and staged:
@@ -821,7 +871,7 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
             and not (os.environ.get(active_env) or os.environ.get("SO3LR_FLASH_PRECISION"))):
         logger.info("Flash NVE: using strict kernel precision for energy conservation "
                     "(set SO3LR_FLASH_PRECISION=fast for faster kernels)")
-    _, shift = jax_md.space.free() if vacuum else jax_md.space.periodic(box)
+    shift = jax_md.space.free()[1] if vacuum else _periodic_shift(box)
     if not restart and s.get("relax_before_run", True):
         out = Path(s["output_file"])
         position = relax_flash(eng, staged, position, shift, box, s, atoms, start=(e0, F0),
@@ -906,11 +956,14 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
     if not npt:
         init_fn, apply_fn = integrator()
     else:
-        # as perform_md: fractional positions, the box a vector of its sides
+        # as perform_md: fractional positions, the box a vector of its sides (or a matrix)
         if s.get("md_P") is None:
             raise ValueError("npt needs a pressure (md_P / --pressure)")
         P = sdt(handle_units(units.metal_unit_system, md_dt_ps, md_T, s.get("md_P"))["P"])
-        _, shift = jax_md.space.periodic_general(box, fractional_coordinates=True)
+        if box.ndim == 2 and not semi:
+            # jax-md's isotropic barostat takes P det(box) for P V: negative in a left-handed cell
+            P = P * sdt(np.sign(np.linalg.det(np.asarray(box, np.float64))))
+        shift = _fractional_shift(box)
         thermostat = dict(chain_length=s.get("nhc_chain_length"), chain_steps=s.get("nhc_steps"),
                           sy_steps=s.get("nhc_sy_steps"), tau=md_dt * s.get("nhc_thermo"))
         barostat = dict(thermostat, tau=md_dt * s.get("nhc_baro"))
@@ -919,14 +972,23 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
                                        thermostat_kwargs=thermostat)
 
     def cartesian(st):
-        """Positions in A and the box sides of a state."""
+        """Positions in A and the box of a state: its sides, or jax-md's matrix."""
         if npt:
-            L1 = box_to_diag(npt_box(st))
-            return st.position * L1, L1
+            L1 = npt_box(st) if box.ndim == 2 else box_to_diag(npt_box(st))
+            return _from_fractional(st.position, L1), L1
         return st.position, box
 
+    def kernel_box(L1):
+        """The run's box, or an NPT state's, as the engine's programs take it."""
+        return eng.strained_box(L1.T) if jnp.ndim(L1) == 2 else L1
+
+    def in_kernels(st):
+        """Positions in A and an NPT state's box as the engine's programs take it."""
+        R1, L1 = cartesian(st)
+        return R1, kernel_box(L1)
+
     key = jax.random.PRNGKey(s.get("seed", 0))
-    bx = None if vacuum else box
+    bx = None if vacuum else box if box.ndim < 2 else (lambda R: shift(R, 0.0))
     zero_ov = jnp.zeros((), jnp.int32)
     vl_cache = [None, -1]       # [vl_state, eng.builds] for exact Verlet neighbor-list skin
     respa_mf = [None]           # [mean_field_tuple] for single-VJP symplectic r-RESPA
@@ -951,7 +1013,7 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
             return None
         if vl_cache[0] is None or vl_cache[1] != eng.builds:
             try:
-                vl_cache[0] = eng.verlet_init(R_cur, None if vacuum else L_cur, skin=skin)
+                vl_cache[0] = eng.verlet_init(R_cur, None if vacuum else kernel_box(L_cur), skin=skin)
                 vl_cache[1] = eng.builds
             except SkinLayoutError as exc:
                 logger.warning(f"Flash: disabling verlet_skin mid-run ({exc}); continuing without skin")
@@ -973,7 +1035,7 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
 
     def eval_comb_now(R_cur, L_cur, update_vl=True):
         """Evaluate exact (E_total, F_comb, vl_out) at (R_cur, L_cur) with exact overflow recovery."""
-        L_arg = eng.box if vacuum else jnp.asarray(L_cur, eng.box.dtype)
+        L_arg = eng.box if vacuum else jnp.asarray(kernel_box(L_cur), eng.box.dtype)
         for _ in range(MAX_OVERFLOW_RETRIES + 1):
             vl_in = ensure_vl(R_cur, L_cur)
             _, ec = get_respa_fns()
@@ -1004,21 +1066,22 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
         finish = jax.jit(lambda st, F, W, E: apply_fn(st, F=F, W=W, E=E))
 
         def _make_npt_step(use_vl):
-            L_lo = jnp.asarray(eng.L_lo, sdt)
-            L_hi = jnp.asarray([(1.0 + eng.box_margin) * b for b in eng.L], sdt)
+            L_lo = jnp.asarray(widths(eng.L_lo), sdt)
+            L_hi = jnp.asarray([(1.0 + eng.box_margin) * b for b in widths(eng.L)], sdt)
             eval_vl = eng.verlet_fn(skin=active_skin[0]) if use_vl else None
 
             def step(carry):
                 st_cur, _pe, aux, over_acc = carry
-                R1, L1 = cartesian(apply_fn(st_cur, F=jnp.zeros_like(st_cur.position), W=zero_w, E=zero))
+                R1, L1 = in_kernels(apply_fn(st_cur, F=jnp.zeros_like(st_cur.position), W=zero_w, E=zero))
                 if use_vl:
                     e1, F1, over, w3, aux_next = eval_vl(R1, L1, aux)
                 else:
                     e1, F1, over, w3 = eng._energy_forces(R1, L1, perm=aux)
                     aux_next = aux
                 over_acc = _acc_over(over_acc, over, jnp.all(jnp.isfinite(R1)) & jnp.all(jnp.isfinite(L1)))
-                ok = (over == 0) & jnp.all((L1 >= L_lo) & (L1 <= L_hi))
-                W1 = w3 if semi else w3.sum()
+                now = jnp.stack(widths(L1))
+                ok = (over == 0) & jnp.all((now >= L_lo) & (now <= L_hi))
+                W1 = eng.per_axis(w3) if semi else w3.sum()
                 e_ok = jnp.where(ok, e1, jnp.nan).astype(sdt)
                 st_next = apply_fn(
                     st_cur,
@@ -1033,7 +1096,7 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
             R1, L1 = predict(st_cur)
             if not (bool(jnp.isfinite(R1).all()) and bool(jnp.isfinite(L1).all())):
                 return st_cur, jnp.asarray(jnp.nan, sdt), False
-            eng.set_box(L1)
+            eng.set_box(lattice_rows(L1))
             e, F, W = strain(R1)
             ok = bool(jnp.isfinite(F).all()) and bool(jnp.isfinite(W).all()) and bool(jnp.isfinite(e).all())
             e_s = jnp.asarray(e, sdt)
@@ -1055,20 +1118,21 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
 
                 st, e, vl1, _ = _run_jitted_carry(
                     eng, ("npt", use_vl), lambda: _make_npt_step(use_vl), (st, zero, vl0, zero_ov), k,
-                    npt_fb, pos_box=cartesian)
+                    npt_fb, pos_box=in_kernels)
                 if active_skin[0] is not None and vl1 is not None:
                     vl_cache[0], vl_cache[1] = vl1, eng.builds
-                eng.set_box(cartesian(st)[1])
+                eng.set_box(lattice_rows(cartesian(st)[1]))
                 return st, e
             for _ in range(k):
                 R1, L1 = predict(st)
-                eng.set_box(L1)
+                eng.set_box(lattice_rows(L1))
                 e, F, W = strain(R1)
                 st = finish(st, F, jnp.asarray(W, sdt), jnp.asarray(e, sdt))
             return st, e
         if state is None:
-            state = init_fn(key, position / box, box, mass=geo["masses"], kT=kT, F=F0, W=jnp.asarray(W0, sdt),
-                            E=jnp.asarray(e0, sdt), **npt_start_motion(geo.get("momenta"), geo["masses"], coupling))
+            state = init_fn(key, jnp.asarray(_to_fractional(position, box), sdt), box, mass=geo["masses"], kT=kT,
+                            F=F0, W=jnp.asarray(W0, sdt), E=jnp.asarray(e0, sdt),
+                            **npt_start_motion(geo.get("momenta"), geo["masses"], coupling))
     else:
         predict, finish = _two_call_step(apply_fn)
         zero_pe = jnp.zeros((), sdt)
@@ -1076,7 +1140,7 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
         def _make_nv_step(use_vl):
             _, step_apply = integrator()
             eval_vl = eng.verlet_fn(skin=active_skin[0]) if use_vl else None
-            L_box = (eng.box if vacuum else box) if use_vl else None
+            L_box = (eng.box if vacuum else kernel_box(box)) if use_vl else None
 
             def step(carry):
                 st_cur, _pe, aux, over_acc = carry
@@ -1096,7 +1160,7 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
         def make_respa_step(use_vl):
             ef_r, ec_r = get_respa_fns()
             mf = respa_mf[0]
-            L_box = eng.box if vacuum else box
+            L_box = eng.box if vacuum else kernel_box(box)
 
             def eval_fast(R_in, car):
                 aux, over_acc = car
@@ -1209,7 +1273,8 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
         if saved_respa_mf is not None:
             respa_mf[0] = replicated(eng, tuple(jnp.asarray(row) for row in saved_respa_mf))
         else:
-            respa_mf[0] = eng.respa_mean_field(R_init, None if vacuum else L_init, move_self_bg=True)
+            respa_mf[0] = eng.respa_mean_field(
+                R_init, None if vacuum else kernel_box(L_init), move_self_bg=True)
         _, F_comb0, _ = eval_comb_now(R_init, L_init, update_vl=True)
         state = state.set(force=jnp.asarray(F_comb0, sdt))
     elif active_skin[0] is not None:
@@ -1329,7 +1394,8 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
             num_box_entries=tuple(box.shape), exist_ok=overwrite, observables=[], num_features=None,
             so3lr_version=__version__, ensemble=ensemble, md_dt_fs=md_dt_ps * 1000.0, md_steps=md_steps,
             atomic_numbers=numbers if out_idx is None else numbers[out_idx],
-            cell_a0=(np.zeros((3, 3)) if vacuum else np.diag(np.asarray(box))).astype(odt),
+            cell_a0=(np.zeros((3, 3)) if vacuum else np.asarray(lattice_rows(box)) if box.ndim == 2
+                     else np.diag(np.asarray(box))).astype(odt),
             input_file=s.get("input_file"),
             model_path=s.get("model_path"), dtype=odt, fractional_coordinates=frac_out)
 
@@ -1408,9 +1474,9 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
                         f"[meV/atom/ps] to tune, or drift_warmup_ps to change the equilibration window; some "
                         f"drift early in the run is normal.)")
                     drift_warned = True
-        positions.append(np.asarray(R / L1 if frac_out else R, odt))
+        positions.append(np.asarray(_to_fractional(R, L1) if frac_out else R, odt))
         momenta.append(np.asarray(state.momentum, odt))
-        boxes.append(np.asarray(L1, odt))            # orthorhombic: the box is its sides ([0]: none)
+        boxes.append(np.asarray(lattice_rows(L1), odt))  # its sides ([0]: none), or lattice vectors as rows
         if len(positions) >= save_buffer or cycle == md_cycles - 1:
             reporter.phase('Saving', 'Writing output files')
             if output_format == "hdf5":

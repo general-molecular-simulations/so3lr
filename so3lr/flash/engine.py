@@ -3,7 +3,7 @@
     from so3lr.flash.loader import load_params
     from so3lr.flash.engine import FlashSO3LR
     params, statics = load_params("so3lr-tauri-m", precision="float32", lr_cutoff=12.0)
-    eng = FlashSO3LR(params, statics, z, box)          # box: orthorhombic, [3, 3]
+    eng = FlashSO3LR(params, statics, z, box)          # box: lattice vectors as rows, [3, 3]
     energy, forces = eng.energy_forces(positions)      # jitted
 
 A cell grid and an int32 short-range neighbour table built on the GPU, attention
@@ -44,7 +44,7 @@ exists), and tiled execution (the per-atom work runs over fixed-size atom tiles)
   gradients in the backward, the charges and dispersion ratios. Each device spreads
   every atom on the PME mesh; the forces are the same as on one.
 
-Periodic orthorhombic boxes down to a few A (``check.box_problem``): where a side is under 2 x
+Periodic boxes of any shape (``cell.py``) down to a few A across (``check.box_problem``): where a width is under 2 x
 the long-range cutoff, the long range sums over every periodic image within it, and under
 2 x the short-range cutoff the short range too (an atom's own images included;
 ``check.image_grid``), as the neighbour-list engine's explicit images do; or free space (``box=None``: the gas phase, run
@@ -73,6 +73,7 @@ from jax.sharding import NamedSharding, PartitionSpec
 import jaxpme
 
 from so3lr.flash import blocks
+from so3lr.flash.cell import box_matrix, box_numbers, standard_cell, widths
 from so3lr.flash.check import KERNELS, box_problem, grid_problem, is_rocm, layout as grid_layout, vacuum_box, vacuum_fits, vacuum_size
 from so3lr.mlff.nn.embed.embed_sparse import PAIR_FLOOR_WIDTH, nlh_reference_distance
 from so3lr.mlff.nn.observable.observable_sparse import c6_raw_potential, p3m_influence
@@ -231,6 +232,75 @@ def _wrap(x, L):
     return jnp.where(w >= L, w - L, w)
 
 
+# Inside a traced program the box is the three sides of an orthorhombic one, or the six numbers
+# (Lx, Ly, Lz, xy, xz, yz) of a cell in the standard form of cell.py: the functions below tell them
+# apart by their number, so an orthorhombic box runs what it always did.
+
+
+def _wrap_tol(dtype):
+    """How far outside a tilted cell (fractional) still counts as inside (cell.cuh's TOL)."""
+    return 1e-9 if dtype == jnp.float64 else 1e-5
+
+
+def _box_of(boxl):
+    """The three or six numbers of a kernel's box argument."""
+    return tuple(boxl[k] for k in range(boxl.shape[0]))
+
+
+def _min_images(d, box):
+    """A displacement (x, y, z)'s minimum image. In a tilted cell the lattice vectors come off in
+    turn, c by z, b by y, a by x: the image nearer than half of every width of the cell, where
+    there is one (the only ones asked for: the layout has every width at least twice the reach)."""
+    if len(box) == 3:
+        return [_min_image(v, L) for v, L in zip(d, box)]
+    Lx, Ly, Lz, xy, xz, yz = box
+    x, y, z = d
+    k = jnp.floor(z / Lz + 0.5)
+    x, y, z = x - k * xz, y - k * yz, z - k * Lz
+    k = jnp.floor(y / Ly + 0.5)
+    return [_min_image(x - k * xy, Lx), y - k * Ly, z]
+
+
+def _shifted(d, sh, box):
+    """(x, y, z) moved by sh boxes (whole numbers of a, b, c)."""
+    if len(box) == 3:
+        return [v + s.astype(v.dtype) * L for v, s, L in zip(d, sh, box)]
+    Lx, Ly, Lz, xy, xz, yz = box
+    a, b, c = (s.astype(v.dtype) for s, v in zip(sh, d))
+    return [d[0] + a * Lx + b * xy + c * xz, d[1] + b * Ly + c * yz, d[2] + c * Lz]
+
+
+def _fractional(p, box):
+    """(x, y, z) in units of the lattice vectors."""
+    if len(box) == 3:
+        return [v / L for v, L in zip(p, box)]
+    Lx, Ly, Lz, xy, xz, yz = box
+    c = p[2] / Lz
+    b = (p[1] - c * yz) / Ly
+    return [(p[0] - b * xy - c * xz) / Lx, b, c]
+
+
+def _solve_lattice(v, box):
+    """g with a . g, b . g, c . g = v for the lattice vectors a, b, c: a gradient per fractional
+    coordinate to one per A, or 2 pi (m0, m1, m2) to its wavevector."""
+    if len(box) == 3:
+        return [w / L for w, L in zip(v, box)]
+    Lx, Ly, Lz, xy, xz, yz = box
+    x = v[0] / Lx
+    y = (v[1] - xy * x) / Ly
+    return [x, y, (v[2] - xz * x - yz * y) / Lz]
+
+
+def _wrapped(p, box):
+    """(x, y, z) moved into the box. In a tilted cell a point within _wrap_tol of it stays where it
+    is, so a point wrapped before never moves again, whatever the rounding."""
+    if len(box) == 3:
+        return [_wrap(v, L) for v, L in zip(p, box)]
+    tol = _wrap_tol(p[0].dtype)
+    sh = [jnp.where((f >= -tol) & (f <= 1.0 + tol), 0.0, -jnp.floor(f)) for f in _fractional(p, box)]
+    return _shifted(p, sh, box)
+
+
 def _pack(sh, K):
     """A periodic image's shift (boxes per axis, each within [-K, K]) as one code in
     [0, (2 K + 1)^3); no shift is ((2 K + 1)^3 - 1) / 2."""
@@ -296,17 +366,14 @@ def _cutoff(r, rc):
     return cut, dcut
 
 
-def _geometry(px, py, pz, jj, emask, ax, ay, az, Lx, Ly, Lz, rc, sh=None):
+def _geometry(px, py, pz, jj, emask, ax, ay, az, box, rc, sh=None):
     """Unit vector, distance, cutoff and its derivative for edges a <- jj (masked lanes:
     r = 2 rc, cut = 0): the minimum image, or (sh, ``_edge``) jj's image shifted by sh boxes
     (the positions wrapped into the box: ``_pos3``)."""
     # the displacement in the positions' precision (float64 positions, float32 model:
     # no rounding from the size of the coordinates), the rest in the model's (rc's)
     d = [plgpu.load(p.at[jj], mask=emask, other=0.0) - a for p, a in ((px, ax), (py, ay), (pz, az))]
-    if sh is None:
-        d = [_min_image(v, L) for v, L in zip(d, (Lx, Ly, Lz))]
-    else:
-        d = [v + s.astype(v.dtype) * L for v, s, L in zip(d, sh, (Lx, Ly, Lz))]
+    d = _min_images(d, box) if sh is None else _shifted(d, sh, box)
     dx, dy, dz = (v.astype(rc.dtype) for v in d)
     r2 = dx * dx + dy * dy + dz * dz
     ok = emask & (r2 > 0.0)
@@ -546,7 +613,7 @@ def _ell_kernel(px, py, pz, order, cell_start, cell_of, geo, boxl, rows, nbr, co
     W = 2 * KS + 1 if KS else 3
 
     def atom(a):
-        Lx, Ly, Lz, rc2 = boxl[0], boxl[1], boxl[2], geo[0]
+        box, rc2 = _box_of(boxl), geo[0]
         ax, ay, az = px[a], py[a], pz[a]
         c = cell_of[a]
         cx = _rem(c, NX)
@@ -581,11 +648,11 @@ def _ell_kernel(px, py, pz, order, cell_start, cell_of, geo, boxl, rows, nbr, co
                 j = plgpu.load(order.at[ks], mask=m, other=0)
                 d = [plgpu.load(p.at[j], mask=m, other=0.0) - av for p, av in ((px, ax), (py, ay), (pz, az))]
                 if KS:
-                    d = [v + sv.astype(v.dtype) * L for v, sv, L in zip(d, sh, (Lx, Ly, Lz))]
+                    d = _shifted(d, sh, box)
                     itself = (j == a) & (code == (W ** 3 - 1) // 2)
                     v = j * W ** 3 + code
                 else:
-                    d = [_min_image(v, L) for v, L in zip(d, (Lx, Ly, Lz))]
+                    d = _min_images(d, box)
                     itself = j == a
                     v = j
                 hit = m & (d[0] * d[0] + d[1] * d[1] + d[2] * d[2] < rc2) & ~itself
@@ -611,7 +678,7 @@ def _att_fwd_kernel(q1, k1, v1, q2, k2, ev, px, py, pz, nbr, cnt, z, rmin,
     def atom(a):
         n_a = jnp.minimum(cnt[a], nbr.shape[1])         # an overflowed row holds K entries
         inv_nc, spacing, n_int, rc = scal[0], scal[1], scal[2], scal[3]
-        Lx, Ly, Lz = boxl[0], boxl[1], boxl[2]
+        box = _box_of(boxl)
         ax, ay, az = px[a], py[a], pz[a]
         dt = rc.dtype
         mo = jnp.arange(MP)
@@ -626,7 +693,7 @@ def _att_fwd_kernel(q1, k1, v1, q2, k2, ev, px, py, pz, nbr, cnt, z, rmin,
             oe = c * BE + jnp.arange(BE)
             emask = oe < n_a
             jj, sh = _edge(plgpu.load(nbr.at[a, oe], mask=emask, other=0), KS)
-            ux, uy, uz, r, ce, _ = _geometry(px, py, pz, jj, emask, ax, ay, az, Lx, Ly, Lz, rc, sh)
+            ux, uy, uz, r, ce, _ = _geometry(px, py, pz, jj, emask, ax, ay, az, box, rc, sh)
             rt = _floor(r, za, jj, emask, z, rmin, ZMAX)[0]
             nz = ce != 0.0
             i0, u = _table_coords(rt, spacing, n_int)
@@ -686,7 +753,7 @@ def _att_bwd_heads_kernel(q1, k1, v1, ev, px, py, pz, nbr, cnt, z, rmin, tv, td,
     def _():
         n_a = jnp.minimum(cnt[a], nbr.shape[1])
         inv_nc, spacing, n_int, rc = scal[0], scal[1], scal[2], scal[3]
-        Lx, Ly, Lz = boxl[0], boxl[1], boxl[2]
+        box = _box_of(boxl)
         ax, ay, az = px[a], py[a], pz[a]
         dt = rc.dtype
         mo = jnp.arange(MP)
@@ -700,7 +767,7 @@ def _att_bwd_heads_kernel(q1, k1, v1, ev, px, py, pz, nbr, cnt, z, rmin, tv, td,
             oe = c * BE + jnp.arange(BE)
             emask = oe < n_a
             jj, sh = _edge(plgpu.load(nbr.at[a, oe], mask=emask, other=0), KS)
-            ux, uy, uz, r, ce, dce = _geometry(px, py, pz, jj, emask, ax, ay, az, Lx, Ly, Lz, rc, sh)
+            ux, uy, uz, r, ce, dce = _geometry(px, py, pz, jj, emask, ax, ay, az, box, rc, sh)
             rt, drt = _floor(r, za, jj, emask, z, rmin, ZMAX)
             nz = ce != 0.0
             i0, u = _table_coords(rt, spacing, n_int)
@@ -766,7 +833,7 @@ def _att_bwd_degrees_kernel(q2, k2, ev, px, py, pz, nbr, cnt, z, rmin, tv, td, w
     def _():
         n_a = jnp.minimum(cnt[a], nbr.shape[1])
         inv_nc, spacing, n_int, rc = scal[0], scal[1], scal[2], scal[3]
-        Lx, Ly, Lz = boxl[0], boxl[1], boxl[2]
+        box = _box_of(boxl)
         ax, ay, az = px[a], py[a], pz[a]
         dt = rc.dtype
         mo = jnp.arange(MP)
@@ -783,7 +850,7 @@ def _att_bwd_degrees_kernel(q2, k2, ev, px, py, pz, nbr, cnt, z, rmin, tv, td, w
             oe = c * BE + jnp.arange(BE)
             emask = oe < n_a
             jj, sh = _edge(plgpu.load(nbr.at[a, oe], mask=emask, other=0), KS)
-            ux, uy, uz, r, ce, dce = _geometry(px, py, pz, jj, emask, ax, ay, az, Lx, Ly, Lz, rc, sh)
+            ux, uy, uz, r, ce, dce = _geometry(px, py, pz, jj, emask, ax, ay, az, box, rc, sh)
             rt, drt = _floor(r, za, jj, emask, z, rmin, ZMAX)
             nz = ce != 0.0
             i0, u = _table_coords(rt, spacing, n_int)
@@ -860,7 +927,7 @@ def _sr_kernel(px, py, pz, z, nbr, cnt, rep_a, rep_b, scal, fw_in, boxl, rows, e
     def atom(a):
         n_a = jnp.minimum(cnt[a], nbr.shape[1])         # an overflowed row holds K entries
         ke, rc = scal[0], scal[3]
-        Lx, Ly, Lz = boxl[0], boxl[1], boxl[2]
+        box = _box_of(boxl)
         ax, ay, az = px[a], py[a], pz[a]
         dt = rc.dtype
         za = z[a]
@@ -871,7 +938,7 @@ def _sr_kernel(px, py, pz, z, nbr, cnt, rep_a, rep_b, scal, fw_in, boxl, rows, e
             oe = c * BE + jnp.arange(BE)
             emask = oe < n_a
             jj, sh = _edge(plgpu.load(nbr.at[a, oe], mask=emask, other=0), KS)
-            ux, uy, uz, r, ce, dce = _geometry(px, py, pz, jj, emask, ax, ay, az, Lx, Ly, Lz, rc, sh)
+            ux, uy, uz, r, ce, dce = _geometry(px, py, pz, jj, emask, ax, ay, az, box, rc, sh)
             zb = plgpu.load(z.at[jj], mask=emask, other=1)
             lo = jnp.minimum(za, zb) - 1
             hi = jnp.maximum(za, zb) - 1
@@ -919,13 +986,23 @@ def _lr_kernel(px, py, pz, z, q, a0r, c6r, alphas, c6tab, order, cell_start, cel
     # where the electrostatic or dispersion switching function is below 1
     rc, phs, phn, ke = lrs[0], lrs[1], lrs[2], lrs[3]
     dstart, gsc, fs = lrs[4], lrs[5], lrs[6]
-    Lx, Ly, Lz = boxl[0], boxl[1], boxl[2]
+    box = _box_of(boxl)
+    Lx, Ly, Lz = box[:3]
     hartree, bohr = lrs[7], lrs[8]
     reach2 = lrs[9] * lrs[9]
     rtab = lrs[10]
     dt = rc.dtype
     sxd, syd, szd = Lx / NX, Ly / NY, Lz / NZ                   # positions' dtype
     sx, sy, sz = sxd.astype(dt), syd.astype(dt), szd.astype(dt)
+    tilted = len(box) == 6
+    if tilted:
+        # a cell's tilts; how far its corners reach past its sides, below and above, along x and y;
+        # a margin for atoms wrapped to within _wrap_tol and for the rounding of the bounds
+        hxyd, hxzd, hyzd = box[3] / NY, box[4] / NZ, box[5] / NZ
+        hxy, hxz, hyz = hxyd.astype(dt), hxzd.astype(dt), hyzd.astype(dt)
+        xdn, xup = jnp.minimum(hxy, 0.0) + jnp.minimum(hxz, 0.0), jnp.maximum(hxy, 0.0) + jnp.maximum(hxz, 0.0)
+        ydn, yup = jnp.minimum(hyz, 0.0), jnp.maximum(hyz, 0.0)
+        pad = (1e-3 + 2.0 * _wrap_tol(px.dtype) * (Lx + Ly + Lz)).astype(dt)
     b0, b1, b2, b3 = (jnp.asarray(v, dt) for v in (-0.00433008, 0.24428889, 0.04125273, -0.00078893))
     p0 = jnp.asarray(5.08, dt)
     # IMG: the shifts are within [-IB, IB] boxes per axis (_pack)
@@ -940,20 +1017,34 @@ def _lr_kernel(px, py, pz, z, q, a0r, c6r, alphas, c6tab, order, cell_start, cel
         cx = _rem(c, NX)
         cy = _rem(_div(c, NX), NY)
         cz = _div(c, NX * NY)
-        ox = jnp.clip(_wrap(ax, Lx) - cx.astype(ax.dtype) * sxd, 0.0, sxd).astype(dt)
-        oy = jnp.clip(_wrap(ay, Ly) - cy.astype(ay.dtype) * syd, 0.0, syd).astype(dt)
-        oz = jnp.clip(_wrap(az, Lz) - cz.astype(az.dtype) * szd, 0.0, szd).astype(dt)
+        if tilted:                                  # the atom from its cell's corner
+            wx, wy, wz = _wrapped((ax, ay, az), box)
+            cxd, cyd, czd = cx.astype(ax.dtype), cy.astype(ax.dtype), cz.astype(ax.dtype)
+            ox = (wx - cxd * sxd - cyd * hxyd - czd * hxzd).astype(dt)
+            oy = (wy - cyd * syd - czd * hyzd).astype(dt)
+            oz = (wz - czd * szd).astype(dt)
+        else:
+            ox = jnp.clip(_wrap(ax, Lx) - cx.astype(ax.dtype) * sxd, 0.0, sxd).astype(dt)
+            oy = jnp.clip(_wrap(ay, Ly) - cy.astype(ay.dtype) * syd, 0.0, syd).astype(dt)
+            oz = jnp.clip(_wrap(az, Lz) - cz.astype(az.dtype) * szd, 0.0, szd).astype(dt)
 
         def image_d(j, m, sh):
             """IMG: the displacement to atom j's image shifted by sh (boxes per axis; the
             positions wrapped into the box, _pos3)."""
+            if tilted:
+                p = _shifted([plgpu.load(p_.at[j], mask=m, other=0.0) for p_ in (px, py, pz)], sh, box)
+                return tuple((p_ - a_).astype(dt) for p_, a_ in zip(p, (ax, ay, az)))
             return tuple((plgpu.load(p_.at[j], mask=m, other=0.0) + s_.astype(L_.dtype) * L_ - a_).astype(dt)
                          for p_, L_, s_, a_ in zip((px, py, pz), (Lx, Ly, Lz), sh, (ax, ay, az)))
 
-        # ---- pass 1: partners within the cutoff into this program's scratch row ----
-        def row_fn(k, nh):
-            dzc = _div(k, 2 * KC + 1) - KC
-            dyc = _rem(k, 2 * KC + 1) - KC
+        def nearest(j, m):
+            """The displacement to atom j's minimum image."""
+            d = [plgpu.load(p_.at[j], mask=m, other=0.0) - a_ for p_, a_ in ((px, ax), (py, ay), (pz, az))]
+            return tuple(v.astype(dt) for v in _min_images(d, box))
+
+        # the first and last cell along x of the row (dyc, dzc) that the reach may touch, and the
+        # squared distance to the row
+        def straight_row(dzc, dyc):
             gz_ = jnp.where(dzc > 0, dzc.astype(dt) * sz - oz,
                             jnp.where(dzc < 0, oz + (-dzc - 1).astype(dt) * sz, 0.0))
             gy_ = jnp.where(dyc > 0, dyc.astype(dt) * sy - oy,
@@ -962,6 +1053,28 @@ def _lr_kernel(px, py, pz, z, q, a0r, c6r, alphas, c6tab, order, cell_start, cel
             xr = jnp.sqrt(jnp.maximum(reach2 - g2, 0.0))
             lo = jnp.maximum(cx + jnp.floor((ox - xr) / sx).astype(jnp.int32), cx - KC)
             hi = jnp.minimum(cx + jnp.floor((ox + xr) / sx).astype(jnp.int32), cx + KC)
+            return lo, hi, g2
+
+        def tilted_row(dzc, dyc, cx):
+            """The row's cells lie within z0 .. z0 + sz and y0 + ydn .. y0 + sy + yup, and its cell k
+            along x within x0 + k sx + xdn .. x0 + (k + 1) sx + xup."""
+            z0, y0, x0 = dzc * sz, dyc * sy + dzc * hyz, dyc * hxy + dzc * hxz
+            gz_ = jnp.maximum(jnp.maximum(z0 - oz, oz - z0 - sz) - pad, 0.0)
+            gy_ = jnp.maximum(jnp.maximum(y0 + ydn - oy, oy - y0 - sy - yup) - pad, 0.0)
+            g2 = gy_ * gy_ + gz_ * gz_
+            xr = jnp.sqrt(jnp.maximum(reach2 - g2, 0.0)) + pad
+            lo = jnp.maximum(cx + jnp.floor((ox - x0 - xup - xr) / sx).astype(jnp.int32), cx - KC)
+            hi = jnp.minimum(cx + jnp.floor((ox - x0 - xdn + xr) / sx).astype(jnp.int32), cx + KC)
+            return lo, hi, g2
+
+        # ---- pass 1: partners within the cutoff into this program's scratch row ----
+        def row_fn(k, nh):
+            dzc = _div(k, 2 * KC + 1) - KC
+            dyc = _rem(k, 2 * KC + 1) - KC
+            if tilted:
+                lo, hi, g2 = tilted_row(dzc.astype(dt), dyc.astype(dt), cx)
+            else:
+                lo, hi, g2 = straight_row(dzc, dyc)
             hi = jnp.where(g2 < reach2, hi, lo - 1)
             if IMG:
                 # cells unwrapped: the cell and its image's shift
@@ -1015,9 +1128,7 @@ def _lr_kernel(px, py, pz, z, q, a0r, c6r, alphas, c6tab, order, cell_start, cel
                     ks = s + tc * BL + jnp.arange(BL)
                     m = ks < e
                     j = plgpu.load(order.at[ks], mask=m, other=0)
-                    dx = _min_image(plgpu.load(px.at[j], mask=m, other=0.0) - ax, Lx).astype(dt)
-                    dy = _min_image(plgpu.load(py.at[j], mask=m, other=0.0) - ay, Ly).astype(dt)
-                    dz = _min_image(plgpu.load(pz.at[j], mask=m, other=0.0) - az, Lz).astype(dt)
+                    dx, dy, dz = nearest(j, m)
                     r2 = dx * dx + dy * dy + dz * dz
                     hit = m & (r2 < reach2) & (j != a) & (r2 > 0.0)
                     slot = nh + jnp.cumsum(hit.astype(jnp.int32)) - 1
@@ -1046,9 +1157,7 @@ def _lr_kernel(px, py, pz, z, q, a0r, c6r, alphas, c6tab, order, cell_start, cel
                 code = plgpu.load(image.at[pid, hidx], mask=hit, other=I0)
                 dx, dy, dz = image_d(j, hit, _unpack(code, IB))
             else:
-                dx = _min_image(plgpu.load(px.at[j], mask=hit, other=0.0) - ax, Lx).astype(dt)
-                dy = _min_image(plgpu.load(py.at[j], mask=hit, other=0.0) - ay, Ly).astype(dt)
-                dz = _min_image(plgpu.load(pz.at[j], mask=hit, other=0.0) - az, Lz).astype(dt)
+                dx, dy, dz = nearest(j, hit)
             r = jnp.sqrt(jnp.where(hit, dx * dx + dy * dy + dz * dz, reach2 * 0.25))
             de = jnp.zeros_like(r)
             ti, tu = _table_coords(jnp.minimum(r, rtab) if FAR else r, phs, phn, column=False)
@@ -1243,8 +1352,8 @@ def _c6_lr_table(rc, smearing_bohr, n, bohr):
 # --kspace-electrostatics pme and --kspace-dispersion pme use it)
 # =========================================================================== #
 def pme_mesh_shape(L, spacing):
-    """The PME mesh so3lr builds for an orthorhombic box of sides L."""
-    return kspace_grid_shape("pme", spacing, np.diag(np.asarray(L, np.float64)))
+    """The PME mesh so3lr builds for a box (cell.py's three or six numbers)."""
+    return kspace_grid_shape("pme", spacing, box_matrix(L))
 
 
 def check_pme_meshes(meshes):
@@ -1279,12 +1388,19 @@ def _lagrange4(u, n, dt):
 
 
 def _k2_axes(shape, Lk, dt):
-    """Squared wavevector axes (kx^2, ky^2, kz^2) on the half spectrum of a PME mesh."""
+    """Squared wavevector components (kx^2, ky^2, kz^2) on the half spectrum of a PME mesh, of
+    shapes that broadcast to it: one axis each in an orthorhombic box, in a tilted one ky also
+    runs with kx's index and kz with all three."""
     n0, n1, n2 = shape
 
     def freq(nn, lk, half=False):
         m = (np.fft.rfftfreq(nn) if half else np.fft.fftfreq(nn)) * nn
         return jnp.asarray(2.0 * np.pi * m, dt) / jnp.asarray(lk, dt)
+    if len(Lk) == 6:
+        m = [freq(nn, 1.0, half) for nn, half in ((n0, False), (n1, False), (n2, True))]
+        k = _solve_lattice((m[0][:, None, None], m[1][None, :, None], m[2][None, None, :]),
+                           tuple(jnp.asarray(v, dt) for v in Lk))
+        return tuple(ka * ka for ka in k)
     kx, ky, kz = freq(n0, Lk[0]), freq(n1, Lk[1]), freq(n2, Lk[2], half=True)
     return kx[:, None, None] ** 2, ky[None, :, None] ** 2, kz[None, None, :] ** 2
 
@@ -1318,6 +1434,17 @@ def _bspline4(u, n, dt):
     return idx, jnp.stack(w), jnp.stack(dw)
 
 
+def _mesh_frame(pos3, L):
+    """(positions, box sides) as the PME mesh's spread and gather take them: for a tilted cell
+    the fractional coordinates, in a box of side 1."""
+    return (pos3, L) if len(L) == 3 else (_fractional(pos3, tuple(L)), jnp.ones((3,), pos3[0].dtype))
+
+
+def _from_mesh_frame(g3, L):
+    """A gradient along the axes of ``_mesh_frame``, per A along x, y and z."""
+    return g3 if len(L) == 3 else _solve_lattice(g3, tuple(jnp.asarray(v, g3[0].dtype) for v in L))
+
+
 def _pme_mesh(pos3, w, L, shape, Lk, kernel, dt, chunk, at=None, spread_fn=None, gather_fn=None,
               bspline=False, reduce_rho=None, rho_pre=None, kspace_fn=None, smearing=None, is_disp=False):
     """At every atom i, phi_i = sum_m W_i(m) (K * rho)(m) / V and d phi_i / d r_i (three
@@ -1330,7 +1457,7 @@ def _pme_mesh(pos3, w, L, shape, Lk, kernel, dt, chunk, at=None, spread_fn=None,
     (the mesh coordinates stay, k shrinks, V grows): sum_k |rho_k|^2 K'(k) / V,
     K' = -2 k^2 dK/dk^2 - 3 K, here per axis (three numbers, -2 k_a^2 dK/dk^2 - K, summing
     to it). ``at``: the positions where phi is wanted (a device's own
-    atoms), if not at every atom spread."""
+    atoms), if not at every atom spread. A tilted cell: ``_mesh_frame``."""
     n = pos3[0].shape[0]
     n0, n1, n2 = shape
     C = min(int(chunk), n)
@@ -1430,15 +1557,16 @@ def _pme_part(pos3, w, L, mesh, Lk, smearing, kind, sign, dt, chunk, at=None, w_
     per-atom terms at positions ``at`` with weights ``w_at`` (a device's own atoms) if
     given; with ``reduce_rho`` each device spreads its own unique atoms and sums the mesh."""
     pot, raw = _pme_potential(kind)
-    phi, gx, gy, gz, vir, W = _pme_mesh(pos3, w, L, mesh, Lk, partial(pot.lr, smearing), dt, chunk, at,
-                                        spread_fn=spread_fn, gather_fn=gather_fn, bspline=bspline,
-                                        reduce_rho=reduce_rho, rho_pre=rho_pre,
-                                        kspace_fn=kspace_fn, smearing=smearing, is_disp=(kind == "c6"))
+    (on_mesh, L_mesh), at = _mesh_frame(pos3, L), None if at is None else _mesh_frame(at, L)[0]
+    phi, *g3, vir, W = _pme_mesh(on_mesh, w, L_mesh, mesh, Lk, partial(pot.lr, smearing), dt, chunk, at,
+                                 spread_fn=spread_fn, gather_fn=gather_fn, bspline=bspline,
+                                 reduce_rho=reduce_rho, rho_pre=rho_pre,
+                                 kspace_fn=kspace_fn, smearing=smearing, is_disp=(kind == "c6"))
     inv_v = (1.0 / (jnp.asarray(Lk[0]) * Lk[1] * Lk[2])).astype(dt)
     w = w if w_at is None else w_at
     _, e_atom, g_w, dstrain = _pme_self_bg_terms(
         w, W, inv_v, raw.correction_self(smearing), raw.correction_background(smearing), sign, phi, vir)
-    return e_atom, g_w, tuple(-sign * w * g for g in (gx, gy, gz)), dstrain
+    return e_atom, g_w, tuple(-sign * w * g for g in _from_mesh_frame(g3, L)), dstrain
 
 
 def pme_electrostatics(pos3, q, L, mesh, smearing, ke, dt, chunk=1 << 20, **kw):
@@ -1528,10 +1656,17 @@ def pme_bytes(L, pme, itemsize):
     return max((5 * math.prod(pme_mesh_shape(L, p[1])) * itemsize for p in pme if p), default=0)
 
 
+def _dot3(v, M):
+    """v @ M for vectors v (rows), element by element (a dot would be TF32 by default)."""
+    M = jnp.asarray(M, v.dtype)
+    return v[:, 0:1] * M[0] + v[:, 1:2] * M[1] + v[:, 2:3] * M[2]
+
+
 def spatial_order(R, L):
-    """The atoms at R (box sides L) along a Morton curve of the box (2^10 cells a side):
+    """The atoms at R (box L) along a Morton curve of the box (2^10 cells a side):
     atoms near in the order are near in space."""
-    frac = R / L.astype(R.dtype)
+    L = L.astype(R.dtype)
+    frac = R / L if L.shape[0] == 3 else jnp.stack(_fractional((R[:, 0], R[:, 1], R[:, 2]), tuple(L)), -1)
     c = jnp.clip(jnp.floor((frac - jnp.floor(frac)) * 1024), 0, 1023).astype(jnp.uint32)
 
     def spread(v):                           # the 10 bits of v to every third of 30
@@ -1562,8 +1697,9 @@ class SkinLayoutError(ValueError):
 
 class FlashSO3LR:
     """Energy and forces of SO3LR (params, statics from ``loader.load_params``) for atoms
-    ``z`` in an orthorhombic periodic ``box``, or in free space (box None, laid out for
-    atoms of ``size``, ``check.vacuum_size``), with so3lr's descriptor floor at
+    ``z`` in a periodic ``box`` of any shape (its lattice vectors as rows, in any orientation:
+    positions and forces are in that frame; one device where it is not orthorhombic), or in
+    free space (box None, laid out for atoms of ``size``, ``check.vacuum_size``), with so3lr's descriptor floor at
     contacts. The memory options are those of ``MODES``. sort_atoms: each force call runs
     with the atoms along a Morton curve of the box (``spatial_order``), the forces given
     back in the input's order, so the rows a device or a chunk of the CUDA kernels takes,
@@ -1605,8 +1741,8 @@ class FlashSO3LR:
             box = np.asarray(box, np.float64).reshape(3, 3)
             if not np.isfinite(box).all():
                 raise ValueError("box has non-finite entries")
-            if np.abs(box - np.diag(np.diag(box))).max() > 0:
-                raise ValueError("needs an orthorhombic box")
+            if np.linalg.matrix_rank(box) < 3:
+                raise ValueError("the box's lattice vectors span less than three dimensions")
         self.rc = float(statics["cutoff"])
         self.rc_lr = float(statics["long_range_cutoff"])
         # the long range's partners are within the reach: the cutoff, or in free space less
@@ -1801,7 +1937,7 @@ class FlashSO3LR:
         if self.vacuum:
             self._fit(size)
         else:
-            self._layout([float(v) for v in np.diag(box)])
+            self._layout(*self._oriented(box))
         # layer 0 on element-pair tables (before attach: the CUDA kernels build theirs with the others)
         if layer0_tables or (layer0_tables is None and not is_rocm()):
             from . import layer0
@@ -1863,7 +1999,35 @@ class FlashSO3LR:
             return (jnp.concatenate(ws, axis=1), jnp.concatenate(bs, axis=0), tuple(splits))
         return None
 
-    def _layout(self, L):
+    # the rotation into the frame the kernels take the box in, None where it is in it already
+    # (cell.standard_cell), and the kernels' lattice vectors in terms of the box's (whole numbers)
+    _rot, _basis = _AS_GIVEN = None, np.eye(3)
+
+    @property
+    def tilted(self):
+        """Whether the box is not orthorhombic (six numbers, not three: cell.py)."""
+        return len(self.L_lo) == 6
+
+    @staticmethod
+    def _oriented(box):
+        """(the kernels' numbers (cell.py) for lattice vectors (rows) of any shape and orientation,
+        (the rotation into their frame, the basis they take))."""
+        H, rot = standard_cell(box)
+        L = box_numbers(H)
+        back = np.eye(3) if rot is None else rot.T
+        return L, (rot, np.round(box_matrix(L) @ back @ np.linalg.inv(np.asarray(box, np.float64))))
+
+    def strained_box(self, H):
+        """The kernels' numbers in a traced program for lattice vectors H (rows), those of the
+        engine's box after an NPT strain (isotropic, or one for x and y and one for z): the
+        rotation and the basis stay the engine's, so nothing is chosen anew within the program."""
+        Q = np.eye(3) if self._rot is None else self._rot
+        H = jnp.einsum("ij,jk,kl->il", jnp.asarray(self._basis, H.dtype), H, jnp.asarray(Q, H.dtype),
+                       precision="highest")
+        at = [(0, 0), (1, 1), (2, 2), (1, 0), (2, 0), (2, 1)][:len(self.L)]
+        return jnp.stack([H[k] for k in at])
+
+    def _layout(self, L, frame=_AS_GIVEN):
         """What depends on the box beyond its value: the cell grid's cells per side and
         long-range reach in cells, laid out for the box shrunk by box_margin (so it holds
         for any box within the margin), and the PME meshes (fixed between layouts, as
@@ -1874,10 +2038,13 @@ class FlashSO3LR:
         if box_problem(small, self.rc, self.reach, images):
             small = L                     # near the smallest box: no room to shrink in this layout
         problem = grid_problem(small, self.rc, self.reach, images, self.n)
+        if self.P > 1 and (len(L) == 6 or frame[0] is not None):
+            problem = "a box that is not orthorhombic, its sides along x, y and z, runs on one device"
         if problem:
             raise ValueError(problem + (" (an atom far from the rest? free space takes a box around all of them)"
                                         if self.vacuum else ""))
         self.L, self.L_lo = L, small
+        self._rot, self._basis = frame
         self.box = jnp.asarray(L, jnp.float64 if jax.config.jax_enable_x64 else self.dtype)
         # images: a box under 2 x the reach across, the long range over its periodic images
         self.nc, self.kc, self.images, self.ks = grid_layout(small, self.rc, self.reach, images)
@@ -1887,6 +2054,7 @@ class FlashSO3LR:
         self.maxh = max(self.maxh, self.lr_scratch) if self.images else min(self.maxh, self.n)
         self.mesh_el, self.mesh_disp = check_pme_meshes(self._meshes(L))
         if self.cuda_kernels is not None:
+            self.cuda_kernels.use_box(self.tilted)
             self._plan_halo()
             self.cuda_kernels.replan()
 
@@ -1928,7 +2096,7 @@ class FlashSO3LR:
         self.halo_axis, self.halo_H = self._compute_halo_plan()
 
     def _meshes(self, L):
-        """The PME meshes (electrostatics, dispersion) for a box of sides L, None where off."""
+        """The PME meshes (electrostatics, dispersion) for a box L, None where off."""
         return tuple(pme_mesh_shape(L, p[1]) if p else None for p in (self.pme_el, self.pme_disp))
 
     def _fit(self, size):
@@ -2440,9 +2608,11 @@ class FlashSO3LR:
         nx, ny, nz = self.nc
         px = pos3[0]
         L = self._box(px)
-        w = _wrap(jnp.stack(pos3, -1), L)
-        cell = jnp.clip(jnp.floor(w * (jnp.asarray(self.nc, px.dtype) / L)).astype(jnp.int32), 0,
-                        jnp.asarray(self.nc, jnp.int32) - 1)
+        if L.shape[0] == 3:
+            w = _wrap(jnp.stack(pos3, -1), L) * (jnp.asarray(self.nc, px.dtype) / L)
+        else:
+            w = jnp.stack(_fractional(_wrapped(pos3, tuple(L)), tuple(L)), -1) * jnp.asarray(self.nc, px.dtype)
+        cell = jnp.clip(jnp.floor(w).astype(jnp.int32), 0, jnp.asarray(self.nc, jnp.int32) - 1)
         cell_of = (cell[:, 2] * ny + cell[:, 1]) * nx + cell[:, 0]
         order = jnp.argsort(cell_of).astype(jnp.int32)
         cell_start = jnp.searchsorted(cell_of[order], jnp.arange(nx * ny * nz + 1, dtype=jnp.int32)).astype(jnp.int32)
@@ -2472,7 +2642,11 @@ class FlashSO3LR:
         if self.images:
             # over the periodic images each pair's shift is the image's in boxes, so every
             # kernel takes the same positions wrapped strictly into [0, L)
+            if self.tilted and jax.config.jax_enable_x64:
+                R = R.astype(jnp.float64)         # as the CUDA kernels wrap them
             L = self._box(R[:, 0])
+            if L.shape[0] == 6:
+                return tuple(_wrapped((R[:, 0], R[:, 1], R[:, 2]), tuple(L)))
             R = _wrap(R, L)
         return (R[:, 0], R[:, 1], R[:, 2])
 
@@ -2649,7 +2823,8 @@ class FlashSO3LR:
         """Compute fixed per-species mean-field potentials (phi_q, phi_a0, phi_c6) [zmax]
         from a single forward evaluation at R for exact symplectic r-RESPA splitting."""
         self._check_respa_supported()
-        R_arr = self._rep(jnp.asarray(R))
+        R = jnp.asarray(R)
+        R_arr = self._rep(R if self._rot is None else _dot3(R, self._rot))
         L_arr = self._rep(self.box if L is None else jnp.asarray(L, self.box.dtype))
         acc = jnp.float64 if jax.config.jax_enable_x64 else jnp.float32
         zmax = self.zmax
@@ -2739,9 +2914,9 @@ class FlashSO3LR:
         if self.ks > 0:
             raise SkinLayoutError("Verlet neighbor-list skin requires minimum-image boxes (ks == 0)")
         rc_skin = float(self.rc) + float(skin)
-        box_lo = self.L_lo
+        box_lo = widths(self.L_lo)
         if min(box_lo) < 3.0 * rc_skin:
-            raise SkinLayoutError(f"box min side {min(box_lo):.2f} A < 3 * (rc + skin) = {3.0 * rc_skin:.2f} A")
+            raise SkinLayoutError(f"box min width {min(box_lo):.2f} A < 3 * (rc + skin) = {3.0 * rc_skin:.2f} A")
         nc_skin = tuple(max(3, int(math.floor(v / rc_skin))) for v in box_lo)
         K_skin = max(self.K, ((int(math.ceil(self.K * ((rc_skin / self.rc) ** 3) * 1.15)) + 31) // 32) * 32)
         if K_skin > 512:
@@ -2753,8 +2928,11 @@ class FlashSO3LR:
         return (_SPEC_REP, _SPEC_REP, _SPEC_REP, _SPEC_REP, sh, sh, _SPEC_REP)
 
     def verlet_init(self, R, L=None, skin=0.8):
-        """Build initial exact Verlet skin cache state for jitted MD loops (single or multi-GPU)."""
+        """Build initial exact Verlet skin cache state for jitted MD loops (single or multi-GPU).
+        R and L are ``_energy_forces``'s; the cache holds the kernels' frame."""
         L_arr = self.box if L is None else jnp.asarray(L, self.box.dtype)
+        R = jnp.asarray(R)
+        R = R if self._rot is None else _dot3(R, self._rot)
         rc_skin, K_skin, nc_skin = self._skin_layout(skin)
         # On multi-GPU halo mode, check and widen halo width to cover rc + skin so frozen-sort
         # drift stays inside the halo; fail without mutating the engine if the wider halo won't fit.
@@ -2792,15 +2970,17 @@ class FlashSO3LR:
             sm = jax.shard_map(_init_body, mesh=self.device_mesh,
                                in_specs=(_SPEC_REP,) * 4, out_specs=self._vl_specs(), check_vma=False)
             return jax.jit(lambda R_in, L_in: sm(R_in, L_in, self.z, self.elem))(
-                self._rep(jnp.asarray(R)), self._rep(L_arr))
+                self._rep(R), self._rep(L_arr))
 
-        return jax.jit(lambda R_in, L_in: _init_body(R_in, L_in, self.z, self.elem))(jnp.asarray(R), L_arr)
+        return jax.jit(lambda R_in, L_in: _init_body(R_in, L_in, self.z, self.elem))(R, L_arr)
 
     def _eval_verlet(self, R, L, vl_state, *, skin=0.8, head_fn=None, head_args=(), need_lr=True):
         """Exact Verlet-skin energy/forces/strain evaluation inside jax.jit (single or multi-GPU):
         rebuilds spatial sort + skin list only when 2*max||dR|| + box_drift >= skin,
         otherwise filters cached sorted skin list to exact r < rc without re-sorting."""
         L = self.box if L is None else L
+        rot = self._rot
+        R = R if rot is None else _dot3(R, rot)
         rc_skin, K_skin, nc_skin = self._skin_layout(skin)
         ck = self.cuda_kernels
 
@@ -2852,7 +3032,8 @@ class FlashSO3LR:
                 in_specs=(_SPEC_REP, _SPEC_REP, vls, _SPEC_REP, _SPEC_REP) + (_SPEC_REP,) * len(head_args),
                 out_specs=(_SPEC_REP, _SPEC_REP, _SPEC_REP, _SPEC_REP, vls), check_vma=False)
             return sm(R, L, vl_state, self.z, self.elem, *head_args)
-        return _body(R, L, vl_state, self.z, self.elem, *head_args)
+        e, f, over, w, vl_new = _body(R, L, vl_state, self.z, self.elem, *head_args)
+        return e, (f if rot is None else _dot3(f, rot.T)), over, w, vl_new             # (rot: one device)
 
     def verlet_fn(self, skin=0.8):
         """Return jitted eval_vl(R, L, vl_state) -> (energy, forces, overflow, strain, vl_state)."""
@@ -2931,7 +3112,7 @@ class FlashSO3LR:
         if not (self.elec or self.disp):
             z0 = jnp.zeros((n,), dt)
             return e_atom, z0, z0, z0, f3, jnp.zeros((), jnp.int32)
-        if dt == jnp.float32 and self.P == 1 and not self.images:
+        if dt == jnp.float32 and self.P == 1 and not self.images and not self.tilted:
             from . import pallas_pair
             out = pallas_pair.lr_newton(self, pos3, grid, q, a0, c6, e_atom, f3)
             if out is not None:
@@ -3159,7 +3340,8 @@ class FlashSO3LR:
                 g_out = gather2_fn(
                     rows, pack_m[:-4], pack_o[:-4], L, shape, inv_v_el_g, inv_v_dp_g, is_odd, bspline=bspline)
             else:
-                rho2 = spread2_batch_fn(pos3, q, qd, L, shape, bspline1=bspline)
+                on_mesh, L_mesh = _mesh_frame(pos3, L)
+                rho2 = spread2_batch_fn(on_mesh, q, qd, L_mesh, shape, bspline1=bspline)
                 W_el, W_dp = q.astype(acc).sum().astype(dt), qd.astype(acc).sum().astype(dt)
                 rh2 = jnp.fft.rfftn(rho2, axes=(-3, -2, -1))
                 del rho2
@@ -3167,7 +3349,9 @@ class FlashSO3LR:
                 vir_el, vir_dp = vir6[:3], vir6[3:]
                 pot2 = jnp.fft.irfftn(rh2, s=shape, axes=(-3, -2, -1), norm="backward")
                 del rh2
-                g_out = gather2_batch_fn(rows, pot2, L, shape, inv_v_el_g, inv_v_dp_g, bspline1=bspline)
+                g_out = gather2_batch_fn(_mesh_frame(rows, L)[0], pot2, L_mesh, shape, inv_v_el_g, inv_v_dp_g,
+                                         bspline1=bspline)
+                g_out = (g_out[0], *_from_mesh_frame(g_out[1:4], L), g_out[4], *_from_mesh_frame(g_out[5:8], L))
 
             ql, c6f_l, qd_l = mine(q), mine(c6f), mine(qd)
             phi_e, gxe, gye, gze, phi_d, gxd, gyd, gzd = g_out
@@ -3361,12 +3545,16 @@ class FlashSO3LR:
         return g_xin * self.params["resid_lambdas"][li] if li > 0 else None
 
     # ---- one jitted program (usable inside jax-md's jitted steps) --------------------
-    def _energy_forces(self, R, L=None, perm=None, head_fn=None, head_args=()):
+    def _energy_forces(self, R, L=None, perm=None, head_fn=None, head_args=(), rot=None):
         """(energy, forces, overflow, dE/d(strain)) in the box L (default the engine's; an
         argument of the jitted program), the atoms in a spatial order inside (sort_atoms, or
         a caller-supplied permutation ``perm`` reused across a cycle of MD steps) and
         the forces in R's; on several devices one program per device (shard_map), each
-        computing its own rows, R and the results the same on all."""
+        computing its own rows, R and the results the same on all. rot: the rotation into the
+        kernels' frame (default the engine's), positions and forces being in the frame it starts
+        from, L (three or six numbers) and dE/d(strain) per axis (per_axis) in the kernels'."""
+        rot = self._rot if rot is None else rot
+        R = R if rot is None else _dot3(R, rot)
         L = self.box if L is None else L
         use_perm = (perm is not None) and (self.halo_H == 0)
 
@@ -3392,12 +3580,15 @@ class FlashSO3LR:
                                in_specs=(_SPEC_REP,) * (4 + len(head_args)), out_specs=(_SPEC_REP,) * 4,
                                check_vma=False)
             return fn(R, L, self.z, self.elem, *head_args)
-        return rows(R, L, self.z, self.elem, perm if use_perm else None, *head_args)
+        e, f, over, w = rows(R, L, self.z, self.elem, perm if use_perm else None, *head_args)
+        return e, (f if rot is None else _dot3(f, rot.T)), over, w             # (rot: one device)
 
     @contextlib.contextmanager
     def _atoms(self, z, elem, L=None):
         """The engine's z and elem as given (the atoms sorted) and its box L (an argument of
         the program; None: the engine's), while its methods trace or run."""
+        if L is not None and L.shape[0] != len(self.L):
+            raise ValueError(f"a box of {L.shape[0]} numbers on an engine laid out for {len(self.L)} (set_box)")
         keep = self.z, self.elem, self._Lt
         self.z, self.elem, self._Lt = z, elem, L
         try:
@@ -3642,13 +3833,30 @@ class FlashSO3LR:
         """energy_forces_staged and dE/d(strain) (box and positions scaled together; diag:
         per axis, shape [3], whose sum that is)."""
         self._require_layout()
+        self._check_axes(diag)
         def step(Rs):
             st = self._forward_staged(Rs)
             cnt = st["nb"][4]
             energy, f3, most = self._backward_staged(Rs, st)
             return (energy, f3, self._strain(f3[3:], Rs)), int(jnp.max(cnt)) > self.K or int(most) > self.maxh
         (energy, f3, w3), perm = self._staged_rebuilding(R, step)
-        return energy, self._net_free(_unsorted(jnp.stack(f3[:3], -1), perm)), (w3 if diag else w3.sum())
+        f = _unsorted(jnp.stack(f3[:3], -1), perm)
+        if self._rot is not None:
+            f = _dot3(f, self._rot.T)
+        return energy, self._net_free(f), (self.per_axis(w3) if diag else w3.sum())
+
+    def _check_axes(self, diag):
+        if diag and self._rot is not None and abs(abs(self._rot[2, 2]) - 1.0) > 1e-9:
+            raise ValueError("dE/d(strain) per axis needs a box with a and b in the xy plane")
+
+    def per_axis(self, w):
+        """The kernels' dE/d(strain) per axis in the frame of the box as given. The two frames may
+        differ by a turn about z (_check_axes): x and y then both take their mean, what
+        semi-isotropic NPT, which couples them, needs (the kernels have no xy term to turn)."""
+        if self._rot is None:
+            return w
+        xy = 0.5 * (w[0] + w[1])
+        return jnp.stack([xy, xy, w[2]])
 
     def _staged_rebuilding(self, R, step):
         """(step(Rs)'s result, perm): step -> (result, overflowed) run on the positions with the
@@ -3657,6 +3865,8 @@ class FlashSO3LR:
         space's box."""
         R = jnp.asarray(R)
         R = R if R.dtype == jnp.float64 else R.astype(self.dtype)
+        if self._rot is not None:
+            R = _dot3(R, self._rot)
         # the atoms in a spatial order (sort_atoms) for the stages, as in the jitted call (any
         # order gives the same result: one for all the rebuilds)
         perm, Rs, z, elem = None, R, self.z, self.elem
@@ -3717,10 +3927,11 @@ class FlashSO3LR:
         semi-isotropic NPT; their sum is the isotropic one). Rebuilds with wider tables if a
         row or scratch overflowed, in free space laid out again if the atoms outgrew it."""
         self._require_layout()
+        self._check_axes(diag)
         for _ in range(MAX_REBUILDS + 1):
-            e, f, over, w = self._jit(R, self.box)
+            e, f, over, w = self._jit(R, self.box, rot=self._rot)
             if not self._recover(R, int(over)):
-                return e, f, (w if diag else w.sum())
+                return e, f, (self.per_axis(w) if diag else w.sum())
         raise RuntimeError(f"Flash: overflowed again after {MAX_REBUILDS} rebuilds")
 
     def energy_forces(self, R):
@@ -3728,17 +3939,26 @@ class FlashSO3LR:
         return self.energy_forces_strain(R)[:2]
 
     def set_box(self, L, exact_mesh=False):
-        """A new orthorhombic box (sides L) for the next calls, e.g. an NPT step. Within
+        """A new box for the next calls (the sides of an orthorhombic one, e.g. an NPT step's,
+        or the lattice vectors, as rows, of any). Within
         the margin the cell grid was laid out for, nothing compiles; outside it the
         grid (and the PME mesh, as so3lr's re-tuning would) is laid out again for L.
         exact_mesh: also lay out again where L's PME mesh differs from the current one,
         so each box gets the mesh a single point of it builds (so3lr eval, ASE)."""
         self._require_layout()
-        L = [float(v) for v in np.asarray(L, np.float64).reshape(-1)[:3]]
+        L, frame = np.asarray(L, np.float64), self._AS_GIVEN
+        if L.shape == (3, 3):
+            L, frame = self._oriented(L)
+        elif L.shape != (3,):
+            raise ValueError(f"a box is three sides or 3 x 3 lattice vectors (received the shape {L.shape})")
         hi = 1.0 + self.box_margin
         same_mesh = not exact_mesh or self._meshes(L) == (self.mesh_el, self.mesh_disp)
-        if same_mesh and all(lo <= v <= hi * b for v, lo, b in zip(L, self.L_lo, self.L)):
+        # the cell grid holds for widths between those it was laid out for (a tilted cell's are
+        # smaller than its sides)
+        if same_mesh and len(L) == len(self.L) and all(
+                lo <= v <= hi * b for v, lo, b in zip(widths(L), widths(self.L_lo), widths(self.L))):
             self.box = jnp.asarray(L, jnp.float64 if jax.config.jax_enable_x64 else self.dtype)
+            self._rot, self._basis = frame
             return
-        self._layout(L)
+        self._layout(L, frame)
         self._build_jit()

@@ -5,6 +5,8 @@
 #include <cuda_runtime.h>
 #include <cstdint>
 
+#include "cell.cuh"
+
 // the model's widths (so3lr-tauri-m by default; -DVF=256 -DVNH=8 -DVM=48 -DVSH=64 -DVDEGS=0x44332211
 // for so3lr-tauri-l): features, heads (one per degree entry), equivariant components, the
 // spherical filters' hidden units, the degree of each entry
@@ -170,19 +172,23 @@ __device__ __forceinline__ int edge_atom(int v, int KS) {
 // v's displacement from atom a: the minimum image, or (KS) the shifted image of positions
 // wrapped into the box (engine._pos3)
 __device__ __forceinline__ void edge_disp(const double* px, const double* py, const double* pz, int a, int v,
-                                          int KS, double Lx, double Ly, double Lz, double& dx, double& dy,
-                                          double& dz) {
+                                          int KS, const Cell& box, double& dx, double& dy, double& dz) {
   const int b = edge_atom(v, KS);
   dx = px[b] - px[a]; dy = py[b] - py[a]; dz = pz[b] - pz[a];
   if (KS) {
     const int W = 2 * KS + 1, code = v - b * W * W * W;
-    dx += (code % W - KS) * Lx;
-    dy += ((code / W) % W - KS) * Ly;
-    dz += (code / (W * W) - KS) * Lz;
+    const int i = code % W - KS, j = (code / W) % W - KS, k = code / (W * W) - KS;
+    dx += box.shift_x(i, j, k);
+    dy += box.shift_y(j, k);
+    dz += box.shift_z(k);
   } else {
-    dx -= Lx * floor(dx / Lx + 0.5);
-    dy -= Ly * floor(dy / Ly + 0.5);
-    dz -= Lz * floor(dz / Lz + 0.5);
+#ifdef SO3LR_TRICLINIC
+    box.min_image(1.0 / box.Lx, 1.0 / box.Ly, 1.0 / box.Lz, dx, dy, dz);
+#else
+    dx -= box.Lx * floor(dx / box.Lx + 0.5);
+    dy -= box.Ly * floor(dy / box.Ly + 0.5);
+    dz -= box.Lz * floor(dz / box.Lz + 0.5);
+#endif
   }
 }
 

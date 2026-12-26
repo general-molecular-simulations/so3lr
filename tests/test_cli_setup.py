@@ -143,15 +143,29 @@ def test_mixed_axis_periodicity_is_rejected(tmp_path, structure_file):
         setup.inspect_structure(periodic)
 
 
-@pytest.mark.parametrize('cell', [
-    '30 0 0 1e-12 30 0 0 0 30',  # a tilted cell, however slightly: runtime rejects every nonzero off-diagonal
-    '0 0 0 0 30 0 0 0 30',  # a nonpositive diagonal
-])
-def test_all_periodic_setup_rejects_unsupported_cells_before_ensemble_selection(tmp_path, cell):
+def test_periodic_setup_rejects_a_flat_cell_before_ensemble_selection(tmp_path):
     source = tmp_path / 'invalid-cell.xyz'
-    source.write_text(f'2\nLattice="{cell}" pbc="T T T"\nH 0 0 0\nH 0 0 0.74\n')
-    with pytest.raises(ValueError, match='Periodic MD requires a positive, axis-aligned orthorhombic cell'):
+    source.write_text('2\nLattice="0 0 0 0 30 0 0 0 30" pbc="T T T"\nH 0 0 0\nH 0 0 0.74\n')
+    with pytest.raises(ValueError, match='three independent vectors'):
         setup.inspect_structure(source)
+
+
+@pytest.mark.parametrize('cell', [
+    '30 0 0 1e-12 30 0 0 0 30',  # a tilted cell, however slightly
+    '0 30 0 30 0 0 0 0 30',  # sides not along x, y and z
+])
+def test_setup_takes_a_cell_that_is_not_orthorhombic_and_npt_needs_a_cell(tmp_path, cell):
+    source = tmp_path / 'tilted-cell.xyz'
+    source.write_text(f'2\nLattice="{cell}" pbc="T T T"\nH 0 0 0\nH 0 0 0.74\n')
+    structure = setup.inspect_structure(source)
+    assert structure.periodic and not structure.orthorhombic
+    kw = dict(model='so3lr-tauri-m', temperature=300.0, pressure=1.0, dt=0.5, frames=1, steps_per_frame=1,
+              seed=0, relax=False)
+    for ensemble in ('nvt', 'npt'):
+        assert setup.md_settings(structure, ensemble=ensemble, **kw)['ensemble'] == ensemble
+    source.write_text('2\n\nH 0 0 0\nH 0 0 0.74\n')
+    with pytest.raises(ValueError, match='fully periodic cell'):
+        setup.md_settings(setup.inspect_structure(source), ensemble='npt', **kw)
 
 
 def test_invalid_structure_retries_before_dynamics(tmp_path, structure_file, monkeypatch):

@@ -104,7 +104,7 @@ def _atom_edges(a, px, py, pz, nbr, cnt, z, elem, rmin, scal, boxl, *, BE, KS, Z
         oe = c * BE + jnp.arange(BE)
         emask = oe < n_a
         jj, sh = E._edge(plgpu.load(nbr.at[a, oe], mask=emask, other=0), KS)
-        ux, uy, uz, r, ce, dce = E._geometry(px, py, pz, jj, emask, ax, ay, az, boxl[0], boxl[1], boxl[2], rc, sh)
+        ux, uy, uz, r, ce, dce = E._geometry(px, py, pz, jj, emask, ax, ay, az, E._box_of(boxl), rc, sh)
         rt, drt = E._floor(r, za, jj, emask, z, rmin, ZMAX)
         i0, u = E._table_coords(rt, spacing, n_int)
         eb = plgpu.load(elem.at[jj], mask=emask, other=0)

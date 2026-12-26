@@ -443,7 +443,7 @@ def flash_options(f: Optional[Callable] = None, *, allow_cpu: bool = True) -> Ca
                           help='auto: the flash engine (GPU kernels with their own cell grid and '
                                'no per-edge arrays: 2.5x faster, and tens of millions of atoms on one '
                                'GPU) whenever it computes what the other options ask for -- an NVIDIA '
-                               'GPU or an AMD MI355X, a periodic orthorhombic box or none (gas phase), '
+                               'GPU or an AMD MI355X, a periodic box (several GPUs: orthorhombic) or none (gas phase), '
                                'real-space long range or PME/P3M, '
                                'so3lr-tauri-s/m/l or the legacy so3lr; for MD nve/nvt/nvt-langevin/isotropic or '
                                'semi-isotropic npt, for eval the targets energy and forces -- else the neighbour-list potential; the '
@@ -1749,7 +1749,8 @@ def npt_md(**kwargs) -> None:
 
     The box scales equally in all directions by default. Set
     `npt_coupling: semi-isotropic` in settings YAML to use experimental
-    semi-isotropic coupling.
+    semi-isotropic coupling. A tilted cell (GPU only) keeps its angles, or
+    with semi-isotropic coupling the angle between a and b.
 
     \b
     so3lr npt --input box.xyz --temperature 300 --pressure 1 \\

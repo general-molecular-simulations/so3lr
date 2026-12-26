@@ -61,9 +61,9 @@ def _f64(pos3):
 
 
 def _wrap_order(pos3, order, box_d):
-    """Gather positions in cell ``order`` and wrap strictly into ``[0, L)``."""
+    """Gather positions in cell ``order`` and wrap them into the box."""
     from .. import engine as E
-    return tuple(E._wrap(x[order], box_d[k]) for k, x in enumerate(pos3))
+    return tuple(E._wrapped([x[order] for x in pos3], tuple(box_d)))
 
 
 def _row_arg(start, first_new):
@@ -385,9 +385,10 @@ def _register_targets(prefix, targets):
         jax.ffi.register_ffi_target(f"{prefix}_{name}", jax.ffi.pycapsule(getattr(lib, sym)), platform="CUDA")
 
 
-def ffi_prefix(var, precision=None, qk16=None):
+def ffi_prefix(var, precision=None, qk16=None, tilted=False):
     """The FFI target names' prefix of a variant's kernels as built for this GPU (its
-    architecture, precision mode and tiles), registered once per process. The names depend on
+    architecture, precision mode and tiles) and for orthorhombic boxes or any (tilted),
+    registered once per process. The names depend on
     these alone, so the jitted programs hit the persistent compilation cache from one process
     to the next."""
     prec = cuda_precision(precision)
@@ -395,22 +396,22 @@ def ffi_prefix(var, precision=None, qk16=None):
     t = build.tiles(var) if prec == "strict" else build.fast_tiles(var)
     flags_tag = "" if prec == "strict" else f"_{prec}{'_qk16' if is_qk16 else ''}"
     prefix = (f"so3lr_flash_cuda_{_var_tag(var)}{flags_tag}_"
-              + "_".join(str(int(v)) for tile in t.values() for v in tile))
-    _register(prefix, var, prec, is_qk16)
+              + "_".join(str(int(v)) for tile in t.values() for v in tile) + ("_tri" if tilted else ""))
+    _register(prefix, var, prec, is_qk16, tilted)
     return prefix
 
 
-def layer0_prefix(var, elements):
+def layer0_prefix(var, elements, tilted=False):
     """The FFI target names' prefix of layer 0's table kernels (``layer0.py``) of a variant for
     up to ``elements`` elements (a power of two), registered once per process."""
-    prefix = f"so3lr_flash_cuda_l0_{_var_tag(var)}_t{elements}"
-    _register_layer0(prefix, var, elements)
+    prefix = f"so3lr_flash_cuda_l0_{_var_tag(var)}_t{elements}{'_tri' if tilted else ''}"
+    _register_layer0(prefix, var, elements, tilted)
     return prefix
 
 
 @functools.cache
-def _register_layer0(prefix, var, elements):
-    lib = build.load_layer0(var, elements)
+def _register_layer0(prefix, var, elements, tilted=False):
+    lib = build.load_layer0(var, elements, tilted)
     _register_targets(prefix, {
         "fwd": (lib, "L0Fwd"),
         "bwd": (lib, "L0Bwd"),
@@ -420,8 +421,8 @@ def _register_layer0(prefix, var, elements):
 
 
 @functools.cache
-def _register(prefix, var, prec, qk16=False):
-    libs = load_kernels(var, prec, qk16=qk16)
+def _register(prefix, var, prec, qk16=False, tilted=False):
+    libs = load_kernels(var, prec, qk16=qk16, tilted=tilted)
     _register_targets(prefix, {
         "grid": (libs["geom"], "BuildGridFast"),
         "ell": (libs["geom"], "EllSort"),
@@ -503,6 +504,7 @@ class CudaKernels:
     systems whose per-pair data does not fit), and the kernels serve the engine's attention
     alone: a chunk's pairs are those of its rows, a pair with a partner outside the chunk made
     by both chunks, as the devices do."""
+    tilted = None                    # the boxes the kernels take (use_box)
 
     def __init__(self, eng, chunk=None, free=None, precision=None):
         self.eng = eng
@@ -518,18 +520,16 @@ class CudaKernels:
         self.use_g16 = self.is_fp16
         self.rad16 = self.is_fp16
         self.copies = bwd_copies(self.variant, self.precision)      # of the per-pair forces and ev gradients
-        self.prefix = ffi_prefix(self.variant, self.precision, qk16=self.use_qk16)
+        self.use_box(eng.tilted)
         self._smem_reqs, self._verlet_scratch_ints = _register(
-            self.prefix, self.variant, self.precision, self.use_qk16)
+            self.prefix, self.variant, self.precision, self.use_qk16, self.tilted)
         req_proj, req_p128, req_p256, req_h128, req_h256, req_pv2 = self._smem_reqs
         self._post_prec_ov = None
         self._heads_prec_ov = None
         self._proj_prec_ov = None
 
-        # layer 0 on element-pair tables: its kernels for the system's elements, on the other
-        # layers' grid (every TABLE_SUB-th node: the float32 derivatives + monomial cubic table);
-        # where they do not build or load, layer 0 runs on the Pallas table kernels
-        self.l0_prefix = None
+        # layer 0 on element-pair tables, on the other layers' grid (every TABLE_SUB-th node: the
+        # float32 derivatives + monomial cubic table)
         if eng._l0 is not None:
             l0 = eng._l0
             if l0.sub == TABLE_SUB:
@@ -553,10 +553,6 @@ class CudaKernels:
             m2 = 3.0 * (f1 - f0) - h_l0 * (2.0 * d0 + d1)
             m3 = 2.0 * (f0 - f1) + h_l0 * (d0 + d1)
             self.l0_mtab = jnp.asarray(np.ascontiguousarray(np.stack([m0, m1, m2, m3], axis=2), np.float32))
-            try:
-                self.l0_prefix = layer0_prefix(self.variant, l0.TP)
-            except (BuildError, OSError) as e:
-                logger.warning("Flash: layer 0's CUDA kernels not built (%s); Pallas ones", str(e).splitlines()[0][:160])
 
         self.layers = []
         self._W_qkv = eng._W_qkv
@@ -915,6 +911,33 @@ class CudaKernels:
         for name, fn in on.items():
             setattr(eng, name, fn)
 
+    def use_box(self, tilted):
+        """The kernels for orthorhombic boxes (three numbers), or for any (six), from the next
+        program on: the FFI target names' prefixes. Where layer 0's table kernels, those of the
+        system's elements, do not build or load, layer 0 runs on the Pallas ones (l0_prefix None)."""
+        if tilted == self.tilted:
+            return
+        self.tilted, self.l0_prefix = tilted, None
+        self.prefix = ffi_prefix(self.variant, self.precision, qk16=self.use_qk16, tilted=tilted)
+        if self.eng._l0 is not None:
+            try:
+                self.l0_prefix = layer0_prefix(self.variant, self.eng._l0.TP, tilted)
+            except (BuildError, OSError) as e:
+                logger.warning("Flash: layer 0's CUDA kernels not built (%s); Pallas ones", str(e).splitlines()[0][:160])
+
+    def _sides(self, L):
+        """A box's three sides in float64, for the mesh's spread and gather: they take a tilted
+        cell's fractional coordinates in a box of side 1 (engine._pme_mesh)."""
+        if len(L) != 3:
+            raise ValueError("the mesh's spread and gather take a box of three sides")
+        return jnp.stack([jnp.asarray(L[k], jnp.float64) for k in range(3)])
+
+    def _box64(self, L):
+        """A box's three or six numbers in float64, as many as the kernels built read."""
+        if len(L) != (6 if self.tilted else 3):
+            raise ValueError(f"{len(L)} numbers for a box of {6 if self.tilted else 3}")
+        return jnp.stack([jnp.asarray(L[k], jnp.float64) for k in range(len(L))])
+
     def replan(self):
         """After the neighbour rows widen or halo layout changes, planned again in the memory
         the kernels were planned in: the per-pair data kept while it fits, else a chunk of rows
@@ -971,7 +994,7 @@ class CudaKernels:
         local = self.chunk is not None
         halo_H = 0 if (local or rows is not None) else getattr(eng, "halo_H", 0)
         pmax = _pair_cap(eng, nl, halo_H)
-        key = (K, nl, KS, halo_H, pmax)
+        key = (K, nl, KS, halo_H, pmax, self.prefix)
         if key not in self._calls:
             F, NH, M = eng.F, eng.nh, eng.M
             f32, f16, i32, S = jnp.float32, jnp.float16, jnp.int32, jax.ShapeDtypeStruct
@@ -1169,7 +1192,7 @@ class CudaKernels:
         R_ref_s, perm, z_s, elem_s, nbr_skin, cnt_skin, L_ref = vl_state
         outs = (
             S((n, 3), f64), S((n, 3), f64), S((n,), i32), S((n,), i32), S((n,), i32),
-            S((n, int(K_skin)), i32), S((n,), i32), S((3,), f64), S((sc_len,), i32),
+            S((n, int(K_skin)), i32), S((n,), i32), S(L64.shape, f64), S((sc_len,), i32),
         )
         aliases = {4: 1, 5: 2, 6: 3, 7: 4, 8: 5, 9: 6, 10: 7}
         Rs64, R_ref_o, perm_o, z_o, el_o, nbr_o, cnt_o, L_ref_o, _ = jax.ffi.ffi_call(
@@ -1937,7 +1960,7 @@ class CudaKernels:
 
     def pme_spread(self, pos3, w, L, shape, bspline=False):
         n0, n1, n2 = (int(v) for v in shape)
-        box = jnp.stack([jnp.asarray(L[k], jnp.float64) for k in range(3)])
+        box = self._sides(L)
         return jax.ffi.ffi_call(
             f"{self.prefix}_pme_spread", jax.ShapeDtypeStruct((n0 * n1 * n2,), jnp.float32))(
             *_f64(pos3), w.astype(jnp.float32), box,
@@ -1946,7 +1969,7 @@ class CudaKernels:
     def pme_gather(self, at, pot, L, shape, inv_v, bspline=False):
         n0, n1, n2 = (int(v) for v in shape)
         m = at[0].shape[0]
-        box = jnp.stack([jnp.asarray(L[k], jnp.float64) for k in range(3)])
+        box = self._sides(L)
         S = jax.ShapeDtypeStruct
         return jax.ffi.ffi_call(
             f"{self.prefix}_pme_gather", (S((m,), jnp.float32),) * 4)(
@@ -1955,7 +1978,7 @@ class CudaKernels:
 
     def pme_spread2(self, pos3, w1, w2, L, shape, bspline=False):
         n0, n1, n2 = (int(v) for v in shape)
-        box = jnp.stack([jnp.asarray(L[k], jnp.float64) for k in range(3)])
+        box = self._sides(L)
         S = jax.ShapeDtypeStruct
         return jax.ffi.ffi_call(
             f"{self.prefix}_pme_spread2", (S((n0 * n1 * n2,), jnp.float32),) * 2)(
@@ -1965,7 +1988,7 @@ class CudaKernels:
     def pme_spread_slab(self, pos3, w, L, shape, x0, ns, bspline=False):
         n0, n1, n2 = (int(v) for v in shape)
         ns = int(ns)
-        box = jnp.stack([jnp.asarray(L[k], jnp.float64) for k in range(3)])
+        box = self._sides(L)
         x0_arg = jnp.asarray(x0, jnp.int32).reshape(1)
         bs_arg = jnp.asarray(bspline, jnp.int32).reshape(1)
         return jax.ffi.ffi_call(
@@ -1976,7 +1999,7 @@ class CudaKernels:
     def pme_gather2(self, at, pot_a, pot_b, L, shape, inv_v1, inv_v2, swap=False, bspline=False):
         n0, n1, n2 = (int(v) for v in shape)
         m = at[0].shape[0]
-        box = jnp.stack([jnp.asarray(L[k], jnp.float64) for k in range(3)])
+        box = self._sides(L)
         S = jax.ShapeDtypeStruct
         sw = jnp.asarray(swap, jnp.int32).reshape(1)
         return jax.ffi.ffi_call(
@@ -1989,7 +2012,7 @@ class CudaKernels:
     def pme_gather_win(self, at, pot, L, shape, inv_v, x0, ns, B, bspline=False):
         n0, n1, n2 = (int(v) for v in shape)
         m = at[0].shape[0]
-        box = jnp.stack([jnp.asarray(L[k], jnp.float64) for k in range(3)])
+        box = self._sides(L)
         S = jax.ShapeDtypeStruct
         x0_arg = jnp.asarray(x0, jnp.int32).reshape(1)
         out = jax.ffi.ffi_call(
@@ -2005,7 +2028,7 @@ class CudaKernels:
     def pme_gather2_win(self, at, pot_a, pot_b, L, shape, inv_v1, inv_v2, swap, x0, ns, B, bspline=False):
         n0, n1, n2 = (int(v) for v in shape)
         m = at[0].shape[0]
-        box = jnp.stack([jnp.asarray(L[k], jnp.float64) for k in range(3)])
+        box = self._sides(L)
         S = jax.ShapeDtypeStruct
         sw = jnp.asarray(swap, jnp.int32).reshape(1)
         x0_arg = jnp.asarray(x0, jnp.int32).reshape(1)
@@ -2023,7 +2046,7 @@ class CudaKernels:
     def pme_kspace_virial(self, rho_hat, Lk, smearing, shape, y0=0, is_disp=False, xlast=False, bspline=False):
         n0, n1, n2 = (int(v) for v in shape)
         n1s = int(rho_hat.shape[0] if xlast else rho_hat.shape[1])
-        Lk64 = jnp.stack([jnp.asarray(Lk[k], jnp.float64) for k in range(3)])
+        Lk64 = self._box64(Lk)
         sm32 = jnp.asarray(smearing, jnp.float32).reshape(1)
         y0_arg = jnp.asarray(y0, jnp.int32).reshape(1)
         disp_arg = jnp.asarray(is_disp, jnp.int32).reshape(1)
@@ -2039,7 +2062,7 @@ class CudaKernels:
 
     def pme_spread2_batch(self, pos3, w1, w2, L, shape, bspline1=False):
         n0, n1, n2 = (int(v) for v in shape)
-        box = jnp.stack([jnp.asarray(L[k], jnp.float64) for k in range(3)])
+        box = self._sides(L)
         return jax.ffi.ffi_call(
             f"{self.prefix}_pme_spread2_batch", jax.ShapeDtypeStruct((2, n0, n1, n2), jnp.float32))(
             *_f64(pos3), w1.astype(jnp.float32), w2.astype(jnp.float32), box,
@@ -2048,7 +2071,7 @@ class CudaKernels:
     def pme_spread2_slab(self, pos3, w1, w2, L, shape, x0, ns, bspline1=False):
         n0, n1, n2 = (int(v) for v in shape)
         ns = int(ns)
-        box = jnp.stack([jnp.asarray(L[k], jnp.float64) for k in range(3)])
+        box = self._sides(L)
         x0_arg = jnp.asarray(x0, jnp.int32).reshape(1)
         return jax.ffi.ffi_call(
             f"{self.prefix}_pme_spread2_slab", jax.ShapeDtypeStruct((2, ns, n1, n2), jnp.float32))(
@@ -2059,7 +2082,7 @@ class CudaKernels:
     def pme_gather2_batch(self, at, pot2, L, shape, inv_v1, inv_v2, bspline1=False):
         n0, n1, n2 = (int(v) for v in shape)
         m = at[0].shape[0]
-        box = jnp.stack([jnp.asarray(L[k], jnp.float64) for k in range(3)])
+        box = self._sides(L)
         S = jax.ShapeDtypeStruct
         return jax.ffi.ffi_call(
             f"{self.prefix}_pme_gather2_batch", (S((m,), jnp.float32),) * 8)(
@@ -2070,8 +2093,7 @@ class CudaKernels:
     def pme_kspace_virial2(self, rho2_hat, Lk_el, Lk_dp, sm_el, sm_dp, shape, y0=0, xlast=False, bspline1=False):
         n0, n1, n2 = (int(v) for v in shape)
         n1s = int(rho2_hat.shape[1] if xlast else rho2_hat.shape[2])
-        Lk_e = jnp.stack([jnp.asarray(Lk_el[k], jnp.float64) for k in range(3)])
-        Lk_d = jnp.stack([jnp.asarray(Lk_dp[k], jnp.float64) for k in range(3)])
+        Lk_e, Lk_d = self._box64(Lk_el), self._box64(Lk_dp)
         y0_arg = jnp.asarray(y0, jnp.int32).reshape(1)
         S = jax.ShapeDtypeStruct
         out = jax.ffi.ffi_call(

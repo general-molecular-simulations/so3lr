@@ -47,7 +47,7 @@ change.
 | k-space electrostatics | `tests/test_pme.py` |
 | CLI surface | `tests/test_cli*.py` |
 | End-to-end MD | `tests/test_integration.py` |
-| Flash MD engine | `tests/test_flash.py` (GPU tests skip on CPU) |
+| Flash MD engine | `tests/test_flash.py`, tilted cells `tests/test_flash_cells.py` (GPU tests skip on CPU) |
 
 ## Invariants worth knowing before you edit
 
