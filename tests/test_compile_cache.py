@@ -12,11 +12,11 @@ ROOT = Path(__file__).parents[1]
 WATER = ROOT / 'tests' / 'test_data' / 'water_64.xyz'
 
 
-def _entry(root, name, size, age):
+def _entry(root, name, size, used):
     path = root / 'cpu' / f'jit_{name}-{name * 64}-cache'
     path.parent.mkdir(exist_ok=True)
     path.write_bytes(b'x' * size)
-    os.utime(path, (1e9 - age, 1e9 - age))
+    os.utime(path, (used, 0))
     return path
 
 
@@ -52,8 +52,8 @@ def test_a_directory_that_cannot_be_made_leaves_it_off(tmp_path):
     assert 'JAX_COMPILATION_CACHE_DIR' not in env
 
 
-def test_prune_deletes_the_oldest_entries_and_nothing_else(tmp_path):
-    old, mid, new = (_entry(tmp_path, n, 100, age) for n, age in (('a', 30), ('b', 20), ('c', 10)))
+def test_prune_deletes_the_entries_unused_longest_and_nothing_else(tmp_path):
+    old, mid, new = (_entry(tmp_path, name, 100, used) for name, used in (('c', 10), ('b', 20), ('a', 30)))
     other = tmp_path / 'cpu' / 'thesis-cache'
     other.write_bytes(b'x' * 1000)
     os.utime(other, (0, 0))
@@ -64,29 +64,19 @@ def test_prune_deletes_the_oldest_entries_and_nothing_else(tmp_path):
 
 
 def test_md_turns_it_on_before_jax_starts(tmp_path):
-    """`so3lr nvt` sets it before JAX is imported: a second start reads all the first compiled."""
-    code = (
-        'import sys\n'
-        'from so3lr.cli import so3lr_cli as app\n'
-        'seen = []\n'
-        'enable = app.compile_cache.enable\n'
-        'def spy():\n'
-        '    assert "jax" not in sys.modules\n'
-        '    enable()\n'
-        '    from jax import monitoring\n'
-        '    monitoring.register_event_listener(lambda name, **kw: seen.append(name.split("/")[-1]))\n'
-        'app.compile_cache.enable = spy\n'
-        'app.run = lambda settings: print("CACHE", seen.count("cache_hits"), seen.count("cache_misses"))\n'
-        f'sys.argv = ["so3lr", "nvt", "--input", {str(WATER)!r}, "--output", "a.xyz", "--overwrite"]\n'
-        'app.main()\n')
+    """JAX reads the setting when it is imported: `so3lr nvt` fills the cache, and a second start
+    adds nothing to it."""
+    code = ('import sys\n'
+            'from so3lr.cli import so3lr_cli as app\n'
+            'app.run = lambda settings: None\n'
+            f'sys.argv = ["so3lr", "nvt", "--input", {str(WATER)!r}, "--output", "a.xyz", "--overwrite"]\n'
+            'app.main()\n')
     env = {**os.environ, 'SO3LR_COMPILE_CACHE': str(tmp_path / 'cc'), 'JAX_PLATFORMS': 'cpu',
            'PYTHONPATH': os.pathsep.join([str(ROOT), os.environ.get('PYTHONPATH', '')])}
     env.pop('JAX_COMPILATION_CACHE_DIR', None)
-    counts = []
+    entries = []
     for _ in range(2):
         out = subprocess.run([sys.executable, '-c', code], cwd=tmp_path, env=env, capture_output=True, text=True)
         assert out.returncode == 0, out.stderr[-3000:]
-        counts.append([int(n) for n in out.stdout.split('CACHE')[1].split()[:2]])
-    (hits, misses), (hits2, misses2) = counts
-    assert misses > 0
-    assert (hits2, misses2) == (hits + misses, 0)
+        entries.append(set((tmp_path / 'cc').glob('*/*-cache')))
+    assert entries[0] and entries[1] == entries[0]

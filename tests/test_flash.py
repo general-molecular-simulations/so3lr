@@ -2015,7 +2015,7 @@ def test_cuda_fast_tiles_smem_budget(monkeypatch, limits, var, expect_fit, expec
         assert f"-DBWD_DU16={want_du16}" in flags["bwd"][1]
     assert f"-DSMEM={t['bwd'].smem}" in flags["bwd"][1]
     assert f"-DSMEM={t['fwd'].smem}" in flags["fwd"][1]
-    assert f"-DPOST_F={var[0]}" in flags["post"][1]      # the kernels of this width alone
+    assert f"-DVF={var[0]}" in flags["post"][1]      # the kernels of this width alone
 
 
 def test_cuda_build_preserves_umask_mode(tmp_path, monkeypatch):

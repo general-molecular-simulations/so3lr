@@ -98,7 +98,7 @@ def kernel_flags(variant, precision=None, qk16=None):
         bwd_f = vf + tf["bwd"].flags() + ["-DPREC=3", "-DWST_FMT=1"] + pack_f + bwd_extra + extra
     return {
         "geom": ("geom.cu", extra),
-        "post": ("post.cu", [f"-DPOST_F={variant[0]}"] + extra),
+        "post": ("post.cu", [f"-DVF={variant[0]}"] + extra),
         "fwd": ("attn_pair7.cu", fwd_f),
         "bwd": ("attn_bwd7.cu", bwd_f),
         "lr": ("lr.cu", ["--use_fast_math"] + extra),
@@ -397,17 +397,18 @@ def _load(specs):
     if why:
         raise RuntimeError(f"Flash CUDA kernels: {why}")
     nvcc, sm = nvcc_path(), arch()
+    gpu = target(sm)
     root = os.environ.get("SO3LR_CUDA_CACHE", os.path.expanduser("~/.cache/so3lr/flash_cuda"))
     os.makedirs(root, exist_ok=True)
     headers = sorted(glob.glob(os.path.join(HERE, "*.cuh")))
     outs = {}
     for name, (src, flags) in specs.items():
-        flags = target(sm) + flags
+        flags = gpu + flags
         h = hashlib.sha256()
         for path in [os.path.join(HERE, src)] + headers:
             with open(path, "rb") as f:
                 h.update(f.read())
-        h.update((" ".join(flags) + nvcc_version(nvcc) + sm + jax.__version__).encode())
+        h.update((" ".join(flags) + nvcc_version(nvcc) + jax.__version__).encode())
         outs[name] = (os.path.join(root, f"lib_{name}_{h.hexdigest()[:16]}.so"), src, flags)
     if not all(os.path.isfile(out) for out, _, _ in outs.values()):
         import fcntl
