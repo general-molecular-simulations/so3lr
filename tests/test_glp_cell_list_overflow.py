@@ -44,6 +44,13 @@ def _on_cpu():
         yield
 
 
+@pytest.fixture
+def always_cell_list(monkeypatch):
+    """glp's cell list wherever it is complete, also where comparing all pairs is cheaper: boxes
+    small enough for a test mostly are."""
+    monkeypatch.setattr(ase_calculator, 'ALL_PAIRS_ATOMS', 0)
+
+
 def squeeze(atoms, n_waters, fraction=0.75):
     """Pull the n_waters molecules nearest to water 0 towards it (molecules kept whole)."""
     b = atoms.copy()
@@ -80,7 +87,7 @@ def exact_pairs(atoms, cutoff):
 
 
 @pytest.mark.parametrize('side, new_side', [(10.0, 10.8), (10.8, 10.0), (7.0, 6.4), (6.4, 7.0)])
-def test_new_cell_around_unmoved_atoms_updates_the_list(side, new_side):
+def test_new_cell_around_unmoved_atoms_updates_the_list(always_cell_list, side, new_side):
     """With a cell list (over 7.5 A) and without: the pairs across the boundary change although no
     atom moves, and glp's update looks at the atoms' movement alone."""
     atoms = Atoms('H120', positions=np.random.default_rng(0).random((120, 3)) * min(side, new_side),
@@ -104,10 +111,9 @@ def test_failed_allocation_is_not_reused():
             glp_pairs(calc, atoms)
 
 
-def test_overfilled_cell_is_reallocated():
+def test_overfilled_cell_is_reallocated(always_cell_list):
     box = _water_box()
     calc = glp_calculator()
-    calc.lr_cutoff = 3.3                           # 27 cells: glp needs no more cells than atoms
     glp_pairs(calc, box)                           # allocated on the original box
     allocated = calc.spatial_partitioning
 
@@ -118,11 +124,11 @@ def test_overfilled_cell_is_reallocated():
     sr, lr = glp_pairs(calc, squeezed)
     assert calc.spatial_partitioning is not allocated, 'the over-full cell list was not reallocated'
     assert sr == exact_pairs(squeezed, CUTOFF)
-    assert lr == exact_pairs(squeezed, 3.3)
+    assert lr == exact_pairs(squeezed, LR_CUTOFF)
 
 
 @pytest.mark.parametrize('sides', [(10.0, 10.0, 10.0), (7.0, 7.0, 10.0), None])
-def test_more_long_range_pairs_than_allocated(sides):
+def test_more_long_range_pairs_than_allocated(always_cell_list, sides):
     """Two clusters come within the long-range cutoff but not the short one: glp drops the new
     pairs without setting its overflow flag."""
     cluster = np.random.default_rng(0).random((10, 3)) * 0.3
@@ -138,21 +144,63 @@ def test_more_long_range_pairs_than_allocated(sides):
 
 
 @pytest.mark.parametrize('sides', [(10.0, 10.0, 10.0), (7.6, 10.0, 12.6)])
-def test_atoms_in_other_images_and_boxes_of_more_cells_than_atoms(sides):
+@pytest.mark.parametrize('n', [120, 5])
+def test_atoms_in_other_images_and_boxes_of_more_cells_than_atoms(always_cell_list, sides, n):
     """An unwrapped trajectory, and a molecule in a large box."""
     rng = np.random.default_rng(0)
-    for n in (120, 5):
-        atoms = Atoms(f'H{n}', positions=(rng.random((n, 3)) + rng.integers(-2, 3, (n, 3))) * sides,
-                      cell=np.diag(sides), pbc=True)
-        calc = glp_calculator()
+    atoms = Atoms(f'H{n}', positions=(rng.random((n, 3)) + rng.integers(-2, 3, (n, 3))) * sides,
+                  cell=np.diag(sides), pbc=True)
+    calc = glp_calculator()
+    sr, lr = glp_pairs(calc, atoms)
+    assert calc.neighbors.cell_list is not None
+    assert sr == exact_pairs(atoms, CUTOFF)
+    assert lr == exact_pairs(atoms, LR_CUTOFF)
+
+
+# A cluster in the middle of 3 x 3 x 3 or 3 x 3 x 4 cells of 3 A: rounding gave glp's estimate of the
+# atoms in a cell two cells along x, whose border cut the cluster in half.
+@pytest.mark.parametrize('sides', [(9.875, 9.875, 9.875), (9.875, 10.625, 13.375)])
+@pytest.mark.parametrize('cell_list', [True, False])
+def test_cluster_in_a_large_box(monkeypatch, sides, cell_list):
+    """On allocation, and on the re-allocation when a gas in the box has collapsed."""
+    if cell_list:
+        monkeypatch.setattr(ase_calculator, 'ALL_PAIRS_ATOMS', 0)
+    rng = np.random.default_rng(0)
+    gas = Atoms('H120', positions=rng.random((120, 3)) * sides, cell=sides, pbc=True)
+    cluster = Atoms('H120', positions=(rng.random((120, 3)) - 0.5) * 2.5 + np.array(sides) / 2, cell=sides, pbc=True)
+    calc = glp_calculator()
+    calc.lr_cutoff = 3.0
+    for atoms in (cluster, gas, cluster):
         sr, lr = glp_pairs(calc, atoms)
-        assert (calc.neighbors.cell_list is not None) is (n == 120)
+        assert (calc.neighbors.cell_list is not None) is cell_list
         assert sr == exact_pairs(atoms, CUTOFF)
-        assert lr == exact_pairs(atoms, LR_CUTOFF)
+        assert lr == exact_pairs(atoms, 3.0)
+
+
+def test_cell_list_only_where_it_checks_fewer_pairs():
+    """In 5 x 5 x 5 cells evenly filled, but neither in 3 x 3 x 4 nor with the atoms in one corner."""
+    rng = np.random.default_rng(0)
+    for sides, filled, expected in (((12.6,) * 3, 1.0, True), ((7.6, 7.6, 10.0), 1.0, False), ((12.6,) * 3, 0.2, False)):
+        atoms = Atoms('H600', positions=rng.random((600, 3)) * sides * np.array(filled), cell=sides, pbc=True)
+        calc = glp_calculator()
+        glp_pairs(calc, atoms)
+        assert (calc.neighbors.cell_list is not None) is expected
+
+
+def test_cell_list_beyond_int32(always_cell_list):
+    """A dense cluster in a larger box: each of the 3 x 5 x 5 cells has room for all of it, and glp's
+    table of neighbours, 75 x 27 x 1,125^2 places, cannot be indexed. Every neighbour became atom 0."""
+    sides = np.array([9.2, 12.6, 12.6])
+    rng = np.random.default_rng(0)
+    atoms = Atoms('H900', positions=rng.random((900, 3)) + sides / 2 - 0.5, cell=sides, pbc=True)
+    calc = glp_calculator()
+    calc.neighbor_backend, calc._large_box_reported = 'auto', False
+    assert calc._use_exact(atoms)
+    assert glp_pairs(calc, atoms)[1] == exact_pairs(atoms, LR_CUTOFF)
 
 
 @pytest.mark.parametrize('c', [8.3, 12.6])
-def test_skewed_cells(c):
+def test_skewed_cells(always_cell_list, c):
     """neighbor_backend='glp' in hexagonal cells: glp's cell list would lose pairs across the 120
     degrees, and in one narrower than two cutoffs glp only notices when the diagonal is too."""
     rng = np.random.default_rng(0)
@@ -174,12 +222,12 @@ def test_skewed_cells(c):
     ((7.0, 10.0, 7.0), False),       # 2 x 4 x 2: glp would use its cell list all the same
     ((10.0, 10.0, 7.5 + 1e-7), False),   # three cutoffs: whether glp counts 3 or 2 is up to rounding
 ])
-def test_every_pair_is_listed_whatever_the_box_shape(sides, complete):
+def test_every_pair_is_listed_whatever_the_box_shape(always_cell_list, sides, complete):
     """On allocation and after an update; glp's own cell list misses pairs, or with two cells
     along an axis lists them twice."""
     rng = np.random.default_rng(0)
     atoms = Atoms('H120', positions=rng.random((120, 3)) * sides, cell=np.diag(sides), pbc=True)
-    assert cell_list_is_complete(atoms.get_cell(), len(atoms), CUTOFF, LR_CUTOFF) is complete
+    assert cell_list_is_complete(np.diag(sides), CUTOFF, LR_CUTOFF) is complete
     calc = glp_calculator()
     for step in range(2):
         sr, lr = glp_pairs(calc, atoms)
@@ -190,18 +238,22 @@ def test_every_pair_is_listed_whatever_the_box_shape(sides, complete):
 
 
 def test_large_boxes_do_not_compare_all_pairs(monkeypatch, caplog):
-    """'auto' takes the exact list above ALL_PAIRS_ATOMS, unless the cell list is complete."""
+    """'auto' takes the exact list above ALL_PAIRS_ATOMS, unless the cell list is complete:
+    then glp uses that, also where all pairs would be fewer."""
     calc = glp_calculator()
     calc.neighbor_backend, calc._large_box_reported = 'auto', False
-    narrow, wide = (Atoms('H60', positions=np.zeros((60, 3)), cell=np.diag(s), pbc=True)
+    rng = np.random.default_rng(0)
+    narrow, wide = (Atoms('H500', positions=rng.random((500, 3)) * s, cell=np.diag(s), pbc=True)
                     for s in ((7.0, 7.0, 10.0), (10.0, 10.0, 7.6)))
     assert not calc._use_exact(narrow)
-    monkeypatch.setattr(ase_calculator, 'ALL_PAIRS_ATOMS', 59)
+    monkeypatch.setattr(ase_calculator, 'ALL_PAIRS_ATOMS', 499)
     assert not calc._use_exact(wide)
+    assert glp_pairs(calc, wide)[1] == exact_pairs(wide, LR_CUTOFF)
+    assert calc.neighbors.cell_list is not None
     with caplog.at_level('INFO', logger=ase_calculator.logger.name):
         assert calc._use_exact(narrow) and calc._use_exact(narrow)
     assert len(caplog.records) == 1
 
-    monkeypatch.setattr(ase_calculator, 'MAX_ALL_PAIRS_ATOMS', 59)
+    monkeypatch.setattr(ase_calculator, 'MAX_ALL_PAIRS_ATOMS', 499)
     with pytest.raises(ValueError, match="neighbor_backend='exact'"):
         glp_pairs(glp_calculator(), narrow)

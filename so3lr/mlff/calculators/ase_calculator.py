@@ -8,7 +8,6 @@ from functools import partial
 from typing import Optional, Sequence
 
 from ase.calculators.calculator import Calculator
-from ase.geometry import wrap_positions
 
 from so3lr.graph import Graph as So3lrGraph
 from so3lr.mlff.calculators import exact_neighbors
@@ -26,7 +25,7 @@ import glp.neighborlist
 from glp.calculators.utils import get_strain, strain_system
 from glp import System
 from glp.graph import system_to_graph
-from glp.neighborlist import quadratic_neighbor_list
+from glp.neighborlist import cast, cell_dimensions, inv33, quadratic_neighbor_list
 
 SpatialPartitioning = namedtuple(
     "SpatialPartitioning",
@@ -568,9 +567,6 @@ class AseCalculatorSparse(Calculator):
                 self.neighbors, self._glp_cell = neighbors, cell
                 return neighbors
             logger.info('Re-allocating neighbours.')
-        # glp sizes its cells by the atoms in each, without wrapping atoms from other images.
-        if cell is not None:
-            R = wrap_positions(R, cell.T).astype(R.dtype)
         neighbors, spatial_partitioning = neighbor_list(
             positions=jnp.asarray(R),
             cell=cell,
@@ -609,8 +605,8 @@ class AseCalculatorSparse(Calculator):
         cell = np.array(atoms.get_cell())
         if exact_neighbors.needs_exact(cell, self.cutoff, self._long_range_cutoff(), self.skin):
             return True
-        if len(atoms) <= ALL_PAIRS_ATOMS or cell_list_is_complete(
-                cell, len(atoms), self.cutoff, self.lr_cutoff, self.skin):
+        if len(atoms) <= ALL_PAIRS_ATOMS or cell_list_is_better(
+                atoms.positions, cell, self.cutoff, self.lr_cutoff, self.skin, self.buffer_size_multiplier):
             return False
         if not self._large_box_reported:
             logger.info("%d atoms in a box glp's cell list does not fit: using the exact neighbour list, "
@@ -664,17 +660,44 @@ def _cell_numbers(cells_per_side):
     return jnp.array([n_y * n_z, n_z, 1], dtype=jnp.int32)
 
 
-# To go once the pinned glp numbers its cells this way.
+def _cell_capacity(positions, cell, cell_size, buffer_size_multiplier):
+    """Room in each of glp's cells: for the atoms of the fullest, binned as glp does, and a margin.
+    glp's own estimate counts them in other cells: rounding can leave it one fewer along an axis,
+    which splits a cluster in the middle of the box and gives too little room, or elsewhere more
+    than twice too much. It also miscounts atoms from other images."""
+    cells_per_side = jnp.rint(jnp.diag(cell) / jnp.diag(cell_size)).astype(jnp.int32)
+    cells = jnp.floor(jnp.dot(positions, inv33(cell_size).T)).astype(jnp.int32) % cells_per_side
+    atoms_in_cell = np.unique(np.asarray(cells @ _cell_numbers(cells_per_side)), return_counts=True)[1]
+    return jnp.int32(int(atoms_in_cell.max() * buffer_size_multiplier))
+
+
+# To go once the pinned glp numbers its cells and counts their atoms this way.
 glp.neighborlist.compute_hash_constants = _cell_numbers
+glp.neighborlist.estimate_cell_capacity = _cell_capacity
 
 
-def cell_list_is_complete(cell, n_atoms, cutoff, lr_cutoff, skin=0.):
+def cell_list_is_complete(cell, cutoff, lr_cutoff, skin=0.):
     """Whether glp's cell list finds every pair once: in a skewed cell it loses pairs, with fewer
-    than three cells along an axis it counts them twice, with more cells than atoms it leaves atoms out."""
-    cells_per_side = cell_heights(cell) / (max(cutoff, lr_cutoff) + skin)
+    than three cells along an axis it counts them twice."""
+    cells_per_side = np.diag(cell) / (max(cutoff, lr_cutoff) + skin)
     # A little over 3: glp counts in float32, which can put two cells in a side of three cutoffs.
-    return exact_neighbors.is_orthorhombic(cell) and bool(
-        cells_per_side.min() > 3 + 1e-5 and np.prod(cells_per_side) <= n_atoms)
+    return exact_neighbors.is_orthorhombic(cell) and bool(cells_per_side.min() > 3 + 1e-5)
+
+
+def cell_list_is_better(positions, cell, cutoff, lr_cutoff, skin, buffer_size_multiplier):
+    """Whether glp should use its cell list rather than compare all pairs, which cost the same time per
+    pair. The cell list checks 27 cells of ``capacity`` places for every atom, against N, and every
+    place in the box costs about a sixteenth of an atom more, in memory: at even density it is cheaper
+    from about 45 cells. Above ALL_PAIRS_ATOMS it is used wherever it works."""
+    if not cell_list_is_complete(cell, cutoff, lr_cutoff, skin):
+        return False
+    _, cell_size, cells_per_side, _ = cell_dimensions(cell, cast(max(cutoff, lr_cutoff)) + cast(skin))
+    capacity = int(_cell_capacity(positions, cell, cell_size, buffer_size_multiplier))
+    n_atoms, places = len(positions), capacity * np.prod(np.asarray(cells_per_side, float))
+    # Beyond int32 glp's table of neighbours stays empty: every neighbour would silently be atom 0.
+    if 27 * capacity * max(n_atoms, places) >= 2 ** 31:
+        return False
+    return n_atoms > ALL_PAIRS_ATOMS or bool(27 * capacity * (n_atoms + places / 16) < n_atoms ** 2)
 
 
 def neighbor_list(
@@ -700,8 +723,8 @@ def neighbor_list(
     Returns:
 
     """
-    use_cell_list = cell is not None and cell_list_is_complete(
-        cell, len(positions), cutoff, lr_cutoff, skin)
+    use_cell_list = cell is not None and cell_list_is_better(
+        positions, cell, cutoff, lr_cutoff, skin, buffer_size_multiplier)
     if not use_cell_list and len(positions) > MAX_ALL_PAIRS_ATOMS:
         raise ValueError(
             f"glp's neighbour list would compare all pairs of {len(positions)} atoms, more than the "
