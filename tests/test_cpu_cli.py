@@ -459,9 +459,10 @@ def test_so3lr_many_maps_its_options(tmp_path, monkeypatch):
     monkeypatch.setattr(many, "run_files", lambda paths, out, **kw: seen.append((paths, out, kw)))
     result = CliRunner().invoke(so3lr_cli.cli, ["many", str(tmp_path / "in.extxyz"), "--out", str(tmp_path / "o"),
                                                 "--opt-only", "--cores-per-worker", "2", "--workers", "3",
-                                                "--model", "so3lr-tauri-s", "--fmax", "0.02"])
+                                                "--model", "so3lr-tauri-s", "--fmax", "0.02", "--overwrite"])
     assert result.exit_code == 0, (result.output, result.exception)
     paths, out, kw = seen[0]
+    assert kw["overwrite"] is True
     assert list(paths) == [str(tmp_path / "in.extxyz")] and out == str(tmp_path / "o")
     assert (kw["cores_per_worker"], kw["workers"], kw["model"]) == (2, 3, "so3lr-tauri-s")
     assert kw["opt"] == dict(many.OPT, fmax=0.02) and kw["md"] == dict(many.MD, steps=0), kw

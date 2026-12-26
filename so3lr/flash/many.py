@@ -8,7 +8,7 @@ over the node's cores as pinned worker processes of one core each (k cores each 
     python -m so3lr.flash.many molecules.extxyz --out out [--model so3lr-tauri-m]
         [--cores-per-worker auto|k] [--workers N] [--fmax 0.05] [--opt-steps 500]
         [--md-steps 1000] [--dt 0.5] [--temperature 300] [--friction 0.01] [--precision mixed]
-        [--lr-cutoff 100]
+        [--lr-cutoff 100] [--overwrite]
     so3lr many molecules.extxyz --out out [...]       # the same, from the so3lr command line
 
 structures: ASE Atoms in free space (no cell, pbc False), their charge and multiplicity from
@@ -18,9 +18,10 @@ velocity Verlet with friction 0). Outputs: ``<out>/opt/<i>_<name>.extxyz`` (the 
 structure, its energy and forces), ``<out>/md/<i>_<name>.extxyz`` (MD frames every traj_every steps
 and the last one, with velocities), a line of ``<out>/results.jsonl`` per structure as it finishes
 (energies, steps, timings), ``<out>/summary.json`` at the end (throughput: structures an hour, MD
-steps a second) and ``<out>/logs/``, each worker's log. A structure that fails is reported in
-results.jsonl and makes the command exit 1; so is one with constraints (fixed atoms) or masses of its
-own, which many does not run.
+steps a second) and ``<out>/logs/``, each worker's log. An earlier run's results there are only
+replaced with overwrite. A structure that fails (its MD diverged, its worker died: another takes the
+rest) is reported in results.jsonl and makes the command exit 1; so is one with constraints (fixed
+atoms) or masses of its own, which many does not run.
 
 Workers: by default one per physical core, each pinned to its core and running one single-threaded
 engine; the cores are dealt out round-robin over the sockets and their L3 caches. Why: a small
@@ -53,7 +54,9 @@ from __future__ import annotations
 
 # no numpy, jax or so3lr.flash.cpu at module level: a worker sets its CPUs (_pin) before any
 # library starts threads, and imports them after
+import contextlib
 import gc
+import glob
 import json
 import math
 import os
@@ -540,6 +543,40 @@ def _share_dir():
         return None
 
 
+@contextlib.contextmanager
+def _owned(procs, share):
+    """The workers' shared tables' directory (None without share); at the end, also by an error, Ctrl-C
+    or a scheduler's SIGTERM, it is removed and the workers in procs still running are stopped."""
+    from so3lr.cli.terminal import termination_signals
+    with termination_signals():
+        tables = None
+        try:
+            tables = _share_dir() if share else None
+            yield tables and tables.name
+        finally:
+            for p in procs.values():
+                if p.poll() is None:
+                    p.kill()
+                p.wait()
+            if tables:
+                tables.cleanup()
+
+
+def _clear(out, overwrite):
+    """Removes an earlier run's files from out; FileExistsError where there is one and not overwrite."""
+    rows = os.path.join(out, "results.jsonl")
+    if not os.path.exists(rows):
+        return
+    if not overwrite:
+        raise FileExistsError(f"Results already exist: {rows}. Refusing to overwrite. Pass --overwrite to replace "
+                              f"them, or choose a different --out.")
+    number = "[0-9]" * 5 + "*_*.extxyz"
+    for name in ("results.jsonl", "summary.json", os.path.join("opt", number), os.path.join("md", number),
+                 os.path.join("logs", "worker_*.log")):
+        for path in glob.glob(os.path.join(glob.escape(out), name)):
+            os.remove(path)
+
+
 def _worker_env(k, cpus, compile_cache, hoist_constants=True, share=None):
     """A worker's environment: its threads, malloc, JAX's platform, flags and caches; share: the
     directory of the read-only tables its kernels share with the other workers (_share_dir)."""
@@ -582,20 +619,21 @@ def default_compile_cache():
 
 def run_many(structures, out, *, model=None, opt=None, md=None, cores_per_worker="auto", workers=None, smt=False,
              precision="mixed", lr_cutoff=100.0, dispersion_damping=2.0, kernels="cpp", compile_cache="auto",
-             hoist_constants=True, wait_all=False, log=print):
+             hoist_constants=True, wait_all=False, overwrite=False, log=print):
     """Optimise and then run MD on each of ``structures`` (ASE Atoms, free space), spread over
     worker processes of ``cores_per_worker`` cores each (auto: auto_cores_per_worker, one unless
     there are fewer structures than cores; ``worker_cpus``: all of this process's cores by default;
     smt: two workers a core); results under ``out`` (module docstring). opt: optimizer (an
     ase.optimize name, default LBFGS: _optimizer), fmax (eV/A), steps; md: steps, dt (fs),
     temperature (K), friction (1/fs; 0: velocity Verlet), traj_every, seed (+ the structure's
-    index); values no run can use, and a model the engine does not implement, raise ValueError before any
-    worker starts. precision: mixed (float32 model, float64 positions and sums), float32 or float64;
-    lr_cutoff: the long range's in A (100: so3lr's gas-phase default); compile_cache: JAX's persistent
-    cache directory (auto: default_compile_cache(); None: off); hoist_constants: the workers' compiled
-    programs take the engine's arrays as arguments (_worker_env); wait_all: no structure given out
-    before every worker has started (for timings: all of them then run at once). Returns the result
-    dicts in the structures' order (failed ones: {index, error})."""
+    index); values no run can use, a model the engine does not implement and, without overwrite, a
+    folder out with an earlier run's results raise before any worker starts. precision: mixed
+    (float32 model, float64 positions and sums), float32 or float64; lr_cutoff: the long range's in A
+    (100: so3lr's gas-phase default); compile_cache: JAX's persistent cache directory (auto:
+    default_compile_cache(); None: off); hoist_constants: the workers' compiled programs take the
+    engine's arrays as arguments (_worker_env); wait_all: no structure given out before every worker
+    has started (for timings: all of them then run at once). Returns the result dicts in the
+    structures' order (failed ones: {index, error})."""
     structures = list(structures)
     for i, a in enumerate(structures):
         if a.pbc.any():
@@ -615,6 +653,7 @@ def run_many(structures, out, *, model=None, opt=None, md=None, cores_per_worker
         raise ValueError("run_many: no CPUs for the workers")
     k = max(1, int(cores_per_worker))
     cache = default_compile_cache() if compile_cache == "auto" else compile_cache
+    _clear(out, overwrite)
     os.makedirs(os.path.join(out, "logs"), exist_ok=True)
     settings = dict(model=model, precision=precision, lr_cutoff=float(lr_cutoff),
                     dispersion_damping=float(dispersion_damping), kernels=kernels, out=os.path.abspath(out),
@@ -639,25 +678,31 @@ def run_many(structures, out, *, model=None, opt=None, md=None, cores_per_worker
     queue = TaskQueue([(i, comp, shp, len(structures[i])) for i, (_, comp, shp) in tasks.items()])
     groups = groups[:len(tasks)]
     taskset = shutil.which("taskset")
-    share = _share_dir() if len(groups) > 1 else None
     from multiprocessing.connection import Connection, wait
     t0 = time.perf_counter()
-    procs, conns, state = {}, {}, {}
-    for wid, cpus in enumerate(groups):
+    procs, conns, state, live, waiting = {}, {}, {}, set(), []
+
+    def send(c, msg):
+        try:
+            c.send(msg)
+        except OSError:                     # the worker has died: wait(live) says so next
+            pass
+
+    def start(wid, share):
+        """Worker wid on its CPUs (groups): the first one, or a new one after it has died."""
         a, b = socket.socketpair()
         cmd = [sys.executable, "-m", "so3lr.flash.many", "--worker", str(b.fileno()), str(wid)]
         if taskset:
-            cmd = [taskset, "-c", ",".join(str(c) for c in cpus)] + cmd
-        logf = open(os.path.join(out, "logs", f"worker_{wid:03d}.log"), "w")
-        procs[wid] = subprocess.Popen(cmd, env=_worker_env(k, cpus, cache, hoist_constants, share and share.name),
-                                      stdout=logf, stderr=subprocess.STDOUT, pass_fds=(b.fileno(),), close_fds=True)
-        logf.close()
+            cmd = [taskset, "-c", ",".join(str(c) for c in groups[wid])] + cmd
+        with open(os.path.join(out, "logs", f"worker_{wid:03d}.log"), "a" if wid in procs else "w") as logf:
+            procs[wid] = subprocess.Popen(cmd, env=_worker_env(k, groups[wid], cache, hoist_constants, share),
+                                          stdout=logf, stderr=subprocess.STDOUT, pass_fds=(b.fileno(),), close_fds=True)
         b.close()
         c = Connection(a.detach())
-        c.send(settings)
         conns[c] = wid
-        state[wid] = dict(cpus=cpus, task=None, comp=None, shape=None)
-    live, waiting = set(conns), []
+        state[wid] = dict(task=None, comp=None, shape=None, started=time.perf_counter())
+        live.add(c)
+        send(c, settings)
 
     def give(c):
         """The next structure to the worker at c, or its stop."""
@@ -666,49 +711,54 @@ def run_many(structures, out, *, model=None, opt=None, md=None, cores_per_worker
         busy = {other["comp"] for w, other in state.items() if w != wid and other["task"] is not None}
         i = queue.next(st["comp"], st["shape"], busy)
         if i is None:
-            c.send(("stop",))
+            send(c, ("stop",))
             st["task"] = None
             live.discard(c)
             return
         a, (info, comp, shp) = structures[i], tasks[i]
         st.update(task=i, comp=comp, shape=shp, t=time.perf_counter() - t0)
-        c.send(("task", i, dict(numbers=[int(z) for z in a.numbers], positions=a.positions.tolist(), info=info)))
+        send(c, ("task", i, dict(numbers=[int(z) for z in a.numbers], positions=a.positions.tolist(), info=info)))
 
-    while live:
-        for c in wait(live):
-            wid = conns[c]
-            try:
-                msg = c.recv()
-            except (EOFError, OSError):
-                live.discard(c)
-                ready.pop(wid, None)
-                i = state[wid]["task"]
-                code = procs[wid].wait()
-                if i is not None:
-                    record(i, dict(index=i, worker=wid, error=f"worker {wid} exited ({code}): see logs/"))
-                log(f"many: worker {wid} exited ({code})")
-            else:
-                if msg[0] == "ready":
-                    ready[wid] = dict(msg[2], at=time.perf_counter() - t0)
-                    waiting.append(c)
+    with _owned(procs, share=len(groups) > 1) as share:
+        for wid in range(len(groups)):
+            start(wid, share)
+        while live:
+            for c in wait(live):
+                wid = conns[c]
+                try:
+                    msg = c.recv()
+                except (EOFError, OSError):
+                    live.discard(c)
+                    if c in waiting:
+                        waiting.remove(c)
+                    ready.pop(wid, None)
+                    i = state[wid]["task"]
+                    code = procs[wid].wait()
+                    log(f"many: worker {wid} exited ({code})")
+                    if i is not None:       # not tried again; the others go to a new worker
+                        record(i, dict(index=i, worker=wid, error=f"worker {wid} exited ({code}): see logs/"))
+                        if len(queue):
+                            start(wid, share)
                 else:
-                    kind, i, r = msg
-                    r.update(t_given=state[wid]["t"], t_done=time.perf_counter() - t0)
-                    record(i, r)
-                    if kind == "fail":
-                        log(f"many: structure {i} failed on worker {wid}:\n{r['error']}")
-                    give(c)
-            if not wait_all or len(ready) >= len(live):         # wait_all: every worker alive has started
-                for w in waiting:
-                    give(w)
-                waiting.clear()
-    for wid, p in procs.items():
-        try:
-            p.wait(timeout=60)
-        except subprocess.TimeoutExpired:
-            p.kill()
-    if share:
-        share.cleanup()
+                    if msg[0] == "ready":
+                        ready[wid] = dict(msg[2], at=time.perf_counter() - state[wid]["started"])
+                        waiting.append(c)
+                    else:
+                        kind, i, r = msg
+                        r.update(t_given=state[wid]["t"], t_done=time.perf_counter() - t0)
+                        record(i, r)
+                        if kind == "fail":
+                            log(f"many: structure {i} failed on worker {wid}:\n{r['error']}")
+                        give(c)
+                if not wait_all or len(ready) >= len(live):     # wait_all: every worker alive has started
+                    for w in waiting:
+                        give(w)
+                    waiting.clear()
+        while (i := queue.next()) is not None:
+            record(i, dict(index=i, error="not run: every worker exited at its start: see logs/"))
+        for p in procs.values():
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                p.wait(timeout=60)
     jsonl.close()
     wall = time.perf_counter() - t0
     done = [r for r in results.values() if "error" not in r]
@@ -730,7 +780,7 @@ def run_many(structures, out, *, model=None, opt=None, md=None, cores_per_worker
     log(f"many: {len(done)}/{len(structures)} structures in {wall:.1f} s ({work:.1f} s from the first given out) "
         f"on {len(groups)} workers x {k} cores: {summary['structures_per_hour'] or 0:.0f} an hour, "
         f"{summary['md_steps_per_s'] or 0:.0f} MD steps/s, {summary['converged']}/{len(done)} optimisations converged")
-    return [results.get(i, dict(index=i, error="not run")) for i in range(len(structures))]
+    return [results[i] for i in range(len(structures))]
 
 
 def run_files(paths, out, *, limit=None, **kwargs):
@@ -769,6 +819,7 @@ def main(argv=None):
     p.add_argument("--lr-cutoff", type=float, default=100.0)
     p.add_argument("--compile-cache", default="auto", help="directory, auto (node-local) or none")
     p.add_argument("--limit", type=int, default=None, help="the first this many structures only")
+    p.add_argument("--overwrite", action="store_true", help="replace an earlier run's results in --out")
     p.add_argument("--wait-all", action="store_true", help="start the work once every worker has started (timings)")
     p.add_argument("--no-hoist-constants", action="store_true", help="the engine's arrays as constants of its programs")
     a = p.parse_args(argv)
@@ -779,7 +830,7 @@ def main(argv=None):
                       traj_every=a.traj_every, seed=a.seed),
               precision=a.precision, lr_cutoff=a.lr_cutoff,
               compile_cache=None if a.compile_cache == "none" else a.compile_cache, wait_all=a.wait_all,
-              hoist_constants=not a.no_hoist_constants)
+              hoist_constants=not a.no_hoist_constants, overwrite=a.overwrite)
 
 
 if __name__ == "__main__":

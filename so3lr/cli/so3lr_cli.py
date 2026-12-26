@@ -1752,14 +1752,16 @@ def nve_md(**kwargs) -> None:
 @click.option('--compile-cache', default='auto',
               help='JAX compilation cache shared by the workers: a directory, auto (node-local) or none. [default: auto]')
 @click.option('--limit', type=click.IntRange(min=1), default=None, help='The first this many molecules only.')
+@click.option('--overwrite/--no-overwrite', 'overwrite', default=False,
+              help="Replace an earlier run's results in --out. [default: refuse]")
 @click.option('--help', '-h', is_flag=True, help='Show command help.')
 def many_command(inputs, out, model_path, precision, lr_cutoff, cores_per_worker, workers, smt, optimizer, fmax,
                  opt_steps, md_steps, opt_only, dt, temperature, friction, traj_every, seed, compile_cache, limit,
-                 help) -> None:
+                 overwrite, help) -> None:
     """Optimize and then run MD on each of many molecules on the CPU engine, spread over worker
     processes pinned to one core each (more for large molecules), every frame of every input
-    file. Molecules in free space only; charge and multiplicity from each structure's info
-    (as for So3lrCalculator). Exits 1 if any molecule failed (results.jsonl says why).
+    file. Molecules in free space only, without fixed atoms; charge and multiplicity from each
+    structure's info (as for So3lrCalculator). Exits 1 if any molecule failed (results.jsonl says why).
 
     \b
     so3lr many mols.extxyz --out results
@@ -1777,7 +1779,7 @@ def many_command(inputs, out, model_path, precision, lr_cutoff, cores_per_worker
                        md=dict(steps=0 if opt_only else md_steps, dt=dt, temperature=temperature, friction=friction,
                                traj_every=traj_every, seed=seed),
                        precision=precision, lr_cutoff=lr_cutoff,
-                       compile_cache=None if compile_cache == 'none' else compile_cache)
+                       compile_cache=None if compile_cache == 'none' else compile_cache, overwrite=overwrite)
     except (OSError, ValueError) as exc:        # refused before any worker started: one line, no traceback
         raise click.ClickException(str(exc)) from exc
 

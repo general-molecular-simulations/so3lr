@@ -1,12 +1,15 @@
 """so3lr.flash.many: the workers' CPU sets, the order structures are given out in, the MD
 integrator, a whole run (two pinned worker processes, through the script's entry point)
 against the same work done in this process, a failing one through `so3lr many`, and what a run
-refuses: structures, settings and models it cannot run."""
+refuses or survives: structures and settings it cannot run, workers that die, a SIGTERM."""
 import glob
 import json
 import os
 import shutil
+import signal
+import subprocess
 import sys
+import time
 
 import numpy as np
 import pytest
@@ -217,6 +220,25 @@ def _rows(out):
     return {r["index"]: r for r in map(json.loads, open(os.path.join(out, "results.jsonl")))}
 
 
+@pytest.mark.parametrize("workers", [1, 2])
+def test_dead_worker_is_replaced(tmp_path, fake_workers, workers):
+    """A structure that kills its worker is a failed one and is not tried again; the rest are run by a
+    new worker, and every structure has its line in results.jsonl."""
+    from so3lr.flash.many import run_many
+    out = str(tmp_path / "out")
+    rows = run_many(_named("a", "kill", "b", "kill", "c"), out, workers=workers, compile_cache=None)
+    assert [("error" in r) for r in rows] == [False, True, False, True, False], rows
+    assert "exited (-9)" in rows[1]["error"] and rows == [_rows(out)[i] for i in range(5)]
+
+
+def test_workers_that_cannot_start(tmp_path, fake_workers, monkeypatch):
+    from so3lr.flash.many import run_many
+    monkeypatch.setenv("FAKE_START", "1")
+    out = str(tmp_path / "out")
+    rows = run_many(_named("a", "b", "c"), out, workers=2, compile_cache=None)
+    assert all("not run" in r["error"] for r in rows) and sorted(_rows(out)) == [0, 1, 2]
+
+
 def test_structures_many_cannot_run(tmp_path, fake_workers):
     """spin= is read as everywhere (OMol25's multiplicity); a charge that is no integer, fixed atoms, own
     masses or a position that is not finite fail their structure only, and never run as another one."""
@@ -234,6 +256,58 @@ def test_structures_many_cannot_run(tmp_path, fake_workers):
     for r, why in zip(rows[1:5], ("charge", "fixed atoms", "masses", "finite")):
         assert why in r["error"], r
     assert sorted(_rows(out)) == list(range(6))
+
+
+def test_earlier_results_need_overwrite(tmp_path, fake_workers):
+    from so3lr.flash.many import run_many
+    out = tmp_path / "out"
+    run_many(_named("a", "b"), str(out), workers=1, compile_cache=None)
+    (out / "opt").mkdir()
+    (out / "opt" / "00001_b.extxyz").touch()
+    (out / "opt" / "mine.extxyz").touch()
+    before = (out / "results.jsonl").read_text()
+    with pytest.raises(OSError, match="--overwrite"):
+        run_many(_named("c"), str(out), workers=1, compile_cache=None)
+    assert (out / "results.jsonl").read_text() == before
+    run_many(_named("c"), str(out), workers=1, compile_cache=None, overwrite=True)
+    assert [r["info"]["name"] for r in _rows(out).values()] == ["c"]
+    assert os.listdir(out / "opt") == ["mine.extxyz"]           # the earlier run's files only
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc/self"), reason="looks its processes up in /proc: Linux")
+def test_sigterm_stops_the_workers(tmp_path, fake_workers):
+    """A scheduler's SIGTERM: the workers are stopped and their shared tables' folder on /dev/shm removed."""
+    from so3lr.flash.many import physical_cores
+    script = f"""
+import sys
+from ase.build import molecule
+from so3lr.flash import many
+if __name__ == "__main__":
+    sys.executable = {str(fake_workers)!r}
+    mols = [molecule("H2O") for _ in range(4)]
+    for m in mols:
+        m.info["name"] = "sleep"
+    many.run_many(mols, {str(tmp_path / "out")!r}, workers=2, compile_cache=None)
+"""
+    real = fake_workers.read_text().split()[2]
+    p = subprocess.Popen([real, "-c", script])
+    try:
+        until = time.time() + 120
+        while len(pids := glob.glob(str(tmp_path / "out" / "pid_*"))) < min(2, len(physical_cores())):
+            assert p.poll() is None and time.time() < until
+            time.sleep(0.1)
+        p.send_signal(signal.SIGTERM)
+        assert p.wait(timeout=60) == -signal.SIGTERM
+        running = [pid for pid in (int(name.rsplit("_", 1)[1]) for name in pids) if os.path.exists(f"/proc/{pid}")]
+        for pid in running:
+            os.kill(pid, signal.SIGKILL)
+        tables = glob.glob(f"/dev/shm/so3lr_tab_{p.pid}_*")
+        for path in tables:
+            shutil.rmtree(path)
+        assert not running and not tables
+    finally:
+        if p.poll() is None:
+            p.kill()
 
 
 @pytest.fixture
