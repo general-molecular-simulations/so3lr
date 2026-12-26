@@ -98,7 +98,7 @@ from .check import (CpuBoxLimitError, NPT_BOX_MARGIN, cpu_problem, cpu_structure
                     model_cutoff, structure_problem, vacuum_box, vacuum_size)
 from .engine import (
     MODES, FlashSO3LR, SkinLayoutError, lr_scratch_bytes, mode_kib, pick_mode, pme_bytes,
-    resolve_kernel_precision, spatial_order, _dot3)
+    resolve_kernel_precision, spatial_order, _dot3, _turned)
 from .loader import load_params
 from so3lr.cli.presentation import get_reporter
 
@@ -540,8 +540,7 @@ def _run_jitted_carry(eng, key, make_step, carry, k, fallback, pos_box=None):
         def loop_fn(c):
             if use_perm:
                 R0, L0 = (c[0].position, eng.box) if pos_box is None else pos_box(c[0])
-                if eng._rot is not None:
-                    R0 = _dot3(R0, eng._rot)                 # the box is in the kernels' frame
+                R0 = _turned(R0, eng._rot)                   # the box is in the kernels' frame
                 c = (c[0], c[1], spatial_order(R0, L0.astype(R0.dtype)), c[3])
             return jax.lax.fori_loop(0, k, lambda _, x: step(x), c)
         eng.loops[key, k] = jax.jit(loop_fn)

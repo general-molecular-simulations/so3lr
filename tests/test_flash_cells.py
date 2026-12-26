@@ -67,6 +67,12 @@ def _with(atoms, cell, positions):
     return out
 
 
+def _apart(R, S, cell):
+    """The displacements from S to R, each to the nearest image along the lattice vectors."""
+    d = np.linalg.solve(cell.T, (R - S).T).T
+    return (d - np.round(d)) @ cell
+
+
 def _turned(atoms, Q):
     return _with(atoms, atoms.cell[:] @ Q.T, atoms.positions @ Q.T)
 
@@ -654,17 +660,14 @@ def test_md_in_a_tilted_cell(tmp_path):
         ref.positions += dt * mom / m
         mom = mom + 0.5 * dt * ref.get_forces()
 
-    def apart(R, S):
-        d = np.linalg.solve(atoms.cell[:].T, (R - S).T).T
-        return np.abs((d - np.round(d)) @ atoms.cell[:]).max()
     with h5py.File(tmp_path / "a.hdf5") as h:
         np.testing.assert_allclose(h["box"][-1], atoms.cell[:], atol=1e-6)
         np.testing.assert_allclose(h.attrs["cell_a0"], atoms.cell[:], atol=1e-6)
         end = h["positions"][-1] @ np.asarray(atoms.cell[:])
-    assert apart(end, ref.positions) < 1e-5
+    assert np.abs(_apart(end, ref.positions, atoms.cell[:])).max() < 1e-5
     c = read(tmp_path / "c.xyz")
     np.testing.assert_allclose(c.cell[:], atoms.cell[:], atol=1e-6)
-    assert apart(c.positions, end) < 1e-6
+    assert np.abs(_apart(c.positions, end, atoms.cell[:])).max() < 1e-6
 
 
 @GPU
@@ -710,9 +713,8 @@ def test_npt_does_not_depend_on_the_lattice_vectors(tmp_path, coupling, monkeypa
         np.testing.assert_allclose(np.abs(np.linalg.det(cells_i)), volume, rtol=1e-9)
         np.testing.assert_allclose(P_i, P, atol=1e-6)
         np.testing.assert_allclose(H_i, H, atol=2e-3)
-        for cell, d in zip(cells, R_i - R):
-            frac = np.linalg.solve(cell.T, d.T).T
-            np.testing.assert_allclose((frac - np.round(frac)) @ cell, 0.0, atol=1e-6)
+        for cell, new, old in zip(cells, R_i, R):
+            np.testing.assert_allclose(_apart(new, old, cell), 0.0, atol=1e-6)
 
 
 @GPU
@@ -746,8 +748,7 @@ def test_npt_run_and_restart_in_a_tilted_cell(tmp_path, coupling):
         np.testing.assert_allclose(last.cell[:], ratio[0] * atoms.cell[:], atol=1e-4)
     np.testing.assert_allclose(resumed.cell[:], last.cell[:], atol=1e-5)
     np.testing.assert_allclose(fixed.cell[:], first.cell[:], atol=1e-5)
-    d = np.linalg.solve(last.cell[:].T, (resumed.positions - last.positions).T).T
-    assert np.abs((d - np.round(d)) @ last.cell[:]).max() < 1e-4
+    assert np.abs(_apart(resumed.positions, last.positions, last.cell[:])).max() < 1e-4
 
 
 @CUDA
@@ -811,11 +812,9 @@ def test_respa_md_in_a_turned_cell(tmp_path, ensemble, tilts):
     if ensemble != "nvt-langevin":
         others["before"] = last["before"].positions @ Q.T
     for name, other in others.items():
-        d = np.linalg.solve(cell.T, (other - R).T).T
-        assert np.linalg.norm((d - np.round(d)) @ cell, axis=-1).max() < 2e-3, name
+        assert np.linalg.norm(_apart(other, R, cell), axis=-1).max() < 2e-3, name
     np.testing.assert_allclose(last["whole"].cell[:], cell, atol=1e-5)
-    d = np.linalg.solve(cell.T, (R - after.positions).T).T
-    assert np.linalg.norm((d - np.round(d)) @ cell, axis=-1).max() > 0.1
+    assert np.linalg.norm(_apart(R, after.positions, cell), axis=-1).max() > 0.1
 
 
 @GPU

@@ -661,9 +661,8 @@ def tilted_problem(settings, cell):
         return "its semi-isotropic NPT scales x and y together: the box's a and b must lie in the xy plane"
     if int(settings.get("flash_devices") or 1) > 1:
         return f"running on several GPUs (flash_devices) {needs}"
-    if settings.get("ensemble") is not None:             # the settings of MD runs only
-        if not _off(settings.get("do_enhanced_sampling")):
-            return f"its enhanced sampling {needs}"
+    if settings.get("ensemble") is not None and not _off(settings.get("do_enhanced_sampling")):
+        return f"its enhanced sampling {needs}"
     return None
 
 

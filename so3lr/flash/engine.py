@@ -1031,11 +1031,8 @@ def _lr_kernel(px, py, pz, z, q, a0r, c6r, alphas, c6tab, order, cell_start, cel
         def image_d(j, m, sh):
             """IMG: the displacement to atom j's image shifted by sh (boxes per axis; the
             positions wrapped into the box, _pos3)."""
-            if tilted:
-                p = _shifted([plgpu.load(p_.at[j], mask=m, other=0.0) for p_ in (px, py, pz)], sh, box)
-                return tuple((p_ - a_).astype(dt) for p_, a_ in zip(p, (ax, ay, az)))
-            return tuple((plgpu.load(p_.at[j], mask=m, other=0.0) + s_.astype(L_.dtype) * L_ - a_).astype(dt)
-                         for p_, L_, s_, a_ in zip((px, py, pz), (Lx, Ly, Lz), sh, (ax, ay, az)))
+            p = _shifted([plgpu.load(p_.at[j], mask=m, other=0.0) for p_ in (px, py, pz)], sh, box)
+            return tuple((p_ - a_).astype(dt) for p_, a_ in zip(p, (ax, ay, az)))
 
         def nearest(j, m):
             """The displacement to atom j's minimum image."""
@@ -1055,9 +1052,10 @@ def _lr_kernel(px, py, pz, z, q, a0r, c6r, alphas, c6tab, order, cell_start, cel
             hi = jnp.minimum(cx + jnp.floor((ox + xr) / sx).astype(jnp.int32), cx + KC)
             return lo, hi, g2
 
-        def tilted_row(dzc, dyc, cx):
+        def tilted_row(dzc, dyc):
             """The row's cells lie within z0 .. z0 + sz and y0 + ydn .. y0 + sy + yup, and its cell k
             along x within x0 + k sx + xdn .. x0 + (k + 1) sx + xup."""
+            dzc, dyc = dzc.astype(dt), dyc.astype(dt)
             z0, y0, x0 = dzc * sz, dyc * sy + dzc * hyz, dyc * hxy + dzc * hxz
             gz_ = jnp.maximum(jnp.maximum(z0 - oz, oz - z0 - sz) - pad, 0.0)
             gy_ = jnp.maximum(jnp.maximum(y0 + ydn - oy, oy - y0 - sy - yup) - pad, 0.0)
@@ -1071,10 +1069,7 @@ def _lr_kernel(px, py, pz, z, q, a0r, c6r, alphas, c6tab, order, cell_start, cel
         def row_fn(k, nh):
             dzc = _div(k, 2 * KC + 1) - KC
             dyc = _rem(k, 2 * KC + 1) - KC
-            if tilted:
-                lo, hi, g2 = tilted_row(dzc.astype(dt), dyc.astype(dt), cx)
-            else:
-                lo, hi, g2 = straight_row(dzc, dyc)
+            lo, hi, g2 = (tilted_row if tilted else straight_row)(dzc, dyc)
             hi = jnp.where(g2 < reach2, hi, lo - 1)
             if IMG:
                 # cells unwrapped: the cell and its image's shift
@@ -1660,6 +1655,12 @@ def _dot3(v, M):
     """v @ M for vectors v (rows), element by element (a dot would be TF32 by default)."""
     M = jnp.asarray(M, v.dtype)
     return v[:, 0:1] * M[0] + v[:, 1:2] * M[1] + v[:, 2:3] * M[2]
+
+
+def _turned(v, rot, back=False):
+    """Vectors v (rows) turned into the kernels' frame by an engine's rotation (_rot; None: they
+    are in it already), or back from it."""
+    return v if rot is None else _dot3(v, rot.T if back else rot)
 
 
 def spatial_order(R, L):
@@ -2823,8 +2824,7 @@ class FlashSO3LR:
         """Compute fixed per-species mean-field potentials (phi_q, phi_a0, phi_c6) [zmax]
         from a single forward evaluation at R for exact symplectic r-RESPA splitting."""
         self._check_respa_supported()
-        R = jnp.asarray(R)
-        R_arr = self._rep(R if self._rot is None else _dot3(R, self._rot))
+        R_arr = self._rep(_turned(jnp.asarray(R), self._rot))
         L_arr = self._rep(self.box if L is None else jnp.asarray(L, self.box.dtype))
         acc = jnp.float64 if jax.config.jax_enable_x64 else jnp.float32
         zmax = self.zmax
@@ -2931,8 +2931,7 @@ class FlashSO3LR:
         """Build initial exact Verlet skin cache state for jitted MD loops (single or multi-GPU).
         R and L are ``_energy_forces``'s; the cache holds the kernels' frame."""
         L_arr = self.box if L is None else jnp.asarray(L, self.box.dtype)
-        R = jnp.asarray(R)
-        R = R if self._rot is None else _dot3(R, self._rot)
+        R = _turned(jnp.asarray(R), self._rot)
         rc_skin, K_skin, nc_skin = self._skin_layout(skin)
         # On multi-GPU halo mode, check and widen halo width to cover rc + skin so frozen-sort
         # drift stays inside the halo; fail without mutating the engine if the wider halo won't fit.
@@ -2979,8 +2978,7 @@ class FlashSO3LR:
         rebuilds spatial sort + skin list only when 2*max||dR|| + box_drift >= skin,
         otherwise filters cached sorted skin list to exact r < rc without re-sorting."""
         L = self.box if L is None else L
-        rot = self._rot
-        R = R if rot is None else _dot3(R, rot)
+        R = _turned(R, self._rot)
         rc_skin, K_skin, nc_skin = self._skin_layout(skin)
         ck = self.cuda_kernels
 
@@ -3033,7 +3031,7 @@ class FlashSO3LR:
                 out_specs=(_SPEC_REP, _SPEC_REP, _SPEC_REP, _SPEC_REP, vls), check_vma=False)
             return sm(R, L, vl_state, self.z, self.elem, *head_args)
         e, f, over, w, vl_new = _body(R, L, vl_state, self.z, self.elem, *head_args)
-        return e, (f if rot is None else _dot3(f, rot.T)), over, w, vl_new             # (rot: one device)
+        return e, _turned(f, self._rot, back=True), over, w, vl_new             # (a rotation: one device)
 
     def verlet_fn(self, skin=0.8):
         """Return jitted eval_vl(R, L, vl_state) -> (energy, forces, overflow, strain, vl_state)."""
@@ -3554,7 +3552,7 @@ class FlashSO3LR:
         kernels' frame (default the engine's), positions and forces being in the frame it starts
         from, L (three or six numbers) and dE/d(strain) per axis (per_axis) in the kernels'."""
         rot = self._rot if rot is None else rot
-        R = R if rot is None else _dot3(R, rot)
+        R = _turned(R, rot)
         L = self.box if L is None else L
         use_perm = (perm is not None) and (self.halo_H == 0)
 
@@ -3581,7 +3579,7 @@ class FlashSO3LR:
                                check_vma=False)
             return fn(R, L, self.z, self.elem, *head_args)
         e, f, over, w = rows(R, L, self.z, self.elem, perm if use_perm else None, *head_args)
-        return e, (f if rot is None else _dot3(f, rot.T)), over, w             # (rot: one device)
+        return e, _turned(f, rot, back=True), over, w             # (a rotation: one device)
 
     @contextlib.contextmanager
     def _atoms(self, z, elem, L=None):
@@ -3840,9 +3838,7 @@ class FlashSO3LR:
             energy, f3, most = self._backward_staged(Rs, st)
             return (energy, f3, self._strain(f3[3:], Rs)), int(jnp.max(cnt)) > self.K or int(most) > self.maxh
         (energy, f3, w3), perm = self._staged_rebuilding(R, step)
-        f = _unsorted(jnp.stack(f3[:3], -1), perm)
-        if self._rot is not None:
-            f = _dot3(f, self._rot.T)
+        f = _turned(_unsorted(jnp.stack(f3[:3], -1), perm), self._rot, back=True)
         return energy, self._net_free(f), (self.per_axis(w3) if diag else w3.sum())
 
     def _check_axes(self, diag):
@@ -3864,9 +3860,7 @@ class FlashSO3LR:
         it, again after a rebuild while a row or scratch overflowed or the atoms outgrew free
         space's box."""
         R = jnp.asarray(R)
-        R = R if R.dtype == jnp.float64 else R.astype(self.dtype)
-        if self._rot is not None:
-            R = _dot3(R, self._rot)
+        R = _turned(R if R.dtype == jnp.float64 else R.astype(self.dtype), self._rot)
         # the atoms in a spatial order (sort_atoms) for the stages, as in the jitted call (any
         # order gives the same result: one for all the rebuilds)
         perm, Rs, z, elem = None, R, self.z, self.elem
