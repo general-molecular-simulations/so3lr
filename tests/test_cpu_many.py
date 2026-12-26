@@ -281,6 +281,24 @@ def test_run_many_matches_in_process(tmp_path, _cpp, x64):
         assert abs(read(tmp_path / "out" / "opt" / stem).get_potential_energy() - rows[i]["energy_opt"]) < 1e-9
 
 
+def test_conformers_do_not_depend_on_the_engine_kept(tmp_path, _cpp, x64):
+    """A conformer on an engine built for another one (one worker) and on a new one (as many workers as
+    conformers): the same bits."""
+    from pathlib import Path
+    import so3lr
+    from ase.io import read
+    from so3lr.flash.many import Engines, run_structure
+    first = read(Path(so3lr.__file__).parent / "cli" / "examples" / "ala4.xyz")
+    second = first.copy()
+    second.rotate(90, "x")
+    kept, new = Engines(), Engines()
+    todo = str(tmp_path), dict(steps=0), dict(steps=0)
+    run_structure(kept, first, 0, *todo)
+    a, b = run_structure(kept, second, 1, *todo), run_structure(new, second, 1, *todo)
+    assert (a["built"], b["built"]) == (False, True)
+    assert (a["energy_opt"], a["opt"]["fmax"]) == (b["energy_opt"], b["opt"]["fmax"])
+
+
 def test_run_many_failures_exit_nonzero(tmp_path):
     """`so3lr many` (the command line to a worker process): a structure that fails is recorded with
     its error (an element the model was not trained on: before its engine is built) and the

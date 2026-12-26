@@ -70,7 +70,7 @@ from itertools import zip_longest
 OPT = dict(optimizer="LBFGS", fmax=0.05, steps=500)
 MD = dict(steps=1000, dt=0.5, temperature=300.0, friction=0.01, traj_every=10, seed=0)
 ENGINES_KEPT = 4            # engines a worker keeps for reuse (structures of fewer than LARGE_ATOMS atoms)
-LARGE_ATOMS = 1000          # from here a worker keeps one engine only
+LARGE_ATOMS = 1000          # from here each structure has an engine of its own, and a worker keeps one only
 RUNAWAY = 2e4               # K: MD hotter than this (and than 30 times its temperature) has diverged
 
 
@@ -399,8 +399,8 @@ def run_md(atoms, engine, *, steps=1000, dt=0.5, temperature=300.0, friction=0.0
 
 
 class Engines:
-    """CpuSO3LR engines of one process, by composition (the last ENGINES_KEPT kept; one from
-    LARGE_ATOMS atoms), on one model's parameters (loaded once)."""
+    """CpuSO3LR engines of one process, by composition (the last ENGINES_KEPT kept; from
+    LARGE_ATOMS atoms none is used again), on one model's parameters (loaded once)."""
 
     def __init__(self, model=None, precision="mixed", lr_cutoff=100.0, dispersion_damping=2.0, kernels="cpp"):
         import jax
@@ -418,19 +418,24 @@ class Engines:
         self.kept = OrderedDict()
 
     def get(self, numbers, charge=0.0, multiplicity=1, positions=None):
-        """(engine, built): the kept engine of this composition, else a new one (built True)."""
+        """(engine, built): the kept engine of this composition, else a new one (built True). A
+        structure's last bits must not depend on what the worker had before it, and an engine's atom
+        order (positions=) changes them: so the space-filling order, which pays in large structures
+        only, goes with an engine for that structure alone."""
         from so3lr.flash.cpu import CpuSO3LR
         key = composition(numbers, charge, multiplicity)
-        if key in self.kept:
+        large = len(numbers) >= LARGE_ATOMS
+        if key in self.kept and not large:
             self.kept.move_to_end(key)
             return self.kept[key], False
-        keep = 1 if len(numbers) >= LARGE_ATOMS else ENGINES_KEPT
+        keep = 1 if large else ENGINES_KEPT
         if len(self.kept) >= keep:
             while len(self.kept) >= keep:
                 self.kept.popitem(last=False)
             gc.collect()        # a CpuSO3LR sits in reference cycles: its arrays freed before the next one's
         eng = CpuSO3LR(self.params, self.statics, list(numbers), None, total_charge=float(charge),
-                       total_spin=float(multiplicity - 1), kernels=self.kernels, positions=positions)
+                       total_spin=float(multiplicity - 1), kernels=self.kernels,
+                       positions=positions if large else None)
         self.kept[key] = eng
         return eng, True
 
