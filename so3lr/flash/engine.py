@@ -2750,8 +2750,6 @@ class FlashSO3LR:
             raise ValueError("multi-GPU r-RESPA requires CUDA kernels")
         if self.cuda_kernels is not None and self.cuda_kernels.chunk is not None:
             raise ValueError("r-RESPA requires non-chunked mode (per-pair data kept in memory)")
-        if self.tilted or self._rot is not None:
-            raise ValueError("r-RESPA requires an orthorhombic box along x, y, z")
 
     def _head_respa(self, x, pos3, nb, mf, slow_weight, move_self_bg=True):
         """Symplectic single-VJP r-RESPA head (single-GPU and multi-GPU):
@@ -2825,7 +2823,8 @@ class FlashSO3LR:
         """Compute fixed per-species mean-field potentials (phi_q, phi_a0, phi_c6) [zmax]
         from a single forward evaluation at R for exact symplectic r-RESPA splitting."""
         self._check_respa_supported()
-        R_arr = self._rep(jnp.asarray(R))
+        R = jnp.asarray(R)
+        R_arr = self._rep(R if self._rot is None else _dot3(R, self._rot))
         L_arr = self._rep(self.box if L is None else jnp.asarray(L, self.box.dtype))
         acc = jnp.float64 if jax.config.jax_enable_x64 else jnp.float32
         zmax = self.zmax

@@ -988,7 +988,7 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
         return R1, kernel_box(L1)
 
     key = jax.random.PRNGKey(s.get("seed", 0))
-    bx = None if vacuum else box
+    bx = None if vacuum else box if box.ndim < 2 else (lambda R: shift(R, 0.0))
     zero_ov = jnp.zeros((), jnp.int32)
     vl_cache = [None, -1]       # [vl_state, eng.builds] for exact Verlet neighbor-list skin
     respa_mf = [None]           # [mean_field_tuple] for single-VJP symplectic r-RESPA
@@ -1035,7 +1035,7 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
 
     def eval_comb_now(R_cur, L_cur, update_vl=True):
         """Evaluate exact (E_total, F_comb, vl_out) at (R_cur, L_cur) with exact overflow recovery."""
-        L_arg = eng.box if vacuum else jnp.asarray(L_cur, eng.box.dtype)
+        L_arg = eng.box if vacuum else jnp.asarray(kernel_box(L_cur), eng.box.dtype)
         for _ in range(MAX_OVERFLOW_RETRIES + 1):
             vl_in = ensure_vl(R_cur, L_cur)
             _, ec = get_respa_fns()
@@ -1160,7 +1160,7 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
         def make_respa_step(use_vl):
             ef_r, ec_r = get_respa_fns()
             mf = respa_mf[0]
-            L_box = eng.box if vacuum else box
+            L_box = eng.box if vacuum else kernel_box(box)
 
             def eval_fast(R_in, car):
                 aux, over_acc = car
@@ -1273,7 +1273,8 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
         if saved_respa_mf is not None:
             respa_mf[0] = replicated(eng, tuple(jnp.asarray(row) for row in saved_respa_mf))
         else:
-            respa_mf[0] = eng.respa_mean_field(R_init, None if vacuum else L_init, move_self_bg=True)
+            respa_mf[0] = eng.respa_mean_field(
+                R_init, None if vacuum else kernel_box(L_init), move_self_bg=True)
         _, F_comb0, _ = eval_comb_now(R_init, L_init, update_vl=True)
         state = state.set(force=jnp.asarray(F_comb0, sdt))
     elif active_skin[0] is not None:

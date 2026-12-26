@@ -68,6 +68,9 @@ def unrolled_chains():
 
 
 def _wrap(R, box):
+    """R in the box: its sides, None in free space, or in a tilted cell the function that wraps."""
+    if callable(box):
+        return box(R)
     return R if box is None else jnp.mod(R, box)
 
 

@@ -662,8 +662,6 @@ def tilted_problem(settings, cell):
     if int(settings.get("flash_devices") or 1) > 1:
         return f"running on several GPUs (flash_devices) {needs}"
     if settings.get("ensemble") is not None:             # the settings of MD runs only
-        if normalize_respa_lr(settings.get("respa_lr")) > 1:
-            return f"its respa_lr {needs}"
         if not _off(settings.get("do_enhanced_sampling")):
             return f"its enhanced sampling {needs}"
     return None

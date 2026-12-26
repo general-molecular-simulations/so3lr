@@ -232,7 +232,7 @@ def test_pme_in_a_tilted_cell_matches_jaxpme(part):
     (dict(ensemble="nvt", flash_devices=2), "md", "flash_devices"),
     (dict(ensemble="nvt", verlet_skin=0.8), "md", None),
     (dict(ensemble="npt", md_P=1.0, verlet_skin=4.0), "md", "box widths of at least 3 * (rc + skin)"),
-    (dict(ensemble="nvt", respa_lr=2), "md", "respa_lr needs an orthorhombic box"),
+    (dict(ensemble="nvt", respa_lr=2), "md", None),
     (dict(kspace_electrostatics="pme"), "tune", "tune-ewald needs an orthorhombic box"),
 ])
 def test_what_runs_in_a_tilted_cell(settings, task, reason, monkeypatch):
@@ -584,6 +584,36 @@ def test_verlet_skin_in_a_tilted_cell():
         assert 0 < made < 5, made
 
 
+@GPU
+@pytest.mark.parametrize("kernels,tilts", [
+    pytest.param("cuda", (0.45, -0.3, 0.4), marks=CUDA), pytest.param("cuda", (0.0, 0.0, 0.0), marks=CUDA),
+    ("pallas", (0.45, -0.3, 0.4))], ids=["cuda-tilted", "cuda-orthorhombic", "pallas-tilted"])
+def test_respa_split_in_a_turned_cell(kernels, tilts):
+    """r-RESPA in a turned cell: the same mean field and fast forces as before the turn; its combined
+    forces, with a Verlet skin too (CUDA), are the fast ones and n times the rest of the exact ones."""
+    before, Q = _water((2, 2, 2), tilts), _rotation(2)
+    kw = dict(keep_attention=True, kernels=kernels, kernel_precision="strict", **PME)
+    parts = []
+    for atoms in (before, _turned(before, Q)):
+        eng, R = _engine(atoms, "float32", **kw), jnp.asarray(atoms.positions, jnp.float64)
+        e, f, over, _ = eng._jit(R, eng.box, rot=eng._rot)
+        mean_field = eng.respa_mean_field(R)
+        fast, combined = eng.respa_fns(n_respa=4)
+        _, f_fast, over_fast, _ = fast(R, eng.box, mean_field)
+        assert int(over) == int(over_fast) == 0
+        results = [combined(R, eng.box, mean_field)]
+        if kernels == "cuda":
+            results.append(eng.respa_fns(n_respa=4, skin=0.8)[1](R, eng.box, mean_field, eng.verlet_init(R, skin=0.8)))
+        for e_n, f_n, over_n, *_ in results:
+            assert int(over_n) == 0 and abs(float(e_n - e)) < 1e-6 * len(atoms)
+            assert float(jnp.abs(f_n - (f_fast + 4.0 * (f - f_fast))).max()) < 2e-3
+        parts.append((np.concatenate([np.asarray(m) for m in mean_field]), np.asarray(f_fast, np.float64)))
+    (mean_field, f_fast), (mean_field_turned, f_turned) = parts
+    assert eng._rot is not None and eng.tilted == any(tilts)
+    _check("mean field", mean_field_turned, mean_field, 1e-4)
+    np.testing.assert_allclose(f_turned, f_fast @ Q.T, atol=1e-3)
+
+
 NO_KSPACE = ["--kspace-electrostatics", "none", "--kspace-dispersion", "none"]     # (auto: PME in a box)
 
 
@@ -749,6 +779,43 @@ def test_md_with_a_verlet_skin_in_a_tilted_cell(tmp_path, ensemble, tilts):
     moved = [np.linalg.norm(((d := s - s0) - np.round(d)) @ H, axis=-1).max()
              for s, s0, H in ((b[-1], a[-1], cells[-1]), (a[-1], a[0], cells[-1]))]
     assert moved[0] < 1e-3 and moved[1] > 0.3
+
+
+@CUDA
+@pytest.mark.parametrize("ensemble,tilts", [("nve", (-0.5, 0.2, -0.3)), ("nvt", (0.0, 0.0, 0.0)), ("nvt-langevin", (-0.5, 0.2, -0.3))])
+def test_respa_md_in_a_turned_cell(tmp_path, ensemble, tilts):
+    """MD with respa_lr in a turned cell takes the turned path of MD in the cell before the turn,
+    also when a restart goes on with a Verlet skin. (Langevin's random kicks do not turn: there the
+    restart alone.)"""
+    from ase.io import read
+    from so3lr.cli.so3lr_cli import YAML_DEFAULTS
+    from so3lr.flash import md
+    before, Q = _water((2, 2, 2), tilts), _rotation(6)
+    momenta = np.random.default_rng(1).normal(size=(len(before), 3)) * np.sqrt(before.get_masses() * 0.025)[:, None]
+    before.set_momenta(momenta - momenta.mean(0))
+    after = _turned(before, Q)
+    after.set_momenta(before.get_momenta() @ Q.T)
+    runs = dict(before=dict(md_cycles=2), whole=dict(md_cycles=2), half=dict(md_cycles=1, restart_save_path=str(tmp_path / "r.npz")),
+                rest=dict(md_cycles=1, restart_load_path=str(tmp_path / "r.npz"), verlet_skin=0.3))
+    last = {}
+    for name, extra in runs.items():
+        s = dict(YAML_DEFAULTS, input_file=str(tmp_path / "w.xyz"), output_file=str(tmp_path / f"{name}.xyz"),
+                 output_format="extxyz", log_file=str(tmp_path / f"{name}.log"), ensemble=ensemble, respa_lr=2, md_T=300.0,
+                 model_path=MODEL, md_dt=0.0005, md_steps=20, seed=3, relax_before_run=False, **{"restart_save_path": None, **extra})
+        md.perform_md_flash(s, restart=name == "rest", atoms=before if name == "before" else after)
+        log = (tmp_path / f"{name}.log").read_text()
+        assert "every 2 steps" in log and "a step at a time" not in log and "repeated" not in log
+        last[name] = read(tmp_path / f"{name}.xyz", -1)
+    cell, R = after.cell[:], last["whole"].positions
+    others = dict(rest=last["rest"].positions)
+    if ensemble != "nvt-langevin":
+        others["before"] = last["before"].positions @ Q.T
+    for name, other in others.items():
+        d = np.linalg.solve(cell.T, (other - R).T).T
+        assert np.linalg.norm((d - np.round(d)) @ cell, axis=-1).max() < 2e-3, name
+    np.testing.assert_allclose(last["whole"].cell[:], cell, atol=1e-5)
+    d = np.linalg.solve(cell.T, (R - after.positions).T).T
+    assert np.linalg.norm((d - np.round(d)) @ cell, axis=-1).max() > 0.1
 
 
 @GPU
