@@ -1,6 +1,6 @@
 // Shared by the SO3LR-Flash CUDA libraries' FFI handlers: the buffer types, the device's SM
 // count, RAII device switching, a kernel's dynamic shared-memory limit set once per device,
-// canonical periodic wrapping, smooth switching, and a launch's status.
+// smooth switching, and a launch's status.
 #pragma once
 #include <atomic>
 #include <cstdint>
@@ -18,14 +18,6 @@ using RS32 = ffi::ResultBuffer<ffi::S32>;
 // stream it is given and reads nothing from the host at run time
 #define SO3LR_FFI_HANDLER(fn, impl, binding) \
   XLA_FFI_DEFINE_HANDLER_SYMBOL(fn, impl, binding, {xla::ffi::Traits::kCmdBufferCompatible})
-
-// Canonical strict wrap into [0, L), checking < 0 before >= L so negative subnormals wrap to 0.0.
-__device__ __forceinline__ double wrap_box(double x, double L) {
-  double w = x - L * floor(x / L);
-  if (w < 0.0) w += L;
-  if (w >= L) w -= L;
-  return w;
-}
 
 // Smooth C^inf logistic switching from 1 (x <= on) to 0 (x >= off) using a single expf.
 // Outside [SWITCH_DEADBAND, 1 - SWITCH_DEADBAND], |1/(1-c) - 1/c| > 85.9 so f is 1 or 0

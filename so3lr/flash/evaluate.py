@@ -1,7 +1,7 @@
 """SO3LR-Flash in ``so3lr eval``: the energies and forces of a dataset's structures.
 
-``so3lr_eval.evaluate_so3lr_on`` runs it when every structure is periodic and orthorhombic
-(in a box the cell grid fits) or has no box (with atoms close enough for it), the targets
+``so3lr_eval.evaluate_so3lr_on`` runs it when every structure is periodic
+(in a box of any shape that the cell grid fits) or has no box (with atoms close enough for it), the targets
 are energy and/or forces, and flash takes the other settings (``check.flash_problem`` with
 task "eval"); else the neighbour-list model.
 The structures run one at a time (``md.SinglePoints``), grouped by atoms, charge and spin,
@@ -19,6 +19,7 @@ from so3lr.structure_info import charge_and_multiplicity
 from so3lr.mlff.nn.observable.dispersion_ref_data import (
     check_atomic_numbers_supported, supported_atomic_numbers_for_model)
 
+from .cell import numbers_of
 from .check import NPT_BOX_MARGIN, in_vacuum
 from .engine import pme_mesh_shape
 from .md import FlashUnavailable, SinglePoints, _pme
@@ -42,7 +43,7 @@ def _order(frames, systems, settings):
     for atoms, system in zip(frames, systems):
         vacuum = in_vacuum(atoms)
         group = groups.setdefault((atoms.numbers.tobytes(), vacuum) + system, len(groups))
-        L = () if vacuum else tuple(float(v) for v in np.diag(atoms.cell[:]))
+        L = () if vacuum else tuple(numbers_of(atoms.cell[:]))
         if L not in meshes:
             meshes[L] = tuple(pme_mesh_shape(L, p[1]) for p in pme) if L else ()
         boxes.setdefault(group, set()).add(L)

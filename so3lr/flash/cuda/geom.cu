@@ -33,13 +33,11 @@ __global__ void bg_count_cells(const double* __restrict__ px, const double* __re
   if (do_run && *do_run == 0) return;
   const int a = blockIdx.x * 256 + threadIdx.x;
   if (a >= n) return;
-  const double Lx = box[0], Ly = box[1], Lz = box[2];
-  const double wx = wrap_box(__ldg(px + a), Lx);
-  const double wy = wrap_box(__ldg(py + a), Ly);
-  const double wz = wrap_box(__ldg(pz + a), Lz);
-  const int cx = min(max((int)floor(wx * ((double)NX / Lx)), 0), NX - 1);
-  const int cy = min(max((int)floor(wy * ((double)NY / Ly)), 0), NY - 1);
-  const int cz = min(max((int)floor(wz * ((double)NZ / Lz)), 0), NZ - 1);
+  const Cell bx(box);
+  double wx = __ldg(px + a), wy = __ldg(py + a), wz = __ldg(pz + a);
+  bx.wrap(wx, wy, wz);
+  int cx, cy, cz;
+  bx.grid_cell(wx, wy, wz, NX, NY, NZ, cx, cy, cz);
   const int c = (cz * NY + cy) * NX + cx;
   cell_of[a] = c;
   atomicAdd(cell_cnt + c, 1);
@@ -180,9 +178,8 @@ __global__ void bg_scatter_atoms(const double* __restrict__ px, const double* __
   if (a >= n) return;
   const int c = cell_of[a];
   const int slot = atomicAdd(cell_cur + c, 1);
-  const double wx = wrap_box(__ldg(px + a), box[0]);
-  const double wy = wrap_box(__ldg(py + a), box[1]);
-  const double wz = wrap_box(__ldg(pz + a), box[2]);
+  double wx = __ldg(px + a), wy = __ldg(py + a), wz = __ldg(pz + a);
+  Cell(box).wrap(wx, wy, wz);
   order[slot] = a;
   px_o[slot] = wx;
   py_o[slot] = wy;
@@ -260,13 +257,16 @@ __global__ void __launch_bounds__(ELL_WPB * 32, 4) ell_sort_kernel(EllSortParams
     return;
   }
 
-  const double Lx = p.box[0], Ly = p.box[1], Lz = p.box[2];
-  const double inv_Lx = 1.0 / Lx, inv_Ly = 1.0 / Ly, inv_Lz = 1.0 / Lz;
-  const double ax = wrap_box(p.px[a], Lx);
-  const double ay = wrap_box(p.py[a], Ly);
-  const double az = wrap_box(p.pz[a], Lz);
+  const Cell box(p.box);
+  const double inv_Lx = 1.0 / box.Lx, inv_Ly = 1.0 / box.Ly, inv_Lz = 1.0 / box.Lz;
+  double ax = p.px[a], ay = p.py[a], az = p.pz[a];
+  box.wrap(ax, ay, az);
   const double rc2 = p.rc2;
+#ifdef SO3LR_TRICLINIC
+  const double ax0 = ax;
+#else
   const float ax_f = (float)ax;
+#endif
   const float rc2_lo = (float)(rc2 - 2e-2), rc2_hi = (float)(rc2 + 2e-2);
 
   const int NX = p.NX, NY = p.NY, NZ = p.NZ, KS = p.KS, K = p.K, Kpow = p.Kpow;
@@ -296,7 +296,7 @@ __global__ void __launch_bounds__(ELL_WPB * 32, 4) ell_sort_kernel(EllSortParams
     } else {
       zc = (cz + dz + NZ) % NZ;
     }
-    const double sz_off = (KS || no_wrap) ? ((double)shz * Lz - az) : -az;
+    const double sz_off = (KS || no_wrap) ? (box.shift_z(shz) - az) : -az;
 
     for (int dy = -hw; dy <= hw; ++dy) {
       if (!KS && ((NY == 1 && dy != 0) || (NY == 2 && dy == 1))) continue;
@@ -310,13 +310,17 @@ __global__ void __launch_bounds__(ELL_WPB * 32, 4) ell_sort_kernel(EllSortParams
       } else {
         yc = (cy + dy + NY) % NY;
       }
-      const double sy_off = (KS || no_wrap) ? ((double)shy * Ly - ay) : -ay;
+      const double sy_off = (KS || no_wrap) ? (box.shift_y(shy, shz) - ay) : -ay;
       const int row_yz = (zc * NY + yc) * NX;
 
       if (!KS && NX >= 3 && cx > 0 && cx < NX - 1) {
         const int s = p.cell_start[row_yz + cx - 1];
         const int e = p.cell_start[row_yz + cx + 2];
         if (no_wrap) {
+#ifdef SO3LR_TRICLINIC
+          const double ax = ax0 - box.shift_x(0, shy, shz);      // the row's images are moved along x too
+          const float ax_f = (float)ax;
+#endif
           const float sy_off_f = (float)sy_off, sz_off_f = (float)sz_off;
           for (int k0 = s; k0 < e; k0 += 32) {
             const int kk = k0 + lane;
@@ -356,9 +360,7 @@ __global__ void __launch_bounds__(ELL_WPB * 32, 4) ell_sort_kernel(EllSortParams
               double ddx = __ldg(p.px_o + kk) - ax;
               double ddy = __ldg(p.py_o + kk) + sy_off;
               double ddz = __ldg(p.pz_o + kk) + sz_off;
-              ddx -= Lx * floor(ddx * inv_Lx + 0.5);
-              ddy -= Ly * floor(ddy * inv_Ly + 0.5);
-              ddz -= Lz * floor(ddz * inv_Lz + 0.5);
+              box.min_image(inv_Lx, inv_Ly, inv_Lz, ddx, ddy, ddz);
               const double r2 = ddx * ddx + ddy * ddy + ddz * ddz;
               if (r2 < rc2) {
                 const int j = __ldg(p.order + kk);
@@ -386,7 +388,7 @@ __global__ void __launch_bounds__(ELL_WPB * 32, 4) ell_sort_kernel(EllSortParams
           } else {
             xc = (cx + dx + NX) % NX;
           }
-          const double sx_off = (KS || no_wrap) ? ((double)shx * Lx - ax) : -ax;
+          const double sx_off = (KS || no_wrap) ? (box.shift_x(shx, shy, shz) - ax) : -ax;
           const int cc = row_yz + xc;
           const int s = p.cell_start[cc];
           const int e = p.cell_start[cc + 1];
@@ -402,9 +404,7 @@ __global__ void __launch_bounds__(ELL_WPB * 32, 4) ell_sort_kernel(EllSortParams
               double ddy = __ldg(p.py_o + kk) + sy_off;
               double ddz = __ldg(p.pz_o + kk) + sz_off;
               if (!KS && !no_wrap) {
-                ddx -= Lx * floor(ddx * inv_Lx + 0.5);
-                ddy -= Ly * floor(ddy * inv_Ly + 0.5);
-                ddz -= Lz * floor(ddz * inv_Lz + 0.5);
+                box.min_image(inv_Lx, inv_Ly, inv_Lz, ddx, ddy, ddz);
               }
               const double r2 = ddx * ddx + ddy * ddy + ddz * ddz;
               if (r2 < rc2) {
@@ -502,9 +502,9 @@ __global__ void ef_wrap_pos_f4(const double* __restrict__ px, const double* __re
                                float4* __restrict__ pos_w, int n) {
   const int a = blockIdx.x * 256 + threadIdx.x;
   if (a >= n) return;
-  pos_w[a] = make_float4((float)wrap_box(__ldg(px + a), box[0]),
-                         (float)wrap_box(__ldg(py + a), box[1]),
-                         (float)wrap_box(__ldg(pz + a), box[2]), 0.f);
+  double wx = __ldg(px + a), wy = __ldg(py + a), wz = __ldg(pz + a);
+  Cell(box).wrap(wx, wy, wz);
+  pos_w[a] = make_float4((float)wx, (float)wy, (float)wz, 0.f);
 }
 
 struct EllFilterParams {
@@ -524,10 +524,15 @@ __global__ void __launch_bounds__(ELL_WPB * 32, 4) ell_filter_kernel(EllFilterPa
   const int a = r0 + al;
   if (a >= p.n) return;
 
-  const double Lx = p.box[0], Ly = p.box[1], Lz = p.box[2];
-  const double inv_Lx = 1.0 / Lx, inv_Ly = 1.0 / Ly, inv_Lz = 1.0 / Lz;
-  const float Lxf = (float)Lx, Lyf = (float)Ly, Lzf = (float)Lz;
+  const Cell box(p.box);
+  const double inv_Lx = 1.0 / box.Lx, inv_Ly = 1.0 / box.Ly, inv_Lz = 1.0 / box.Lz;
+  const float Lxf = (float)box.Lx, Lyf = (float)box.Ly, Lzf = (float)box.Lz;
+#ifdef SO3LR_TRICLINIC
+  const float iLxf = (float)inv_Lx, iLyf = (float)inv_Ly, iLzf = (float)inv_Lz;
+  const float xyf = (float)box.xy, xzf = (float)box.xz, yzf = (float)box.yz;
+#else
   const float hLxf = 0.5f * Lxf, hLyf = 0.5f * Lyf, hLzf = 0.5f * Lzf;
+#endif
   const float4 pa = __ldg(p.pos_w + a);
   const double rc2 = p.rc2;
   const float rc2_lo = (float)(rc2 - 2e-2), rc2_hi = (float)(rc2 + 2e-2);
@@ -548,15 +553,24 @@ __global__ void __launch_bounds__(ELL_WPB * 32, 4) ell_filter_kernel(EllFilterPa
       if (v < INT_MAX) {
         const float4 pb = __ldg(p.pos_w + v);
         float fx = pb.x - pa.x, fy = pb.y - pa.y, fz = pb.z - pa.z;
+#ifdef SO3LR_TRICLINIC
+        const float sc = floorf(fz * iLzf + 0.5f);        // as Cell::min_image
+        fx -= sc * xzf; fy -= sc * yzf; fz -= sc * Lzf;
+        const float sb = floorf(fy * iLyf + 0.5f);
+        fx -= sb * xyf; fy -= sb * Lyf;
+        fx -= Lxf * floorf(fx * iLxf + 0.5f);
+#else
         fx -= (fx > hLxf) ? Lxf : ((fx < -hLxf) ? -Lxf : 0.f);
         fy -= (fy > hLyf) ? Lyf : ((fy < -hLyf) ? -Lyf : 0.f);
         fz -= (fz > hLzf) ? Lzf : ((fz < -hLzf) ? -Lzf : 0.f);
+#endif
         const float r2f = fmaf(fx, fx, fmaf(fy, fy, fz * fz));
         hit = (r2f < rc2_lo);
         if (!hit && r2f < rc2_hi) {
-          double ddx = __ldg(p.px + v) - __ldg(p.px + a); ddx -= Lx * floor(ddx * inv_Lx + 0.5);
-          double ddy = __ldg(p.py + v) - __ldg(p.py + a); ddy -= Ly * floor(ddy * inv_Ly + 0.5);
-          double ddz = __ldg(p.pz + v) - __ldg(p.pz + a); ddz -= Lz * floor(ddz * inv_Lz + 0.5);
+          double ddx = __ldg(p.px + v) - __ldg(p.px + a);
+          double ddy = __ldg(p.py + v) - __ldg(p.py + a);
+          double ddz = __ldg(p.pz + v) - __ldg(p.pz + a);
+          box.min_image(inv_Lx, inv_Ly, inv_Lz, ddx, ddy, ddz);
           hit = (ddx * ddx + ddy * ddy + ddz * ddz < rc2);
         }
       }
@@ -649,7 +663,7 @@ __global__ void pair_prep_v2(PrepV2Params p) {
   const bool found = lo < cm && row[lo] == back;
   const int sba = found ? (b - r0) * p.K + lo : -1;
   double dxd, dyd, dzd;
-  edge_disp(p.px, p.py, p.pz, a, v, p.KS, p.box[0], p.box[1], p.box[2], dxd, dyd, dzd);
+  edge_disp(p.px, p.py, p.pz, a, v, p.KS, Cell(p.box), dxd, dyd, dzd);
   float dx = (float)dxd, dy = (float)dyd, dz = (float)dzd;
   float r2 = dx * dx + dy * dy + dz * dz;
   bool ok = r2 > 0.f;
@@ -849,10 +863,18 @@ __global__ void ss_count_bins(const double* __restrict__ R, const double* __rest
   if (do_run && *do_run == 0) return;
   const int a = blockIdx.x * 256 + threadIdx.x;
   if (a >= n) return;
+#ifdef SO3LR_TRICLINIC
+  double fx, fy, fz;
+  Cell(L).fractional(__ldg(R + (size_t)a * 3 + 0), __ldg(R + (size_t)a * 3 + 1), __ldg(R + (size_t)a * 3 + 2), fx, fy, fz);
+#else
   const double inv_Lx = 1.0 / L[0], inv_Ly = 1.0 / L[1], inv_Lz = 1.0 / L[2];
-  double fx = __ldg(R + (size_t)a * 3 + 0) * inv_Lx; fx -= floor(fx); if (fx >= 1.0) fx -= 1.0;
-  double fy = __ldg(R + (size_t)a * 3 + 1) * inv_Ly; fy -= floor(fy); if (fy >= 1.0) fy -= 1.0;
-  double fz = __ldg(R + (size_t)a * 3 + 2) * inv_Lz; fz -= floor(fz); if (fz >= 1.0) fz -= 1.0;
+  double fx = __ldg(R + (size_t)a * 3 + 0) * inv_Lx;
+  double fy = __ldg(R + (size_t)a * 3 + 1) * inv_Ly;
+  double fz = __ldg(R + (size_t)a * 3 + 2) * inv_Lz;
+#endif
+  fx -= floor(fx); if (fx >= 1.0) fx -= 1.0;
+  fy -= floor(fy); if (fy >= 1.0) fy -= 1.0;
+  fz -= floor(fz); if (fz >= 1.0) fz -= 1.0;
   int bin;
   if (axis < 0) {
     const int bx = min(max((int)floor(fx * 64.0), 0), 63);
@@ -1009,18 +1031,10 @@ __global__ void vl_gather_check(const double* __restrict__ R, const double* __re
     Rs_out[(size_t)i * 3 + 1] = ry;
     Rs_out[(size_t)i * 3 + 2] = rz;
 
-    const double L0 = L[0], L1 = L[1], L2 = L[2];
-    const double Lr0 = L_ref[0], Lr1 = L_ref[1], Lr2 = L_ref[2];
-    double ds0 = rx / L0 - __ldg(R_ref_s + (size_t)i * 3 + 0) / Lr0;
-    double ds1 = ry / L1 - __ldg(R_ref_s + (size_t)i * 3 + 1) / Lr1;
-    double ds2 = rz / L2 - __ldg(R_ref_s + (size_t)i * 3 + 2) / Lr2;
-    ds0 -= floor(ds0 + 0.5);
-    ds1 -= floor(ds1 + 0.5);
-    ds2 -= floor(ds2 + 0.5);
-    const double dx = ds0 * L0, dy = ds1 * L1, dz = ds2 * L2;
-    const double dr = sqrt(dx * dx + dy * dy + dz * dz);
-    const double bd = rc_skin * fmax(fabs(L0 / Lr0 - 1.0), fmax(fabs(L1 / Lr1 - 1.0), fabs(L2 / Lr2 - 1.0)));
-    need = !((2.0 * dr + bd) < skin);
+    const Cell box(L), box_ref(L_ref);
+    const double dr = box.moved(box_ref, rx, ry, rz, __ldg(R_ref_s + (size_t)i * 3 + 0),
+                                __ldg(R_ref_s + (size_t)i * 3 + 1), __ldg(R_ref_s + (size_t)i * 3 + 2));
+    need = !((2.0 * dr + rc_skin * box.strain(box_ref)) < skin);
   }
   if (__any_sync(0xffffffff, need)) {
     if ((threadIdx.x & 31) == 0) *do_run = 1;
@@ -1052,7 +1066,7 @@ __global__ void vl_prepare_rebuild(const int* __restrict__ do_run,
     py[i] = ry;
     pz[i] = rz;
   }
-  if (i < 3) L_ref[i] = L[i];
+  if (i < Cell::NUMBERS) L_ref[i] = L[i];
 }
 
 static inline size_t verlet_scratch_ints(int n, int ncells) {
@@ -1090,7 +1104,7 @@ static ffi::Error VerletStepImpl(
   ensure_alias(elem_s_out->typed_data(), elem_s_in.typed_data(), (size_t)n * sizeof(int));
   ensure_alias(nbr_out->typed_data(), nbr_in.typed_data(), (size_t)n * (size_t)K_skin * sizeof(int));
   ensure_alias(cnt_out->typed_data(), cnt_in.typed_data(), (size_t)n * sizeof(int));
-  ensure_alias(L_ref_out->typed_data(), L_ref_in.typed_data(), 3 * sizeof(double));
+  ensure_alias(L_ref_out->typed_data(), L_ref_in.typed_data(), Cell::NUMBERS * sizeof(double));
 
   auto align4 = [](size_t x) -> size_t { return (x + 3) & ~size_t(3); };
   int* sc = scratch->typed_data();
