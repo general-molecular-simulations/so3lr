@@ -23,9 +23,13 @@ from typing import Callable, Dict, List, Optional, Tuple
 __all__ = [
     'FINETUNING_STRATEGIES',
     'FINETUNING_STRATEGY_NAMES',
+    'LORA_STRATEGY',
     'REMOVED_FINETUNING_STRATEGIES',
     'resolve_finetuning_strategy',
 ]
+
+# run_fine_tuning adds the LoRA factors (training.lora) for this strategy only.
+LORA_STRATEGY = 'lora'
 
 # The per-atom energy readout MLP: the regression layer, any deeper
 # 'energy_dense_hidden_*' layers and the final projection, plus the atomic
@@ -84,6 +88,12 @@ FINETUNING_STRATEGIES: Dict[str, Callable[[int], Tuple[Optional[List[str]], Opti
     # the residual readout (model.energy_residual_mlp_widths in the finetune
     # config). Charges and a0/C6 ratios stay exactly the pretrained ones.
     'readout_only': lambda n: (list(_FINAL_MLP_KEYS) + ['observables_0/energy_residual*'], None),
+    # As readout_only, plus low-rank updates of the message-passing blocks: the 'lora'
+    # collection that run_fine_tuning adds to the parameters (mlff/utils/lora_utils.py).
+    # The frozen long-range heads read the adapted features, so they can still drift.
+    LORA_STRATEGY: lambda n: (
+        ['lora'] + list(_FINAL_MLP_KEYS) + ['observables_0/energy_residual*'], None
+    ),
 }
 
 FINETUNING_STRATEGY_NAMES: Tuple[str, ...] = tuple(FINETUNING_STRATEGIES)

@@ -362,3 +362,71 @@ def test_cli_finetune_with_long_range_anchors(workdir, test_config, tmp_path):
     )
     _assert_finetuning_succeeded(result, workdir, max_loss=0.2)
     assert 'anchor_partial_charges' in (result.stdout + result.stderr)
+
+
+def _finetune_lora(workdir, config, model='so3lr-tauri-s-2606'):
+    return subprocess.run(
+        ['so3lr', 'finetune', '--datafile', str(DATAFILE), '--workdir', str(workdir),
+         '--num-train', '4', '--num-valid', '2', '--config', str(config),
+         '--model', str(model), '--strategy', 'lora'],
+        capture_output=True, text=True, timeout=240, env=so3lr_subprocess_env(),
+    )
+
+
+def test_cli_finetune_lora(workdir, test_config, tmp_path):
+    """LoRA on the message-passing blocks. What every reader loads is an ordinary model with
+    the updates merged in; biases, embeddings and the long-range heads are untouched."""
+    import json
+    import numpy as np
+    from flax import traverse_util
+    from so3lr.model_registry import resolve_model
+    from so3lr.mlff.utils import checkpoint_utils, lora_utils
+    from so3lr.mlff.utils.training_utils import expand_observables_to_theory_levels
+
+    config = _write_config(test_config, tmp_path, 'lora.yaml', training={'lora': {'rank': 4}})
+    result = _finetune_lora(workdir, config)
+    _assert_finetuning_succeeded(result, workdir, max_loss=0.1)
+    assert 'LoRA: rank 4, alpha 8 (scale 2)' in (result.stdout + result.stderr)
+    assert json.loads((workdir / 'fine_tuning.json').read_text())['lora'] == {'rank': 4, 'alpha': 8.0}
+
+    pretrained = expand_observables_to_theory_levels(
+        checkpoint_utils.load_params_from_workdir(resolve_model('so3lr-tauri-s-2606').dir))
+    before = traverse_util.flatten_dict(pretrained)
+    after = traverse_util.flatten_dict(checkpoint_utils.load_params_from_workdir(workdir))
+    assert after.keys() == before.keys()
+    changed = {p for p in before if not np.array_equal(np.asarray(after[p]), np.asarray(before[p]))}
+    adapted = set(lora_utils.lora_target_paths(pretrained))
+    readout = {p for p in before if p[1] == 'observables_0'
+               and p[2].startswith(('atomic_scales', 'energy_offset', 'energy_dense'))}
+    assert changed <= adapted | readout
+    assert {p[1] for p in changed & adapted} == {p[1] for p in adapted}, 'LoRA did not train every block'
+
+    # restore() refuses factors that do not turn the pretrained matrices into the saved ones.
+    checkpointing = lora_utils.LoraCheckpointing(lora_utils.init_lora(pretrained, rank=4, seed=42), scale=2.0)
+    mngr = checkpoint_utils.make_checkpoint_manager(
+        workdir / 'checkpoints', checkpoint_utils.make_training_checkpoint_options(),
+        item_names=checkpointing.item_names)
+    checkpointing.restore(mngr, mngr.best_step())
+
+
+@pytest.mark.slow
+def test_cli_finetune_lora_restarts_and_fine_tunes_again(workdir, test_config, tmp_path):
+    """A LoRA run resumes from its own checkpoint (pretrained matrices + saved factors), and
+    its output, an ordinary model, can be fine-tuned with LoRA again."""
+    config = _write_config(test_config, tmp_path, 'lora.yaml', training={'lora': {'rank': 4}})
+    _assert_finetuning_succeeded(_finetune_lora(workdir, config), workdir, max_loss=0.1)
+
+    resumed = _finetune_lora(workdir, config)
+    _assert_finetuning_succeeded(resumed, workdir, max_loss=0.1)
+    assert 'Loaded parameters from' in (resumed.stdout + resumed.stderr)
+
+    second = tmp_path / 'second'
+    again = _finetune_lora(second, config, model=workdir)
+    _assert_finetuning_succeeded(again, second, max_loss=0.1)
+
+
+def test_cli_finetune_lora_refuses_unknown_settings(workdir, test_config, tmp_path):
+    config = _write_config(test_config, tmp_path, 'lora_typo.yaml', training={'lora': {'rnak': 4}})
+    result = _finetune_lora(workdir, config)
+    assert result.returncode != 0
+    assert "training.lora has unknown keys ['rnak']" in (result.stdout + result.stderr)
