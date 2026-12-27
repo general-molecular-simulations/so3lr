@@ -1,6 +1,7 @@
 """So3lrEngine: energy and forces call after call, against So3lrCalculator on the same
 structures (float64, so the ways agree to round-off), the way it takes for each box, its
 neighbour lists allocated again on overflow, pickling, and the arguments it refuses."""
+import functools
 import pathlib
 import pickle
 import warnings
@@ -27,8 +28,27 @@ def _water():
     return atoms
 
 
+def _small_water():
+    """Eight interacting waters (24 atoms) in water_64's 12.4 A box: same minimum-image
+    and thin/triclinic thresholds as water_64 at a fraction of the cost."""
+    atoms = _water()
+    O = np.where(atoms.numbers == 8)[0]
+    near = O[np.argsort(atoms.get_distances(O[0], O, mic=True))[:8]]
+    idx = [int(o) + k for o in sorted(near) for k in range(3)]
+    small = atoms[idx].copy()
+    small.wrap()
+    return small
+
+
 def _molecule():
     atoms = read(DATA / "dha.xyz")
+    atoms.pbc = False
+    atoms.set_cell(np.zeros(3))
+    return atoms
+
+
+def _small_molecule():
+    atoms = read(DATA / "acetone.xyz")
     atoms.pbc = False
     atoms.set_cell(np.zeros(3))
     return atoms
@@ -38,11 +58,38 @@ def _calculator(**kwargs):
     return So3lrCalculator(model=MODEL, lr_cutoff=LR, precision="float64", **kwargs)
 
 
+@functools.cache
+def _cached_calculator(n_atoms, periodic, kwargs_items):
+    return _calculator(**dict(kwargs_items))
+
+
 def _reference(atoms, charge=0, multiplicity=1, calc=None, **kwargs):
     atoms = atoms.copy()
     atoms.info.update(charge=charge, multiplicity=multiplicity)
-    atoms.calc = calc or _calculator(**kwargs)
-    return atoms.get_potential_energy(), atoms.get_forces()
+    if calc is None:
+        calc = _cached_calculator(len(atoms), bool(atoms.pbc.any()), tuple(sorted(kwargs.items())))
+        calc.reset()
+    atoms.calc = calc
+    return float(atoms.get_potential_energy()), np.array(atoms.get_forces(), dtype=np.float64)
+
+
+@functools.cache
+def _water_reference():
+    return _reference(_water())
+
+
+@functools.cache
+def _small_molecule_reference():
+    return _reference(_small_molecule())
+
+
+@functools.cache
+def _pme_water_result():
+    atoms = _water()
+    kspace = dict(kspace_electrostatics="pme", kspace_smearing=2.0, kspace_spacing=1.0)
+    engine = _engine(atoms, **kspace)
+    e, f = engine(atoms.positions, _box(atoms))
+    return float(e), np.array(f, dtype=np.float64)
 
 
 def _engine(atoms, **kwargs):
@@ -69,7 +116,9 @@ def test_free_space_matches_calculator(charge, multiplicity):
 
 def test_periodic_matches_calculator_as_positions_and_box_change():
     atoms = _water()
-    engine, calc = _engine(atoms), _calculator()
+    engine = _engine(atoms)
+    calc = _cached_calculator(len(atoms), True, ())
+    calc.reset()
     rng = np.random.default_rng(0)
     for scale in (1.0, 1.0, 1.01, 0.995):
         atoms.set_cell(atoms.cell * scale, scale_atoms=True)
@@ -82,8 +131,8 @@ def test_periodic_matches_calculator_as_positions_and_box_change():
 def test_mesh_kspace_matches_calculator(method):
     atoms = _water()
     kspace = dict(kspace_electrostatics=method, kspace_smearing=2.0, kspace_spacing=1.0)
-    engine = _engine(atoms, **kspace)
-    _assert_close(engine(atoms.positions, _box(atoms)), _reference(atoms, **kspace), energy=1e-6, forces=1e-5)
+    result = _pme_water_result() if method == "pme" else _engine(atoms, **kspace)(atoms.positions, _box(atoms))
+    _assert_close(result, _reference(atoms, **kspace), energy=1e-6, forces=1e-5)
 
 
 # the calculator has no dispersion in k-space: the reference is the potential so3lr md integrates
@@ -100,12 +149,11 @@ def test_dispersion_kspace_matches_md():
     assert engine.backend == "neighbour-list"
     _assert_close(result, _cli_md_energy_and_forces(atoms, settings), energy=1e-6, forces=1e-5)
     # the dispersion beyond the cutoff is in: the energy differs from the real-space one
-    real = {k: v for k, v in kspace.items() if "dispersion" not in k}
-    assert abs(result[0] - _engine(atoms, **real)(atoms.positions, _box(atoms))[0]) > 1e-3
+    assert abs(result[0] - _pme_water_result()[0]) > 1e-3
 
 
 def test_dispersion_kspace_refuses_the_exact_images():
-    atoms = _skewed(_water())
+    atoms = _skewed(_small_water())
     with pytest.raises(ValueError, match="no dispersion in k-space"):
         _engine(atoms, kspace_dispersion="pme")(atoms.positions, _box(atoms))
 
@@ -122,7 +170,7 @@ def _skewed(atoms):
 @pytest.mark.parametrize("skin,skew,charge,multiplicity", [(1.0, False, 0, 1), (0.0, True, 1, 2)],
                          ids=["thin", "triclinic"])
 def test_thin_and_triclinic_cells_take_exact_images(skin, skew, charge, multiplicity):
-    atoms = _skewed(_water()) if skew else _water()
+    atoms = _skewed(_small_water()) if skew else _small_water()
     engine = _engine(atoms, skin=skin, charge=charge, multiplicity=multiplicity)
     _assert_close(engine(atoms.positions, _box(atoms)),
                   _reference(atoms, charge, multiplicity, neighbor_backend="exact"))
@@ -130,7 +178,7 @@ def test_thin_and_triclinic_cells_take_exact_images(skin, skew, charge, multipli
 
 
 def test_one_engine_goes_between_free_space_and_a_box():
-    atoms = _water()
+    atoms = _small_water()
     cluster = atoms.copy()
     cluster.pbc = False
     cluster.set_cell(np.zeros(3))
@@ -151,12 +199,12 @@ def test_overflowing_lists_are_allocated_again():
     engine(dilute.positions, _box(dilute))
     capacity = engine._nbrs.idx.shape[1]
     # 1.5 x the density of the box the lists were sized in: they overflow
-    _assert_close(engine(atoms.positions, _box(atoms)), _reference(atoms))
+    _assert_close(engine(atoms.positions, _box(atoms)), _water_reference())
     assert engine._nbrs.idx.shape[1] > capacity
 
 
 def test_a_zero_box_is_free_space_and_a_flat_one_is_refused():
-    atoms = _molecule()
+    atoms = _small_molecule()
     engine = _engine(atoms)
     _assert_close(engine(atoms.positions, np.zeros((3, 3))), engine(atoms.positions), energy=1e-10, forces=1e-10)
     with pytest.raises(ValueError, match="spans no volume"):
@@ -164,7 +212,7 @@ def test_a_zero_box_is_free_space_and_a_flat_one_is_refused():
 
 
 def test_pickles_as_its_arguments():
-    atoms = _molecule()
+    atoms = _small_molecule()
     engine = _engine(atoms, charge=1, multiplicity=2)
     first = engine(atoms.positions)
     copy = pickle.loads(pickle.dumps(engine))
@@ -181,7 +229,7 @@ def test_pickles_as_its_arguments():
 ])
 def test_refuses_bad_arguments(kwargs, match):
     with pytest.raises(ValueError, match=match):
-        _engine(_molecule(), **kwargs)
+        _engine(_small_molecule(), **kwargs)
 
 
 def test_refuses_unsupported_elements():
@@ -191,7 +239,7 @@ def test_refuses_unsupported_elements():
 
 @pytest.mark.skipif(device_problem() is None, reason="on a GPU flash can run")
 def test_engine_flash_raises_where_flash_cannot_run():
-    atoms = _molecule()
+    atoms = _small_molecule()
     engine = _engine(atoms, engine="flash")
     with pytest.raises(ValueError, match="flash: "):
         engine(atoms.positions)
@@ -206,13 +254,13 @@ def test_auto_falls_back_where_flash_fails_to_start(monkeypatch):
 
     monkeypatch.setattr(flash_md, "SinglePoints", fails)
     monkeypatch.setattr(flash_check, "structure_problem", lambda *args: None)
-    atoms = _molecule()
+    atoms = _small_molecule()
     engine = _engine(atoms, engine="auto")
     engine._flash_refusal = None            # as on a GPU where the settings, model and device pass
     with pytest.warns(UserWarning, match="running without flash, as it failed"):
         result = engine(atoms.positions)
     assert engine.backend == "neighbour-list"
-    _assert_close(result, _reference(atoms))
+    _assert_close(result, _small_molecule_reference())
 
 
 class _FlashWithoutRoomForTheMargin:
@@ -231,7 +279,7 @@ def test_auto_falls_back_where_flash_fails_to_start_again_for_a_moving_box(monke
     flash_md = pytest.importorskip("so3lr.flash.md")
     monkeypatch.setattr(flash_md, "SinglePoints", _FlashWithoutRoomForTheMargin)
     monkeypatch.setattr(flash_check, "structure_problem", lambda *args: None)
-    atoms = _water()
+    atoms = _small_water()
     engine = _engine(atoms, engine="auto")
     engine._flash_refusal = None
     engine(atoms.positions, _box(atoms))

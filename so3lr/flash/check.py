@@ -7,7 +7,11 @@ not compute.
 
 The tasks (``TASKS``): ``md`` (``so3lr nve|nvt|nvt-langevin|npt``), ``opt`` (``so3lr opt``),
 ``eval`` (``so3lr eval``: energies and forces only), ``ase`` (``calculator.FlashCalculator``) and
-``tune`` (``so3lr tune-ewald``: PME electrostatics only).
+``tune`` (``so3lr tune-ewald``: PME or 4-node P3M electrostatics only).
+
+``engine: cpu`` runs ``md`` and ``opt`` on the CPU engine instead (``so3lr.flash.cpu``: C++/OpenMP
+kernels on the host, driven by the same MD and FIRE loops in ``so3lr.flash.md``), and ``ase``
+(``So3lrEngine(engine="cpu")``, through ``md.SinglePoints``); ``cpu_problem`` says where it cannot.
 """
 import dataclasses
 import functools
@@ -16,7 +20,7 @@ import os
 
 import numpy as np
 
-from so3lr.md_settings_validation import normalize_npt_coupling
+from so3lr.md_settings_validation import normalize_npt_coupling, normalize_respa_lr, normalize_verlet_skin
 
 # NPT: the cell grid is laid out for a box this much smaller, so the box moves without
 # a compile (and is laid out again if it leaves the margin)
@@ -33,7 +37,10 @@ MAX_CELLS = 1 << 28
 # reaches (``image_grid``), walking at most this many cells each way (a long-range cutoff far
 # beyond the box, such as 1000 A, is left to the neighbour-list engine)
 MAX_IMAGE_CELLS = 16
-ENGINES = ("auto", "flash", "standard")
+ENGINES = ("auto", "flash", "standard", "cpu")
+# what engine cpu runs (so3lr md's ensembles and so3lr opt, on the flash engine's MD and FIRE loops;
+# ase: So3lrEngine(engine="cpu"), through md.SinglePoints)
+CPU_TASKS = ("md", "opt", "ase")
 # the AMD GPUs (gfx targets) flash is tested on: the MI355X
 ROCM_TARGETS = ("gfx950",)
 FLASH_MODES = ("auto", "fast", "default", "lean", "leanest", "minimal")     # engine.MODES and auto
@@ -62,6 +69,8 @@ HANDLED = {
     "engine", "flash_mode", "flash_mixed", "flash_devices", "flash_kernels", "md_precision",
     "do_enhanced_sampling", "pysages_input", "restart_pysages_load_path", "restart_pysages_save_path",
     "buffer_size_multiplier_sr", "buffer_sr",       # the coordinationnumber CV's neighbour list
+    "verlet_skin",         # exact Verlet neighbor-list skin on CUDA flash kernels (md.py / engine.py)
+    "respa_lr",            # single-VJP symplectic r-RESPA long-range/PME splitting (md.py / engine.py)
 }
 # settings that only concern the neighbour-list engine, other commands sharing a settings
 # file (eval, tune-ewald), or act only together with a declined setting below (the
@@ -136,7 +145,7 @@ def validate_options(settings):
     n = settings.get("flash_devices")
     if n is not None and (isinstance(n, bool) or not isinstance(n, int) or n < 1):
         raise ValueError(f"flash_devices must be a positive integer (received {n!r})")
-    if (n or 1) > 1 and (settings.get("engine") or "auto") != "standard":
+    if (n or 1) > 1 and (settings.get("engine") or "auto") in ("auto", "flash"):
         # several GPUs run the jitted fast mode (the staged modes are for one GPU's most atoms)
         if (settings.get("flash_mode") or "auto") not in ("auto", "fast"):
             raise ValueError(f"flash_devices {n} runs flash_mode fast, not {settings['flash_mode']}")
@@ -150,12 +159,136 @@ def reserve_gpu(settings, task="md"):
     """Let XLA take 97% of the GPU (unless set) when flash may run these settings and this
     model: its largest systems need nearly all of it. Called before JAX starts, so before
     the structure is read: a run that falls back for its structure still reserves it."""
-    if ((settings.get("engine") or "auto") != "standard" and settings_problem(settings, task) is None
+    if ((settings.get("engine") or "auto") in ("auto", "flash") and settings_problem(settings, task) is None
             and model_problem(settings.get("model_path")) is None):
         # several GPUs: room outside XLA's pool for NCCL's buffers
         n = settings.get("flash_devices")
         several = isinstance(n, int) and n > 1          # validate_options rejects other values
         os.environ.setdefault("XLA_PYTHON_CLIENT_MEM_FRACTION", "0.90" if several else "0.97")
+
+
+def prepare_cpu_engine(settings):
+    """For ``engine: cpu``, before JAX starts (the CLI calls it before the command's display,
+    whose logger imports jax_md): JAX on its CPU backend (``JAX_PLATFORMS=cpu`` and JAX's
+    jax_platforms unless JAX_PLATFORMS is set: the kernels are registered for the CPU only, and
+    the MD state then stays on the host), one glibc malloc arena
+    (``so3lr.flash.cpp.single_arena``: without it each call's scratch is mmapped and munmapped
+    again, ~40% of an MD step), the process's pages interleaved over its NUMA nodes where
+    there are several (``so3lr.flash.cpp.numa_interleave``, by the input's atoms) and JAX's
+    persistent compilation cache where ``$SO3LR_CPU_COMPILE_CACHE`` asks for it. Other engines:
+    nothing."""
+    if settings.get("engine") != "cpu":
+        return
+    platform = "JAX_PLATFORMS" not in os.environ
+    if platform:
+        os.environ["JAX_PLATFORMS"] = "cpu"
+    from so3lr.flash.cpp import compile_cache, jax_started, numa_interleave, single_arena
+    single_arena()
+    path = settings.get("input_file")
+    numa_interleave(None if not path else lambda: _structure_atoms(path))   # lazy: skipped when gates exit early
+    if platform:            # JAX reads $JAX_PLATFORMS when it is imported: also where it already was
+        import jax
+        if not jax_started():
+            jax.config.update("jax_platforms", "cpu")
+    compile_cache()
+
+
+def _structure_atoms(path):
+    """The atom count of the structure in path, or None, before JAX starts: an xyz file's first
+    line, else ASE's read of the last frame for a file under 8 MiB (a larger one is no small system)."""
+    try:
+        if not path or not os.path.isfile(path):
+            return None
+        if str(path).lower().endswith((".xyz", ".extxyz")):
+            with open(path) as f:
+                return int(f.readline().split()[0])
+        if os.path.getsize(path) < 8 << 20:
+            from ase.io import read
+            return len(read(path, index=-1))
+    except Exception:           # unreadable here: the run reports it where it reads the file
+        return None
+    return None
+
+
+class CpuBoxLimitError(ValueError):
+    """The box does not satisfy the CPU engine's orthorhombic / minimum-image limits."""
+
+
+def cpu_box_problem(box, cutoff, lr_cutoff):
+    """Why the CPU engine cannot take this box (3x3 lattice vectors as rows, or 3 orthorhombic
+    side lengths; None: free space), or None: it takes orthorhombic boxes at least twice the
+    larger cutoff across (its rows keep one image of each partner, the minimum image)."""
+    if box is None:
+        return None
+    arr = np.asarray(box, np.float64)
+    if not np.all(np.isfinite(arr)):
+        return "the box has non-finite entries"
+    if arr.shape == (3,):
+        L = arr
+    else:
+        arr = arr.reshape(3, 3)
+        L = np.diag(arr)
+        if np.abs(arr - np.diag(L)).max() > 1e-9:
+            return "it takes orthorhombic boxes only"
+    if L.min() <= 0.0:
+        return f"the box ({', '.join(f'{v:g}' for v in L)} A) has non-positive side lengths"
+    reach = max(float(cutoff), float(lr_cutoff))
+    if L.min() < 2.0 * reach:
+        return (f"the box ({', '.join(f'{v:g}' for v in L)} A) is under twice the long-range "
+                f"cutoff ({reach:g} A) across (the minimum image)")
+    return None
+
+
+_TASK_NAMES = {"eval": "so3lr eval", "tune": "so3lr tune-ewald"}
+
+
+def cpu_problem(settings, atoms, task="md"):
+    """Why the CPU engine (``engine: cpu``) cannot run task (one of TASKS) on atoms, a structure
+    or a list of them (None if it can). It runs ``so3lr md`` and ``so3lr opt`` (CPU_TASKS) through
+    the flash engine's MD and FIRE loops, and So3lrEngine's single points (``ase``,
+    ``md.SinglePoints``), so the settings, model and NPT checks are flash's
+    (``settings_problem``, ``model_problem``); then its own limits: no enhanced sampling (PySAGES
+    runs inside flash's jitted loop, and the CPU engine is called from Python a step at a time),
+    one node's CPUs, orthorhombic boxes at least twice the larger cutoff across (in NPT with
+    NPT_BOX_MARGIN to spare) or no box, and a C++ compiler for its kernels."""
+    if task not in CPU_TASKS:
+        return (f"it runs so3lr md (nve, nvt, nvt-langevin, npt) and so3lr opt, not {_TASK_NAMES.get(task, task)} "
+                f"(from Python: So3lrEngine(numbers, engine='cpu'))")
+    problem = settings_problem(settings, task)
+    if problem:
+        return problem
+    if not _off(settings.get("do_enhanced_sampling")):
+        return "it has no enhanced sampling (PySAGES runs inside the flash engine's jitted loop)"
+    if int(settings.get("flash_devices") or 1) > 1:
+        return "it runs on the CPUs of one node (flash_devices is the flash engine's)"
+    if task == "md" and normalize_verlet_skin(settings.get("verlet_skin")) is not None:
+        return "verlet_skin requires CUDA flash kernels, not the CPU engine"
+    if task == "md" and normalize_respa_lr(settings.get("respa_lr")) > 1:
+        return "respa_lr requires the GPU flash engine, not the CPU engine"
+    if task == "ase":
+        import jax
+        if jax.default_backend() != "cpu":
+            return (f"it runs on JAX's CPU backend, and this process's default is "
+                    f"{jax.default_backend()} (set JAX_PLATFORMS=cpu)")
+    problem = model_problem(settings.get("model_path"))
+    if problem:
+        return problem
+    frames = atoms if isinstance(atoms, (list, tuple)) else [atoms]
+    problem = frames_problem(settings, frames, cpu_structure_problem)
+    if problem:
+        return problem
+    from so3lr.flash import cpp
+    return cpp.problem()
+
+
+def cpu_structure_problem(settings, atoms, rc):
+    """Why the CPU engine cannot take this structure, or the restart's box (None if it can); rc:
+    the model's cutoff. Free space as for flash (``vacuum_problem``), a box as ``cpu_box_problem``
+    takes it."""
+    if in_vacuum(atoms):
+        return vacuum_problem(settings) or (None if len(atoms) else "it has no atoms")
+    return _periodic_problem(atoms) or cpu_box_problem(_run_box(settings, atoms.cell[:]), rc,
+                                                       float(settings.get("lr_cutoff") or 12.0))
 
 
 def settings_problem(settings, task="md"):
@@ -166,8 +299,11 @@ def settings_problem(settings, task="md"):
     ens = s.get("ensemble")
     if task == "md" and ens not in ("nve", "nvt", "nvt-langevin", "npt"):
         return f"it runs nve, nvt, nvt-langevin and npt, not {ens}"
-    if task == "tune" and s.get("kspace_electrostatics") != "pme":
-        return f"it tunes PME, not {s.get('kspace_electrostatics') or 'cutoff dispersion'}"
+    if task == "tune":
+        if s.get("kspace_electrostatics") not in ("pme", "p3m"):
+            return f"it tunes PME/P3M, not {s.get('kspace_electrostatics') or 'cutoff dispersion'}"
+        if int(s.get("nodes_lo") or 4) != 4 or int(s.get("nodes_hi") or 4) != 4:
+            return f"its {s['kspace_electrostatics'].upper()} tunes with 4 nodes"
     if task == "eval":
         other = [t for t in _targets(s.get("targets")) if t not in EVAL_TARGETS]
         if other:
@@ -217,12 +353,36 @@ def settings_problem(settings, task="md"):
             normalize_npt_coupling(s.get("npt_coupling") or "isotropic")    # isotropic or semi-isotropic
         except ValueError:
             return f"its NPT is isotropic or semi-isotropic, not {s.get('npt_coupling')}"
-    for key, nodes in (("kspace_electrostatics", "kspace_interp_nodes"),
-                       ("kspace_dispersion", "kspace_dispersion_interp_nodes")):
-        if s.get(key) not in (None, "pme"):
-            return f"it has PME but not {s.get(key)} ({key})"
-        if s.get(key) and int(s.get(nodes) or 4) != 4:
-            return f"its PME interpolates with 4 nodes, not {s.get(nodes)}"
+    # exact Verlet neighbor-list skin (CUDA flash kernels, jitted fast mode, single or multi-GPU)
+    skin = normalize_verlet_skin(s.get("verlet_skin")) if task == "md" else None
+    if skin is not None:
+        if not _off(s.get("do_enhanced_sampling")):
+            return "its verlet_skin does not run with enhanced sampling"
+        if (s.get("flash_kernels") or "auto") == "pallas":
+            return "its verlet_skin requires CUDA kernels (flash_kernels auto or cuda)"
+        if (s.get("flash_mode") or "auto") not in ("auto", "fast"):
+            return f"its verlet_skin runs flash_mode fast, not {s.get('flash_mode')}"
+    # single-VJP symplectic r-RESPA long-range/PME splitting (jitted fast mode, single or multi-GPU)
+    respa = normalize_respa_lr(s.get("respa_lr")) if task == "md" else 1
+    if respa > 1:
+        if not _off(s.get("do_enhanced_sampling")):
+            return "its respa_lr does not run with enhanced sampling"
+        if int(s.get("flash_devices") or 1) > 1 and (s.get("flash_kernels") or "auto") == "pallas":
+            return "its multi-GPU respa_lr requires CUDA kernels (flash_kernels auto or cuda)"
+        if not _off(s.get("fixed_atom_indices")):
+            return "its respa_lr does not run with fixed atoms"
+        if (s.get("flash_mode") or "auto") not in ("auto", "fast"):
+            return f"its respa_lr runs flash_mode fast, not {s.get('flash_mode')}"
+        if ens == "npt":
+            return "its respa_lr does not run with MTK NPT (MTK needs the full virial every step)"
+    for key, nodes, allowed in (("kspace_electrostatics", "kspace_interp_nodes", ("pme", "p3m")),
+                                ("kspace_dispersion", "kspace_dispersion_interp_nodes", ("pme",))):
+        method = s.get(key)
+        if method is not None and method not in allowed:
+            supported = " and ".join(m.upper() for m in allowed)
+            return f"it supports {supported}, not {method} ({key})"
+        if method and int(s.get(nodes) or 4) != 4:
+            return f"its {method.upper()} interpolates with 4 nodes, not {s.get(nodes)}"
     if ens == "npt" and not _jax_md_keeps_dudv():
         return "its NPT needs a jax-md whose NPT state carries dUdV from the previous step"
     return None
@@ -331,6 +491,9 @@ def box_problem(L, rc, rc_lr, images=True):
     every side is at least 2 rc_lr and the cell grid (``cell_grid``) exists, both ranges
     take the minimum image; otherwise (images) they sum over the periodic images
     (``image_grid``). Free space's box (images False) is always the minimum image's."""
+    if not all(math.isfinite(v) and v > 0.0 for v in L):
+        shown = [round(v, 2) if math.isfinite(v) else v for v in L]
+        return f"box {shown} A must have finite positive sides"
     if not images:
         if min(L) < 2.0 * max(rc, rc_lr):
             return f"box {[round(v, 2) for v in L]} A narrower than twice the cutoff {max(rc, rc_lr)} A"
@@ -405,6 +568,29 @@ def _restart_box(settings):
     return box if box is not None and np.any(box) else None
 
 
+def _periodic_problem(atoms):
+    """Why a structure with a box is not one the engines take (None if it is): periodic in all
+    three directions."""
+    if not atoms.pbc.all():
+        return "it needs a box periodic in all three directions, or no box"
+    cell = np.asarray(atoms.cell[:], np.float64)
+    if not np.isfinite(cell).all():
+        return "the box has non-finite entries"
+    if atoms.cell.rank < 3:
+        return "it needs a box periodic in all three directions, or no box"
+    return None
+
+
+def _run_box(settings, cell):
+    """The box (lattice vectors as rows) the engine must take for a run from a structure of this
+    cell: the cell, or the restart's own box (a restart starts in it), NPT_BOX_MARGIN smaller in
+    NPT (the box may shrink by that before the engine is laid out again)."""
+    box = _restart_box(settings)
+    if box is not None:
+        cell = np.diag(np.diag(box) if box.ndim == 2 else np.broadcast_to(box.reshape(-1), (3,)))
+    return np.asarray(cell, np.float64) * (1.0 - (NPT_BOX_MARGIN if settings.get("ensemble") == "npt" else 0.0))
+
+
 def _span(atoms):
     """The ``vacuum_size`` of atoms, NaN with none (or with a position not finite)."""
     R = np.asarray(atoms.get_positions(), np.float64)
@@ -431,18 +617,21 @@ def structure_problem(settings, atoms, rc):
         if problem:
             return f"its atoms span {size:.0f} A (one far from the rest?), a free-space {problem}"
         return None
-    if not atoms.pbc.all() or atoms.cell.rank < 3:
-        return "it needs a box periodic in all three directions, or no box"
+    problem = _periodic_problem(atoms)
+    if problem:
+        return problem
     cell = np.asarray(atoms.cell[:])
     if np.abs(cell - np.diag(np.diag(cell))).max() > 1e-9:
         return "it needs an orthorhombic box"
-    sides = np.diag(cell)
-    box = _restart_box(settings)
-    if box is not None:                                  # a restart starts in its own box
-        sides = np.diag(box) if box.ndim == 2 else np.broadcast_to(box.reshape(-1), (3,))
-    shrink = 1.0 - (NPT_BOX_MARGIN if settings.get("ensemble") == "npt" else 0.0)
-    L = [float(v) * shrink for v in sides]
-    return grid_problem(L, rc, rc_lr, n=len(atoms))
+    run_L = [float(v) for v in np.diag(_run_box(settings, cell))]
+    problem = grid_problem(run_L, rc, rc_lr, n=len(atoms))
+    if problem:
+        return problem
+    skin = normalize_verlet_skin(settings.get("verlet_skin"))
+    if skin is not None and settings.get("ensemble") is not None and min(run_L) < 3.0 * (rc + skin):
+        return (f"verlet_skin {skin:g} A needs box sides at least 3 * (rc + skin) = "
+                f"{3.0 * (rc + skin):.2f} A (min side with NPT margin: {min(run_L):.2f} A)")
+    return None
 
 
 @functools.cache
@@ -488,10 +677,12 @@ def model_cutoff(model_path):
     return float(load_model_config(resolve_model(model_path).dir)["model"]["cutoff"])
 
 
-def frames_problem(settings, frames):
-    """Why flash cannot take one of these structures (None if it can take them all): each
-    distinct box checked once, and in free space each structure that spans more than those
-    before it (the box laid out around the atoms grows with their span)."""
+def frames_problem(settings, frames, structure=None):
+    """Why flash (or ``structure``'s engine: ``cpu_structure_problem``) cannot take one of these
+    structures (None if it can take them all): each distinct box checked once, and in free space
+    each structure that spans more than those before it (the box laid out around the atoms grows
+    with their span)."""
+    structure = structure or structure_problem
     rc, seen, widest = model_cutoff(settings.get("model_path")), set(), -1.0
     for i, atoms in enumerate(frames):
         if in_vacuum(atoms):
@@ -504,7 +695,7 @@ def frames_problem(settings, frames):
             if key in seen:
                 continue
             seen.add(key)
-        problem = structure_problem(settings, atoms, rc)
+        problem = structure(settings, atoms, rc)
         if problem:
             return problem if len(frames) == 1 else f"structure {i}: {problem}"
     return None

@@ -20,7 +20,11 @@ import numpy as np
 import numpy.testing as npt
 import pytest
 
-from so3lr.restraints import cylindrical_restraint_energy, parse_cylinder_settings
+from so3lr.restraints import (
+    build_cylinder_restraint,
+    cylindrical_restraint_energy,
+    parse_cylinder_settings,
+)
 
 
 # --------------------------------------------------------------------------- #
@@ -299,6 +303,30 @@ class TestMinimumImage:
         grad = jax.grad(lambda X: cylindrical_restraint_energy(X, jnp.asarray(idx), w, **kw))
         npt.assert_allclose(grad(jnp.asarray(wrapped)), grad(jnp.asarray(R)), rtol=1e-10, atol=1e-12)
 
+    def test_periodic_2d_box_matches_1d_and_reference(self):
+        """A (3, 3) diagonal box matrix works identically to a (3,) side vector for both
+        energy and gradient, including when the guest wraps across a box face."""
+        L = np.array([10.0, 12.0, 14.0])
+        box_2d = np.diag(L)
+        R, idx, w = make_system()
+        R = R.copy()
+        R[idx] = np.array([[-0.6, 4.0, 2.0], [0.5, 4.3, 2.4], [0.9, 3.8, 1.7]])
+        R[idx] %= L
+        origin = np.array([1.0, 1.0, 0.0])
+        common = dict(axis_hat=jnp.asarray(AXIS), origin=jnp.asarray(origin),
+                      radius=RADIUS, k_r=KR, axial_min=0.0, axial_max=1.0, k_z=2.0,
+                      periodic=True)
+        e_1d = E_jax(R, idx, w, box=jnp.asarray(L), **common)
+        e_2d = E_jax(R, idx, w, box=jnp.asarray(box_2d), **common)
+        e_ref = ref_energy(R, idx, np.asarray(w), AXIS, origin, RADIUS, KR,
+                           axial_min=0.0, axial_max=1.0, k_z=2.0, box=box_2d, periodic=True)
+        assert e_2d > 0.1
+        npt.assert_allclose(e_2d, e_1d, rtol=1e-12)
+        npt.assert_allclose(e_2d, e_ref, rtol=1e-12)
+        g_1d = jax.grad(lambda X: cylindrical_restraint_energy(X, jnp.asarray(idx), w, box=jnp.asarray(L), **common))(jnp.asarray(R))
+        g_2d = jax.grad(lambda X: cylindrical_restraint_energy(X, jnp.asarray(idx), w, box=jnp.asarray(box_2d), **common))(jnp.asarray(R))
+        npt.assert_allclose(g_2d, g_1d, rtol=1e-12, atol=1e-12)
+
 
 class TestGeneralAxis:
     def test_projection_matches_reference(self):
@@ -357,7 +385,11 @@ class TestParseSettings:
         {'cylinder_restraint_enabled': True, 'cylinder_restraint_atom_indices': [1],
          'cylinder_restraint_radius': -1.0},  # bad radius
         {'cylinder_restraint_enabled': True, 'cylinder_restraint_atom_indices': [1],
+         'cylinder_restraint_radius': 0.0},  # zero radius rejected
+        {'cylinder_restraint_enabled': True, 'cylinder_restraint_atom_indices': [1],
          'cylinder_restraint_radius': 5.0, 'cylinder_restraint_force_constant': -1.0},  # bad k_r
+        {'cylinder_restraint_enabled': True, 'cylinder_restraint_atom_indices': [1],
+         'cylinder_restraint_radius': 5.0, 'cylinder_restraint_axial_force_constant': -0.5},  # bad k_z
         {'cylinder_restraint_enabled': True, 'cylinder_restraint_atom_indices': [1],
          'cylinder_restraint_radius': 5.0, 'cylinder_restraint_axis': [0, 0, 0]},  # zero axis
         {'cylinder_restraint_enabled': True, 'cylinder_restraint_atom_indices': [1],
@@ -407,6 +439,77 @@ class TestParseSettings:
         assert s['k_r'] == 5.0 and s['k_z'] == 5.0
         npt.assert_array_equal(s['axis'], [0.0, 0.0, 1.0])
 
+    def test_zero_kr_allowed(self):
+        """k_r=0.0 is valid (e.g. axial-only confinement with explicit k_z > 0)."""
+        s = parse_cylinder_settings({
+            'cylinder_restraint_enabled': True,
+            'cylinder_restraint_atom_indices': [0, 1],
+            'cylinder_restraint_radius': 5.0,
+            'cylinder_restraint_force_constant': 0.0,
+        })
+        assert s['k_r'] == 0.0 and s['k_z'] == 0.0
+        s_ax = parse_cylinder_settings({
+            'cylinder_restraint_enabled': True,
+            'cylinder_restraint_atom_indices': [0, 1],
+            'cylinder_restraint_radius': 5.0,
+            'cylinder_restraint_force_constant': 0.0,
+            'cylinder_restraint_axial_force_constant': 2.5,
+        })
+        assert s_ax['k_r'] == 0.0 and s_ax['k_z'] == 2.5
+
+
+class TestBuildCylinderRestraint:
+    """Validation and box-center derivation in build_cylinder_restraint."""
+
+    @staticmethod
+    def _base(**overrides):
+        cfg = parse_cylinder_settings({
+            'cylinder_restraint_enabled': True,
+            'cylinder_restraint_atom_indices': [0, 2],
+            'cylinder_restraint_radius': 2.0,
+            'cylinder_restraint_axis': [0.0, 0.0, 2.0],
+            'cylinder_restraint_force_constant': 3.0,
+        })
+        cfg.update(overrides)
+        return cfg
+
+    @pytest.mark.parametrize("bad_indices", [[-1], [3], [0, 5]])
+    def test_out_of_range_indices_raise(self, bad_indices):
+        cfg = self._base(atom_indices=bad_indices)
+        with pytest.raises(ValueError, match="out-of-range"):
+            build_cylinder_restraint(cfg, masses=[12.0, 1.0, 16.0], box=np.array([10.0, 10.0, 10.0]),
+                                     dtype=jnp.float64)
+
+    @pytest.mark.parametrize("bad_masses", [[12.0, 1.0, 0.0], [-1.0, 1.0, 16.0]])
+    def test_non_positive_mass_raises(self, bad_masses):
+        cfg = self._base()
+        with pytest.raises(ValueError, match="non-positive mass"):
+            build_cylinder_restraint(cfg, masses=bad_masses, box=np.array([10.0, 10.0, 10.0]),
+                                     dtype=jnp.float64)
+
+    @pytest.mark.parametrize("free_box", [np.array([0.0]), np.array(0.0)])
+    def test_origin_none_with_free_box_raises(self, free_box):
+        cfg = self._base(origin=None)
+        with pytest.raises(ValueError, match="origin must be given explicitly"):
+            build_cylinder_restraint(cfg, masses=[12.0, 1.0, 16.0], box=free_box, dtype=jnp.float64)
+
+    def test_2d_box_center_derivation_and_free_box_with_origin(self):
+        cfg = self._base(origin=None)
+        box_2d = np.diag([10.0, 14.0, 18.0])
+        built = build_cylinder_restraint(cfg, masses=[12.0, 1.0, 4.0], box=box_2d, dtype=jnp.float64)
+        assert built['periodic'] is True
+        npt.assert_allclose(np.asarray(built['origin']), [5.0, 7.0, 9.0], atol=1e-12)
+        npt.assert_allclose(np.asarray(built['axis_hat']), [0.0, 0.0, 1.0], atol=1e-12)
+        npt.assert_allclose(np.asarray(built['weights']).reshape(-1), [0.75, 0.25], atol=1e-12)
+        assert built['origin'].dtype == jnp.float64
+
+        cfg_free = self._base(origin=np.array([1.0, 2.0, 3.0]))
+        built_free = build_cylinder_restraint(cfg_free, masses=[12.0, 1.0, 4.0],
+                                              box=np.array([0.0]), dtype=jnp.float32)
+        assert built_free['periodic'] is False
+        npt.assert_allclose(np.asarray(built_free['origin']), [1.0, 2.0, 3.0], atol=1e-6)
+        assert built_free['origin'].dtype == jnp.float32
+
 
 class TestRegression:
     def test_fixed_config_energy_and_force(self):
@@ -440,17 +543,29 @@ def _brownian_dynamics(force_fn, x0, kT, steps, dt, seed):
     stationary distribution (the interior is force-free, hence uniform) so a modest
     number of steps suffices to equilibrate the thin tails. Returns pooled samples.
     """
-    rng = np.random.default_rng(seed)
-    x = np.asarray(x0, dtype=float)
-    noise_scale = np.sqrt(2.0 * kT * dt)
-    collect = []
+    x_init = jnp.asarray(x0, dtype=jnp.float64 if jax.config.jax_enable_x64 else jnp.float32)
+    noise_scale = jnp.asarray(np.sqrt(2.0 * kT * dt), dtype=x_init.dtype)
+    dt_j = jnp.asarray(dt, dtype=x_init.dtype)
     burn = steps // 2
-    for t in range(steps):
-        F = np.asarray(force_fn(jnp.asarray(x)))
-        x = x + F * dt + noise_scale * rng.normal(size=x.shape)
-        if t >= burn:
-            collect.append(x.copy())
-    return np.concatenate(collect, axis=0)
+    collect_steps = steps - burn
+
+    def step(carry, _):
+        x, key = carry
+        key, sub = jax.random.split(key)
+        x = x + force_fn(x) * dt_j + noise_scale * jax.random.normal(sub, x.shape, dtype=x.dtype)
+        return (x, key), x
+
+    @jax.jit
+    def run(x, key):
+        def burn_body(_, carry):
+            return step(carry, None)[0]
+
+        carry = jax.lax.fori_loop(0, burn, burn_body, (x, key))
+        _, traj = jax.lax.scan(step, carry, None, length=collect_steps)
+        return traj
+
+    traj = np.asarray(run(x_init, jax.random.PRNGKey(seed)))
+    return traj.reshape(-1, traj.shape[-1])
 
 
 @pytest.mark.slow
@@ -551,6 +666,10 @@ def test_axial_boltzmann_distribution():
 
 MD_XYZ = __import__("pathlib").Path(__file__).parent / "test_data" / "benzoic_acid_aq_1.xyz"
 MD_RESTRAINT = dict(radius=0.2, k_r=5.0, axial_max=-0.3, k_z=3.0)
+# The periodic default (P3M electrostatics, PME dispersion), set explicitly so the test
+# keeps covering mass-weighted net-force removal; smearing and mesh are left to MD, and
+# the reference reads them from the same resolved settings.
+MD_KSPACE = dict(kspace_electrostatics="p3m", kspace_dispersion="pme", kspace_remove_net_force=True)
 
 
 def _restraint_force_by_hand(atoms, R, L, axis, origin, radius, k_r, axial_max=None, k_z=None):
@@ -571,18 +690,21 @@ def _restraint_force_by_hand(atoms, R, L, axis, origin, radius, k_r, axial_max=N
     return -w[:, None] * dE_dcom[None, :]
 
 
-def _model_force(atoms, R, L):
-    """The model's force at Cartesian positions R in the box L, float64, without the restraint."""
-    from functools import partial
-    from so3lr.cli import so3lr_md as M
-    geo = M.atoms_to_jnp(atoms, precision=jnp.float64)
-    R, box, disp, _, _ = M.handle_box("periodic_cart", jnp.asarray(R), np.diag(L), precision=jnp.float64)
-    pot = M.load_model("so3lr-tauri-m-2606", precision=jnp.float64, lr_cutoff=12.0)
-    nfn, nfn_lr, efn = M.process_model(pot, geo["species"], disp, box, precision=jnp.float64)
-    nb, nb_lr = nfn.allocate(R, box=box), nfn_lr.allocate(R, box=box)
-    energy = partial(efn, k_smearing=None, k_smearing_disp=None, has_aux=False)
-    return -np.asarray(jax.grad(energy)(R, neighbor=nb.idx, neighbor_lr=nb_lr.idx, box=box,
-                                        k_grid=None, k_grid_disp=None))
+def _model_force(md_settings, atoms, R, L):
+    """The force so3lr md integrates at Cartesian positions R in the box L, without the
+    restraint: test_pme's copy of perform_md's setup with the run's resolved settings, with
+    mass-weighted net-force removal where MD removes the net force."""
+    from so3lr.cli.so3lr_md import remove_kspace_net_force
+    from so3lr.jaxmd_utils import net_force_weights, remove_net_force_array
+    from test_pme import _cli_md_energy_and_forces
+    atoms = atoms.copy()
+    atoms.set_cell(L)
+    atoms.positions = R
+    force = _cli_md_energy_and_forces(atoms, md_settings)[1]
+    if remove_kspace_net_force(md_settings):
+        weights = net_force_weights(len(atoms), atoms.get_masses())
+        force = np.asarray(remove_net_force_array(jnp.asarray(force), weights))
+    return force
 
 
 @pytest.mark.slow
@@ -594,12 +716,16 @@ def _model_force(atoms, R, L):
 ])
 def test_restraint_force_in_md(tmp_path, ensemble, cartesian, tilted):
     """``so3lr --settings`` (perform_md) adds exactly the restraint's force to the model's
-    (float64, 3 steps). Each run is its own process, as a CLI run is (an NVT run after an
-    NPT run in one Python process fails in jax-md's pytree checks, with or without the
-    restraint)."""
+    (float64, 3 steps), with P3M electrostatics, PME dispersion, and mass-weighted net-force
+    removal, as a periodic run has by default. The restraint pulls on the centre of mass of
+    every atom, so removing the net force from the total force instead of the model's alone
+    would cancel it and fail here. Each run is its own process, as a CLI run is (an NVT run
+    after an NPT run in one Python process fails in jax-md's pytree checks, with or without
+    the restraint)."""
     import subprocess
     import yaml
     from ase.io import read
+    from so3lr.cli.so3lr_cli import load_md_settings
     from subprocess_env import so3lr_subprocess_env
 
     atoms = read(MD_XYZ)
@@ -626,7 +752,8 @@ def test_restraint_force_in_md(tmp_path, ensemble, cartesian, tilted):
         relax_before_run=False, md_cycles=1, md_steps=3, save_buffer=1, seed=7, restart_save_path="r.npz",
         enforce_cartesian_coordinates=cartesian, cylinder_restraint_enabled=True,
         cylinder_restraint_atom_indices=list(range(len(atoms))),
-        cylinder_restraint_radius=restraint["radius"], cylinder_restraint_force_constant=restraint["k_r"])
+        cylinder_restraint_radius=restraint["radius"], cylinder_restraint_force_constant=restraint["k_r"],
+        **MD_KSPACE)
     if ensemble == "npt":
         settings["md_P"] = 1.0
     (tmp_path / "md.yaml").write_text(yaml.safe_dump(settings))
@@ -641,10 +768,162 @@ def test_restraint_force_in_md(tmp_path, ensemble, cartesian, tilted):
         L = np.diag(np.asarray(saved["box"], float)) if L.size == 9 else L
         R = np.asarray(saved["position"]) * (1.0 if cartesian else L)
         stored = np.asarray(saved["force"])
+    md_settings = load_md_settings(tmp_path / "md.yaml")  # as the run read it, long range resolved
     if ensemble == "npt":
         assert np.abs(L - L0).max() > 1e-6               # the box moved: the restraint sees the new one
+        # MD keeps the k-space meshes of the starting box, the reference builds them for L
+        from so3lr import kspace_defaults as KS
+        from so3lr.cli.so3lr_md import setup_kspace_grid
+        for method, h in (
+            (md_settings["kspace_electrostatics"], md_settings.get("kspace_spacing", KS.DEFAULT_KSPACE_SPACING)),
+            (md_settings["kspace_dispersion"], md_settings.get("kspace_dispersion_spacing", KS.DEFAULT_KSPACE_DISPERSION_SPACING)),
+        ):
+            shapes = {setup_kspace_grid(method, 1.0, h, jnp.diag(jnp.asarray(b)))[0].shape for b in (L0, L)}
+            assert len(shapes) == 1, f"the {h} A {method.upper()} mesh changed with the box: {shapes}"
     by_hand = _restraint_force_by_hand(atoms, R, L, axis, origin, **restraint)
     # the walls push (so a missing restraint, or one off by a factor, cannot pass) ...
     assert np.abs(by_hand).max() > 0.05
     # ... and the stored force is the model's plus exactly the restraint's
-    npt.assert_allclose(stored, _model_force(atoms, R, L) + by_hand, rtol=0, atol=1e-8)
+    npt.assert_allclose(stored, _model_force(md_settings, atoms, R, L) + by_hand, rtol=0, atol=1e-8)
+
+
+def test_npt_restart_keeps_default_origin_anchored_and_uses_checkpoint_masses(tmp_path, monkeypatch):
+    """On an NPT restart with cylinder_restraint_axis_origin=None, perform_md keeps the
+    default axis origin anchored to the input geometry's initial box (no jump to the
+    fluctuated checkpoint box) while picking up atomic masses from the checkpoint."""
+    from types import SimpleNamespace
+    from ase import Atoms
+    from ase.io import write
+    import jax_md
+    from jax_md import space, units
+    import so3lr.cli.so3lr_md as so3lr_md
+    from so3lr.cli.so3lr_cli import YAML_DEFAULTS
+
+    L0 = np.array([25.0, 25.0, 25.0])
+    L_ckpt = np.array([28.0, 26.0, 22.0])  # fluctuated checkpoint box (0.5*L_ckpt != 0.5*L0)
+    ckpt_masses = np.array([1.0, 10.0, 10.0])  # mass ratio differs sharply from O, H, H
+
+    # Positions in Cartesian A: mass-weighted COM differs between input masses and ckpt_masses,
+    # and lies well outside R_cyl = 0.5 A from 0.5*L0 = [12.5, 12.5, 12.5].
+    cart_pos = np.array([
+        [12.5, 12.5, 12.5],
+        [16.0, 12.5, 12.5],
+        [16.0, 13.0, 12.5],
+    ])
+    atoms = Atoms(symbols=['O', 'H', 'H'], positions=cart_pos, cell=np.diag(L0), pbc=True)
+    xyz = tmp_path / 'input.xyz'
+    write(xyz, atoms)
+
+    # Build a valid NPT restart checkpoint with fluctuated box L_ckpt and custom masses.
+    _, shift_fn = space.periodic_general(jnp.asarray(L_ckpt), fractional_coordinates=True)
+    unit_sys = units.metal_unit_system()
+    dt = float(0.0005 * unit_sys['time'])
+    kT = float(300.0 * unit_sys['temperature'])
+    P = float(1.0 * unit_sys['pressure'])
+    nhc = dict(chain_length=3, chain_steps=2, sy_steps=3, tau=100.0 * dt)
+    baro = dict(nhc, tau=1000.0 * dt)
+    init_npt, _ = jax_md.simulate.npt_nose_hoover(
+        lambda R, box=None, perturbation=1.0, **kw: jnp.asarray(0.0, dtype=jnp.float64),
+        shift_fn, dt=dt, pressure=P, kT=kT, thermostat_kwargs=nhc, barostat_kwargs=baro,
+    )
+    frac_pos = jnp.asarray(cart_pos / L_ckpt, dtype=jnp.float64)
+    st_ckpt = init_npt(
+        jax.random.PRNGKey(0), frac_pos, jnp.asarray(L_ckpt, dtype=jnp.float64),
+        mass=jnp.asarray(ckpt_masses, dtype=jnp.float64), kT=kT,
+        momenta=jnp.zeros((3, 3), dtype=jnp.float64),
+    )
+    ckpt_in = tmp_path / 'in_restart.npz'
+    so3lr_md.save_state(
+        st_ckpt, jnp.asarray(L_ckpt, dtype=jnp.float64), 5, str(ckpt_in),
+        ensemble='npt', fractional_coordinates=True,
+    )
+
+    # Zero-energy fake potential so the only force comes from the cylindrical restraint.
+    def _fake_process_model(*, displacement, box, fractional_coordinates=True, **kw):
+        nfn = jax_md.partition.neighbor_list(
+            displacement, box, r_cutoff=4.5, dr_threshold=0.0,
+            fractional_coordinates=fractional_coordinates, disable_cell_list=True,
+            format=jax_md.partition.NeighborListFormat.Sparse,
+        )
+        return nfn, nfn, (
+            lambda R, has_aux=False, **kwargs: (jnp.asarray(0.0, dtype=R.dtype), {})
+            if has_aux else jnp.asarray(0.0, dtype=R.dtype)
+        )
+
+    monkeypatch.setattr(
+        so3lr_md, 'load_model',
+        lambda *a, **kw: SimpleNamespace(cutoff=4.5, long_range_cutoff=10.0, supported_atomic_numbers=None),
+    )
+    monkeypatch.setattr(so3lr_md, 'process_model', _fake_process_model)
+
+    built_restraints = []
+    orig_build = so3lr_md.build_cylinder_restraint
+
+    def spy_build(*a, **kw):
+        res = orig_build(*a, **kw)
+        built_restraints.append(res)
+        return res
+
+    monkeypatch.setattr(so3lr_md, 'build_cylinder_restraint', spy_build)
+
+    ckpt_out = tmp_path / 'out_restart.npz'
+    settings = dict(
+        YAML_DEFAULTS,
+        input_file=str(xyz),
+        output_file=str(tmp_path / 'traj.xyz'),
+        output_format='extxyz',
+        log_file=str(tmp_path / 'run.log'),
+        ensemble='npt',
+        precision='float64',
+        lr_cutoff=10.0,
+        md_cycles=1,
+        md_steps=1,
+        md_dt=0.0005,
+        md_T=300.0,
+        md_P=1.0,
+        relax_before_run=False,
+        save_buffer=1,
+        seed=1,
+        restart_load_path=str(ckpt_in),
+        restart_save_path=str(ckpt_out),
+        cylinder_restraint_enabled=True,
+        cylinder_restraint_atom_indices=[0, 1, 2],
+        cylinder_restraint_radius=0.5,
+        cylinder_restraint_force_constant=5.0,
+        cylinder_restraint_axis=[0.0, 0.0, 1.0],
+        cylinder_restraint_axis_origin=None,
+    )
+    so3lr_md.perform_md(settings, restart=True)
+
+    assert len(built_restraints) == 1
+    restraint = built_restraints[0]
+    # Origin stayed anchored to 0.5 * L0 (input box), NOT 0.5 * L_ckpt.
+    npt.assert_allclose(np.asarray(restraint['origin']), 0.5 * L0, atol=1e-12)
+    # Weights came from checkpoint masses [1, 10, 10], NOT input O/H/H masses.
+    npt.assert_allclose(
+        np.asarray(restraint['weights']).reshape(-1),
+        ckpt_masses / ckpt_masses.sum(),
+        atol=1e-12,
+    )
+
+    # Verify the force stored after the NPT step matches exact restraint force with
+    # anchored origin 0.5*L0 and checkpoint masses (and disagrees with jumped origin or input masses).
+    with np.load(ckpt_out) as saved:
+        L_out = np.asarray(saved['box'], float).reshape(-1)
+        R_out = np.asarray(saved['position'], float) * L_out
+        stored_force = np.asarray(saved['force'], float)
+
+    atoms_ckpt_masses = atoms.copy()
+    atoms_ckpt_masses.set_masses(ckpt_masses)
+    expected_force = _restraint_force_by_hand(
+        atoms_ckpt_masses, R_out, L_out, [0.0, 0.0, 1.0], 0.5 * L0, radius=0.5, k_r=5.0,
+    )
+    jumped_force = _restraint_force_by_hand(
+        atoms_ckpt_masses, R_out, L_out, [0.0, 0.0, 1.0], 0.5 * L_ckpt, radius=0.5, k_r=5.0,
+    )
+    input_mass_force = _restraint_force_by_hand(
+        atoms, R_out, L_out, [0.0, 0.0, 1.0], 0.5 * L0, radius=0.5, k_r=5.0,
+    )
+    npt.assert_allclose(stored_force, expected_force, atol=1e-10)
+    assert np.abs(expected_force - jumped_force).max() > 1.0
+    assert np.abs(expected_force - input_mass_force).max() > 1.0

@@ -162,7 +162,7 @@ def floor_descriptor_distance(d_ij, atomic_numbers, idx_i, idx_j):
     Apply to the descriptor only: repulsion and electrostatics need the true
     distance, and flooring those would change the physics rather than protect it.
     """
-    table = jnp.asarray(nlh_reference_distance())
+    table = jnp.asarray(nlh_reference_distance(), dtype=d_ij.dtype)
     zi = atomic_numbers[idx_i] - 1
     zj = atomic_numbers[idx_j] - 1
     rmin = table[jnp.minimum(zi, zj), jnp.maximum(zi, zj)]

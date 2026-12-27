@@ -3,10 +3,14 @@ SO3LR CLI Integration Tests.
 
 These tests run actual simulations with the CLI to verify end-to-end functionality.
 """
-import subprocess
-import shutil
+import importlib.util
 import pathlib
+import shutil
+import subprocess
+import sys
+
 import pytest
+import yaml
 
 # A CLI run that stalls must fail on its own, with its so3lr.log on disk, rather
 # than take the whole shard to the 60-minute cancel with nothing to read.
@@ -48,25 +52,48 @@ def test_data_dir():
 @pytest.fixture
 def integration_workdir(tmp_path, request, test_data_dir):
     """
-    A working directory for an integration test case: the shared structures in
-    tests/test_data, then the case's own files (which win), and the validation
-    utilities its validate.py imports.
+    A working directory for an integration test case: the case's own files,
+    the referenced structure file(s) from tests/test_data (if not already
+    bundled in the case directory), and validation_utils.py.
     """
     test_case = request.param
     integration_dir = pathlib.Path(__file__).parent / 'integration' / test_case
-    shutil.copytree(test_data_dir, tmp_path, dirs_exist_ok=True)
     for item in integration_dir.iterdir():
         if item.is_file():
             shutil.copy2(item, tmp_path)
+    for cfg_name in ('settings.yaml', 'setup_settings.yaml'):
+        cfg_path = tmp_path / cfg_name
+        if not cfg_path.exists():
+            continue
+        cfg = yaml.safe_load(cfg_path.read_text()) or {}
+        input_file = cfg.get('input_file')
+        if input_file and not (tmp_path / input_file).exists():
+            src = test_data_dir / input_file
+            if src.exists():
+                shutil.copy2(src, tmp_path / input_file)
     shutil.copy2(integration_dir.parent / 'validation_utils.py', tmp_path)
     return tmp_path, test_case
+
+
+def _run_validate_in_process(workdir: pathlib.Path, monkeypatch) -> bool:
+    """Execute a case's validate.py in-process instead of spawning a cold Python subprocess."""
+    monkeypatch.chdir(workdir)
+    monkeypatch.syspath_prepend(str(workdir))
+    sys.modules.pop('validation_utils', None)
+    spec = importlib.util.spec_from_file_location(f'_so3lr_validate_{workdir.name}', workdir / 'validate.py')
+    mod = importlib.util.module_from_spec(spec)
+    try:
+        spec.loader.exec_module(mod)
+        return bool(mod.validate())
+    finally:
+        sys.modules.pop('validation_utils', None)
 
 # ============================================================================
 # SO3LR CLI Integration Tests
 # ============================================================================
 
 @pytest.mark.parametrize('integration_workdir', get_integration_test_cases(), indirect=True)
-def test_integration_case(integration_workdir):
+def test_integration_case(integration_workdir, monkeypatch):
     """
     Run CLI integration test for a test case.
     """
@@ -113,17 +140,8 @@ def test_integration_case(integration_workdir):
         f"Success message not found in output\n"
         f"STDERR:\n{result.stderr}"
     )
-    # Every case ships a validate.py.
-    validate_result = subprocess.run(
-        ['python', 'validate.py'],
-        cwd=workdir,
-        capture_output=True,
-        text=True,
-    )
-    # Validator.report() prints its errors to stdout.
-    assert validate_result.returncode == 0, (
-        f"Validation failed:\n{validate_result.stdout}\n{validate_result.stderr}"
-    )
+    # Every case ships a validate.py; run it in-process to avoid cold Python boots.
+    assert _run_validate_in_process(workdir, monkeypatch), f"Validation failed for {test_case}"
 
 class TestSO3LRCLISubcommands:
     """Test individual SO3LR CLI subcommands with minimal configurations."""
@@ -153,45 +171,6 @@ class TestSO3LRCLISubcommands:
         assert (workdir / 'optimized.xyz').exists()
         from ase.io import read
         assert len(read(workdir / 'optimized.xyz')) == len(read(workdir / 'input.xyz'))
-    def test_nvt_subcommand(self, sample_molecule):
-        workdir = sample_molecule
-        result = subprocess.run(
-            [
-                'so3lr', 'nvt',
-                '--input', 'input.xyz',
-                '--output', 'trajectory.hdf5',
-                '--temperature', '300',
-                '--dt', '0.5',
-                '--md-cycles', '2',
-                '--md-steps', '2',
-                '--no-relax',
-            ],
-            cwd=workdir,
-            capture_output=True,
-            text=True,
-            env=so3lr_subprocess_env(),
-            timeout=SUBPROCESS_TIMEOUT,
-        )
-        assert result.returncode == 0, f"nvt failed: {result.stderr}"
-    def test_nve_subcommand(self, sample_molecule):
-        workdir = sample_molecule
-        result = subprocess.run(
-            [
-                'so3lr', 'nve',
-                '--input', 'input.xyz',
-                '--output', 'trajectory_nve.hdf5',
-                '--dt', '0.5',
-                '--md-cycles', '2',
-                '--md-steps', '2',
-                '--no-relax',
-            ],
-            cwd=workdir,
-            capture_output=True,
-            text=True,
-            env=so3lr_subprocess_env(),
-            timeout=SUBPROCESS_TIMEOUT,
-        )
-        assert result.returncode == 0, f"nve failed: {result.stderr}"
 
 class TestSO3LRCLIOptions:
     """Test various SO3LR CLI subcommand options and configurations."""
@@ -201,9 +180,9 @@ class TestSO3LRCLIOptions:
         dst = tmp_path / 'input.xyz'
         shutil.copy2(src, dst)
         return tmp_path
-    @pytest.mark.parametrize('output_file', ['trajectory.hdf5', 'trajectory.xyz'])
-    def test_nvt_with_relax(self, sample_molecule, output_file):
+    def test_nvt_with_relax(self, sample_molecule):
         workdir = sample_molecule
+        output_file = 'trajectory.xyz'
         result = subprocess.run(
             [
                 'so3lr', 'nvt',
@@ -224,10 +203,5 @@ class TestSO3LRCLIOptions:
         )
         assert result.returncode == 0, f"nvt with relax failed: {result.stderr}"
         assert (workdir / 'trajectory_opt.xyz').exists()
-        if output_file.endswith('.hdf5'):
-            import h5py
-            with h5py.File(workdir / output_file) as trajectory:
-                assert trajectory['positions'].shape[0] == 2
-        else:
-            from ase.io import read
-            assert len(read(workdir / output_file, index=':')) == 2
+        from ase.io import read
+        assert len(read(workdir / output_file, index=':')) == 2

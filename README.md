@@ -79,11 +79,30 @@ energy = atoms.get_potential_energy()
 forces = atoms.get_forces()
 ```
 
-Units are eV and Å. On the command line, periodic structures use PME for
-electrostatics and dispersion with a 10 Å real-space cutoff (2 Å smearing,
-1.55 Å mesh), as in the paper's liquid and scaling simulations. The original `so3lr` model keeps real space
+Units are eV and Å. On the command line, periodic structures use P3M for
+electrostatics and PME for dispersion with a 10 Å real-space cutoff (2 Å smearing,
+1.55 Å mesh), the cutoff and mesh of the paper's liquid and scaling simulations
+(which used PME electrostatics: `--kspace-electrostatics pme`). The original `so3lr` model keeps real space
 up to 12 Å, as in v0.1.0. The Python calculators default to 12 Å without k-space. For
 gas-phase simulations, we suggest using `--lr-cutoff 100`.
+
+### Speed
+
+Use the following flags to get the most from SO3LR on GPUs:
+
+```shell
+so3lr nvt --input box.xyz --temperature 300 --dt 1.0 --md-cycles 1000 --md-steps 1000 \
+    --verlet-skin 0.8    # cache short-range neighbor lists (exact forces)
+    --respa-lr 2         # symplectic r-RESPA: long-range every 2 steps (nve/nvt/nvt-langevin)
+    # --flash-devices N  # uncomment to run across N GPUs
+```
+
+On CPUs (Linux x86-64 or Apple Silicon), use our C++ CPU engine (up to 50× faster):
+
+```shell
+so3lr nvt --input box.xyz --temperature 300 --dt 1.0 --md-cycles 1000 --md-steps 1000 \
+    --engine cpu
+```
 
 ## Models
 

@@ -1,0 +1,200 @@
+"""Subprocess driver for tests/mlff_tests/test_data_parallel.py.
+
+Runs simulated multi-device checks in one fresh interpreter configured with
+``--xla_force_host_platform_device_count=<n>`` and prints ``DP_RESULTS:<json>``.
+"""
+import functools
+import json
+import sys
+import traceback
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import optax
+import orbax.checkpoint as ocp
+from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+from so3lr.mlff.utils import checkpoint_utils, training_utils as tu
+
+
+def run_step_check(num_devices):
+    assert jax.local_device_count() == num_devices, jax.devices()
+    mesh = Mesh(np.array(jax.local_devices()), ('devices',))
+    repl, shard = NamedSharding(mesh, P()), NamedSharding(mesh, P('devices'))
+    rng = np.random.default_rng(0)
+
+    def loss_fn(params, batch):
+        h = jnp.tanh(batch['x'] @ params['w1'] + params['b1'])
+        pred = h @ params['w2']
+        loss = jnp.mean((pred - batch['y']) ** 2)
+        return loss, {'loss': loss, 'mae': jnp.mean(jnp.abs(pred - batch['y']))}
+
+    params0 = {
+        'w1': jnp.asarray(rng.normal(size=(6, 16)), jnp.float32),
+        'b1': jnp.zeros(16, jnp.float32),
+        'w2': jnp.asarray(rng.normal(size=(16, 3)), jnp.float32),
+    }
+
+    def make_batch():
+        return {
+            'x': rng.normal(size=(32, 6)).astype(np.float32),
+            'y': rng.normal(size=(32, 3)).astype(np.float32),
+        }
+
+    def stack(batches):
+        return jax.device_put(jax.tree_util.tree_map(lambda *xs: np.stack(xs), *batches), shard)
+
+    def max_diff(a, b):
+        return max(
+            float(jnp.max(jnp.abs(x - y)))
+            for x, y in zip(jax.tree_util.tree_leaves(a), jax.tree_util.tree_leaves(b))
+        )
+
+    for name, opt in (('adam', optax.adam(1e-2)), ('muon', optax.contrib.muon(1e-2))):
+        dp_step = tu.make_data_parallel_training_step_fn(opt, loss_fn, mesh)
+        single_step = tu.make_training_step_fn(opt, loss_fn, False)
+
+        p_ref, s_ref = params0, opt.init(params0)
+        p_dp, s_dp = jax.device_put(params0, repl), jax.device_put(opt.init(params0), repl)
+        for _ in range(5):
+            batches = [make_batch() for _ in range(num_devices)]
+            grads = [jax.grad(lambda p, b=b: loss_fn(p, b)[0])(p_ref) for b in batches]
+            g = jax.tree_util.tree_map(lambda *xs: sum(xs) / num_devices, *grads)
+            u, s_ref = opt.update(g, s_ref, p_ref)
+            p_ref = optax.apply_updates(p_ref, u)
+            p_dp, s_dp, metrics = dp_step(p_dp, s_dp, stack(batches))
+            assert max_diff(p_ref, p_dp) < 1e-5, (name, max_diff(p_ref, p_dp))
+        assert p_dp['w1'].sharding.is_fully_replicated
+        assert np.isfinite(float(metrics['grad_norm']))
+
+        p1, s1 = params0, opt.init(params0)
+        p2, s2 = jax.device_put(params0, repl), jax.device_put(opt.init(params0), repl)
+        for _ in range(5):
+            b = make_batch()
+            p1, s1, m1 = single_step(p1, s1, jax.tree_util.tree_map(jnp.asarray, b))
+            p2, s2, m2 = dp_step(p2, s2, stack([b] * num_devices))
+            assert max_diff(p1, p2) < 1e-5, (name, max_diff(p1, p2))
+            assert abs(float(m1['loss']) - float(m2['loss'])) < 1e-5
+            assert abs(float(m1['grad_norm']) - float(m2['grad_norm'])) < 1e-4
+
+
+def run_fit_check(num_devices):
+    assert jax.local_device_count() == num_devices
+    tu.jraph.get_number_of_padding_with_graphs_nodes = lambda graph: 0
+
+    class FiniteIterator:
+        n_proc = 1
+
+        def __init__(self, values):
+            self.values = [np.asarray(v, np.float32) for v in values]
+            self.calls = []
+
+        def next_epoch(self, split, mode, epoch_index=None, **kwargs):
+            self.calls.append((mode, epoch_index))
+            values = self.values if mode == 'train' else [np.zeros(3, np.float32)]
+            return iter((v, None) for v in values)
+
+    class Model:
+        @staticmethod
+        def init(rng, batch):
+            return {'w': jnp.zeros(3, jnp.float32)}
+
+    # Linear loss: the gradient is the batch vector, so averaging gradients
+    # over devices equals training on the averaged batch.
+    def loss_fn(params, batch):
+        loss = jnp.sum(params['w'] * batch['gradient'])
+        return loss, {'loss': loss}
+
+    def graph_to_batch(graph, long_range):
+        return {'num_of_non_padded_graphs': 1, 'gradient': np.asarray(graph)}
+
+    def run(ckpt_dir, values, data_parallel, epochs=1, allow_restart=False):
+        it = FiniteIterator(values)
+        tu.fit_from_iterator(
+            model=Model(), optimizer=optax.sgd(0.1, momentum=0.9),
+            loss_fn=loss_fn, val_fn=loss_fn, graph_to_batch_fn=graph_to_batch,
+            training_iterator=it, validation_iterator=FiniteIterator([]),
+            batch_max_num_nodes=10, batch_max_num_edges=20, batch_max_num_graphs=3,
+            batch_max_num_pairs=0, num_epochs=epochs, ckpt_dir=ckpt_dir,
+            ckpt_manager_options={'max_to_keep': 10}, eval_every_num_steps=1,
+            allow_restart=allow_restart, use_wandb=False,
+            use_ema=True, ema_decay=0.5, data_parallel=data_parallel,
+        )
+        return it
+
+    def assert_refused(match, *args, **kwargs):
+        try:
+            run(*args, **kwargs)
+        except RuntimeError as exc:
+            assert match in str(exc), exc
+        else:
+            raise AssertionError(f'run{args} was not refused')
+
+    # tree.map also checks that the two trees have the same structure
+    # (a zip over the leaves passes vacuously when one side is empty).
+    assert_trees_equal = functools.partial(
+        jax.tree.map, functools.partial(np.testing.assert_allclose, rtol=0, atol=1e-6),
+    )
+
+    def restored(path):
+        manager = checkpoint_utils.make_training_checkpoint_manager(path)
+        step = manager.latest_step()
+        state = manager.restore(step, args=ocp.args.Composite(
+            training_state=ocp.args.StandardRestore(),
+        ))['training_state']
+        manager.close()
+        return step, state
+
+    rng = np.random.default_rng(0)
+    values = [rng.normal(size=3) for _ in range(2 * num_devices)]
+    averaged = [np.mean(values[i * num_devices:(i + 1) * num_devices], axis=0) for i in range(2)]
+
+    run('dp', values, data_parallel=True)
+    run('single', averaged, data_parallel=False)
+    step_dp, dp = restored('dp')
+    step_single, single = restored('single')
+    assert step_dp == step_single == 2, (step_dp, step_single)
+    for key in ('raw_params', 'ema_params', 'optimizer_state'):
+        assert_trees_equal(dp[key], single[key])
+
+    # Checkpoints hold ordinary single-device arrays.
+    params = checkpoint_utils.load_params_from_checkpoint(ckpt_dir='dp')
+    assert all(
+        len(x.devices()) == 1 for x in jax.tree_util.tree_leaves(params) if hasattr(x, 'devices')
+    )
+
+    # A partial set of batches at the end of an epoch is dropped, not stepped.
+    run('partial', values[:num_devices + 1], data_parallel=True)
+    assert restored('partial')[0] == 1
+    # With fewer batches than devices no step at all would be taken.
+    assert_refused('fewer than', 'tiny', values[:num_devices - 1], data_parallel=True)
+
+    # The device count sets the effective batch: resuming on another count is refused.
+    assert_refused('device(s)', 'dp', values, data_parallel=False, epochs=2, allow_restart=True)
+    assert_refused('device(s)', 'single', averaged, data_parallel=True, epochs=2, allow_restart=True)
+
+    # Resume the data-parallel run for a second epoch and compare to an
+    # uninterrupted two-epoch single-device run on the averaged batches.
+    resumed = run('dp', values, data_parallel=True, epochs=2, allow_restart=True)
+    assert [c for c in resumed.calls if c[0] == 'train'] == [('train', 1)]
+    run('single2', averaged, data_parallel=False, epochs=2)
+    step_dp, dp = restored('dp')
+    step_single, single = restored('single2')
+    assert step_dp == step_single == 4
+    assert_trees_equal(dp['raw_params'], single['raw_params'])
+
+
+def main():
+    num_devices = int(sys.argv[1])
+    results = {}
+    for name, fn in (('step', run_step_check), ('fit', run_fit_check)):
+        try:
+            fn(num_devices)
+            results[name] = 'OK'
+        except Exception:
+            results[name] = traceback.format_exc()
+    print('DP_RESULTS:' + json.dumps(results))
+
+
+if __name__ == '__main__':
+    main()

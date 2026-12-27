@@ -40,6 +40,8 @@ precision: "mixed"                         # "float32" or "float64" throughout, 
 matmul_precision: "highest"                # JAX matmul precision: "default" / "high" / "highest". "highest" forces full float32 and avoids TF32 drift on GPUs. [Default: "highest"]
 engine: "auto"                             # MD engine: "auto" (flash on an NVIDIA GPU or AMD MI355X when it covers the run, else the neighbour-list engine; the log says which), "flash" or "standard" [Default: "auto"]
 flash_mode: "auto"                         # Flash memory mode, fastest first: "fast", "default", "lean", "leanest", "minimal"; "auto" picks the fastest that fits [Default: "auto"]
+verlet_skin: null                          # Exact Verlet neighbor-list skin in Å (flash CUDA kernels, single GPU; e.g. 0.8): caches sorted SR skin lists and rebuilds automatically when 2*max||dR|| + box_drift >= skin (exact neighbor set; forces match a fresh build up to float rounding). null or 0 = off. [Default: null]  (CLI: --verlet-skin)
+respa_lr: 1                                # Single-VJP symplectic r-RESPA long-range + PME interval (flash GPU engine, single GPU): evaluate LR + PME every respa_lr steps (e.g. 2, 3, 4; requires md_steps % respa_lr == 0; NVE/NVT/Langevin). 1 = off. [Default: 1]  (CLI: --respa-lr)
 
 ## Input/Output Settings
 input_file: "path/to/geometry.xyz"         # Path to the initial geometry file (required)
@@ -64,18 +66,18 @@ restart_pysages_load_path: null            # Path to load PySAGES state from a p
 
 ## Model Settings
 model_path: null                           # Model: a canonical bundled name (for example so3lr-tauri-m-2606), a floating alias (so3lr-tauri-s/m/l), or a custom MLFF directory. If null, uses the pinned so3lr-tauri-m-2606 default. [Default: null -> so3lr-tauri-m-2606]
-# lr_cutoff:                               # Long-range cutoff distance in Å. Leave unset for 10 Å with PME for both terms on a periodic structure (fitted to a cell under 20 Å), 12 Å otherwise and for the original so3lr model; an isolated molecule usually wants 100. A value set here is used as given, also in a small cell.  (CLI: --lr-cutoff)
+# lr_cutoff:                               # Long-range cutoff distance in Å. Leave unset for 10 Å with k-space for both terms on a periodic structure (fitted to a cell under 20 Å), 12 Å otherwise and for the original so3lr model; an isolated molecule usually wants 100. A value set here is used as given, also in a small cell.  (CLI: --lr-cutoff)
 dispersion_damping: 2.0                    # Dispersion interactions start damping at (lr_cutoff - dispersion_damping) Å [Default: 2.0]  (CLI: --dispersion-damping)
 buffer_size_multiplier_sr: 1.25           # Buffer size multiplier for short-range neighbor list [Default: 1.25]  (CLI: --buffer-sr)
 buffer_size_multiplier_lr: 1.25           # Buffer size multiplier for long-range neighbor list [Default: 1.25]  (CLI: --buffer-lr)
 
 ## K-space Electrostatics (for periodic systems)
-kspace_electrostatics: auto               # K-space method: "auto" (PME for a periodic structure, off otherwise and for the original so3lr model) / "none" / "ewald" / "pme" / "p3m". An explicit null also turns it off. [Default: auto]  (CLI: --kspace-electrostatics)
+kspace_electrostatics: auto               # K-space method: "auto" (P3M for a periodic structure, off otherwise and for the original so3lr model) / "none" / "ewald" / "pme" / "p3m". An explicit null also turns it off. [Default: auto]  (CLI: --kspace-electrostatics)
 # kspace_smearing:                        # Smearing width for k-space summation in Å. Leave unset for 2 Å. A value set here also sets the mesh spacing to 0.775 × it, unless kspace_spacing is set.  (CLI: --kspace-smearing)
 # kspace_spacing:                         # Grid spacing for k-space summation in Å. Leave unset for 1.55 Å (1 Å below a 10 Å cutoff).  (CLI: --kspace-spacing)
 kspace_interp_nodes: 4                    # Number of interpolation nodes for PME/P3M [Default: 4]
 kspace_npt_cycles: 100                    # Re-tune the k-space grid every this many MD cycles in NPT; null disables [Default: 100]
-kspace_remove_net_force: true             # MD/opt forces with k-space minus their mean, so the box does not drift (PME's net force) [Default: true]
+kspace_remove_net_force: true             # Mass-weighted net-force removal for MD/opt with k-space, so the box does not drift (PME's net force) [Default: true]
 
 ## Charge overrides (optional; both default to following total_charge)
 charge_embed_total_charge: null            # Total charge seen by the charge EMBEDDING: null = follow total_charge, 0.0 = neutral embedding. [Default: null]  (CLI: --charge-embed-total-charge)

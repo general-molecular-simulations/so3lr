@@ -48,6 +48,15 @@ def recorded_charge_and_unpaired(mol):
     return _integer(charge), unpaired
 
 
+def info_changes(old_atoms, new_atoms, keys):
+    """Keys in ``atoms.info`` whose values differ between ``old_atoms`` and ``new_atoms``."""
+    if old_atoms is None:
+        return []
+    from ase.calculators.calculator import equal
+    old_info, new_info = old_atoms.info, new_atoms.info
+    return [key for key in keys if not equal(old_info.get(key), new_info.get(key))]
+
+
 def electron_count_problem(electrons, charge, unpaired):
     """Explain an impossible charge/multiplicity combination, or return ''."""
     if electrons <= 0:

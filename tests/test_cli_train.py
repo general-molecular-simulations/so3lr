@@ -29,6 +29,13 @@ def _base_config(workdir):
 
     cfg['workdir'] = str(workdir)
     cfg['data']['filepath'] = str(DATAFILE)
+    cfg['model']['num_layers'] = 1
+    cfg['model']['num_features'] = 16
+    cfg['model']['num_heads'] = 2
+    cfg['model']['num_features_head'] = 8
+    cfg['model']['degrees'] = [1, 2]
+    cfg['model']['num_radial_basis_fn'] = 8
+    cfg['model']['energy_regression_dim'] = 16
     cfg['training']['num_epochs'] = 2
     cfg['training']['num_train'] = 20
     cfg['training']['num_valid'] = 5
@@ -105,14 +112,15 @@ def test_cli_train_forces_and_energy_with_lse_shifts(workdir, tmp_path):
 
     # The default config trains a model without long-range parts; it must run
     # relaxation and MD too (its long-range list is built at the short-range cutoff).
-    # One `so3lr nvt` covers both: its relaxation before MD is `so3lr opt`'s
-    # perform_min (the default 10 x 10 FIRE steps; nvt has no --min-* flags).
+    # One `so3lr nvt` covers both: --force-conv stops FIRE after the first cycle
+    # instead of running all 100 default minimization steps.
     assert hyp['model']['electrostatic_energy_bool'] is False
     assert hyp['model']['dispersion_energy_bool'] is False
     acetone = PROJECT_ROOT / 'tests' / 'test_data' / 'acetone.xyz'
     run = subprocess.run(
         ['so3lr', 'nvt', '--input', str(acetone), '--model', str(workdir), '--relax',
-         '--md-cycles', '1', '--md-steps', '2', '--output', str(tmp_path / 'nvt.xyz')],
+         '--force-conv', '100.0', '--md-cycles', '1', '--md-steps', '2',
+         '--output', str(tmp_path / 'nvt.xyz')],
         cwd=tmp_path, capture_output=True, text=True, env=so3lr_subprocess_env(), timeout=900)
     assert run.returncode == 0, f"so3lr nvt failed:\n{run.stdout[-2000:]}\n{run.stderr[-2000:]}"
     assert (tmp_path / 'nvt_opt.xyz').exists(), "the relaxation before MD wrote no trajectory"
@@ -122,15 +130,18 @@ def test_cli_train_water_pbc_with_long_range(workdir, tmp_path):
     cfg = _base_config(workdir)
     cfg['data']['filepath'] = str(DATAFILE_WATER)
     cfg['data']['neighbors_lr_bool'] = True
-    cfg['data']['neighbors_lr_cutoff'] = 12.0
-    cfg['model']['cutoff_lr'] = 12.0
+    cfg['data']['neighbors_lr_cutoff'] = 6.0
+    cfg['model']['cutoff_lr'] = 6.0
     cfg['model']['cutoff_lr_damping'] = 2.0
     cfg['model']['dispersion_energy_cutoff_lr_damping'] = 2.0
     cfg['model']['electrostatic_energy_bool'] = True
     cfg['model']['dispersion_energy_bool'] = True
     cfg['training']['loss_weights'] = {'forces': 1.0}
-    cfg['training']['num_train'] = 13
+    cfg['training']['num_epochs'] = 1
+    cfg['training']['num_train'] = 4
     cfg['training']['num_valid'] = 2
+    cfg['training']['batch_max_num_graphs'] = 2
+    cfg['training']['eval_every_num_steps'] = 2
     config_path = _write_config(cfg, tmp_path, name='test_train_water_lr.yaml')
 
     result = _run_train(config_path)

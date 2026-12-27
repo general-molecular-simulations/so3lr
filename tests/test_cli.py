@@ -316,3 +316,226 @@ def test_settings_yaml_reads_exponent_floats(tmp_path):
     path.write_text("accuracy: 1e-3\nforce_convergence: 5E-2\nmd_steps: 10\nname: '1e-3'\n")
     assert load_settings_yaml(path) == {'accuracy': 1e-3, 'force_convergence': 5e-2,
                                         'md_steps': 10, 'name': '1e-3'}
+
+
+# ---------------------------------------------------------------------------
+# Resume, helper utilities, train/finetune wrappers, and help grouping
+# ---------------------------------------------------------------------------
+
+def test_resume_hdf5_renaming_collision_numbering_and_direct_yaml(tmp_path, monkeypatch):
+    import numpy as np
+    from so3lr.cli import so3lr_cli as app
+
+    ckpt = tmp_path / 'restart.npz'
+    np.savez(ckpt, step=np.array(20))
+    traj = tmp_path / 'traj.hdf5'
+    traj.write_bytes(b'existing trajectory')
+
+    raw = {
+        'input_file': str(PROJECT_ROOT / 'tests' / 'test_data' / 'acetone.xyz'),
+        'output_file': str(traj),
+        'restart_save_path': str(tmp_path / 'restart'),  # .npz suffix inferred by checkpoint_file
+        'md_cycles': 100,
+    }
+    settings_path = tmp_path / 'custom_run.yaml'
+
+    # First resume -> traj.from_cycle_20.hdf5
+    resumed1 = app._resume_settings(dict(raw), settings_path)
+    expected1 = tmp_path / 'traj.from_cycle_20.hdf5'
+    assert resumed1['output_file'] == str(expected1)
+    assert resumed1['md_cycles'] == 80
+    assert resumed1['restart_load_path'] == str(ckpt)
+    assert resumed1['overwrite'] is False
+
+    # Collision -> traj.from_cycle_20-2.hdf5, then -3
+    expected1.write_bytes(b'attempt 1')
+    resumed2 = app._resume_settings(dict(raw), settings_path)
+    expected2 = tmp_path / 'traj.from_cycle_20-2.hdf5'
+    assert resumed2['output_file'] == str(expected2)
+
+    expected2.write_bytes(b'attempt 2')
+    resumed3 = app._resume_settings(dict(raw), settings_path)
+    assert resumed3['output_file'] == str(tmp_path / 'traj.from_cycle_20-3.hdf5')
+
+    # Passing a .yaml file directly to `so3lr resume` invokes _execute_md with resumed settings
+    settings_path.write_text(
+        f"input_file: {PROJECT_ROOT / 'tests' / 'test_data' / 'acetone.xyz'}\n"
+        f"output_file: {traj}\n"
+        f"restart_save_path: {tmp_path / 'restart'}\n"
+        "md_cycles: 100\n"
+        "engine: standard\n"
+        "relax_before_run: false\n"
+    )
+    captured = {}
+    monkeypatch.setattr(app, '_execute_md', lambda s, **k: captured.update(s))
+    result = CliRunner().invoke(cli, ['resume', str(settings_path)])
+    assert result.exit_code == 0, result.output
+    assert captured['md_cycles'] == 80
+    assert captured['output_file'] == str(tmp_path / 'traj.from_cycle_20-3.hdf5')
+    assert captured['restart_load_path'] == str(ckpt)
+
+
+def test_resume_error_guards_and_or_start(tmp_path):
+    import click
+    import numpy as np
+    from so3lr.cli import so3lr_cli as app
+
+    settings_path = tmp_path / 'settings.yaml'
+
+    # restart_load_path already set
+    with pytest.raises(click.UsageError, match='already continues another run'):
+        app._resume_settings({'restart_load_path': 'old.npz', 'restart_save_path': 'new.npz'}, settings_path)
+
+    # Missing restart_save_path: refuses without --or-start, passes raw through with --or-start
+    no_ckpt_cfg = {'input_file': 'in.xyz', 'md_cycles': 10}
+    with pytest.raises(click.UsageError, match='saves no checkpoint'):
+        app._resume_settings(no_ckpt_cfg, settings_path, or_start=False)
+    assert app._resume_settings(no_ckpt_cfg, settings_path, or_start=True) == no_ckpt_cfg
+
+    # Checkpoint file not written yet: refuses without --or-start, starts fresh with overwrite=True with --or-start
+    pending_cfg = {'input_file': 'in.xyz', 'restart_save_path': str(tmp_path / 'missing_ckpt'), 'md_cycles': 10}
+    with pytest.raises(click.UsageError, match='No checkpoint at'):
+        app._resume_settings(pending_cfg, settings_path, or_start=False)
+    started = app._resume_settings(pending_cfg, settings_path, or_start=True)
+    assert started['overwrite'] is True
+
+    # Already complete checkpoint returns None
+    done_ckpt = tmp_path / 'done.npz'
+    np.savez(done_ckpt, step=np.array(10))
+    assert app._resume_settings(
+        {'input_file': 'in.xyz', 'restart_save_path': str(done_ckpt), 'md_cycles': 10},
+        settings_path,
+    ) is None
+
+    # Passing a folder without settings.yaml fails with UsageError
+    empty_dir = tmp_path / 'empty_run'
+    empty_dir.mkdir()
+    result = CliRunner().invoke(cli, ['resume', str(empty_dir)])
+    assert result.exit_code == 2
+    assert 'No settings.yaml' in result.output
+
+
+def test_apply_yaml_key_aliases_conflict_warning_and_translation():
+    from so3lr.cli import so3lr_cli as app
+
+    # Alias-only translation
+    d = {'temperature': 350.0, 'dt': 1.0, 'model': 'so3lr'}
+    out = app.apply_yaml_key_aliases(d)
+    assert out is d
+    assert d == {'md_T': 350.0, 'md_dt': 1.0, 'model_path': 'so3lr'}
+
+    # Both alias and canonical present: canonical wins and logs a warning
+    conflict = {'temperature': 250.0, 'md_T': 300.0}
+    warnings = []
+    with mock.patch.object(app.logger, 'warning', side_effect=lambda msg, *a, **k: warnings.append(msg)):
+        app.apply_yaml_key_aliases(conflict)
+    assert conflict == {'md_T': 300.0}
+    assert any("YAML has both 'temperature' (alias) and 'md_T'" in w for w in warnings)
+
+
+def test_infer_output_format_extensions_and_unknown_warning():
+    from so3lr.cli import so3lr_cli as app
+
+    assert app.infer_output_format(None) == 'extxyz'
+    assert app.infer_output_format('') == 'extxyz'
+    assert app.infer_output_format('traj.hdf5') == 'hdf5'
+    assert app.infer_output_format('traj.h5') == 'hdf5'
+    assert app.infer_output_format('traj.xyz') == 'extxyz'
+    assert app.infer_output_format('traj.extxyz') == 'extxyz'
+
+    warnings = []
+    with mock.patch.object(app.logger, 'warning', side_effect=lambda msg, *a, **k: warnings.append(msg)):
+        assert app.infer_output_format('traj.dcd') == 'extxyz'
+    assert any('Unknown output extension for traj.dcd' in w for w in warnings)
+
+
+@pytest.mark.parametrize(
+    'seconds, expected',
+    [
+        (0.0, '0 s 0 ms'),
+        (0.25, '0 s 250 ms'),
+        (59.4, '59 s 400 ms'),
+        (60.0, '1 m 0 s'),
+        (125.4, '2 m 5 s'),
+        (3599.0, '59 m 59 s'),
+        (3600.0, '1 h 0 m'),
+        (7385.0, '2 h 3 m'),
+    ],
+)
+def test_format_runtime_magnitudes(seconds, expected):
+    from so3lr.cli.so3lr_cli import _format_runtime
+    assert _format_runtime(seconds) == expected
+
+
+def test_so3lr_train_json_config_loading_and_invalid_extension(tmp_path, monkeypatch):
+    import json
+    from so3lr.cli import so3lr_train
+
+    seen = {}
+    monkeypatch.setattr(so3lr_train, 'setup_logger', lambda lf: seen.setdefault('log_file', lf))
+    monkeypatch.setattr(so3lr_train.from_config, 'check_config', lambda cfg: seen.setdefault('checked', cfg))
+    monkeypatch.setattr(so3lr_train.from_config, 'run_training', lambda cfg: seen.setdefault('trained', cfg))
+
+    cfg_json = tmp_path / 'train_cfg.json'
+    cfg_json.write_text(json.dumps({'workdir': str(tmp_path / 'wd'), 'training': {'num_epochs': 3}}))
+    so3lr_train.train_so3lr(str(cfg_json))
+    assert seen['log_file'] == str(cfg_json.with_suffix('.log'))
+    assert seen['checked'].training.num_epochs == 3
+    assert seen['trained'].workdir == str(tmp_path / 'wd')
+
+    bad_cfg = tmp_path / 'train_cfg.toml'
+    bad_cfg.write_text('workdir = "wd"\n')
+    with pytest.raises(ValueError, match=r'Config file must be \.json or \.yaml, got: \.toml'):
+        so3lr_train.train_so3lr(str(bad_cfg))
+
+
+def test_so3lr_finetune_default_config_and_missing_counts(tmp_path, monkeypatch):
+    from so3lr.cli import so3lr_finetune
+
+    calls = {}
+    monkeypatch.setattr(so3lr_finetune, 'setup_logger', lambda *a, **k: None)
+    monkeypatch.setattr(so3lr_finetune.from_config, 'check_config', lambda cfg: calls.setdefault('checked', cfg))
+    monkeypatch.setattr(
+        so3lr_finetune.from_config,
+        'run_fine_tuning',
+        lambda cfg, *, start_from_workdir, strategy: calls.update(
+            cfg=cfg, start_from_workdir=start_from_workdir, strategy=strategy
+        ),
+    )
+
+    datafile = str(tmp_path / 'data.extxyz')
+    workdir = str(tmp_path / 'ft_run')
+
+    # Default config_path=None loads bundled finetune.yaml and injects CLI args
+    so3lr_finetune.finetune_so3lr(
+        workdir=workdir, datafile=datafile, num_train=12, num_valid=4, config_path=None, strategy='readout_only'
+    )
+    assert calls['cfg'].workdir == workdir
+    assert calls['cfg'].data.filepath == datafile
+    assert calls['cfg'].training.num_train == 12
+    assert calls['cfg'].training.num_valid == 4
+    assert calls['strategy'] == 'readout_only'
+    assert calls['start_from_workdir'].is_dir()
+
+    # Default config leaves num_train / num_valid as null -> must raise ValueError if omitted
+    with pytest.raises(ValueError, match='num_train must not be `None`'):
+        so3lr_finetune.finetune_so3lr(
+            workdir=workdir, datafile=datafile, num_train=None, num_valid=4, config_path=None
+        )
+    with pytest.raises(ValueError, match='num_valid must not be `None`'):
+        so3lr_finetune.finetune_so3lr(
+            workdir=workdir, datafile=datafile, num_train=12, num_valid=None, config_path=None
+        )
+
+
+def test_help_no_shipped_cli_option_lands_in_other_options():
+    """Every shipped CLI option on every subcommand must belong to an explicit OPTION_GROUPS bucket."""
+    runner = CliRunner()
+    for name, command in cli.commands.items():
+        if command.hidden:
+            continue
+        result = runner.invoke(cli, [name, '--help'])
+        assert result.exit_code == 0, f"`so3lr {name} --help` failed:\n{result.output}"
+        assert 'Other options:' not in result.output, (
+            f"Command `{name}` has ungrouped option(s) under 'Other options':\n{result.output}"
+        )

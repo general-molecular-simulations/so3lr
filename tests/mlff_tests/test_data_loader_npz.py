@@ -1,4 +1,3 @@
-import shutil
 from pathlib import Path
 
 import numpy as np
@@ -116,46 +115,47 @@ def test_data_load(calculate_neighbors_lr: bool):
 def test_data_load_with_pbc(calculate_neighbors_lr: bool):
     filename = 'test_data/data_set_pbc.npz'
     f = TEST_DIR / filename
-    sample_indices = np.arange(0, 50, 10)
+    sample_indices = np.array([0, 25])
     loader = NpzDataLoaderSparse(input_file=f)
     if calculate_neighbors_lr:
-        # PBC long-range is now supported, so we just load and check
+        # PBC long-range is now supported, so we just load and check.
+        # cutoff_lr=6.0 exceeds cutoff=4.0 and still wraps across the periodic cell.
         all_data, data_stats = loader.load(
             cutoff=4.,
             calculate_neighbors_lr=calculate_neighbors_lr,
-            cutoff_lr=15.,
+            cutoff_lr=6.,
             pick_idx=sample_indices,
         )
 
         npt.assert_equal(len(all_data), len(sample_indices))
         npt.assert_equal(data_stats['max_num_of_nodes'], 110)
 
-        graph0, lr0 = all_data[0]
-        npt.assert_(isinstance(graph0, jraph.GraphsTuple))
-        npt.assert_(isinstance(lr0, dict))
-        # PBC long-range should have cell_offsets
-        npt.assert_(lr0.get('cell_offsets_lr') is not None)
+        for graph, lr in all_data:
+            npt.assert_(isinstance(graph, jraph.GraphsTuple))
+            npt.assert_(isinstance(lr, dict))
+            # PBC long-range should have non-zero periodic image shifts.
+            npt.assert_(lr.get('cell_offsets_lr') is not None)
 
-        # Long-range pair bookkeeping must be self-consistent (as in the ASE
-        # loader test): n_pairs == len(idx_i_lr) == len(idx_j_lr) and one (3,)
-        # cell shift per pair. With cutoff_lr=15 A and a 110-atom periodic cell
-        # there must be many pairs.
-        num_pairs = int(np.asarray(lr0['n_pairs'])[0])
-        idx_i_lr = np.asarray(lr0['idx_i_lr'])
-        idx_j_lr = np.asarray(lr0['idx_j_lr'])
-        cell_offsets_lr = np.asarray(lr0['cell_offsets_lr'])
-        npt.assert_(num_pairs > 0)
-        npt.assert_equal(len(idx_i_lr), num_pairs)
-        npt.assert_equal(len(idx_j_lr), num_pairs)
-        npt.assert_equal(cell_offsets_lr.shape, (num_pairs, 3))
-        # Indices must reference valid atoms in the 110-atom cell.
-        npt.assert_(idx_i_lr.min() >= 0 and idx_i_lr.max() < 110)
-        npt.assert_(idx_j_lr.min() >= 0 and idx_j_lr.max() < 110)
+            # Long-range pair bookkeeping must be self-consistent (as in the ASE
+            # loader test): n_pairs == len(idx_i_lr) == len(idx_j_lr) and one (3,)
+            # cell shift per pair, with periodic wrapping across cell boundaries.
+            num_pairs = int(np.asarray(lr['n_pairs'])[0])
+            idx_i_lr = np.asarray(lr['idx_i_lr'])
+            idx_j_lr = np.asarray(lr['idx_j_lr'])
+            cell_offsets_lr = np.asarray(lr['cell_offsets_lr'])
+            npt.assert_(num_pairs > 0)
+            npt.assert_equal(len(idx_i_lr), num_pairs)
+            npt.assert_equal(len(idx_j_lr), num_pairs)
+            npt.assert_equal(cell_offsets_lr.shape, (num_pairs, 3))
+            npt.assert_(np.any(cell_offsets_lr != 0))
+            # Indices must reference valid atoms in the 110-atom cell.
+            npt.assert_(idx_i_lr.min() >= 0 and idx_i_lr.max() < 110)
+            npt.assert_(idx_j_lr.min() >= 0 and idx_j_lr.max() < 110)
     else:
         all_data, data_stats = loader.load(
             cutoff=4.,
             calculate_neighbors_lr=calculate_neighbors_lr,
-            cutoff_lr=15.,
+            cutoff_lr=6.,
             pick_idx=sample_indices,
         )
         npt.assert_equal(len(all_data), len(sample_indices))
@@ -273,25 +273,29 @@ def test_data_load_input_folder_aggregates(tmp_path):
     directory inputs) crashed with `self.input_file is None`.
     """
     src = TEST_DIR / 'test_data/ethanol.npz'
-    # Two copies (2000 frames each) -> aggregated dataset of 4000 frames.
-    shutil.copy(src, tmp_path / 'a.npz')
-    shutil.copy(src, tmp_path / 'b.npz')
+    # Two small sliced shards (5 + 3 = 8 frames) avoid copying and iterating
+    # 4,000 frames while still testing unequal shard sizes and global indexing.
+    with np.load(src) as data:
+        part_a = {k: data[k][:5] for k in data.files}
+        part_b = {k: data[k][5:8] for k in data.files}
+    np.savez(tmp_path / 'a.npz', **part_a)
+    np.savez(tmp_path / 'b.npz', **part_b)
 
     loader = NpzDataLoaderSparse(input_folder=str(tmp_path))
     # cardinality already aggregated across files; load() must match it.
-    npt.assert_equal(loader.cardinality(), 4000)
+    npt.assert_equal(loader.cardinality(), 8)
 
-    # Pick one frame from each file (index 2500 is in the second file),
-    # proving load() iterates the whole multi-file dataset with a global index
-    # (and no longer crashes in folder mode). Only two graphs are built, so the
-    # test stays fast despite the 4000-frame iteration.
+    # Pick one frame from each file (index 6 is frame 1 of b.npz), proving
+    # load() iterates across shards with a deterministic global index.
     all_data, _ = loader.load(
         cutoff=5.,
         calculate_neighbors_lr=False,
         cutoff_lr=10.,
-        pick_idx=np.array([0, 2500]),
+        pick_idx=np.array([0, 6]),
     )
     npt.assert_equal(len(all_data), 2)
-    graph0, lr0 = all_data[0]
-    npt.assert_(isinstance(graph0, jraph.GraphsTuple))
-    npt.assert_(isinstance(lr0, dict))
+    for graph, lr in all_data:
+        npt.assert_(isinstance(graph, jraph.GraphsTuple))
+        npt.assert_(isinstance(lr, dict))
+    npt.assert_allclose(all_data[0][0].nodes['positions'], part_a['positions'][0])
+    npt.assert_allclose(all_data[1][0].nodes['positions'], part_b['positions'][1])

@@ -16,7 +16,8 @@ def make_ase_calculator(
 ):
     """precision: float32 or float64 throughout, or mixed, a float32 model around float64
     positions and results (the default; float32 without x64). dtype: the older spelling of the
-    model's dtype (float64: precision float64)."""
+    model's dtype (float64: precision float64). Other keywords, such as matmul_precision and
+    neighbor_backend, are AseCalculatorSparse's."""
     # ``workdir`` (legacy kwarg) takes precedence over ``model``; either may be a
     # bundled model name or a filesystem path. None -> DEFAULT_MODEL.
     workdir = kwargs.pop('workdir', None)

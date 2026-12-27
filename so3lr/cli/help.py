@@ -24,7 +24,8 @@ OPTION_GROUPS = (
                                  'kspace_npt_cycles', 'kspace_dispersion', 'kspace_dispersion_smearing',
                                  'kspace_dispersion_spacing', 'kspace_dispersion_interp_nodes')),
     ('Engine and performance', ('engine', 'flash_mode', 'flash_kernels', 'flash_devices',
-                                'flash_mixed', 'buffer_sr', 'buffer_lr', 'jit_compile', 'batch_size')),
+                                'flash_mixed', 'verlet_skin', 'respa_lr', 'buffer_sr', 'buffer_lr',
+                                'jit_compile', 'batch_size')),
 )
 
 NVT_EXAMPLE = ('so3lr nvt --input molecule.xyz --output trajectory.xyz \\\n'

@@ -163,14 +163,20 @@ def test_md_cli_rejects_before_building_neighbor_lists():
     ('so3lr', 11, r'Na \(Z=11\)'),
 ])
 def test_end_to_end_wiring_rejects_unsupported_elements(
-        model_name, bad_z, bad_match):
+        monkeypatch, model_name, bad_z, bad_match):
     """The limit must survive the whole chain: checkpoint cfg ->
     PotentialSparse.create_from_workdir -> AseCalculatorSparse.calculate.
     The helpers above are unit-tested; this pins the wiring."""
     from ase import Atoms
 
+    from so3lr.mlff.calculators import potential as potential_mod
     from so3lr.mlff.calculators.ase_calculator import AseCalculatorSparse
     from so3lr.model_registry import resolve_model
+
+    # The Z-bounds check is derived from hyperparameters.json and fires before
+    # any graph construction or model forward, so skip unpickling full weights.
+    monkeypatch.setattr(potential_mod, 'load_params_pkl', lambda _path: {'params': {}})
+    monkeypatch.setattr(potential_mod, 'load_params_from_checkpoint', lambda _path: {'params': {}})
 
     spec = resolve_model(model_name)
     calc = AseCalculatorSparse.create_from_workdir(

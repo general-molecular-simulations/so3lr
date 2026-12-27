@@ -33,7 +33,6 @@ a working environment before concluding that a failure is a code bug.
 uv run pytest tests/                                # short suite (the default)
 uv run pytest tests/ --full                         # everything, incl. slow tests
 uv run pytest tests/test_ase.py -v                  # one file
-uv run pytest tests/test_integration.py --shard 1/3 # how CI splits the slow ones
 ```
 
 By default, tests marked `@pytest.mark.slow` are skipped; `--full` runs them
