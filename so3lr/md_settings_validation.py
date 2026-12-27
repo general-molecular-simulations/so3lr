@@ -99,6 +99,29 @@ def normalize_npt_coupling(npt_coupling: str) -> str:
     return coupling
 
 
+HYDROGEN_MASS_SCOPES = ('all', 'solute')
+# hydrogen_mass below this (amu) is refused: lighter H would only shorten the stable timestep
+MIN_HYDROGEN_MASS = 1.0
+
+
+def normalize_hydrogen_mass_scope(value) -> str:
+    """hydrogen_mass_scope as one of HYDROGEN_MASS_SCOPES: all (unset: every H, water H included)
+    or solute (every H but water's, which keep the element mass)."""
+    scope = 'all' if value is None else str(value).strip().lower()
+    if scope not in HYDROGEN_MASS_SCOPES:
+        raise ValueError(f"hydrogen_mass_scope must be one of {', '.join(HYDROGEN_MASS_SCOPES)} (received {value!r})")
+    return scope
+
+
+def validate_hydrogen_mass(value) -> None:
+    """hydrogen_mass: None (off) or a finite mass in amu of at least MIN_HYDROGEN_MASS."""
+    if value is None:
+        return
+    if isinstance(value, bool) or not isinstance(value, Real) or not math.isfinite(value) or value < MIN_HYDROGEN_MASS:
+        raise ValueError(f"hydrogen_mass must be a finite mass in amu of at least {MIN_HYDROGEN_MASS} "
+                         f"(e.g. 3.024), or null for no repartitioning (received {value!r}).")
+
+
 def canonical_precision(precision) -> str:
     """A run's precision (mixed if unset): float32 or float64 throughout, or mixed, a float32
     model around a float64 MD state (float32 coordinates of a 500 A box round to 6e-5 A).
@@ -219,6 +242,12 @@ def validate_md_counts(settings) -> None:
     dt = settings.get('md_dt')
     if dt is not None and (isinstance(dt, bool) or not isinstance(dt, Real) or not math.isfinite(dt) or dt <= 0):
         raise ValueError(f"md_dt must be a positive, finite timestep (received {dt!r}).")
+    validate_hydrogen_mass(settings.get('hydrogen_mass'))
+    if settings.get('hydrogen_mass') is not None and settings.get('do_enhanced_sampling'):
+        # PySAGES rebuilds the state from its snapshots' masses; not yet validated with HMR
+        raise ValueError("hydrogen_mass (hydrogen mass repartitioning) is not supported with enhanced "
+                         "sampling (do_enhanced_sampling) yet")
+    normalize_hydrogen_mass_scope(settings.get('hydrogen_mass_scope'))
     normalize_verlet_skin(settings.get('verlet_skin'))
     respa = normalize_respa_lr(settings.get('respa_lr'))
     md_steps = settings.get('md_steps')

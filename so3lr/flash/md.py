@@ -89,6 +89,7 @@ from so3lr.md_settings_validation import (
     normalize_npt_coupling, normalize_respa_lr, normalize_verlet_skin, validate_md_counts)
 from so3lr.mlff.nn.observable.dispersion_ref_data import (
     check_atomic_numbers_supported, supported_atomic_numbers_for_model)
+from so3lr.hydrogen_mass import set_run_masses, write_hdf5_masses
 from so3lr.pbc import box_to_diag
 
 from . import respa as R_int
@@ -768,9 +769,13 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
             logger.info("Restarting from previous PySAGES run.")
             pysages_result = load_pysages_restart(s["restart_pysages_load_path"], sdt)
 
+    # hydrogen mass repartitioning (before build_engine: mass-weighted k-space net-force removal)
+    start = position if state is None else (state.position * box if npt else state.position)
+    state, atoms = set_run_masses(s, atoms, input_atoms.get_masses(), geo, state, np.asarray(start),
+                                  None if vacuum else np.asarray(box, np.float64), restart)
+
     # the engine and its first evaluation, where the run starts: a failure up to here (a
     # kernel that does not compile on this GPU, too little memory) has written nothing
-    start = position if state is None else (state.position * box if npt else state.position)
     try:
         eng, staged = build_engine(atoms, s, dtype, positions=np.asarray(start))
         if pysages_set_dict is not None and staged:
@@ -1332,6 +1337,7 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
             cell_a0=(np.zeros((3, 3)) if vacuum else np.diag(np.asarray(box))).astype(odt),
             input_file=s.get("input_file"),
             model_path=s.get("model_path"), dtype=odt, fractional_coordinates=frac_out)
+        write_hdf5_masses(hdf5_store.datapath, atoms, out_idx)
 
     # perform_md's watchdog on the drift rate of the conserved quantity (meV/atom/ps),
     # measured from drift_warmup_ps on over at least drift_warmup_ps; warns once

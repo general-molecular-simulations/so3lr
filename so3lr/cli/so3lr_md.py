@@ -2321,6 +2321,8 @@ def perform_md(
     hdf5_store = None
 
     current_cycle = 0
+    was_restart = bool(restart)
+    input_masses = initial_geometry.get_masses()
     # a restarted PySAGES state keeps the momenta its snapshot holds
     com_free_restart = restart_removes_com_motion(
         all_settings, restart_pysages, mobile_mask is not None and bool(jnp.any(mobile_mask == 0)))
@@ -2379,6 +2381,14 @@ def perform_md(
 
         if restart_pysages:
             restart_data_pysages = load_pysages_restart(restart_pysages_load_path, dtype)
+
+    # Hydrogen mass repartitioning (before cylinder restraints, mass-weighted k-space
+    # net-force removal, state initialization, and trajectory writers).
+    from so3lr.hydrogen_mass import set_run_masses, write_hdf5_masses
+    state, initial_geometry = set_run_masses(
+        all_settings, initial_geometry, input_masses, initial_geometry_dict, state if restart else None,
+        np.asarray(positions_to_cartesian(position, box, fractional_coordinates), np.float64),
+        None if cell is None else np.asarray(lattice_rows(box), np.float64), was_restart)
 
     # Baked constants for the cylindrical / funnel restraint, after restart loading so
     # mass weights come from the live checkpoint while a default axis origin stays
@@ -2857,6 +2867,7 @@ def perform_md(
                 fractional_coordinates and not output_cartesian_positions
             ),
         )
+        write_hdf5_masses(hdf5_store.datapath, initial_geometry, output_atom_indices)
 
     sr_overflow_extra = 0
     lr_overflow_extra = 0
