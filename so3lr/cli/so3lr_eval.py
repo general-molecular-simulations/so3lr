@@ -117,6 +117,19 @@ def process_predictions(
     return [x for x, cond in zip(unbatched_graphs, graph_mask) if (cond == True).all()]
 
 
+def finite_label_errors(y_pred, y_true, mask=None) -> np.ndarray:
+    """Prediction errors ``y_pred - y_true`` over masked entries with finite ground-truth labels."""
+    y_pred_arr, y_true_arr = np.broadcast_arrays(
+        np.asarray(y_pred, dtype=np.float64),
+        np.asarray(y_true, dtype=np.float64),
+    )
+    if mask is not None:
+        y_pred_arr = y_pred_arr[mask]
+        y_true_arr = y_true_arr[mask]
+    finite = np.isfinite(y_true_arr)
+    return y_pred_arr[finite] - y_true_arr[finite]
+
+
 def calculate_metrics(
     output_prediction: Dict[str, Any],
     inputs: Dict[str, Any],
@@ -158,12 +171,7 @@ def calculate_metrics(
             continue
 
         mask = assign_mask(label_target, inputs=inputs)
-        y_true = inputs[label_target]
-        y_pred = output_prediction[target]
-
-        diff = np.asarray(y_pred) - np.asarray(y_true)
-
-        diff_masked = diff[mask]
+        diff_masked = finite_label_errors(output_prediction[target], inputs[label_target], mask=mask)
         abs_sum = np.abs(diff_masked).sum()
         sq_sum  = (diff_masked ** 2).sum()
         count = diff_masked.size
@@ -496,28 +504,12 @@ def evaluate_so3lr_on(
             energies=[float(atoms.info['energy_so3lr']) for atoms in frames] if references else None)
     del frames
 
-    reporter.phase('Loading', 'Loading the force field')
     # the model's and the geometry's dtypes for `precision`, as on flash and in MD
     model_dtype, state_dtype = run_dtypes(flash_settings)
-    model_fn = make_so3lr(
-        precision=model_dtype,
-        workdir=workdir_path,
-        kspace_electrostatics=kspace_electrostatics,
-        kspace_interp_nodes=kspace_interp_nodes,
-        kspace_dispersion=kspace_dispersion,
-        kspace_dispersion_interp_nodes=kspace_dispersion_interp_nodes,
-        lr_cutoff=lr_cutoff,
-        dispersion_energy_cutoff_lr_damping=dispersion_damping,
-        calculate_forces=True,
-        output_intermediate_quantities=output_intermediate_quantities,
-        charge_embed_total_charge=charge_embed_total_charge,
-        charge_equilibration_total_charge=charge_equilibration_total_charge
-    )
 
-    def so3lr_calc(inputs):
-        return model_fn(cast_float_params(inputs, state_dtype))
-
-    # Read the short-range cutoff from the resolved model's hyperparameters.
+    # Read the short-range cutoff from the resolved model's hyperparameters
+    # before loading the ML weights so dataset, element, and k-space PBC
+    # validation fail fast without paying for model initialization.
     from ..model_config import load_model_config
     cfg = load_model_config(workdir_path)
     cutoff = cfg['model']['cutoff']
@@ -653,6 +645,25 @@ def evaluate_so3lr_on(
     else:
         groups = [(data, None)]
         order = None
+
+    reporter.phase('Loading', 'Loading the force field')
+    model_fn = make_so3lr(
+        precision=model_dtype,
+        workdir=workdir_path,
+        kspace_electrostatics=kspace_electrostatics,
+        kspace_interp_nodes=kspace_interp_nodes,
+        kspace_dispersion=kspace_dispersion,
+        kspace_dispersion_interp_nodes=kspace_dispersion_interp_nodes,
+        lr_cutoff=lr_cutoff,
+        dispersion_energy_cutoff_lr_damping=dispersion_damping,
+        calculate_forces=True,
+        output_intermediate_quantities=output_intermediate_quantities,
+        charge_embed_total_charge=charge_embed_total_charge,
+        charge_equilibration_total_charge=charge_equilibration_total_charge
+    )
+
+    def so3lr_calc(inputs):
+        return model_fn(cast_float_params(inputs, state_dtype))
 
     # Batch the graphs using MLFF's custom batch function that supports n_pairs.
     # Without k-space this is a single group with no constants.
@@ -986,17 +997,9 @@ def assign_mask(x: str, inputs: Dict[str, Any]) -> np.ndarray:
     node_mask = inputs['node_mask']
     graph_mask = inputs['graph_mask']
 
-    if x == 'energy':
+    if x in ('energy', 'dipole_vec'):
         return graph_mask
-    elif x == 'forces':
-        return node_mask
-    elif x == 'dipole_vec':
-        return graph_mask
-    elif x == 'hirshfeld_ratios':
-        return node_mask
-    elif x == 'c6_ratios':
-        return node_mask
-    elif x in OBSERVABLES:
+    elif x in ('forces', 'hirshfeld_ratios', 'a0_ratios', 'c6_ratios') or x in OBSERVABLES:
         return node_mask
     else:
         raise ValueError(f"Evaluation not implemented for target='{x}'.")

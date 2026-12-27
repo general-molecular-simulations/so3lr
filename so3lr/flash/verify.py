@@ -76,7 +76,8 @@ def main(argv=None):
             total_charge=0, num_unpaired_electrons=0, precision=args.precision,
             fractional_coordinates=frac, buffer_size_multiplier_lr=1.25, buffer_size_multiplier_sr=1.25,
             minimum_cell_size_multiplier=1.0, has_aux=False,
-            remove_net_force=remove_kspace_net_force(settings))
+            remove_net_force=remove_kspace_net_force(settings),
+            masses=geo["masses"])
         k_grid, k_smearing = setup_kspace_grid(kel, args.kspace_smearing, args.kspace_spacing, box)
         k_grid_disp, k_smearing_disp = setup_kspace_grid(kdi, args.kspace_smearing, args.kspace_spacing, box)
         if kel or kdi:

@@ -15,11 +15,13 @@ import numpy as np
 import pytest
 
 DATA = pathlib.Path(__file__).parent / "test_data"
+# 2-layer S model shares the default M model's C++ kernel library with fewer layers.
+MODEL = "so3lr-tauri-s-2606"
 # water_64's 12.4 A box takes the CPU engine's minimum image up to 6.2 A (6.0 in NPT's 3% margin)
 KSPACE = dict(kspace_electrostatics="pme", kspace_smearing=1.0, kspace_spacing=1.0, kspace_dispersion="pme",
               kspace_dispersion_smearing=1.0, kspace_dispersion_spacing=1.0)
 PME = ["--lr-cutoff", "6"] + [a for k, v in KSPACE.items() for a in ("--" + k.replace("_", "-"), str(v))]
-RUN = ["--precision", "float64", "--no-relax", "--md-cycles", "2", "--md-steps", "3", "--dt", "0.5"]
+RUN = ["--model", MODEL, "--precision", "float64", "--no-relax", "--md-cycles", "2", "--md-steps", "3", "--dt", "0.5"]
 
 
 def _engine_runs():
@@ -30,7 +32,8 @@ def _engine_runs():
     return cpp.problem()
 
 
-RUNS = pytest.mark.skipif(_engine_runs() is not None, reason=str(_engine_runs()))
+_WHY = _engine_runs()
+RUNS = pytest.mark.skipif(_WHY is not None, reason=str(_WHY))
 
 
 def _cli(args, monkeypatch, cwd):
@@ -70,18 +73,20 @@ def _md(tmp_path, monkeypatch, name, ensemble, structure, engine, *args):
 
 def _verlet(atoms, steps, lr, kspace=None):
     """Velocity Verlet (0.5 fs) on the neighbour-list potential's forces (So3lrEngine, engine
-    standard, float64; minus their mean with PME, as the CLI's) from atoms' positions and momenta
-    minus their mean (as the CLI loads them): positions, momenta and energies after each step."""
+    standard, float64; mass-weighted net force removed with PME, as the CLI's) from atoms'
+    positions and momenta minus their mean (as the CLI loads them): positions, momenta and
+    energies after each step."""
     from ase import units
     from so3lr import So3lrEngine
     kspace = kspace or {}
-    eng = So3lrEngine(atoms.numbers, precision="float64", lr_cutoff=lr, engine="standard", **kspace)
+    eng = So3lrEngine(atoms.numbers, model=MODEL, precision="float64", lr_cutoff=lr, engine="standard", **kspace)
     box = np.asarray(atoms.cell[:]) if atoms.pbc.any() else None
+    m = atoms.get_masses()[:, None]
+    w = m / m.sum()
 
     def ef(R):
         e, F = eng(R, box)
-        return e, (F - F.mean(0) if kspace else F)
-    m = atoms.get_masses()[:, None]
+        return e, (F - w * F.sum(0, keepdims=True) if kspace else F)
     R, P = atoms.get_positions().copy(), atoms.get_momenta() - atoms.get_momenta().mean(0)
     e, F = ef(R)
     h = 0.5 * units.fs
@@ -98,8 +103,8 @@ def _verlet(atoms, steps, lr, kspace=None):
 @RUNS
 @pytest.mark.parametrize("case", ["pme", "free"])
 def test_nve_on_the_cpu_engine_is_verlet_on_neighbour_list_forces(tmp_path, monkeypatch, case):
-    """`so3lr nve --engine cpu`, float64, 6 steps: 64 waters with PME (the forces minus their mean,
-    as on the neighbour-list potential) and a 42-atom molecule in free space (12 A cutoff). The
+    """`so3lr nve --engine cpu`, float64, 6 steps: 64 waters with PME (mass-weighted net force
+    removed, as on the neighbour-list potential) and a 42-atom molecule in free space (12 A cutoff). The
     trajectory, momenta, logged energies and final forces are velocity Verlet's on the
     neighbour-list potential's forces (So3lrEngine, engine standard)."""
     from ase import units
@@ -170,8 +175,8 @@ def test_npt_on_the_cpu_engine_follows_neighbour_lists(tmp_path, monkeypatch, co
         d.mkdir()
         (d / "s.yaml").write_text(yaml.safe_dump(dict(
             input_file=str(DATA / "water_64.xyz"), output_file="a.hdf5", log_file="a.log", restart_save_path="a.npz",
-            ensemble="npt", npt_coupling=coupling, md_P=1.0, md_T=300.0, md_dt=0.5, md_cycles=2, md_steps=3,
-            precision="float64", relax_before_run=False, engine=engine, output_cartesian_positions=True,
+            model_path=MODEL, ensemble="npt", npt_coupling=coupling, md_P=1.0, md_T=300.0, md_dt=0.5, md_cycles=2,
+            md_steps=3, precision="float64", relax_before_run=False, engine=engine, output_cartesian_positions=True,
             lr_cutoff=6.0, **KSPACE)))
         _cli(["--settings", d / "s.yaml"], monkeypatch, d)
         with h5py.File(d / "a.hdf5") as f:
@@ -193,8 +198,8 @@ def test_opt_on_the_cpu_engine_follows_neighbour_lists(tmp_path, monkeypatch):
     for name, engine in (("cpu", "cpu"), ("ref", "standard")):
         d = tmp_path / name
         d.mkdir()
-        _cli(["opt", "--input", DATA / "water_64.xyz", "--precision", "float64", "--min-cycles", "2",
-              "--min-steps", "3", *PME, "--engine", engine, "--output", "a.xyz"], monkeypatch, d)
+        _cli(["opt", "--input", DATA / "water_64.xyz", "--model", MODEL, "--precision", "float64",
+              "--min-cycles", "2", "--min-steps", "3", *PME, "--engine", engine, "--output", "a.xyz"], monkeypatch, d)
     assert "Starting minimization (CPU engine)" in (tmp_path / "cpu" / "a.log").read_text()
     a, b = read(tmp_path / "cpu" / "a.xyz", ":"), read(tmp_path / "ref" / "a.xyz", ":")
     assert len(a) == len(b) == 3
@@ -208,8 +213,8 @@ def test_opt_on_the_cpu_engine_follows_neighbour_lists(tmp_path, monkeypatch):
 def test_cpu_engine_float32_run_and_restart(tmp_path, monkeypatch):
     """--precision float32 on the CPU engine (float32 MD state), its restart file, and a run
     continued from it: the continued run starts where the first ended."""
-    run = ["nvt", "--input", DATA / "water_64.xyz", "--precision", "float32", "--no-relax", "--md-cycles", "2",
-           "--md-steps", "2", *PME, "--engine", "cpu"]
+    run = ["nvt", "--input", DATA / "water_64.xyz", "--model", MODEL, "--precision", "float32", "--no-relax",
+           "--md-cycles", "2", "--md-steps", "2", *PME, "--engine", "cpu"]
     _cli([*run, "--output", "a.hdf5", "--restart-save", "a.npz"], monkeypatch, tmp_path)
     _cli([*run, "--output", "b.hdf5", "--restart-load", "a.npz"], monkeypatch, tmp_path)
     a, b = (tmp_path / "a.log").read_text(), (tmp_path / "b.log").read_text()
@@ -229,16 +234,16 @@ def test_cpu_engine_box_change_rebuilds_its_meshes():
     from so3lr.cli import so3lr_md
     from so3lr.flash import md as flash_md
     a = read(DATA / "water_64.xyz")
-    s = so3lr_md.setup_run(_settings(precision="float64"))
+    s = so3lr_md.setup_run(_settings(precision="float64", model_path=MODEL))
     eng = flash_md.build_engine(a, s, jnp.float64)[0]
     L0, R = np.diag(a.cell[:]).copy(), a.get_positions()
-    builds = eng.builds
+    builds, inner = eng.builds, eng.cpu
     if eng._meshes(L0 * 1.02) == eng._meshes(L0):
         eng.set_box(L0 * 1.02)
         assert eng.builds == builds and np.allclose(eng.box, L0 * 1.02)
     f = next(f for f in np.arange(1.03, 2.0, 0.01) if eng._meshes(L0 * f) != eng._meshes(L0))
     eng.set_box(L0 * f)
-    assert eng.builds == builds + 1
+    assert eng.builds == builds + 1 and eng.cpu is inner
     e, F = eng.energy_forces_staged(R * f)
     b = a.copy()
     b.set_cell(np.diag(L0 * f))
@@ -268,7 +273,7 @@ def _water(cell=None):
 @pytest.mark.parametrize("atoms,change,reason", [
     (None, {}, None),
     ([[12.4, 0, 0], [1.0, 12.4, 0], [0, 0, 12.4]], {}, "orthorhombic boxes only"),
-    # the CLI's default for periodic structures: PME with a 10 A real-space cutoff
+    # the CLI's default for periodic structures: k-space with a 10 A real-space cutoff
     (None, dict(lr_cutoff=10.0), "under twice the long-range cutoff (10 A)"),
     (None, dict(do_enhanced_sampling=True, pysages_input="p.yaml"), "it has no enhanced sampling"),
     (None, dict(flash_devices=2), "one node"),
@@ -308,36 +313,86 @@ def test_engine_cpu_raises_where_it_cannot_run():
             so3lr_md.run_on_flash(_settings(), [_water()], task, never)
 
 
-def test_tune_ewald_does_not_offer_engine_cpu():
+@pytest.mark.parametrize("cmd,flag", [
+    ("tune-ewald", "--input"),
+    ("eval", "--datafile"),
+])
+def test_unsupported_commands_do_not_offer_engine_cpu(cmd, flag):
     from click.testing import CliRunner
     from so3lr.cli import so3lr_cli
-    result = CliRunner().invoke(so3lr_cli.cli, ["tune-ewald", "--input", str(DATA / "water_64.xyz"),
-                                                "--engine", "cpu"])
+    result = CliRunner().invoke(so3lr_cli.cli, [cmd, flag, str(DATA / "water_64.xyz"), "--engine", "cpu"])
     assert result.exit_code == 2 and "'cpu' is not one of" in result.output, result.output
 
 
-def test_auto_stays_on_neighbour_lists_and_says_cpu_could_run(monkeypatch):
+def test_cpu_problem_checks_jax_backend_for_ase(monkeypatch):
+    """So3lrEngine(engine='cpu') (task='ase') rejects a non-CPU JAX backend at routing."""
+    import jax
+    from so3lr.flash import check
+    monkeypatch.setattr(jax, "default_backend", lambda: "gpu")
+    why = check.cpu_problem(_settings(), _water(), task="ase")
+    assert why is not None and "JAX_PLATFORMS=cpu" in why, why
+
+
+def test_npt_box_limit_error_saves_restart_checkpoint(tmp_path, monkeypatch):
+    """When the CPU engine's minimum-image box limit is hit mid-NPT, perform_md_flash flushes
+    buffered frames, saves a restart checkpoint at the last accepted cycle, and raises cleanly."""
+    from ase.io import write
+    from so3lr.cli.so3lr_cli import YAML_DEFAULTS
+    from so3lr.flash import check, md as flash_md
+    atoms = _water()
+    write(tmp_path / "in.xyz", atoms)
+    restart = tmp_path / "r.npz"
+
+    class ShrinkingCpu:
+        P = 1
+        device_mesh = None
+        calls = 0
+
+        def energy_forces_staged(self, R):
+            import jax.numpy as jnp
+            return jnp.zeros((), R.dtype), jnp.zeros_like(R)
+
+        def energy_forces_strain_staged(self, R, diag=False):
+            import jax.numpy as jnp
+            self.calls += 1
+            if self.calls > 3:
+                raise check.CpuBoxLimitError("CPU engine: the box shrank under twice the cutoff")
+            w = jnp.zeros((3,) if diag else (), R.dtype)
+            return jnp.zeros((), R.dtype), jnp.zeros_like(R), w
+
+        def set_box(self, box):
+            pass
+
+    monkeypatch.setattr(flash_md, "cpu_problem", lambda *a, **k: None)
+    monkeypatch.setattr(flash_md, "build_engine", lambda *a, **k: (ShrinkingCpu(), True))
+    s = dict(YAML_DEFAULTS, input_file=str(tmp_path / "in.xyz"), output_file=str(tmp_path / "out.extxyz"),
+             output_format="extxyz", log_file=str(tmp_path / "out.log"), restart_save_path=str(restart),
+             ensemble="npt", npt_coupling="isotropic", md_P=1.0, md_T=300.0, md_dt=0.5, md_cycles=4, md_steps=2,
+             save_buffer=10, precision="float64", relax_before_run=False, engine="cpu", lr_cutoff=6.0, **KSPACE)
+    with pytest.raises(check.CpuBoxLimitError, match="shrank under twice"):
+        flash_md.perform_md_flash(s)
+    assert restart.is_file()
+    with np.load(restart, allow_pickle=False) as ckpt:
+        assert int(ckpt["step"]) == 1
+    assert (tmp_path / "out.extxyz").is_file()
+
+
+def test_auto_stays_on_neighbour_lists_and_says_cpu_could_run(monkeypatch, caplog):
     """Without a GPU, auto keeps the neighbour-list potential (as before the CPU engine) and logs
     that --engine cpu could run the request; with a request the CPU engine declines, no hint."""
     from so3lr.cli import so3lr_md
     from so3lr.flash import check, cpp
     monkeypatch.setattr(check, "device_problem", lambda: "no GPU here")
     monkeypatch.setattr(cpp, "problem", lambda: None)
-    lines = []
-    handler = logging.Handler()
-    handler.emit = lambda record: lines.append(record.getMessage())
-    logger = logging.getLogger("SO3LR")
-    logger.addHandler(handler)
-    monkeypatch.setattr(logger, "level", logging.INFO)
-    try:
+    monkeypatch.setattr(logging.getLogger("SO3LR"), "propagate", True)
+    with caplog.at_level(logging.INFO, logger="SO3LR"):
         for change, hint in ((dict(engine="auto"), True), (dict(engine="auto", observables=["dipole_vec"]), False)):
-            lines.clear()
+            caplog.clear()
             ran, _ = so3lr_md.run_on_flash(_settings(**change), _water(), "md", lambda m: pytest.fail("flash ran"))
             assert not ran
+            lines = [r.getMessage() for r in caplog.records if r.name == "SO3LR"]
             assert any("Engine: neighbour-list potential (flash cannot:" in ln for ln in lines), lines
             assert any("--engine cpu would run this" in ln for ln in lines) == hint, lines
-    finally:
-        logger.removeHandler(handler)
 
 
 def test_prepare_cpu_engine(monkeypatch):
@@ -347,7 +402,7 @@ def test_prepare_cpu_engine(monkeypatch):
     from so3lr.flash import check, cpp
     calls = []
     monkeypatch.setattr(cpp, "single_arena", lambda: calls.append("arena"))
-    monkeypatch.setattr(cpp, "numa_interleave", lambda n: calls.append(("numa", n)))
+    monkeypatch.setattr(cpp, "numa_interleave", lambda n: calls.append(("numa", n() if callable(n) else n)))
     monkeypatch.setattr(cpp, "compile_cache", lambda: calls.append("cache"))
     monkeypatch.delenv("JAX_PLATFORMS", raising=False)
     check.prepare_cpu_engine(dict(engine="auto"))
@@ -421,6 +476,20 @@ def test_numa_interleave_policy(monkeypatch):
         monkeypatch.setattr(cpp, "_cpu_topology", lambda cpus: {c: nps1[c] for c in cpus})
         monkeypatch.setenv("SO3LR_CPU_INTERLEAVE", "all")
         assert run(20000) == [0, 1]
+        # Lazy callable is not invoked when cheap gates exit early (or in socket/all modes), only in auto on NPS4.
+        counted = []
+
+        def count():
+            counted.append(1)
+            return 1536
+
+        assert run(count) == [0, 1] and not counted
+        monkeypatch.setenv("SO3LR_CPU_INTERLEAVE", "auto")
+        assert run(count) is None and not counted   # NPS1 exits before calling
+        monkeypatch.setattr(cpp, "_cpu_topology", lambda cpus: {c: topo[c] for c in cpus})
+        assert run(count) == socket0 and len(counted) == 1
+        monkeypatch.setattr(cpp.sys, "platform", "darwin")
+        assert run(count) is None and len(counted) == 1
     finally:
         cpp._INTERLEAVE.clear()
 
@@ -511,4 +580,5 @@ print("SEEN", seen["started"], seen["arena"], seen["platforms"], jax.default_bac
     env = {k: v for k, v in os.environ.items()
            if k not in ("MALLOC_ARENA_MAX", "GLIBC_TUNABLES", "SO3LR_CPU_KEEP_MEMORY", "JAX_PLATFORMS")}
     out = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, env=env, cwd=tmp_path)
-    assert "SEEN False True cpu cpu" in out.stdout, (out.stdout[-2000:], out.stderr[-2000:])
+    expected_arena = "True" if sys.platform.startswith("linux") else "None"
+    assert f"SEEN False {expected_arena} cpu cpu" in out.stdout, (out.stdout[-2000:], out.stderr[-2000:])

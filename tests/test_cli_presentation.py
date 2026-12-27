@@ -172,7 +172,7 @@ def test_opt_owns_display_and_journal_before_initialization(tmp_path, monkeypatc
         calls.append(name)
     def reserve(settings, task):
         assert task == 'opt'
-        record('reserve')
+        calls.append('reserve')     # before the display, whose logger starts JAX and fixes its GPU pool
     def perform(settings):
         record('perform')
         captured.update(settings)
@@ -185,7 +185,7 @@ def test_opt_owns_display_and_journal_before_initialization(tmp_path, monkeypatc
     result = CliRunner().invoke(cli, ['--display', 'plain', 'opt', '--input', str(source),
                                     '--output', str(output), '--min-cycles', '2', '--min-steps', '3'])
     assert result.exit_code == (1 if fails else 0), result.output
-    assert calls == ['log', 'reserve', 'hardware', 'perform']
+    assert calls == ['reserve', 'log', 'hardware', 'perform']
     assert captured['min_cycles'] == 2 and captured['min_steps'] == 3
     assert captured['log_file'] == str(output.with_suffix('.log'))
     journal, = tmp_path.glob('optimized.*.events.jsonl')
@@ -444,3 +444,96 @@ def test_hardware_inspection_does_not_swallow_control_flow(monkeypatch, failure)
     with pytest.raises(type(failure)) as caught:
         app.get_hardware_info()
     assert caught.value is failure
+
+
+def test_log_simulation_settings_emits_valid_yaml_round_trip(tmp_path, caplog):
+    """The full merged settings block logged by log_simulation_settings parses back
+    cleanly through load_settings_yaml, and _format_yaml_value handles nested Paths,
+    numpy values, and unrepresentable objects without failing."""
+    import logging
+    from pathlib import Path
+    import numpy as np
+    import yaml
+    from so3lr.cli.so3lr_cli import YAML_DEFAULTS, _format_yaml_value, log_simulation_settings
+    from so3lr.md_settings_validation import load_settings_yaml
+
+    settings = dict(YAML_DEFAULTS)
+    settings.update({
+        'input_file': Path('water.xyz'),
+        'output_file': 'traj.hdf5',
+        'log_file': 'run.log',
+        'ensemble': 'nvt',
+        'model_path': None,
+        'md_dt': 0.0005,  # ps
+        'restart_load_path': None,
+        'restart_save_path': None,
+        'flash_mixed': None,
+        'relax_before_run': False,
+        'langevin_removecmmotion': True,
+        'observables': ('partial_charges', 'dipole_vec'),
+        'fixed_atom_indices': [np.int64(0), np.int64(1), np.int64(2)],
+    })
+
+    with caplog.at_level(logging.INFO, logger='SO3LR'):
+        log_simulation_settings(settings)
+
+    lines = [rec.getMessage() for rec in caplog.records]
+    start = next(i for i, line in enumerate(lines) if 'Full merged settings' in line) + 1
+    yaml_lines = []
+    for line in lines[start:]:
+        if line.startswith('===='):
+            break
+        yaml_lines.append(line.lstrip())
+
+    yaml_path = tmp_path / 'dumped.yaml'
+    yaml_path.write_text('\n'.join(yaml_lines) + '\n')
+
+    parsed = load_settings_yaml(str(yaml_path))
+    assert parsed['input_file'] == 'water.xyz'
+    assert parsed['restart_load_path'] is None
+    assert parsed['flash_mixed'] is None
+    assert parsed['relax_before_run'] is False
+    assert parsed['langevin_removecmmotion'] is True
+    assert parsed['observables'] == ['partial_charges', 'dipole_vec']
+    assert parsed['fixed_atom_indices'] == [0, 1, 2]
+    assert parsed['md_dt'] == pytest.approx(0.5)
+
+    nested = {'path': Path('a/b.xyz'), 'vals': (np.float64(1.5), np.array([1, 2]))}
+    assert yaml.safe_load(_format_yaml_value(nested)) == {'path': 'a/b.xyz', 'vals': [1.5, [1, 2]]}
+
+    class _Opaque:
+        def __repr__(self):
+            return 'opaque-setting'
+
+    opaque = {'custom': _Opaque()}
+    assert yaml.safe_load(_format_yaml_value(opaque)) == str(opaque)
+
+
+@pytest.mark.parametrize('cmd,task,runner_attr', [
+    (['nvt', '--md-cycles', '1', '--md-steps', '1'], 'md', 'run'),
+    (['eval', '--datafile'], 'eval', 'evaluate_so3lr_on'),
+    (['tune-ewald'], 'tune', 'tune'),
+])
+def test_reserve_gpu_runs_before_display_in_md_eval_and_tune(tmp_path, monkeypatch, cmd, task, runner_attr):
+    from so3lr.cli import so3lr_cli
+    source = tmp_path / 'box.xyz'
+    source.write_text('1\nLattice="25 0 0 0 25 0 0 0 25" Properties=species:S:1:pos:R:3\nH 0 0 0\n')
+    calls = []
+    def reserve(settings, task='md'):
+        calls.append(('reserve', task))
+    monkeypatch.setattr(so3lr_cli, 'reserve_gpu', reserve)
+    monkeypatch.setattr(so3lr_cli, 'setup_logger', lambda path: calls.append(('log', None)))
+    monkeypatch.setattr(so3lr_cli, 'get_hardware_info', lambda: calls.append(('hardware', None)))
+    monkeypatch.setattr(so3lr_cli, runner_attr, lambda *a, **kw: calls.append(('run', None)))
+    if task == 'eval':
+        args = ['--display', 'plain', 'eval', '--datafile', str(source), '--log-file', str(tmp_path / 'eval.log')]
+    elif task == 'tune':
+        args = ['--display', 'plain', 'tune-ewald', '--input', str(source), '--log-file', str(tmp_path / 'tune.log')]
+    else:
+        args = ['--display', 'plain'] + cmd + ['--input', str(source), '--output', str(tmp_path / 'out.h5'),
+                                               '--log-file', str(tmp_path / 'md.log')]
+    result = CliRunner().invoke(cli, args)
+    assert result.exit_code == 0, result.output
+    assert calls[:2] == [('reserve', task), ('log', None)]
+    assert calls[-2:] == [('hardware', None), ('run', None)]
+

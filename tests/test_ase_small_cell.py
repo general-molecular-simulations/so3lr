@@ -4,7 +4,7 @@ A periodic system is extensive: energy per atom, forces and stress must not
 depend on how many copies of the unit cell are simulated. glp's minimum-image
 neighbour list breaks this for any cell height below 2 x cutoff, and the PME
 solver was handed the transposed lattice for non-orthogonal cells. These tests
-pin both fixes on a small triclinic water cell (heights ~6-8 A against a 12 A
+pin both fixes on a small triclinic water cell (heights ~7-8 A against a 6 A
 long-range cutoff), with and without PME.
 """
 import functools
@@ -20,8 +20,8 @@ from so3lr.mlff.calculators.exact_neighbors import cell_heights, needs_exact
 # float64 calculators need x64 (they raise without it)
 pytestmark = pytest.mark.usefixtures('x64')
 
-LR = 12.0
-PME = dict(kspace_electrostatics='pme', kspace_smearing=4.0, kspace_spacing=0.5)
+LR = 6.0
+PME = dict(kspace_electrostatics='pme', kspace_smearing=2.0, kspace_spacing=0.5)
 
 
 def _small_triclinic_water(angles=(80.0, 95.0, 100.0)):
@@ -39,9 +39,9 @@ def _supercell(atoms):
     return atoms.repeat(reps)
 
 
-def _calc(backend, kspace, **kw):
+def _calc(backend, kspace, lr_cutoff=LR, **kw):
     from so3lr import So3lrCalculator
-    return So3lrCalculator(model='so3lr-tauri-s', dtype=np.float64, lr_cutoff=LR,
+    return So3lrCalculator(model='so3lr-tauri-s', dtype=np.float64, lr_cutoff=lr_cutoff,
                            neighbor_backend=backend, **(PME if kspace else {}), **kw)
 
 
@@ -101,6 +101,20 @@ def test_exact_matches_glp_where_auto_keeps_glp(kspace):
     npt.assert_allclose(s_x, s_g, rtol=0, atol=1e-9)
 
 
+def test_auto_matches_exact_in_a_box_with_unequal_cell_counts():
+    """3 x 3 x 4 cells of glp's list, whose pairs glp loses: energies were wrong without a warning."""
+    atoms = Atoms('OH2', positions=[[0.0, 0.0, 0.0], [0.757, 0.586, 0.0], [-0.757, 0.586, 0.0]],
+                  cell=[4.6, 4.6, 4.6], pbc=True).repeat((3, 3, 4))
+    atoms.rattle(0.05, seed=0)
+    assert not needs_exact(atoms.get_cell(), 4.5, 4.5)
+    (e_a, f_a, s_a), (e_x, f_x, s_x) = (
+        _efs(atoms, _calc(backend, False, lr_cutoff=4.5, calculate_stress=True))
+        for backend in ('auto', 'exact'))
+    npt.assert_allclose(e_a, e_x, rtol=1e-10)
+    npt.assert_allclose(f_a, f_x, rtol=0, atol=1e-8)
+    npt.assert_allclose(s_a, s_x, rtol=0, atol=1e-9)
+
+
 def test_exact_forces_and_stress_match_finite_differences():
     unit = _small_triclinic_water()
     calc = _exact_calc(True)
@@ -150,10 +164,10 @@ def test_auto_selects_exact_when_glp_would_be_wrong():
     small = _small_triclinic_water()
     assert needs_exact(small.get_cell(), 4.5, LR)                       # height < 2 rc
     assert needs_exact(_supercell(small).get_cell(), 4.5, LR)           # non-orthogonal
-    assert not needs_exact(np.diag([30.0, 30.0, 30.0]), 4.5, LR)        # MIC, no cell list
-    assert not needs_exact(np.diag([40.0, 40.0, 40.0]), 4.5, LR)        # cell list, >=3 bins
-    assert needs_exact(np.diag([26.0, 26.0, 80.0]), 4.5, LR)            # glp cell list, <3 bins
-    assert not needs_exact(np.diag([30.0, 30.0, 30.0]), 4.5, None)      # local model
-    noisy = np.diag([30.0, 30.0, 30.0]); noisy[0, 1] = 1e-7
+    assert not needs_exact(np.diag([15.0, 15.0, 15.0]), 4.5, LR)        # MIC, no cell list
+    assert not needs_exact(np.diag([20.0, 20.0, 20.0]), 4.5, LR)        # cell list, >=3 bins
+    assert needs_exact(np.diag([14.0, 14.0, 40.0]), 4.5, LR)            # glp cell list, <3 bins
+    assert not needs_exact(np.diag([15.0, 15.0, 15.0]), 4.5, None)      # local model
+    noisy = np.diag([15.0, 15.0, 15.0]); noisy[0, 1] = 1e-7
     assert not needs_exact(noisy, 4.5, LR)                              # CIF round-off
 

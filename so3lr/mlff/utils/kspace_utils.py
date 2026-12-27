@@ -1,8 +1,10 @@
 import logging
 from typing import Tuple, Optional
 
+import jax
 import jax.numpy as jnp
 import jaxpme
+import numpy as np
 
 logger = logging.getLogger("SO3LR")
 
@@ -10,6 +12,65 @@ from so3lr.kspace_defaults import (  # noqa: F401  (re-exported)
     DEFAULT_KSPACE_DISPERSION_INTERP_NODES, DEFAULT_KSPACE_DISPERSION_SMEARING,
     DEFAULT_KSPACE_DISPERSION_SPACING, DEFAULT_KSPACE_INTERP_NODES,
     DEFAULT_KSPACE_SMEARING, DEFAULT_KSPACE_SPACING)
+
+
+def _net_force_dtype(dtype=None):
+    """Accumulator/weight dtype: float64 when JAX x64 is enabled, else float32."""
+    if dtype is None:
+        return jnp.float64 if jax.config.jax_enable_x64 else jnp.float32
+    dt = jnp.dtype(dtype)
+    if dt == jnp.float64 and not jax.config.jax_enable_x64:
+        return jnp.float32
+    return dt
+
+
+def net_force_weights(n: int, masses=None, dtype=jnp.float64) -> jnp.ndarray:
+    """Normalized per-atom weights of shape ``(n, 1)`` for k-space net-force removal.
+
+    With ``masses`` provided (shape ``(n,)`` or ``(n, 1)``), returns ``m_i / M_tot`` so
+    subtracting ``weights * F_net`` applies a uniform acceleration shift ``-F_net / M_tot``
+    and performs zero spurious internal work when ``P_COM = 0``. With ``masses=None``,
+    returns uniform weights ``1 / n``. Computed in float64 before casting to ``dtype``
+    (or float32 if JAX x64 is disabled).
+    """
+    n = int(n)
+    if n <= 0:
+        raise ValueError(f"net_force_weights requires n > 0, got {n}")
+    dt = _net_force_dtype(dtype)
+    if masses is None:
+        return jnp.full((n, 1), 1.0 / n, dtype=dt)
+    if isinstance(masses, jax.core.Tracer):
+        m = jnp.asarray(masses, dtype=dt)
+        if m.shape not in ((n,), (n, 1)):
+            raise ValueError(f"masses must have shape ({n},) or ({n}, 1), got {m.shape}")
+        m = m.reshape(n, 1)
+        return m / jnp.sum(m)
+    m = np.asarray(masses, dtype=np.float64)
+    if m.shape not in ((n,), (n, 1)):
+        raise ValueError(f"masses must have shape ({n},) or ({n}, 1), got {m.shape}")
+    if not np.all(np.isfinite(m)) or np.any(m < 0.0):
+        raise ValueError("masses must be finite and non-negative")
+    total = float(np.sum(m))
+    if not np.isfinite(total) or total <= 0.0:
+        raise ValueError(f"total mass must be finite and positive, got {total}")
+    return jnp.asarray(m.reshape(n, 1) / total, dtype=dt)
+
+
+def remove_net_force_array(forces: jnp.ndarray, weights=None) -> jnp.ndarray:
+    """Subtract the net force from ``forces`` (shape ``(n, 3)``), preserving ``forces.dtype``.
+
+    With ``weights`` of shape ``(n, 1)`` (from :func:`net_force_weights`), subtracts
+    ``weights * sum(forces, axis=0)``; with ``weights=None``, subtracts the uniform mean
+    ``sum(forces, axis=0) / n``. Accumulates the net force in float64 when JAX x64 is
+    enabled and casts the correction back to ``forces.dtype``.
+    """
+    acc_dt = _net_force_dtype(jnp.promote_types(forces.dtype, jnp.float64))
+    f_net = jnp.sum(forces.astype(acc_dt), axis=0, keepdims=True)
+    if weights is None:
+        corr = f_net / forces.shape[0]
+    else:
+        corr = jnp.asarray(weights, dtype=acc_dt) * f_net
+    return forces - corr.astype(forces.dtype)
 
 
 def kspace_grid_shape(kspace_method, kspace_spacing, box):

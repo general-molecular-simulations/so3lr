@@ -21,17 +21,19 @@ It runs from
 
 It takes orthorhombic boxes at least twice the larger cutoff across (its rows hold one image of
 each partner, the minimum image) or free space (box None); the long range in real space or with
-PME (not Ewald or P3M); float32, float64, or a float32 model around float64 positions (mixed).
+PME or P3M (not Ewald); float32, float64, or a float32 model around float64 positions (mixed).
 energy_forces (MD) runs a compiled call of its own that does not differentiate by the strain,
 energy_forces_strain (NPT, stress) one that does. Rows that fill up widen (one compile). Its
 energy and forces are so3lr's: float64 matches the neighbour-list model to rounding; the float32
-model's results do not depend on the threads (the same bits on 24, 48 and 96 threads for 1.5k
-waters), while float64 calls differ in the last bits from call to call (forces ~1e-15 relative).
+model's results do not depend on the threads for two or more threads (the same bits across
+multi-thread counts, while single-thread runs can differ by ~1e-6 eV/A), while float64 calls
+differ in the last bits from call to call (forces ~1e-15 relative).
 
 Building: the kernels are compiled with the system's C++ compiler on first use (a few
-minutes; cached by source, flags, compiler, CPU model and JAX version: ``cpp``). They need C++17 and
-OpenMP: GCC 11 or newer (cpp.MIN_GCC; RHEL 8's system g++ 8.5 does not build them); Apple's clang has no OpenMP, so
-on macOS they run on one thread.
+minutes; cached by source, flags, compiler, CPU model and JAX version: ``cpp``). They need C++17:
+GCC 11 or newer with OpenMP on Linux (cpp.MIN_GCC; RHEL 8's system g++ 8.5 does not build them),
+or Apple clang on macOS (which uses a native C++ thread pool with ARM NEON and, on M4/M5+ chips,
+SME2 FP32/FP64 matrix acceleration; no Homebrew or external libomp required).
 
 Before JAX starts: import this module (or build So3lrEngine(engine="cpu")) before any JAX
 computation in the process, or set MALLOC_ARENA_MAX=1. It caps glibc's malloc arenas at one
@@ -71,51 +73,49 @@ Environment variables, for users:
 Developer knobs (the defaults are the measured best; for experiments and the tests):
 
   SO3LR_CPU_ATOMS_PER_THREAD  at most one thread per this many atoms (16)
-  SO3LR_CPU_ATTN           the attention's path: auto (default: halo from 32768 atoms on a team
-                           spanning two sockets, else gather), gather, halo, colour (less memory,
-                           never faster)
-  SO3LR_ATTN_KEEP          filters | none: whether the gather path keeps each pair's filters for
-                           the backward (default: none on a team spanning two sockets, or from 16
-                           threads at F = 128, else filters; the tuner times the other too)
-  SO3LR_B3_RING_KB, SO3LR_B3_WIN
-                           keeping none: a thread's ring of its recent filter builds (512 KiB; 0:
-                           off) and, in a -DNO_B23 build, the window in atoms B3 reuses it over
-  SO3LR_ATTN_HALO_ATOMS    where auto takes the halo path (32768)
+  SO3LR_CPU_ATTN           the attention's path: auto (default: hybrid for >=8192 atoms on
+                           >=16 threads, or >=8 threads with SME2, or >=32768 atoms on two
+                           sockets, else gather), gather, hybrid
+  SO3LR_ATTN_HALO_ATOMS    where auto takes hybrid on two sockets (32768)
+  SO3LR_ATTN_HYBRID_ATOMS, SO3LR_ATTN_HYBRID_PER_THREAD, SO3LR_ATTN_HYBRID_THREADS
+                           where auto takes hybrid (8192 atoms, 128 atoms/thread, 8 threads with
+                           SME2 else 16)
+  SO3LR_CPU_TABLE_INTERVALS, SO3LR_CPU_PAIR_INTERVALS
+                           cubic Hermite table intervals (default 512 / 2048 in float32,
+                           4096 / 16384 in float64)
   SO3LR_ATTN_RPT, SO3LR_ATTN_RANGES
-                           the halo schedule's ranges per thread, or in all
-  SO3LR_ATTN_K, SO3LR_ATTN_BETA
-                           the colour schedule's colours per axis and its cost model
-  SO3LR_ATTN_SPIN          spins at the attention's barriers before sleeping (2000)
+                           the hybrid schedule's ranges per thread, or in all
   SO3LR_CPU_SERIAL         auto (default: from 4096 atoms, or 1024 on a pinned subset of the cores),
                            server, off: the kernels on the library's own thread (serial.cc)
   SO3LR_CPU_SERVER_HOME, SO3LR_CPU_SERVER_SPIN
                            0: that thread not kept on the team's first CPU; its spins
   SO3LR_PME_FFT_SERIAL     PME meshes of fewer points run their FFTs on one thread (32768)
-  SO3LR_CPU_GLUE           the per-atom glue run as C++ kernels (default heads,post,geo,pme,fuse;
-                           empty: XLA's ops; fuse: each post block with the next layer's
-                           projections or the heads as one kernel each way)
-  SO3LR_CPU_PROJ=xla, SO3LR_CPU_FFT=xla
-                           XLA's projections, XLA's FFTs
+  SO3LR_CPU_SME            1 (default): use ARMv9 SME2 FP32/FP64 kernels where supported;
+                           0/false/off/no: NEON
+  SO3LR_MAC_SPIN_US        pre-sleep spin window in microseconds for the macOS thread pool (35)
   SO3LR_CPU_FLAGS          extra compiler flags (a library of their own)
   SO3LR_SHARE_TABLES=0     so3lr.flash.many: each worker keeps its own radial tables (cpp/shro.h)
   SO3LR_MANY_CPUS          internal: so3lr.flash.many's worker CPU sets
 """
 from __future__ import annotations
 
+import functools
 import os
 import time
+from typing import NamedTuple
 
 import numpy as np
 import jax
 import jax.numpy as jnp
 
-from .check import cpu_box_problem as box_problem
+from .check import CpuBoxLimitError, cpu_box_problem as box_problem
 from .cpp import compile_cache, single_arena
 
 single_arena()          # before anything starts JAX's CPU client (cpp.single_arena: 40% of an MD step)
 compile_cache()         # $SO3LR_CPU_COMPILE_CACHE: JAX's persistent compilation cache (opt-in)
 
 from so3lr.mlff.nn.embed.embed_sparse import PAIR_FLOOR_WIDTH  # noqa: E402
+from so3lr.mlff.utils.kspace_utils import net_force_weights, remove_net_force_array  # noqa: E402
 from . import engine as E  # noqa: E402
 
 ROW_HEADROOM = 1.10           # partners per row allowed over the most found when a row is sized
@@ -136,17 +136,38 @@ TUNE_WARM = 4               # the first calls (the compile's and the next three)
 TUNE_MARGIN = 0.03          # the other team taken when its median call is at least this much faster
 SMT_ATOMS = 65536           # from here the threads are the CPUs (both hardware threads of a core; _workers)
 COMPACT_MIN = 32            # pin.h's: smaller teams are not pinned to the first cores
-KEEP_SPARE = 16             # attn.cc's: the run-time keep buffer's spare elements after the filters' rows
 ARENA_ATOMS = 800           # from here a call's scratch passes 64 MiB, the most a thread's own malloc arena holds
+# Cubic Hermite table intervals in float32: finer grids (4096/16384) suffer (f0 - f1)/h
+# cancellation in float32 Hermite derivatives and spill L2/L3 (~8-16 MiB/layer); 512/2048
+# reduces float32 force error 3-9x while shrinking the radial tables 8x (float64 keeps
+# engine.TABLE_INTERVALS / PAIR_INTERVALS for ~1e-15 accuracy).
+TABLE_INTERVALS_F32 = 512
+PAIR_INTERVALS_F32 = 2048
 _GAMMA_FIT = (-0.00433008, 0.24428889, 0.04125273, -0.00078893)    # so3lr's gamma(R_vdW) cubic
 _WARNED = {}
 
 
+def _checked_sides(box, cutoff, lr_cutoff):
+    """Validate an orthorhombic box (3x3 or 3 side lengths, or None for free space) and return
+    a float64 (3,) copy of its side lengths, or None."""
+    if box is None:
+        return None
+    arr = np.asarray(box, np.float64)
+    why = box_problem(arr, cutoff, lr_cutoff)
+    if why:
+        raise CpuBoxLimitError(
+            f"CPU engine: {why}. Use --engine flash or --engine standard, or a smaller --lr-cutoff.")
+    return (arr if arr.shape == (3,) else np.diag(arr.reshape(3, 3))).copy()
+
+
 def _spatial_order(R, box, cell):
-    """Atoms by the Morton (Z-order) index of their cells (cell-wide, the box's or the
-    positions' bounding box), stable within a cell."""
+    """Atoms by the 3D Hilbert curve index (Skilling 2004) of their cells (cell-wide, the box's
+    or the positions' bounding box), stable within a cell. Continuous distance-1 steps eliminate
+    Morton's octant jump discontinuities, shrinking cross-range halo surfaces ~25-35% and
+    improving partner cache locality."""
     if box is not None:
-        L = np.diag(np.asarray(box, np.float64).reshape(3, 3))
+        arr = np.asarray(box, np.float64)
+        L = arr if arr.shape == (3,) else np.diag(arr.reshape(3, 3))
         x = np.mod(R, L) / L
         nc = np.maximum(np.floor(L / cell), 1)
     else:
@@ -158,12 +179,43 @@ def _spatial_order(R, box, cell):
     c = np.minimum(c, 1023)
 
     def spread(v):                       # 10 bits -> every third of 30
+        v = v.astype(np.uint64)
         v = (v | (v << 16)) & 0x030000FF
         v = (v | (v << 8)) & 0x0300F00F
         v = (v | (v << 4)) & 0x030C30C3
         return (v | (v << 2)) & 0x09249249
-    key = spread(c[:, 0]) | (spread(c[:, 1]) << 1) | (spread(c[:, 2]) << 2)
+
+    bits = min(10, max(1, int(np.ceil(np.log2(max(int(nc.max()), 2))))))
+    X = c.astype(np.uint32).copy()
+    M = np.uint32(1 << (bits - 1))
+    Q = M
+    while Q > 1:
+        P = Q - np.uint32(1)
+        for i in range(3):
+            hi = (X[:, i] & Q) != 0
+            X[:, 0] = np.where(hi, X[:, 0] ^ P, X[:, 0])
+            t = np.where(hi, np.uint32(0), (X[:, 0] ^ X[:, i]) & P)
+            X[:, 0] ^= t
+            X[:, i] ^= t
+        Q >>= np.uint32(1)
+    X[:, 1] ^= X[:, 0]
+    X[:, 2] ^= X[:, 1]
+    t = np.zeros(len(X), dtype=np.uint32)
+    Q = M
+    while Q > 1:
+        t ^= np.where((X[:, 2] & Q) != 0, Q - np.uint32(1), np.uint32(0))
+        Q >>= np.uint32(1)
+    X[:, 0] ^= t
+    X[:, 1] ^= t
+    X[:, 2] ^= t
+    key = (spread(X[:, 0]) << 2) | (spread(X[:, 1]) << 1) | spread(X[:, 2])
     return np.argsort(key, kind="stable")
+
+
+def _mac_perf0_cores():
+    from .cpp import sysctl
+    val = sysctl("hw.perflevel0.physicalcpu")
+    return int(val) if val and val.isdigit() else 0
 
 
 def _workers(n=0):
@@ -171,7 +223,8 @@ def _workers(n=0):
     SMT_ATOMS atoms (n), the physical cores of the CPUs this process may run on (a core's second
     hardware thread left idle), else its CPUs. Water MD on every CPU of a two-socket node, threads
     two a core against one: 3-15% slower at 12k-98k on one, ~15% slower at 12k and ~4% faster at
-    98k on another."""
+    98k on another. On macOS, small systems (<= 256 atoms) cap at perflevel0's physical cores so
+    work stays within the top performance cluster's shared L2 cache."""
     if os.environ.get("SO3LR_CPU_THREADS"):
         return max(1, int(os.environ["SO3LR_CPU_THREADS"]))
     socks = _sockets() if n < SMT_ATOMS else []
@@ -180,37 +233,54 @@ def _workers(n=0):
     try:
         return len(os.sched_getaffinity(0))
     except AttributeError:            # macOS
-        return os.cpu_count() or 1
+        ncpu = os.cpu_count() or 1
+        p0 = _mac_perf0_cores()
+        if 0 < n <= 256 and 0 < p0 < ncpu:
+            return p0                 # stay on perflevel0's shared L2 cluster for small systems
+        return ncpu
+
+
+_SYSFS_CPU = "/sys/devices/system/cpu"
+_SOCKETS_CACHE = {}
+
+
+def _sockets_for(cpus):
+    cached = _SOCKETS_CACHE.get(cpus)
+    if cached is not None:
+        return cached
+    cores = {}
+    for c in cpus:
+        try:
+            with open(f"{_SYSFS_CPU}/cpu{c}/topology/physical_package_id") as f:
+                pkg = int(f.read())
+            with open(f"{_SYSFS_CPU}/cpu{c}/topology/core_id") as f:
+                core = int(f.read())
+        except (OSError, ValueError):
+            return ()
+        cores.setdefault(pkg, set()).add(core)
+    out = tuple(sorted((len(v) for v in cores.values()), reverse=True))
+    if out:
+        _SOCKETS_CACHE[cpus] = out
+    return out
 
 
 def _sockets():
     """The physical cores of the CPUs this process may run on, per socket (package), in the
     kernels' order (pin.h's ordered_cpus: the socket with the most of them first); [] where the
-    topology is unknown (not Linux)."""
+    topology is unknown (not Linux). Cached per CPU affinity set."""
     try:
-        cpus = sorted(os.sched_getaffinity(0))
+        cpus = tuple(sorted(os.sched_getaffinity(0)))
     except AttributeError:
         return []
-    cores = {}
-    for c in cpus:
-        try:
-            with open(f"/sys/devices/system/cpu/cpu{c}/topology/physical_package_id") as f:
-                pkg = int(f.read())
-            with open(f"/sys/devices/system/cpu/cpu{c}/topology/core_id") as f:
-                core = int(f.read())
-        except (OSError, ValueError):
-            return []
-        cores.setdefault(pkg, set()).add(core)
-    return sorted((len(v) for v in cores.values()), reverse=True)
+    return list(_sockets_for(cpus))
 
 
 def team(n):
     """The kernels' teams for an engine of n atoms: (traced, start, other, compact).
 
     traced: the threads the program is traced with (the kernels' "threads" attribute; the
-    attention's path, halo or gather, follows it); start: the team the calls run with at first
-    (serial.cc's run-time team; whether the gather path keeps its filters follows that: attn.cc's
-    so3lr_attn_keep, CpuSO3LR._keep_plan); other: the team timed against it after a few calls
+    attention's path, hybrid or gather, follows it); start: the team the calls run with at first
+    (serial.cc's run-time team); other: the team timed against it after a few calls
     (CpuSO3LR._tune; None: no choice to make); compact: whether a team smaller than the cores is
     pinned to the first of them (pin.h's cpupin::compact). The candidates:
 
@@ -258,13 +328,29 @@ def team(n):
 
 
 def _panels(W, dt):
-    """W [K, N], its columns zero-padded to whole 256-bit vectors, as panels of one vector of
-    columns (dense.h's layout: panel p = W[:, p W8:(p + 1) W8], row-major, one after another)."""
+    """W [K, N], its columns zero-padded to whole 256-bit vectors, packed into contiguous
+    2-vector (64-byte cache-line) panels for full pairs of column vectors plus a trailing 1-vector
+    panel if N_pad / W8 is odd (dense.h / post.cc layout). Eliminates 4/8 KiB L1d set-aliasing
+    between adjacent weight vectors in Post, Proj, and Heads dense layers."""
     w8 = 32 // np.dtype(dt).itemsize
+    b2 = 2 * w8
     W = np.asarray(W, np.float64)
     K, N = W.shape
     W = np.pad(W, ((0, 0), (0, -N % w8)))
-    return jnp.asarray(W.reshape(K, -1, w8).transpose(1, 0, 2).reshape(-1), dt)
+    npad = W.shape[1]
+    nfull = (npad // b2) * b2
+    parts = []
+    if nfull:
+        parts.append(W[:, :nfull].reshape(K, nfull // b2, b2).transpose(1, 0, 2).reshape(-1))
+    if nfull < npad:
+        parts.append(W[:, nfull:].reshape(-1))
+    return jnp.asarray(np.concatenate(parts) if len(parts) > 1 else parts[0], dt)
+
+
+def _panels_nb(W, dt):
+    """2-vector cache-line panels (via _panels) when N is divisible by 2*W8, else row-major unchanged."""
+    W = np.asarray(W, np.float64)
+    return _panels(W, dt) if W.shape[1] % (2 * (32 // np.dtype(dt).itemsize)) == 0 else jnp.asarray(W, dt)
 
 
 def _heads_cotangents(ct, el, disp, none):
@@ -276,6 +362,70 @@ def _heads_cotangents(ct, el, disp, none):
     gq2 = rest.pop(0) if el else none
     gw = rest.pop(0) if disp else none
     return ge, gq, gq2, gal, gc6, gw
+
+
+def _vjp_with_state(run_fn, fwd_fn, bwd_fn):
+    """Wrap (args..., state) -> out as a custom_vjp whose trailing state arg gets None cotangent."""
+    def fn(*args_and_state):
+        return run_fn(args_and_state[:-1], args_and_state[-1])
+
+    def fwd(*args_and_state):
+        args, state = args_and_state[:-1], args_and_state[-1]
+        out, res = fwd_fn(args, state)
+        return out, (res, state)
+
+    def bwd(saved, ct):
+        res, state = saved
+        return tuple(bwd_fn(res, state, ct)) + (None,)
+
+    f = jax.custom_vjp(fn)
+    f.defvjp(fwd, bwd)
+    return f
+
+
+class _CommonState(NamedTuple):
+    elem: jax.Array
+    z: jax.Array
+    md: jax.Array
+    cdeg: jax.Array
+    yc: jax.Array
+    spacing: jax.Array
+
+
+class _GeoL0State(NamedTuple):
+    rmin: jax.Array
+    geo_cst: jax.Array
+    l0_tabs: tuple
+
+
+class _PostProjState(NamedTuple):
+    Wf: tuple
+    Wb: tuple
+    tab0: jax.Array | None
+    v1: jax.Array | None
+    tabx: jax.Array
+    lr: jax.Array
+    PWf: jax.Array
+    PWb: jax.Array
+
+
+class _PostHeadsState(NamedTuple):
+    Wf: tuple
+    Wb: tuple
+    Hf: tuple
+    W1t: jax.Array
+
+
+class _RepState(NamedTuple):
+    rep_a: jax.Array
+    rep_b: jax.Array
+    cst: jax.Array
+
+
+class _AttendState(NamedTuple):
+    filt: tuple
+    tables: jax.Array
+    w2t: tuple
 
 
 class CpuSO3LR:
@@ -293,24 +443,23 @@ class CpuSO3LR:
     ones where they build."""
 
     def __init__(self, params, statics, z, box=None, *, total_charge=0.0, total_spin=0.0,
-                 equilibration_charge=None, pme_electrostatics=None, pme_dispersion=None, position_dtype=None,
-                 kernels="auto", positions=None):
+                 equilibration_charge=None, pme_electrostatics=None, pme_dispersion=None, pme_bspline=False,
+                 position_dtype=None, kernels="auto", positions=None, remove_net_force=False, masses=None):
         z = np.asarray(z).astype(np.int32).reshape(-1)
         self.n = int(z.shape[0])
+        if self.n < 1:
+            raise ValueError("CPU engine: structure has no atoms")
+        box_L = _checked_sides(box, statics["cutoff"], statics["long_range_cutoff"])
         # atoms in space-filling-curve order of ``positions`` (each atom's partners near it in
         # memory); the calls take and give the caller's order
         self.perm = None if positions is None else _spatial_order(
-            np.asarray(positions, np.float64).reshape(self.n, 3), box, float(statics["cutoff"]))
+            np.asarray(positions, np.float64).reshape(self.n, 3), box_L, float(statics["cutoff"]))
+        self._unperm = None
         if self.perm is not None:
             z = z[self.perm]
-            unperm = np.argsort(self.perm)              # the caller's order from the engine's (forces)
-            # the orders as indices into the flattened [n, 3] arrays, for np.take (one gather of n 3
-            # values: numpy's row indexing took 0.17-0.19 ms each way at 12k atoms)
+            self._unperm = np.argsort(self.perm)        # the caller's order from the engine's (forces)
+            # flattened [n, 3] gather indices for np.take on the jnp host-row path
             self._pidx3 = (self.perm[:, None] * 3 + np.arange(3)).reshape(-1).astype(np.intp)
-            self._uidx3 = (unperm[:, None] * 3 + np.arange(3)).reshape(-1).astype(np.intp)
-        why = box_problem(box, statics["cutoff"], statics["long_range_cutoff"])
-        if why:
-            raise ValueError(f"CPU engine: {why}")
         if self.n >= ARENA_ATOMS and single_arena() is False and not _WARNED.get("arena"):
             _WARNED["arena"] = True
             import logging
@@ -319,15 +468,26 @@ class CpuSO3LR:
                 "(~80 KiB an atom) is mmapped and munmapped by glibc every call (40% of an MD step at 1.5k-12k "
                 "atoms). Set MALLOC_ARENA_MAX=1 in the environment, or import so3lr.flash.cpu (or build "
                 "So3lrEngine(engine='cpu')) before any JAX computation.")
-        self.periodic = box is not None
-        # the flash engine's model: its parameters, tables and per-atom functions (no kernels run)
+        self.periodic = box_L is not None
+        model_dt = np.dtype(statics.get("dtype", jnp.float32))
+        pos_dt = (np.dtype(position_dtype) if position_dtype is not None
+                  else np.dtype(np.float64 if jax.config.jax_enable_x64 else model_dt))
+        if pos_dt == np.float64 and not jax.config.jax_enable_x64:
+            raise ValueError(
+                "CPU engine: position_dtype=float64 requires JAX x64 "
+                "(set JAX_ENABLE_X64=1 or jax.config.update('jax_enable_x64', True))")
+        ti_default = TABLE_INTERVALS_F32 if model_dt == np.float32 else E.TABLE_INTERVALS
+        pi_default = PAIR_INTERVALS_F32 if model_dt == np.float32 else E.PAIR_INTERVALS
+        ti = int(os.environ.get("SO3LR_CPU_TABLE_INTERVALS", ti_default))
+        pi = int(os.environ.get("SO3LR_CPU_PAIR_INTERVALS", pi_default))
+        # the flash engine's model: its parameters, tables and per-atom functions (no GPU layout/kernels)
         self.m = m = E.FlashSO3LR(
-            params, statics, z, None if box is None else np.asarray(box, np.float64), total_charge=total_charge,
+            params, statics, z, None if box_L is None else np.diag(box_L), total_charge=total_charge,
             total_spin=total_spin, equilibration_charge=equilibration_charge,
-            pme_electrostatics=pme_electrostatics, pme_dispersion=pme_dispersion,
-            size=None if self.periodic else 10.0, kernels="pallas", layer0_tables=False, sort_atoms=False)
+            pme_electrostatics=pme_electrostatics, pme_dispersion=pme_dispersion, pme_bspline=pme_bspline,
+            table_intervals=ti, pair_intervals=pi, layout=False)
         self.params, self.statics = params, statics
-        self.box = None if box is None else np.diag(np.asarray(box, np.float64).reshape(3, 3)).copy()
+        self.box = box_L
         self.dtype = m.dtype
         self.rc, self.rc_lr = m.rc, m.rc_lr
         self.G, self.ND, self.M = m.G, m.nh, m.M
@@ -340,46 +500,47 @@ class CpuSO3LR:
         self._layer0 = self._layer0_tables()
         # the long range: every partner within lr_cutoff (switching functions on), phi past
         # its table's end in closed form
-        lrs = [float(v) for v in m.lrs]
-        self.lr = dict(phs=lrs[1], ke=lrs[3], dstart=lrs[4], gsc=lrs[5], fs=lrs[6], hartree=lrs[7], bohr=lrs[8],
-                       r_tab=float(m.r_tab))
+        lp = m.lr_params
+        self.lr = {k: float(lp[k]) for k in ("phs", "ke", "dstart", "gsc", "fs", "hartree", "bohr", "r_tab")}
         self.far = m.r_tab < self.rc_lr
         # threads for the kernels (team: the atoms' cap, one socket or all): the traced team
         # (workers), the run-time one (team) and the one timed against it after a few calls (_tune)
         self.workers, self.team, self._other, self._compact = team(self.n)
-        # the (team, keep) candidates timed against each other (_tune): the two teams and, on the
-        # gather path, a team that keeps no filters (so3lr_attn_keep) with both keep modes (_keep_plan;
-        # dropped where there is only one candidate)
-        mode = os.environ.get("SO3LR_CPU_SOCKETS", "auto").strip().lower()
-        forced = os.environ.get("SO3LR_ATTN_KEEP", "").strip().lower() in ("filters", "none")
-        self._keep_timed = mode in ("auto", "all") and self.n <= TUNE_ATOMS and not forced
-        self._tuning = None if self._other is None and not self._keep_timed else {"calls": 0, "times": {}, "i": 0}
-        self._cands = None                          # [(threads, keep width)] while timed, the start first
-        self._keep_fixed = None                     # the timed choice's keep width, once timed
-        self.team_times = None                      # the timed candidates' median calls (s), once timed
-        self.position_dtype = (np.dtype(position_dtype) if position_dtype is not None
-                               else np.dtype(np.float64 if jax.config.jax_enable_x64 else self.dtype))
-        self.K = {"sr": None, "lr": None}          # partners per row, short and long range
+        self._tuning = None if self._other is None else {"calls": 0, "times": {}, "i": 0}
+        self._cands = None if self._other is None else [int(self.team), int(self._other)]
+        self.team_times = None
+        self.position_dtype = pos_dt
+        self._remove_net_force = bool(remove_net_force)
+        self._net_weights = None if masses is None else net_force_weights(self.n, masses)
+        self.meshes = (m.mesh_el, m.mesh_disp)
+        self.K = {"sr": None, "lr": None}
         self.builds = 0
-        self._proj = {}                             # layers' fused projections (numpy, [F, 5F])
-        self._calls = {}                            # the C++ kernels' jitted calls, by row width
-        # the per-atom glue between the kernels as kernels too, else XLA's ops ($SO3LR_CPU_GLUE:
-        # which; heads: the heads, equilibration and the long range's inputs; post: the post blocks'
-        # edges; geo: the layers' slot cotangents added in the geometry's backward; pme: each PME
-        # mesh whole; fuse: each post block with the next layer's projections, one kernel each way)
-        self._glue = set(os.environ.get("SO3LR_CPU_GLUE", "heads,post,geo,pme,fuse").split(","))
-        # the C++ kernels' functions (_kernels; None: not built, XLA's ops or jnp instead) and the
-        # attention's path (_make_cpp_attend)
-        self._cpp_proj = self._cpp_post = self._cpp_pme = None
+        self._evictions = 0
+        self._proj = {}
+        self._calls = {}
+        self._vg_calls = {}
+        self._state = None
         self._cpp_geol0 = self._cpp_postproj = self._cpp_postheads = None
-        self._attn_colour = self._keep_mixed = False
-        # the last box checked (_box), its device arrays (_evaluate; None: not made yet) and its
-        # PME meshes' kernels (pme_kernels)
+        self.hybrid = False
         self._box_key = self._box_L = None
         self._dev = self._dev_key = None
         self._kern = self._kern_key = self._kern_fn = None
         self.kernels = self._kernels(kernels)
-        self._vg = jax.jit(jax.value_and_grad(self._energy, argnums=(0, 2)))     # the jnp path's call
+
+    @property
+    def remove_net_force(self):
+        """Whether net force is subtracted from forces (read-only; baked into compiled calls)."""
+        return self._remove_net_force
+
+    def describe(self):
+        """One-line summary of this engine's runtime configuration for logging."""
+        if self.kernels != "cpp":
+            return f"CPU engine: {self.n} atoms, jnp kernels"
+        t = (f"{self.team} threads"
+             + (f", {self._other} timed against them after a few calls" if self._other else ""))
+        path = "hybrid" if self.hybrid else "gather"
+        return (f"CPU engine: {self.n} atoms, C++ kernels on {t}, {path} attention"
+                + (", kernels on their own thread" if self.server else ""))
 
     # ---- C++ kernels ----------------------------------------------------------------------
     def _kernels(self, kernels):
@@ -412,57 +573,71 @@ class CpuSO3LR:
         if self.server:
             self._prefix += cpp.SERVER_SUFFIX
             self._lib.so3lr_server_warm(int(self.workers))     # its thread and team made now, not in a call
-        # the layers' kernels and constants made now, outside any trace (cached across traces)
+        req = os.environ.get("SO3LR_CPU_ATTN", "auto").strip().lower()
+        if req == "auto":
+            self.hybrid = bool(self._lib.so3lr_attn_hybrid(int(self.workers), int(self.n)))
+        elif req in ("gather", "hybrid"):
+            self.hybrid = req == "hybrid"
+        else:
+            raise ValueError(f"SO3LR_CPU_ATTN={req!r} (expected auto, gather, or hybrid)")
+        # the layers' kernels and explicit array state made now, outside any trace (passing weights,
+        # tables, z, elem and permutation as pytree arguments keeps HLO executables small and lets
+        # SO3LR_CPU_COMPILE_CACHE hit across different starting coordinates)
+        st = self.statics
+        fused_post = bool(st["ln1"] and st["rms_norm"] and not st["ln2"])
+        m, dt = self.m, self.dtype
+        state = {}
         with jax.ensure_compile_time_eval():
-            self._cpp_layers = {li: self._make_cpp_attend(li) for li in range(1, self.statics["num_layers"])}
-            self._cpp_l0 = self._make_cpp_layer0()
-            self._cpp_rep, self._cpp_lr = self._make_cpp_pairs()
-            # each layer its own copy of the slots' geometry, their cotangents added in the
-            # backward kernel
-            self._geo_copies = self.statics["num_layers"] if "geo" in self._glue else 1
-            self._cpp_geo = self._make_cpp_geometry(self._geo_copies)
-            # the geometry and layer 0 as one kernel forward (terms.cc's GeoL0Fwd)
-            self._cpp_geol0 = (self._make_cpp_geol0() if "fuse" in self._glue
-                               and self._geo_copies == self.statics["num_layers"] else None)
-            self._cpp_proj = ({li: self._make_cpp_project(li) for li in range(1, self.statics["num_layers"])}
-                              if os.environ.get("SO3LR_CPU_PROJ", "cpp") != "xla" else {})
-            st = self.statics
-            # the per-atom block after each attention as one C++ kernel: faster than XLA's small
-            # dense layers on one thread too, and they scale poorly with threads
-            self._cpp_post = ({li: self._make_cpp_post(li) for li in range(st["num_layers"])}
-                              if st["ln1"] and st["rms_norm"] and not st["ln2"] else None)
-            self._cpp_heads = self._make_cpp_heads() if "heads" in self._glue and not st["legacy"] else None
-            # the post blocks with their input and output edges (residual adds, the next layer's
-            # input, layer 0's per-element products) folded in
-            self._cpp_postx = ({li: self._make_cpp_postx(li) for li in range(st["num_layers"])}
-                               if self._cpp_post is not None and "post" in self._glue else None)
-            # and each but the last with the next layer's projections folded in (post.cc's PostProj,
-            # ProjPost): one kernel each way instead of two
-            self._cpp_postproj = ({li: self._make_cpp_postproj(li) for li in range(st["num_layers"] - 1)}
-                                  if self._cpp_postx is not None and "fuse" in self._glue
-                                  and len(self._cpp_proj) == st["num_layers"] - 1 else None)
-            # and the last with the heads folded in (post.cc's PostHeads, HeadsPost)
-            self._cpp_postheads = (self._make_cpp_postheads() if self._cpp_postproj is not None
-                                   and self._cpp_heads is not None else None)
-            # each PME mesh whole as one kernel (its FFTs fft.h's radix-2: sides powers of two)
-            m = self.m
-            meshes = [(k, getattr(m, a)) for k, on, a in ((0, m.pme_el, "mesh_el"), (1, m.pme_disp, "mesh_disp")) if on]
-            pow2 = all(v > 1 and v & (v - 1) == 0 for _, sh in meshes for v in sh)
-            self._cpp_pme = ({k: self._make_cpp_pme(k) for k, _ in meshes}
-                             if meshes and pow2 and "pme" in self._glue
-                             and os.environ.get("SO3LR_CPU_FFT", "cpp") != "xla" else None)
-            # the same without the virial sums, for force-only calls (energy_forces)
-            self._cpp_pme_forces = ({k: self._make_cpp_pme(k, strain=False) for k in self._cpp_pme}
-                                    if self._cpp_pme else None)
+            state["common"] = _CommonState(
+                elem=jnp.asarray(self.elem, jnp.int32),
+                z=jnp.asarray(self.z, jnp.int32),
+                md=jnp.asarray(self.md, jnp.int32),
+                cdeg=jnp.asarray(m.cdeg, dt),
+                yc=jnp.asarray(self.yc, jnp.int32),
+                spacing=jnp.asarray([self.spacing], dt),
+            )
+            if self.perm is not None:
+                state["perm"] = jnp.asarray(self.perm, jnp.int32)
+                state["unperm"] = jnp.asarray(self._unperm, jnp.int32)
+            if self._remove_net_force and self._net_weights is not None:
+                state["net_weights"] = self._net_weights
+            self._cpp_layers, state["layers"] = {}, {}
+            for li in range(1, st["num_layers"]):
+                self._cpp_layers[li], state["layers"][li] = self._make_cpp_attend(li)
+            self._cpp_rep, self._cpp_lr, state["rep"], state["lr"] = self._make_cpp_pairs()
+            self._cpp_geol0, state["geol0"] = self._make_cpp_geol0()
+            if fused_post and not st["legacy"]:
+                self._cpp_postproj, state["postproj"] = {}, {}
+                for li in range(st["num_layers"] - 1):
+                    self._cpp_postproj[li], state["postproj"][li] = self._make_cpp_postproj(li)
+                self._cpp_postheads, state["postheads"] = self._make_cpp_postheads()
+            state["pme"] = {k: self._pme_cst(k) for k, on in ((0, m.pme_el), (1, m.pme_disp)) if on}
+        self._state = state
         return "cpp"
 
-    def _make_cpp_heads(self):
-        """The heads (engine._heads), the charge equilibration and the long range's per-atom
-        inputs as one C++ kernel each way (heads.cc): x -> (E as (hi, lo), q, alpha, C6) and,
-        for PME, q again (its cotangent apart: the kernel adds the two) and dispersion PME's
-        weights sqrt(max(C6, 0)); its VJP the backward kernel. so3lr-tauri only (the legacy
-        model's heads differ: XLA's)."""
-        m, dt, sds = self.m, self.dtype, jax.ShapeDtypeStruct
+    def _pme_cst(self, kind):
+        """Mesh-independent PME constants array for kind (0: electrostatics, 1: dispersion)."""
+        m, c = self.m, self.lr
+        _, raw = E._pme_potential("coulomb" if kind == 0 else "c6")
+        if kind == 0:
+            smearing, sign, kdiv = m.pme_el[0], c["ke"], 1.0
+        else:
+            smearing, sign, kdiv = m.pme_disp[0] / c["bohr"], -c["hartree"], c["bohr"]
+        bg = float(raw.correction_background(smearing))
+        return jnp.asarray([0.5 * sign, sign, -sign, float(raw.correction_self(smearing)), 2.0 * bg, sign * bg, kdiv],
+                           self.position_dtype)
+
+    def meshes_for(self, L):
+        """PME mesh shapes (mesh_el, mesh_disp) for box sides L, honoring zero energy scales."""
+        return self.m._meshes(L)
+
+    def set_meshes(self, meshes):
+        """Switch active PME mesh shapes without rebuilding weights, tables, K or the team."""
+        self.meshes = E.check_pme_meshes(meshes)
+
+    def _heads_weights(self):
+        """Pack Tauri output head weights and element tables for post.cc's PostHeads/HeadsPost."""
+        m, dt = self.m, self.dtype
         p, hi = self.params, int(self.statics["head_index"])
         ep = p["observables_0"]
         pq, pa, pc = ep["electrostatic_energy"]["partial_charges"], p["observables_2"], p["observables_3"]
@@ -470,93 +645,38 @@ class CpuSO3LR:
                   pa["hirshfeld_ratios_dense_regression"], pc["c6_ratios_dense_regression"]]
         finals = [np.asarray(ep["energy_dense_final"]["kernel"], np.float64)[:, hi]] + [
             np.asarray(q["kernel"], np.float64)[:, 0] for q in (pq["charge_dense_final_vec"],
-                                                             pa["hirshfeld_ratios_dense_final"],
-                                                             pc["c6_ratios_dense_final"])]
+                                                                pa["hirshfeld_ratios_dense_final"],
+                                                                pc["c6_ratios_dense_final"])]
         sizes = [int(np.shape(h["kernel"])[1]) for h in hidden]
         w8 = 32 // np.dtype(dt).itemsize
         pad = -sum(sizes) % w8
         W1 = np.pad(np.concatenate([np.asarray(h["kernel"], np.float64) for h in hidden], 1), ((0, 0), (0, pad)))
         b1 = np.pad(np.concatenate([np.asarray(h["bias"], np.float64) for h in hidden]), (0, pad))
         w2 = np.pad(np.concatenate(finals), (0, pad))
-        # per element (the engine's order): the energy's scale and offset, the three embeddings,
-        # the free atom's alpha and C6
         zt = np.zeros(self.T, np.int64)
         zt[np.asarray(self.elem)] = np.asarray(self.z)
-
-        def col(a, rows):
-            return np.asarray(a, np.float64)[rows]
+        col = lambda a, rows: np.asarray(a, np.float64)[rows]
         tab = np.stack([col(ep["atomic_scales"], zt)[:, hi], col(ep["energy_offset"], zt)[:, hi],
                         col(pq["Embed_0"]["embedding"], zt)[:, 0], col(pa["Embed_0"]["embedding"], zt)[:, 0],
                         col(pc["Embed_0"]["embedding"], zt)[:, 0], col(m.alphas, zt - 1), col(m.c6tab, zt - 1),
                         np.zeros(self.T)], 1)
         cst = [float(np.asarray(q["bias"]).reshape(-1)[0]) for q in (
             pq["charge_dense_final_vec"], pa["hirshfeld_ratios_dense_final"], pc["c6_ratios_dense_final"])]
-        Wf = [jnp.asarray(self.elem, jnp.int32), _panels(W1, dt), jnp.asarray(b1, dt), jnp.asarray(w2, dt),
-              jnp.asarray(tab.reshape(-1), dt), jnp.asarray(cst + [m.total_charge], dt)]
+        Wf = (_panels(W1, dt), jnp.asarray(b1, dt), jnp.asarray(w2, dt),
+              jnp.asarray(tab.reshape(-1), dt), jnp.asarray(cst + [m.total_charge], dt))
         W1t = _panels(W1.T, dt)
-        n, F = self.n, self.G * self.ND
-        el, disp = bool(m.pme_el), bool(m.pme_disp)
         kw = dict(he=np.int64(sizes[0]), hq=np.int64(sizes[1]), ha=np.int64(sizes[2]), hc=np.int64(sizes[3]))
-        none = jnp.zeros((0,), dt)
-        HP = W1.shape[1]
-        self._heads_args = (Wf, W1t, kw, HP)          # (_make_cpp_postheads)
-
-        def kernel(x, keep):
-            # keep: the hidden layer before silu [n, HP] too, for the backward (not computed again)
-            e2, q, al, c6, w, pre = self._call("heads_fwd", (
-                sds((2,), dt), sds((n,), dt), sds((n,), dt), sds((n,), dt), sds((n if disp else 0,), dt),
-                sds((n if keep else 0, HP), dt)), x.astype(dt), *Wf, **kw)
-            return (e2, q, al, c6) + ((q,) if el else ()) + ((w,) if disp else ()), pre
-
-        def run_fwd(x):
-            out, pre = kernel(x, True)
-            return out, (x, pre)
-
-        def run_bwd(res, ct):
-            x, pre = res
-            gx = self._call("heads_bwd", sds((n, F), dt), x.astype(dt), *Wf, W1t, pre,
-                            *(g.astype(dt) for g in _heads_cotangents(ct, el, disp, none)), **kw)
-            return (gx.astype(x.dtype),)
-        f = jax.custom_vjp(lambda x: kernel(x, False)[0])
-        f.defvjp(run_fwd, run_bwd)
-        return f
+        return Wf, W1t, kw, W1.shape[1]
 
     def _proj_panels(self, li):
-        """Layer li's per-head projections (q1 k1 v1 q2 k2) as proj.cc takes them: per head the
-        five as one dense layer, forward [G in, 5G out] (column c G + i: W_c[h][i][:]), backward
-        its transpose [5G, G]."""
+        """Layer li's per-head projections (q1 k1 v1 q2 k2) as projblk.h / post.cc take them: per
+        head the five as one dense layer, forward [G in, 5G out], backward its transpose [5G, G]."""
         dt, G, ND = self.dtype, self.G, self.ND
         p = self.params[f"layers_{li}"]["attention_block"]
         W = np.stack([np.asarray(p[w], np.float64) for w in ("Wq1", "Wk1", "Wv1", "Wq2", "Wk2")])   # [5, NH, G, G]
         Wf = jnp.concatenate([_panels(W[:, h].transpose(2, 0, 1).reshape(G, 5 * G), dt) for h in range(ND)])
         Wb = jnp.concatenate([_panels(W[:, h].reshape(5 * G, G), dt) for h in range(ND)])
         return Wf, Wb
-
-    def _make_cpp_project(self, li):
-        """Layer li's per-head projections (q1 k1 v1 q2 k2, q and k RMS-normed) as a C++ kernel:
-        a function of x_in with its VJP the backward kernel, which takes the forward's normed
-        outputs and their 1/rms instead of x (no projection again)."""
-        dt, sds = self.dtype, jax.ShapeDtypeStruct
-        Wf, Wb = self._proj_panels(li)
-        n, F, ND = self.n, self.G * self.ND, self.ND
-        norm = bool(self.statics["qk_norm"])
-        kw = dict(norm=np.int64(norm))
-
-        def run(x, keep):
-            rows = n if keep and norm else 0            # the normed projections' 1/rms: for the backward
-            return self._call("proj_fwd", (sds((n, F), dt),) * 5 + (sds((rows, 4 * ND), dt),), x.astype(dt), Wf, **kw)
-
-        def run_fwd(x):
-            q1, k1, v1, q2, k2, inv = run(x, True)
-            return (q1, k1, v1, q2, k2), (q1, k1, q2, k2, inv, jnp.zeros((0,), x.dtype))
-
-        def run_bwd(res, ct):
-            *y, inv, x0 = res
-            gx = self._call("proj_bwd", sds((n, F), dt), *y, inv, Wb, *(c.astype(dt) for c in ct), **kw)
-            return (gx.astype(x0.dtype),)
-        f = jax.custom_vjp(lambda x: tuple(run(x, False)[:5]))
-        f.defvjp(run_fwd, run_bwd)
-        return f
 
     def _post_weights(self, li):
         """Layer li's post block weights as post.cc takes them: (forward's, backward's)."""
@@ -571,286 +691,168 @@ class CpuSO3LR:
         W1, b1 = dense(p["res_mlp_1_layer_1"], F)
         W2, b2 = dense(p["res_mlp_1_layer_2"], F)
         We, be = dense(p["exchange_block"]["mlp_layer_2"], F + NE)
-        tail = [jnp.asarray(m.cdeg, dt), jnp.asarray(self.md, jnp.int32)]
-        Wf = [_panels(W1, dt), jnp.asarray(b1, dt), _panels(W2, dt), jnp.asarray(b2, dt), _panels(We, dt),
-              jnp.asarray(np.pad(be, (0, -be.size % w8)), dt)] + tail
-        Wb = [_panels(W1.T, dt), _panels(W2.T, dt), _panels(We.T, dt)] + tail
+        Wf = (_panels(W1, dt), jnp.asarray(b1, dt), _panels(W2, dt), jnp.asarray(b2, dt), _panels(We, dt),
+              jnp.asarray(np.pad(be, (0, -be.size % w8)), dt))
+        Wb = (_panels(W1.T, dt), _panels(W2.T, dt), _panels(We.T, dt))
         return Wf, Wb
 
-    def _make_cpp_post(self, li):
-        """Layer li's per-atom block after the attention (engine._post: RMS norm, residual MLP,
-        exchange) as one C++ kernel, a function of (x1, ev1) with its VJP the backward kernel
-        (from the intermediates the forward keeps: silu' of the hidden layer, the exchange's
-        vector gates)."""
-        dt, sds = self.dtype, jax.ShapeDtypeStruct
-        F, M, NE = self.G * self.ND, self.M, self.ND
-        Wf, Wb = self._post_weights(li)
-        n = self.n
-
-        def run(x1, ev1, keep):
-            rows = n if keep else 0                     # empty: the intermediates are not kept
-            return self._call("post_fwd", (sds((n, F), dt), sds((n, M), dt), sds((rows, F), dt), sds((rows, NE), dt)),
-                              x1.astype(dt), ev1.astype(dt), *Wf)
-
-        def run_fwd(x1, ev1):
-            x, ev, sp, upe = run(x1, ev1, True)
-            return (x, ev), (x1, ev1, sp, upe)
-
-        def run_bwd(res, ct):
-            x1, ev1, sp, upe = res
-            g = self._call("post_bwd", (sds((n, F), dt), sds((n, M), dt)), x1.astype(dt), ev1.astype(dt), sp, upe, *Wb,
-                           ct[0].astype(dt), ct[1].astype(dt))
-            return g[0].astype(x1.dtype), g[1].astype(ev1.dtype)
-        f = jax.custom_vjp(lambda x1, ev1: tuple(run(x1, ev1, False)[:2]))
-        f.defvjp(run_fwd, run_bwd)
-        return f
-
-    def _make_cpp_pme(self, kind, strain=True):
+    def _make_cpp_pme(self, kind, shape, strain=True):
         """PME mesh kind (0: electrostatics, 1: dispersion) whole as one C++ kernel (pme.cc's
-        PmeMesh: _pme_part_cpp's spread, FFTs, k-space products and sums, gather and per-atom
-        terms, where _pme_part_cpp runs ~20 XLA ops between its kernels): (R, w, eps, L0, K, dK)
-        -> E as (hi, lo), its VJP from the gradients the same call gives (dE/dR = -forces, dE/dw,
-        dE/d(strain); none flows through R (1 + eps): the strain derivative holds the positions'
-        share). strain False: the kernel skips the virial sums (dE/d(strain) zero), for calls
-        that do not differentiate by the strain."""
-        m, c, dt, sds = self.m, self.lr, self.dtype, jax.ShapeDtypeStruct
+        PmeMesh: spread, FFTs, k-space products and sums, gather and per-atom terms):
+        (R, w, eps, L0, K, dK, cst) -> E as (hi, lo), its VJP from the gradients the same call gives
+        (dE/dR = -forces, dE/dw, dE/d(strain); none flows through R (1 + eps): the strain
+        derivative holds the positions' share). strain False: the kernel skips the virial sums
+        (dE/d(strain) zero), for calls that do not differentiate by the strain."""
+        dt, sds = self.dtype, jax.ShapeDtypeStruct
         pdt = self.position_dtype
-        _, raw = E._pme_potential("coulomb" if kind == 0 else "c6")
-        if kind == 0:
-            shape, smearing, sign, kdiv = m.mesh_el, m.pme_el[0], c["ke"], 1.0
-        else:
-            shape, smearing, sign, kdiv = m.mesh_disp, m.pme_disp[0] / c["bohr"], -c["hartree"], c["bohr"]
-        bg = float(raw.correction_background(smearing))
-        # so3lr's Python numbers as _pme_part forms them (XLA rounds each to the model's dtype)
-        cst = jnp.asarray([0.5 * sign, sign, -sign, float(raw.correction_self(smearing)), 2.0 * bg, sign * bg, kdiv],
-                          pdt)
-        kw = dict(n0=np.int64(shape[0]), n1=np.int64(shape[1]), n2=np.int64(shape[2]), strain=np.int64(bool(strain)))
+        bs = self.m.pme_bspline if kind == 0 else False
+        kw = dict(n0=np.int64(shape[0]), n1=np.int64(shape[1]), n2=np.int64(shape[2]),
+                  strain=np.int64(bool(strain)), bspline=np.int64(int(bs)))
         n = self.n
 
-        def run(R, w, eps, L0, K, dK):
+        def run(args, cst):
+            R, w, eps, L0, K, dK = args
             return self._call("pme_mesh", (sds((2,), dt), sds((n,), dt), sds((n, 3), dt), sds((3,), dt)),
                               R, eps, L0, w.astype(dt), K.astype(dt), dK.astype(dt), cst, pdt=pdt, **kw)
 
-        def run_fwd(R, w, eps, L0, K, dK):
-            e2, g, f, ds = run(R, w, eps, L0, K, dK)
-            return e2, (g, f, ds, R, w, eps, L0, K, dK)
+        def fwd(args, cst):
+            e2, g, f, ds = run(args, cst)
+            return e2, (g, f, ds, args)
 
-        def run_bwd(res, ct):
-            g, f, ds, R, w, eps, L0, K, dK = res
+        def bwd(res, _cst, ct):
+            g, f, ds, (R, w, eps, L0, K, dK) = res
             c0 = ct[0]
             return ((-f * c0).astype(R.dtype), (g * c0).astype(w.dtype), (ds * c0).astype(eps.dtype),
                     jnp.zeros_like(L0), jnp.zeros_like(K), jnp.zeros_like(dK))
-        f = jax.custom_vjp(lambda *a: run(*a)[0])
-        f.defvjp(run_fwd, run_bwd)
-        return f
-
-    def _make_cpp_postx(self, li):
-        """Layer li's post block (_make_cpp_post's) with the XLA ops around it folded in
-        (post.cc's PostX): its input x_in + mx, ev + mev (layer 0: layer 0's input per element
-        plus the per-element score sums pe times v1 per element, and mev), and its output
-        written as the next layer's input resid_lambda x + x0_lambda x0 (the last layer: x). A
-        function of (pe, mev) (layer 0) or (x_in, mx, ev, mev) returning (x_in', x_in', ev, ev):
-        each twice, so that their cotangents (the projections' and the next post block's; the
-        attention's and the next block's) arrive apart and the backward kernel adds them; the
-        last layer's (x,). Its VJP the backward kernel, which gives pe's cotangent for layer 0."""
-        dt, sds = self.dtype, jax.ShapeDtypeStruct
-        F, M, NE, T = self.G * self.ND, self.M, self.ND, self.T
-        last = li == self.statics["num_layers"] - 1
-        Wf, Wb = self._post_weights(li)
-        tab0, v1, tabx, lr, elem = self._post_edges(li)
-        none = jnp.zeros((0,), dt)
-        n, mode = self.n, np.int64(2 if li == 0 else 1)
-
-        def run(args, keep):
-            xa, xb, eva, evb = (args[0], none, args[1], none) if li == 0 else args
-            rows = n if keep else 0
-            outs = (sds((n, F), dt), sds((0 if last else n, M), dt), sds((rows, F), dt), sds((rows, NE), dt),
-                    sds((rows, F), dt), sds((rows, M), dt))
-            return self._call("postx_fwd", outs, *(v.astype(dt) for v in (xa, xb, eva, evb)), tab0, v1, elem, tabx, lr,
-                              *Wf, mode=mode)
-
-        def out(x, ev):
-            return (x,) if last else (x, x, ev, ev)
-
-        def run_fwd(*args):
-            x, ev, sp, upe, x1k, ev1k = run(args, True)
-            return out(x, ev), (sp, upe, x1k, ev1k)
-
-        def run_bwd(res, ct):
-            gxa, gxb, geva, gevb = (ct[0], none, none, none) if last else ct
-            g1, gev1 = self._call("postx_bwd", (sds((n, T, NE) if li == 0 else (n, F), dt), sds((n, M), dt)),
-                                  *res[2:], *res[:2], *Wb, v1, tabx, lr,
-                                  *(g.astype(dt) for g in (gxa, gxb, geva, gevb)), mode=mode)
-            return (g1, gev1) if li == 0 else (g1, g1, gev1, gev1)
-        f = jax.custom_vjp(lambda *args: out(*run(args, False)[:2]))
-        f.defvjp(run_fwd, run_bwd)
-        return f
+        return _vjp_with_state(lambda args, cst: run(args, cst)[0], fwd, bwd)
 
     def _make_cpp_postproj(self, li):
-        """Layer li's post block with its edges (_make_cpp_postx's) and layer li + 1's projections
-        (_make_cpp_project's) as one C++ kernel each way (post.cc's PostProj, ProjPost): a function of
-        (pe, mev) (layer 0) or (x_in, mx, ev, mev) returning (x, ev, ev, q1, k1, v1, q2, k2): x the next
-        layer's input (the next post block's residual: its projections are inside), ev twice (the
-        attention's and the next post block's cotangents arrive apart). Its VJP the backward kernel,
-        which computes dE/dx from the projections' cotangents block by block and goes on with the post
-        block's backward. Each block's rows of x are projected while in the thread's cache, and dE/dx is
-        neither written nor read between kernels; the values are the two kernels'."""
+        """Layer li's post block with its input/output edges and layer li + 1's projections fused
+        into one C++ kernel each way (post.cc's PostProj, ProjPost): a function of (pe, mev, (W, com))
+        (layer 0) or (x_in, mx, ev, mev, (W, com)) returning (x, ev, ev, q1, k1, v1, q2, k2)."""
         dt, sds = self.dtype, jax.ShapeDtypeStruct
         G, ND, M, T = self.G, self.ND, self.M, self.T
         F, NE = G * ND, ND
-        Wf, Wb = self._post_weights(li)
-        tab0, v1, tabx, lr, elem = self._post_edges(li)
-        PWf, PWb = self._proj_panels(li + 1)
-        none = jnp.zeros((0,), dt)
+        W_pack = _PostProjState(*self._post_weights(li), *self._post_edges(li), *self._proj_panels(li + 1))
         norm = np.int64(bool(self.statics["qk_norm"]))
         n, mode = self.n, np.int64(2 if li == 0 else 1)
 
-        def run(args, keep):
+        def run(args, state, keep):
+            W, com = state
+            none = jnp.zeros((0,), dt)
             xa, xb, eva, evb = (args[0], none, args[1], none) if li == 0 else args
+            tab0, v1 = (W.tab0, W.v1) if li == 0 else (none, none)
             rows = n if keep else 0
             irows = n if keep and norm else 0
             outs = (sds((n, F), dt), sds((n, M), dt), sds((rows, F), dt), sds((rows, NE), dt), sds((rows, F), dt),
                     sds((rows, M), dt)) + (sds((n, F), dt),) * 5 + (sds((irows, 4 * ND), dt),)
-            return self._call("postproj_fwd", outs, *(v.astype(dt) for v in (xa, xb, eva, evb)), tab0, v1, elem, tabx,
-                              lr, *Wf, PWf, mode=mode, norm=norm)
+            return self._call("postproj_fwd", outs, *(v.astype(dt) for v in (xa, xb, eva, evb)), tab0, v1, com.elem,
+                              W.tabx, W.lr, *W.Wf, com.cdeg, com.md, W.PWf, mode=mode, norm=norm)
 
         def out(o):
             return (o[0], o[1], o[1]) + tuple(o[6:11])
 
-        def run_fwd(*args):
-            o = run(args, True)
+        def fwd(args, state):
+            o = run(args, state, True)
             q1, k1, _, q2, k2, inv = o[6:12]
             return out(o), (o[2], o[3], o[4], o[5], q1, k1, q2, k2, inv)
 
-        def run_bwd(res, ct):
+        def bwd(res, state, ct):
             sp, upe, x1k, ev1k, q1, k1, q2, k2, inv = res
+            W, com = state
+            v1 = W.v1 if li == 0 else jnp.zeros((0,), dt)
             gx, geva, gevb, gq1, gk1, gv1, gq2, gk2 = ct
             g1, gev1 = self._call("projpost_bwd", (sds((n, T, NE) if li == 0 else (n, F), dt), sds((n, M), dt)),
-                                  x1k, ev1k, sp, upe, *Wb, v1, tabx, lr, q1, k1, q2, k2, inv, PWb,
-                                  *(g.astype(dt) for g in (gq1, gk1, gv1, gq2, gk2, gx, geva, gevb)), mode=mode,
+                                  x1k, ev1k, sp, upe, *W.Wb, com.cdeg, com.md, v1, W.tabx, W.lr, q1, k1, q2, k2, inv,
+                                  W.PWb, *(g.astype(dt) for g in (gq1, gk1, gv1, gq2, gk2, gx, geva, gevb)), mode=mode,
                                   norm=norm)
             return (g1, gev1) if li == 0 else (g1, g1, gev1, gev1)
-        f = jax.custom_vjp(lambda *args: out(run(args, False)))
-        f.defvjp(run_fwd, run_bwd)
-        return f
+        return _vjp_with_state(lambda args, st: out(run(args, st, False)), fwd, bwd), W_pack
 
     def _make_cpp_postheads(self):
-        """The last layer's post block with its edges (_make_cpp_postx's: x as it is, ev not given)
-        and the heads (_make_cpp_heads') as one C++ kernel each way (post.cc's PostHeads, HeadsPost): a
-        function of (x_in, mx, ev, mev) returning the heads' (E as (hi, lo), q, alpha, C6, and for PME q
-        again and w); its VJP the backward kernel, which computes dE/dx from the heads block by block and
-        goes on with the post block's backward. The values are the two kernels'."""
+        """The last layer's post block fused with the Tauri output heads (post.cc's PostHeads /
+        HeadsPost): (x_in, mx, ev, mev, (W, com)) -> (E as (hi, lo), q, alpha, C6, and PME weights)."""
         m, dt, sds = self.m, self.dtype, jax.ShapeDtypeStruct
         li = self.statics["num_layers"] - 1
         F, M, NE = self.G * self.ND, self.M, self.ND
-        Wf, Wb = self._post_weights(li)
-        Hf, W1t, kwh, HP = self._heads_args               # [elem, W1, b1, w2, tab, cst], W1t, sizes
-        none = jnp.zeros((0,), dt)
-        one = jnp.ones((1,), dt)
-        n, mode = self.n, np.int64(1)
+        Hf, W1t, kwh, HP = self._heads_weights()
+        W_pack = _PostHeadsState(*self._post_weights(li), Hf, W1t)
+        n = self.n
         el, disp = bool(m.pme_el), bool(m.pme_disp)
 
-        def run(args, keep):
+        def run(args, state, keep):
+            W, com = state
             xa, xb, eva, evb = args
             rows = n if keep else 0
             outs = (sds((n, F), dt), sds((0, M), dt), sds((rows, F), dt), sds((rows, NE), dt), sds((rows, F), dt),
                     sds((rows, M), dt), sds((2,), dt), sds((n,), dt), sds((n,), dt), sds((n,), dt),
                     sds((n if disp else 0,), dt), sds((rows, HP), dt))
-            return self._call("postheads_fwd", outs, *(v.astype(dt) for v in (xa, xb, eva, evb)), none, none, Hf[0],
-                              none, one, *Wf, *Hf[1:], mode=mode, **kwh)
+            return self._call("postheads_fwd", outs, *(v.astype(dt) for v in (xa, xb, eva, evb)), com.elem,
+                              *W.Wf, com.cdeg, com.md, *W.Hf, **kwh)
 
         def out(o):
             e2, q, al, c6, w = o[6:11]
             return (e2, q, al, c6) + ((q,) if el else ()) + ((w,) if disp else ())
 
-        def run_fwd(*args):
-            o = run(args, True)
+        def fwd(args, state):
+            o = run(args, state, True)
             return out(o), (o[2], o[3], o[4], o[5], o[11])
 
-        def run_bwd(res, ct):
+        def bwd(res, state, ct):
             sp, upe, x1k, ev1k, pre = res
+            W, com = state
+            none = jnp.zeros((0,), dt)
             g1, gev1 = self._call("headspost_bwd", (sds((n, F), dt), sds((n, M), dt)),
-                                  x1k, ev1k, sp, upe, *Wb, none, none, one, *Hf, W1t, pre,
-                                  *(g.astype(dt) for g in _heads_cotangents(ct, el, disp, none)), mode=mode, **kwh)
+                                  x1k, ev1k, sp, upe, *W.Wb, com.cdeg, com.md, com.elem, *W.Hf, W.W1t, pre,
+                                  *(g.astype(dt) for g in _heads_cotangents(ct, el, disp, none)), **kwh)
             return g1, g1, gev1, gev1
-        f = jax.custom_vjp(lambda *args: out(run(args, False)))
-        f.defvjp(run_fwd, run_bwd)
-        return f
-
-    def _post(self, li, x1, ev1):
-        return self._cpp_post[li](x1, ev1) if self._cpp_post else self.m._post(li, x1, ev1)
-
-    def _make_cpp_geometry(self, copies=1):
-        """The short-range slots' (ce, rt, u, r) from the positions and box (zeros: free space),
-        as a function of (R, L, nbr, cnt, rev) with its VJP the backward kernel (to R and L).
-        copies > 1: (ce, rt, u) that many times (one for each layer), then r, so that each
-        layer's cotangents arrive apart and the backward kernel adds them (with one copy, XLA's
-        adds of [n, K] arrays sum them before the kernel)."""
-        dt, sds = self.dtype, jax.ShapeDtypeStruct
-        pdt = self.position_dtype
-        W = self._geo_weights()
-        kw = dict(zmax=np.int64(self.m.zmax))
-        z = jax.dtypes.float0
-
-        def run(R, L, nbr, cnt, rev):
-            n, K = nbr.shape
-            outs = (sds((n, K), dt), sds((n, K), dt), sds((n, K, 3), dt), sds((n, K), dt))
-            ce, rt, u, rr = self._call("geo_fwd", outs, R, L, nbr, cnt, rev, *W, pdt=pdt, **kw)
-            return (ce, rt, u) * copies + (rr,)
-
-        def run_bwd(res, ct):
-            R, L, nbr, cnt, rev = res
-            outs = (sds(R.shape, dt), sds((3,), dt))
-            if copies == 1:
-                gR, gL = self._call("geo_bwd", outs, R, L, nbr, cnt, rev, *W, *ct, pdt=pdt, **kw)
-            else:
-                gR, gL = self._call("geox_bwd", outs, R, L, nbr, cnt, rev, *W, ct[-1], *ct[:-1], pdt=pdt, **kw)
-            return (gR.astype(R.dtype), gL.astype(L.dtype)) + tuple(np.zeros(v.shape, z) for v in (nbr, cnt, rev))
-        f = jax.custom_vjp(run)
-        f.defvjp(lambda *a: (run(*a), a), run_bwd)
-        return f
+        return _vjp_with_state(lambda args, st: out(run(args, st, False)), fwd, bwd), W_pack
 
     def _make_cpp_geol0(self):
-        """The short-range slots' geometry (_make_cpp_geometry's, a copy for each layer) and layer 0
-        (_make_cpp_layer0's) as one C++ kernel forward (terms.cc's GeoL0Fwd: each block's slots
-        written, then layer 0's sums over them from the thread's cache), a function of (R, L, nbr, cnt,
-        rev) returning ((ce, rt, u) for each layer after the first, r, pe, mev). Its VJP layer 0's
-        backward kernel, then the geometry's with layer 0's cotangents as the first copy's (where layer
-        0's copy was: the same sums)."""
-        dt, sds = self.dtype, jax.ShapeDtypeStruct
+        """The short-range slots' geometry (a copy for each layer) and layer 0 as one C++ kernel
+        forward (terms.cc's GeoL0Fwd), a function of (R, L, nbr, cnt, rev, (W, com)) returning
+        ((ce, rt, u) for each layer after the first, r, pe, mev)."""
+        m, dt, sds = self.m, self.dtype, jax.ShapeDtypeStruct
         pdt = self.position_dtype
-        Wg = self._geo_weights()
-        W0 = self._l0_weights()
-        kw = dict(zmax=np.int64(self.m.zmax))
+        (C1, P1v, P1d), (C2, P2v, P2d) = self._layer0[0]
+        W_pack = _GeoL0State(
+            rmin=jnp.asarray(m.rmin, dt),
+            geo_cst=jnp.asarray([self.rc, float(self.inv_nc), PAIR_FLOOR_WIDTH], dt),
+            l0_tabs=tuple(jnp.asarray(t, dt) for t in (C1, P1v, P1d, C2, P2v, P2d)),
+        )
+        kw = dict(zmax=np.int64(m.zmax))
         n, T, ND, M = self.n, self.T, self.ND, self.M
         copies = self.statics["num_layers"] - 1
-        z = jax.dtypes.float0
+        z0 = jax.dtypes.float0
 
-        def run(R, L, nbr, cnt, rev):
+        def run(args, state):
+            R, L, nbr, cnt, rev = args
+            W, com = state
             K = nbr.shape[1]
             outs = (sds((n, K), dt), sds((n, K), dt), sds((n, K, 3), dt), sds((n, K), dt), sds((n, T, ND), dt),
                     sds((n, M), dt))
-            return self._call("geol0_fwd", outs, R, L, nbr, cnt, rev, *Wg, *W0, pdt=pdt, **kw)
+            return self._call("geol0_fwd", outs, R, L, nbr, cnt, rev, com.z, W.rmin, W.geo_cst,
+                              com.elem, *W.l0_tabs, com.md, com.yc, com.spacing, pdt=pdt, **kw)
 
         def out(o):
             ce, rt, u, rr, pe, mev = o
             return (ce, rt, u) * copies + (rr, pe, mev)
 
-        def run_fwd(R, L, nbr, cnt, rev):
-            o = run(R, L, nbr, cnt, rev)
-            return out(o), (R, L, nbr, cnt, rev, o[0], o[1], o[2])
+        def fwd(args, state):
+            o = run(args, state)
+            return out(o), (*args, o[0], o[1], o[2])
 
-        def run_bwd(res, ct):
+        def bwd(res, state, ct):
             R, L, nbr, cnt, rev, ce, rt, u = res
+            W, com = state
             K = nbr.shape[1]
             g0 = self._call("l0_bwd", (sds((n, K), dt), sds((n, K), dt), sds((n, K, 3), dt)),
-                            nbr, ce, rt, u, *W0, ct[-2].astype(dt), ct[-1].astype(dt))
+                            nbr, ce, rt, u, com.elem, *W.l0_tabs, com.md, com.yc, com.spacing,
+                            ct[-2].astype(dt), ct[-1].astype(dt))
             gR, gL = self._call("geox_bwd", (sds(R.shape, dt), sds((3,), dt)),
-                                R, L, nbr, cnt, rev, *Wg, ct[-3], *g0, *ct[:-3], pdt=pdt, **kw)
-            return (gR.astype(R.dtype), gL.astype(L.dtype)) + tuple(np.zeros(v.shape, z) for v in (nbr, cnt, rev))
-        f = jax.custom_vjp(lambda *a: out(run(*a)))
-        f.defvjp(run_fwd, run_bwd)
-        return f
+                                R, L, nbr, cnt, rev, com.z, W.rmin, W.geo_cst, ct[-3], *g0, *ct[:-3], pdt=pdt, **kw)
+            return (gR.astype(R.dtype), gL.astype(L.dtype)) + tuple(np.zeros(v.shape, z0) for v in (nbr, cnt, rev))
+        return _vjp_with_state(lambda args, st: out(run(args, st)), fwd, bwd), W_pack
 
     def _call(self, name, outs, *args, pdt=None, **attrs):
         """The C++ kernel `name` through XLA's FFI on the traced team (self.workers): its build for
@@ -859,191 +861,112 @@ class CpuSO3LR:
         sfx = "F64" if self.dtype == jnp.float64 else ("D32" if pdt == np.float64 else "F32")
         return jax.ffi.ffi_call(f"{self._prefix}_{name}_{sfx}", outs)(*args, threads=np.int64(self.workers), **attrs)
 
-    def _geo_weights(self):
-        """The geometry kernels' weights: the atoms' elements, the element pairs' descriptor
-        floors, and (cutoff, the neighbour count's inverse, the floor's width)."""
-        m, dt = self.m, self.dtype
-        return [jnp.asarray(self.z, jnp.int32), jnp.asarray(m.rmin, dt),
-                jnp.asarray([self.rc, float(self.inv_nc), PAIR_FLOOR_WIDTH], dt)]
-
-    def _l0_weights(self):
-        """Layer 0's kernels' weights: the elements (the engine's order), the element-pair tables
-        (_layer0_tables: C, values, d/dr per channel), the degrees, the Ylm columns, the spacing."""
-        dt = self.dtype
-        (C1, P1v, P1d), (C2, P2v, P2d) = self._layer0[0]
-        W = [jnp.asarray(self.elem, jnp.int32)] + [jnp.asarray(t, dt) for t in (C1, P1v, P1d, C2, P2v, P2d)]
-        return W + [jnp.asarray(self.md, jnp.int32), jnp.asarray(self.yc, jnp.int32), jnp.asarray([self.spacing], dt)]
-
     def _post_edges(self, li):
-        """Layer li's post block's edges as post.cc's PostX takes them (_make_cpp_postx): layer 0's
-        input per element and v1 per element (layer 0; else empty), the next layer's x0 table
-        times its x0 lambda and its residual lambda (the last layer: empty and 1), the elements."""
+        """Layer li's (li < num_layers - 1) post block input/output edge tensors for post.cc's PostProj."""
         m, dt = self.m, self.dtype
-        none = jnp.zeros((0,), dt)
         if li == 0:
             tab0 = jnp.asarray(m._x_in(0, None, jnp.arange(self.T)), dt).reshape(-1)
             v1 = jnp.asarray(self._layer0[1], dt).reshape(-1)
         else:
-            tab0 = v1 = none
-        if li == self.statics["num_layers"] - 1:
-            tabx, lr = none, jnp.ones((1,), dt)
-        else:
-            tabx = jnp.asarray(self.params["x0_lambdas"][li + 1] * m.x0_table, dt).reshape(-1)
-            lr = jnp.asarray(self.params["resid_lambdas"][li + 1], dt).reshape(1)
-        return tab0, v1, tabx, lr, jnp.asarray(self.elem, jnp.int32)
-
-    def _make_cpp_layer0(self):
-        """Layer 0's per-element score sums pe [n, T, heads] and ev messages [n, M] from the
-        C++ kernels, as a function of (nbr, ce, rt, u)."""
-        dt, sds = self.dtype, jax.ShapeDtypeStruct
-        W = self._l0_weights()
-        n, T, ND, M = self.n, self.T, self.ND, self.M
-
-        def run(nbr, ce, rt, u):
-            return self._call("l0_fwd", (sds((n, T, ND), dt), sds((n, M), dt)), nbr, ce, rt, u, *W)
-
-        def run_bwd(res, ct):
-            nbr = res[0]
-            K = nbr.shape[1]
-            g = self._call("l0_bwd", (sds((n, K), dt), sds((n, K), dt), sds((n, K, 3), dt)), *res, *W, *ct)
-            return (np.zeros(nbr.shape, jax.dtypes.float0),) + tuple(g)
-        f = jax.custom_vjp(run)
-        f.defvjp(lambda *a: (run(*a), a), run_bwd)
-        return f
+            tab0 = v1 = None
+        tabx = jnp.asarray(self.params["x0_lambdas"][li + 1] * m.x0_table, dt).reshape(-1)
+        lr = jnp.asarray(self.params["resid_lambdas"][li + 1], dt).reshape(1)
+        return tab0, v1, tabx, lr
 
     def _make_cpp_pairs(self):
-        """The repulsion as a function of (nbr, r) (r zero on empty slots) and the long range
-        of (R, eps, L, q, alpha, C6) (its pairs and geometry in the kernel: a cell list) from
-        the C++ kernels, which give the energy and its gradient in one pass."""
+        """The repulsion of (nbr, r, (W, com)) and the long range of (R, eps, L, q, alpha, C6, W)
+        from the C++ kernels, which give the energy and its gradient in one pass."""
         m, c, dt, sds = self.m, self.lr, self.dtype, jax.ShapeDtypeStruct
         n = self.n
-        rep_w = [jnp.asarray(self.z, jnp.int32), jnp.asarray(m.rep_a, dt), jnp.asarray(m.rep_b, dt),
-                 jnp.asarray([E.ASE_UNITS["ke"], self.rc], dt)]
+        rep_w = _RepState(
+            rep_a=jnp.asarray(m.rep_a, dt),
+            rep_b=jnp.asarray(m.rep_b, dt),
+            cst=jnp.asarray([E.ASE_UNITS["ke"], self.rc], dt),
+        )
 
-        def rep_both(nbr, r):
-            return self._call("rep", (sds((), dt), sds(r.shape, dt)), nbr, r, *rep_w, zmax=np.int64(m.zmax))
-        rep = jax.custom_vjp(lambda nbr, r: rep_both(nbr, r)[0])
+        def rep_both(args, state):
+            nbr, r = args
+            W, com = state
+            return self._call("rep", (sds((), dt), sds(r.shape, dt)), nbr, r, com.z, W.rep_a, W.rep_b, W.cst,
+                              zmax=np.int64(m.zmax))
 
-        def rep_fwd(nbr, r):
-            e, gr = rep_both(nbr, r)
-            return e, (nbr, gr)
-        rep.defvjp(rep_fwd, lambda res, ct: (np.zeros(res[0].shape, jax.dtypes.float0), ct * res[1]))
+        def rep_fwd(args, state):
+            e, gr = rep_both(args, state)
+            return e, (args[0], gr)
+        rep = _vjp_with_state(lambda args, st: rep_both(args, st)[0], rep_fwd,
+                              lambda res, _st, ct: (np.zeros(res[0].shape, jax.dtypes.float0), ct * res[1]))
         c6lr = (m.c6lr_v, m.c6lr_d) if m.pme_disp else (m.phi_v, m.phi_d)
-        lr_w = [jnp.asarray(t, dt) for t in (m.phi_v, m.phi_d) + tuple(c6lr)]
-        lr_w.append(jnp.asarray([self.rc_lr, c["phs"], c["ke"], c["dstart"], c["gsc"], c["fs"], c["hartree"], c["bohr"],
-                                 c["r_tab"]], dt))
+        lr_w = tuple(jnp.asarray(t, dt) for t in (m.phi_v, m.phi_d) + tuple(c6lr)) + (
+            jnp.asarray([self.rc_lr, c["phs"], c["ke"], c["dstart"], c["gsc"], c["fs"], c["hartree"], c["bohr"],
+                         c["r_tab"]], dt),)
         flags = np.int64(int(bool(m.elec)) | int(bool(m.disp)) << 1 | int(bool(m.pme_disp)) << 2 | int(self.far) << 3)
         pdt = self.position_dtype
 
         # positions and box scaled by 1 + eps here; dE/d(eps) the kernel's strain derivative
         # (exact at eps = 0, where the engine takes it), so none flows through R (1 + eps)
-        def lr_all(R, eps, L0, q, al, c6):
+        def lr_all(args, lr_w_):
+            R, eps, L0, q, al, c6 = args
             box = L0 * (1 + eps) if self.periodic else jnp.zeros(3, R.dtype)
             outs = (sds((), dt), sds((n, 3), dt), sds((3,), dt)) + (sds((n,), dt),) * 3
-            return self._call("lr", outs, R * (1 + eps), box, q, al, c6, *lr_w, pdt=pdt, flags=flags)
-        lr = jax.custom_vjp(lambda *a: lr_all(*a)[0])
+            return self._call("lr", outs, R * (1 + eps), box, q, al, c6, *lr_w_, pdt=pdt, flags=flags)
 
-        def lr_fwd(*a):
-            e, *g = lr_all(*a)
-            return e, (tuple(g), a)
+        def lr_fwd(args, lr_w_):
+            e, *g = lr_all(args, lr_w_)
+            return e, (tuple(g), args)
 
-        def lr_bwd(res, ct):
+        def lr_bwd(res, _lr_w, ct):
             (gR, gW, gq, gal, gc6), (R, eps, L0, q, al, c6) = res
             return ((ct * gR).astype(R.dtype), (ct * gW).astype(eps.dtype), jnp.zeros_like(L0), ct * gq, ct * gal,
                     ct * gc6)
-        lr.defvjp(lr_fwd, lr_bwd)
-        return rep, lr
+        lr = _vjp_with_state(lambda args, st: lr_all(args, st)[0], lr_fwd, lr_bwd)
+        return rep, lr, rep_w, lr_w
 
     def _make_cpp_attend(self, li):
-        """Layer li's messages (mx [n, F], mev [n, M]) from the C++ kernels, as a function of
-        (nbr, rev, pidx, ce, rt, u, q1, k1, v1, q2, k2, ev) with its VJP the backward kernel. pidx:
-        the pair indices for the gather kernels (the forward's scores per slot kept for the
-        backward, and its filters per pair unless attn.cc's so3lr_attn_keep says to build them
-        again there), or the rows' pair schedule for the halo kernels (each pair
-        once, in its atom range's thread; nothing kept for the backward, which computes the
-        filters again) or the colour kernels; by $SO3LR_CPU_ATTN (below)."""
+        """Layer li's messages (mx [n, F], mev [n, M]) from attn.cc, as a function of
+        (nbr, rev, pidx, ce, rt, u, q1, k1, v1, q2, k2, ev, (W, com)) with its custom VJP."""
         m, dt = self.m, self.dtype
         p = self.params[f"layers_{li}"]["attention_block"]
-        W = [p[f"spherical_filter{c}_layer_{k}"][w] for c in (1, 2) for k, w in ((1, "kernel"), (1, "bias"),
-                                                                                (2, "kernel"), (2, "bias"))]
-        W = [jnp.asarray(w, dt) for w in W + [jnp.stack(m.tables[li], axis=1)] + [m.cdeg]]   # tables [nodes, 4, F]
-        W += [jnp.asarray(self.md, jnp.int32), jnp.asarray(self.yc, jnp.int32), jnp.asarray([self.spacing], dt)]
-        W += [jnp.asarray(p[f"spherical_filter{c}_layer_2"]["kernel"], dt).T.copy() for c in (1, 2)]   # [F, SH]
+        filt = []
+        for c in (1, 2):
+            filt.append(jnp.asarray(p[f"spherical_filter{c}_layer_1"]["kernel"], dt))
+            filt.append(jnp.asarray(p[f"spherical_filter{c}_layer_1"]["bias"], dt))
+            filt.append(_panels_nb(p[f"spherical_filter{c}_layer_2"]["kernel"], dt))
+            filt.append(jnp.asarray(p[f"spherical_filter{c}_layer_2"]["bias"], dt))
+        W_pack = _AttendState(
+            filt=tuple(filt),
+            tables=jnp.asarray(jnp.stack(m.tables[li], axis=1), dt),      # [nodes, 4, F]
+            w2t=tuple(_panels_nb(np.asarray(p[f"spherical_filter{c}_layer_2"]["kernel"]).T, dt) for c in (1, 2)),
+        )
         n, F, M = self.n, self.G * self.ND, self.M
         sds = jax.ShapeDtypeStruct
-        z = jax.dtypes.float0
+        z0 = jax.dtypes.float0
+        hybrid = self.hybrid
 
-        # $SO3LR_CPU_ATTN: gather, halo or colour (forced), auto (default): attn.cc's
-        # so3lr_attn_colour by the threads and atoms (2 gather, 1 halo).
-        # _attn_colour: the kernels take a pair schedule (rows.cc builds the halo one, or with
-        # SO3LR_CPU_ATTN=colour the colour one), not the gather path's pair indices
-        mode = os.environ.get("SO3LR_CPU_ATTN", "auto")
-        avail = int(self._lib.so3lr_attn_colour(int(self.workers), int(self.n)))
-        self._attn_colour = colour = mode in ("colour", "halo") or (mode != "gather" and avail == 1)
+        def w_args(state):
+            W, com = state
+            return (*W.filt, W.tables, com.cdeg, com.md, com.yc, com.spacing, *W.w2t)
 
-        # the gather path's keep buffer, by attn.cc's so3lr_attn_keep for the teams the calls may run
-        # on (_keep_plan): per pair the filters [pairs, 2F] or none ([1]: the backward builds them
-        # again) where those agree, else [pairs 2F + 16]: kept or not by each call's run-time team
-        # (so3lr_attn_keep_team; the forward records its choice for the backward)
-        plan = self._keep_plan()
-        pairs = [(int(t), int(w)) for t, w in (plan.items() if isinstance(plan, dict) else plan)]
-        if self._tuning is not None:
-            if len(pairs) < 2:                              # nothing to time
-                self._tuning = None
-            else:
-                self._cands = pairs
-        for t, w in pairs + pairs[:1]:                      # (the start's last: a team twice in pairs)
-            self._lib.so3lr_attn_keep_team(t, int(w == 0))
-        widths = {w for _, w in pairs}
-        kw = widths.pop() if len(widths) == 1 else -1
-        self._keep_mixed = kw == -1 and not colour          # made again once the teams are timed (_fix_keep)
-
-        def kernel(nbr, rev, pidx, *a):
+        def kernel(args, state):
+            nbr, rev, pidx, *a = args
             K = nbr.shape[1]
             rows = n * K // 2 + 1
-            wst = (rows, kw) if kw > 0 else ((1,) if kw == 0 else (rows * 2 * F + KEEP_SPARE,))
-            keep = ((1,), (1,)) if colour else (wst, (n, K, 2 * self.ND))
+            keep = ((1,), (n, K, 2 * self.ND)) if hybrid else ((rows, 2 * F), (n, K, 2 * self.ND))
             outs = (sds((n, F), dt), sds((n, M), dt)) + tuple(sds(k, dt) for k in keep)
-            return self._call("attn_fwd", outs, nbr, rev, pidx, *a, *W)
+            return self._call("attn_fwd", outs, nbr, rev, pidx, *a, *w_args(state))
 
-        def run(*a):
-            return kernel(*a)[:2]
+        def fwd(args, state):
+            mx, mev, wst, S = kernel(args, state)
+            return (mx, mev), (args, wst, S)
 
-        def run_fwd(*a):
-            mx, mev, wst, S = kernel(*a)
-            return (mx, mev), (a, wst, S)
-
-        def run_bwd(res, ct):
-            a, wst, S = res
-            K = a[0].shape[1]
+        def bwd(res, state, ct):
+            args, wst, S = res
+            K = args[0].shape[1]
             outs = (sds((n, K), dt), sds((n, K), dt), sds((n, K, 3), dt)) + (sds((n, F), dt),) * 5 + (sds((n, M), dt),)
-            scratch = ((sds((1,), dt),) * 2 if colour else
-                       (sds((n, K, 2 * self.ND), dt), sds((n * K // 2 + 1, self.ND), dt)))   # per slot, per pair
-            g = self._call("attn_bwd", outs + scratch, *a, *W, wst, S, *ct)
-            return tuple(np.zeros(v.shape, z) for v in a[:3]) + tuple(g[:len(outs)])
-        att = jax.custom_vjp(run)
-        att.defvjp(run_fwd, run_bwd)
-        return att
-
-    def _keep_plan(self):
-        """The (threads, keep width a pair: 2F, the filters, or 0, none) the calls may run with:
-        while timed (_tune), the run-time team and the one timed against it with attn.cc's
-        so3lr_attn_keep for each, the start first, and on the gather path a team that keeps none
-        (so3lr_attn_keep: two sockets, or one from 16 threads at F = 128) also with the filters:
-        which keeps faster there differs by model and by the cores' split (12k water on an uneven
-        two-socket team: none ~4% faster for T-M, filters ~3% faster for T-S and ~8% for T-L); once
-        timed, the choice."""
-        n, wide = int(self.n), 2 * self.G * self.ND
-        if self._tuning is None:
-            w = self._keep_fixed if self._keep_fixed is not None else int(self._lib.so3lr_attn_keep(int(self.team), n))
-            return [(int(self.team), int(w))]
-        out = []
-        for t in [self.team] + ([self._other] if self._other else []):
-            w = int(self._lib.so3lr_attn_keep(int(t), n))
-            out.append((int(t), w))
-            if w == 0 and self._keep_timed and not self._attn_colour:
-                out.append((int(t), wide))
-        return out
+            scratch = ((sds((n, K, 2 * self.ND), dt), sds((1,), dt)) if hybrid else
+                       (sds((n, K, 2 * self.ND), dt), sds((n * K // 2 + 1, self.ND), dt)))
+            g = self._call("attn_bwd", outs + scratch, *args, *w_args(state), wst, S, *ct)
+            return tuple(np.zeros(v.shape, z0) for v in args[:3]) + tuple(g[:len(outs)])
+        return _vjp_with_state(lambda args, st: kernel(args, st)[:2], fwd, bwd), W_pack
 
     # ---- neighbour rows (host) ------------------------------------------------------
     def _tree(self, R, L):
@@ -1071,33 +994,46 @@ class CpuSO3LR:
         _, idx = tree.query(Rq, k=k, distance_upper_bound=cut, workers=self.workers)
         return self._pack(idx.reshape(n, k))
 
-    def _rows_cpp(self, which, cut, R, L):
-        """The C++ builder's rows ([n, K] indices, sorted; counts), K widened (a new compile)
-        when an atom has more partners than they hold."""
+    def _rows_cpp(self, which, cut, R, L, pairs=False, need_pidx=False, size_only=False):
+        """The C++ builder's rows ([n, K] indices, sorted; counts; optionally rev and pidx), K
+        widened (a new compile) when an atom has more partners than they hold. size_only: only
+        size and set K[which] without building the full rows."""
         n = self.n
         R = np.ascontiguousarray(R, np.float64)
         box = None if L is None else np.ascontiguousarray(L, np.float64)
 
-        def build(K):
+        def build(K, with_pairs=False):
             nbr, cnt = np.empty((n, K), np.int32), np.empty(n, np.int32)
-            most = self._host("so3lr_rows")(R.ctypes.data, n, None if box is None else box.ctypes.data, float(cut),
-                                            K, int(self.team), nbr.ctypes.data, cnt.ctypes.data)
-            return most, nbr, cnt
+            rev = np.empty((n, K), np.int32) if with_pairs else None
+            pidx = np.empty((n, K), np.int32) if (with_pairs and need_pidx) else None
+            most = self._host("so3lr_rows")(
+                R.ctypes.data, n, None if box is None else box.ctypes.data, float(cut), K, int(self.team),
+                nbr.ctypes.data, cnt.ctypes.data,
+                None if rev is None else rev.ctypes.data,
+                None if pidx is None else pidx.ctypes.data)
+            return most, nbr, cnt, rev, pidx
         K = self.K[which]
+        if K is None and size_only:
+            return self._widen(which, build(1, False)[0])
         if K is not None:
-            most, nbr, cnt = build(K)
+            most, nbr, cnt, rev, pidx = build(K, pairs)
             if most <= K:
-                return nbr, cnt
+                return (nbr, cnt, rev, pidx) if pairs else (nbr, cnt)
         else:
-            most = build(1)[0]
-        _, nbr, cnt = build(self._widen(which, most))
-        return nbr, cnt
+            most = build(1, False)[0]
+        _, nbr, cnt, rev, pidx = build(self._widen(which, most), pairs)
+        return (nbr, cnt, rev, pidx) if pairs else (nbr, cnt)
 
     def _widen(self, which, most):
         """Rows `which` ("sr", "lr") sized again for `most` partners: ROW_HEADROOM over, a multiple
-        of ROW_MULTIPLE, at most n - 1 (a new compile). Returns the width."""
+        of ROW_MULTIPLE, at most n - 1 (a new compile). Drops old-K compiled programs."""
         K = int(np.ceil(max(most, 1) * ROW_HEADROOM / ROW_MULTIPLE) * ROW_MULTIPLE)
         self.K[which] = K = min(K, max(self.n - 1, 1))
+        if which == "sr":
+            kept = {k: v for k, v in self._calls.items() if k[0] == K}
+            if len(kept) < len(self._calls):
+                self._evictions += 1
+            self._calls = kept
         self.builds += 1
         return K
 
@@ -1108,23 +1044,17 @@ class CpuSO3LR:
         return getattr(self._lib, name + ("_srv" if self.server else ""))
 
     def _attn_sched(self, K):
-        """The length of the colour attention kernels' pair schedule for rows of K (rows.cc,
-        sched.h), or None: the gather kernels, which take the pair indices [n, K] instead."""
-        return int(self._lib.so3lr_sched_size(self.n, K)) if self._attn_colour else None
+        """Length of the hybrid attention SCH2 halo schedule for rows of K, or None for gather."""
+        return int(self._lib.so3lr_sched_size(self.n, K)) if self.hybrid else None
 
     def rows(self, R, L):
-        """The short- and long-range rows at positions R in the box L (None: free space): the
-        C++ builder's short-range rows for the C++ kernels ((indices, mask, reverse slots, pair
-        schedule or pair indices (_attn_sched), counts); their long range finds its own pairs:
-        None), else the k-d tree's ((indices, mask) each)."""
+        """The short- and long-range rows at positions R in the box L (None: free space)."""
         if self.kernels == "cpp":
-            nbr, cnt = self._rows_cpp("sr", self.rc, R, L)
+            nbr, cnt, rev, pidx = self._rows_cpp("sr", self.rc, R, L, pairs=True, need_pidx=not self.hybrid)
             K = nbr.shape[1]
-            S = self._attn_sched(K)
-            rev, pidx = np.empty((self.n, K), np.int32), np.empty((self.n, K) if S is None else S, np.int32)
-            self._host("so3lr_pairs")(nbr.ctypes.data, cnt.ctypes.data, self.n, K, int(self.team),
-                                      rev.ctypes.data, pidx.ctypes.data if S is None else None)
-            if S is not None:
+            if self.hybrid:
+                S = self._attn_sched(K)
+                pidx = np.empty(S, np.int32)
                 Rd = np.ascontiguousarray(R, np.float64)
                 box = None if L is None else np.ascontiguousarray(L, np.float64)
                 self._host("so3lr_sched")(Rd.ctypes.data, self.n, None if box is None else box.ctypes.data,
@@ -1154,8 +1084,7 @@ class CpuSO3LR:
         return d, r, ok
 
     def _cut(self, r):
-        x = r / self.rc
-        return jnp.where(r < self.rc, 1 - 6 * x ** 5 + 15 * x ** 4 - 10 * x ** 3, 0.0)
+        return E._cutoff(r, self.rc)[0]
 
     def _floor(self, r, nbr):
         """The distance the radial filters see (so3lr's descriptor floor)."""
@@ -1202,12 +1131,8 @@ class CpuSO3LR:
         ev1 = ev + jnp.einsum("nkm,nkm->nm", a2[..., self.md], self._ylm(d, r))
         return x1, ev1
 
-    def _project(self, li, x_in):
-        """q1 k1 v1 q2 k2 of layer li as the engine's _project, in one product with the five
-        per-head projections as a block-diagonal [F, 5F] matrix (one GEMM, not five batched
-        small ones: XLA's CPU backend runs the latter slowly)."""
-        if self._cpp_proj and li in self._cpp_proj:
-            return list(self._cpp_proj[li](x_in))
+    def _proj_matrix(self, li):
+        """Layer li's block-diagonal [F, 5F] projection matrix (cached per layer)."""
         if li not in self._proj:
             p = self.params[f"layers_{li}"]["attention_block"]
             ND, G = self.ND, self.G
@@ -1217,7 +1142,13 @@ class CpuSO3LR:
                 for h in range(ND):
                     Wt[h * G:(h + 1) * G, c * ND * G + h * G:c * ND * G + (h + 1) * G] = Wh[h].T
             self._proj[li] = Wt
-        out = jnp.split(x_in @ jnp.asarray(self._proj[li], x_in.dtype), 5, axis=-1)
+        return self._proj[li]
+
+    def _project(self, li, x_in):
+        """q1 k1 v1 q2 k2 of layer li as the engine's _project, in one product with the five
+        per-head projections as a block-diagonal [F, 5F] matrix (one GEMM, not five batched
+        small ones: XLA's CPU backend runs the latter slowly)."""
+        out = jnp.split(x_in @ jnp.asarray(self._proj_matrix(li), x_in.dtype), 5, axis=-1)
         if self.statics["qk_norm"]:
             from .blocks import functional_rms_norm
             n = x_in.shape[0]
@@ -1310,203 +1241,128 @@ class CpuSO3LR:
             e = e + 0.5 * jnp.where(ok, c["hartree"] * w * v, 0.0).sum()
         return e
 
-    def _pme_kernel(self, shape, Lk, smearing, kind):
+    def _pme_kernel(self, shape, Lk, smearing, kind, bspline=False):
         """K(k^2) on the half spectrum of the mesh and dK/d(k^2): the box's (computed once per box)."""
-        from functools import partial
         pot_fn, _ = E._pme_potential(kind)
-        k2 = sum(self._k2_axes(shape, Lk))
-        return jax.jvp(partial(pot_fn.lr, smearing), (k2,), (jnp.ones_like(k2),))
+        k2 = sum(E._k2_axes(shape, Lk, self.dtype))
+        K, dK = jax.jvp(functools.partial(pot_fn.lr, smearing), (k2,), (jnp.ones_like(k2),))
+        if bspline:
+            inf = E.p3m_influence(shape, 4, self.dtype)
+            K, dK = K * inf, dK * inf
+        return K, dK
 
-    def _k2_axes(self, shape, Lk):
-        dt = self.dtype
-        n0, n1, n2 = shape
-
-        def freq(nn, lk, half=False):
-            m_ = (np.fft.rfftfreq(nn) if half else np.fft.fftfreq(nn)) * nn
-            return jnp.asarray(2.0 * np.pi * m_, dt) / jnp.asarray(lk, dt)
-        kx, ky, kz = freq(n0, Lk[0]), freq(n1, Lk[1]), freq(n2, Lk[2], half=True)
-        return kx[:, None, None] ** 2, ky[None, :, None] ** 2, kz[None, None, :] ** 2
-
-    def _fft(self, x, inverse=False, shape=None):
-        """rfftn (or irfftn with norm forward, to ``shape``) of a PME mesh: the C++ kernels'
-        threaded FFT where its sides are powers of two (jaxpme's), else XLA's (one thread);
-        $SO3LR_CPU_FFT=xla: XLA's."""
-        shp = tuple(shape) if inverse else tuple(x.shape)
-        pow2 = all(v > 1 and v & (v - 1) == 0 for v in shp)
-        if os.environ.get("SO3LR_CPU_FFT", "cpp") == "xla" or not pow2:
-            return jnp.fft.irfftn(x, s=shape, norm="forward") if inverse else jnp.fft.rfftn(x)
-        cdt = jnp.complex128 if self.dtype == jnp.float64 else jnp.complex64
-        if inverse:
-            return self._call("irfft3", jax.ShapeDtypeStruct(shp, self.dtype), x.astype(cdt))
-        out = jax.ShapeDtypeStruct(shp[:-1] + (shp[-1] // 2 + 1,), cdt)
-        return self._call("rfft3", out, x.astype(self.dtype))
-
-    def _pme_part_cpp(self, pos, w, L, shape, Lk, smearing, kind, sign, KdK):
-        """engine._pme_part (with _pme_mesh) with the spread and gather as C++ kernels, the FFTs
-        threaded (scipy) and the mesh's kernel given (KdK: _pme_kernel's, of this box). pos [n, 3]."""
-        dt, sds = self.dtype, jax.ShapeDtypeStruct
-        _, raw = E._pme_potential(kind)
-        n0, n1, n2 = shape
-        mesh = dict(n0=np.int64(n0), n1=np.int64(n1), n2=np.int64(n2))
-        rho = self._call("pme_spread", sds((n0 * n1 * n2,), dt), pos, w, L, pdt=pos.dtype, **mesh)
-        k2a = self._k2_axes(shape, Lk)
-        rho_hat = self._fft(rho.reshape(shape))
-        K, dK = KdK
-        inv_v = (1.0 / (jnp.asarray(Lk[0]) * Lk[1] * Lk[2])).astype(dt)
-        wz = jnp.asarray(np.where((np.arange(n2 // 2 + 1) == 0) | (np.arange(n2 // 2 + 1) * 2 == n2), 1.0, 2.0), dt)
-        s2 = wz * (rho_hat.real ** 2 + rho_hat.imag ** 2)
-        vir = (-2.0 * jnp.stack([(s2 * dK * ka2).sum() for ka2 in k2a]) - (s2 * K).sum()) * inv_v
-        pot = self._fft(rho_hat * K, inverse=True, shape=shape).reshape(-1).astype(dt)
-        n = w.shape[0]
-        phi, gx, gy, gz = self._call("pme_gather", (sds((n,), dt),) * 4, pos, pot, L, inv_v.reshape(1), pdt=pos.dtype,
-                                     **mesh)
-        bg = raw.correction_background(smearing)
-        W = w.sum()
-        pot2 = phi - raw.correction_self(smearing) * w - 2.0 * bg * W * inv_v
-        dstrain = 0.5 * sign * vir + sign * bg * W * W * inv_v
-        return 0.5 * sign * w * pot2, sign * pot2, tuple(-sign * w * g for g in (gx, gy, gz)), dstrain
-
-    def _mesh(self, R, L0, eps, q, c6, kerns=None, w_disp=None, strain=True):
-        """PME's mesh parts, through their explicit gradients (positions, weights, strain).
-        kerns: the meshes' kernels of the box (pme_kernels; the C++ path); w_disp: dispersion
-        PME's weights sqrt(max(C6, 0)) (None: from c6, the C6 ratios); strain False: the C++
-        meshes without the virial sums (eps is then not differentiated)."""
-        m, c, dt = self.m, self.lr, self.dtype
-        if self._cpp_pme and kerns is not None:
-            acc = jnp.promote_types(R.dtype, dt)
-            if m.pme_disp and w_disp is None:
-                w_disp = jnp.sqrt(jnp.maximum(m.c6tab[self.z - 1] * c6, 0.0))
+    def _mesh_cpp(self, R, L0, eps, q, w_disp, kerns, strain, meshes, pme_cst):
+        """PME mesh terms on the C++ path (pme.cc for power-of-two meshes, else XLA FFT fallback)."""
+        active = [(k, sh) for k, sh in enumerate(meshes) if sh is not None]
+        if active and all(v > 1 and (v & (v - 1)) == 0 for _, sh in active for v in sh):
+            acc = jnp.promote_types(R.dtype, self.dtype)
             e = jnp.zeros((), acc)
-            meshes = self._cpp_pme if strain else self._cpp_pme_forces
-            for k, w in ((0, q), (1, w_disp)):
-                if k in meshes:
-                    e2 = meshes[k](R, w, eps, L0, *kerns[k])
-                    e = e + e2[0].astype(acc) + e2[1].astype(acc)
+            for k, sh in active:
+                w = q if k == 0 else w_disp
+                e2 = self._make_cpp_pme(k, sh, strain=strain)(R, w, eps, L0, *kerns[k], pme_cst[k])
+                e = e + e2[0].astype(acc) + e2[1].astype(acc)
             return e
+        return self._mesh(R, L0, eps, q, None, w_disp=w_disp, meshes=meshes)
 
-        def run(R, w, eps, L0, KdK, kind):
+    def _mesh(self, R, L0, eps, q, c6, w_disp=None, meshes=None):
+        """PME's mesh parts via XLA FFTs (jnp path and non-power-of-two fallback)."""
+        m, c, dt = self.m, self.lr, self.dtype
+        mesh_el, mesh_disp = self.meshes if meshes is None else meshes
+
+        def run(R, w, eps, L0, kind):
             L = L0 * (1 + eps)
-            if self.kernels == "cpp":
-                pos = R * (1 + eps)
-                if kind == 0:
-                    e, g, f, s = self._pme_part_cpp(pos, w, L, m.mesh_el, L, m.pme_el[0], "coulomb", c["ke"], KdK)
-                else:
-                    e, g, f, s = self._pme_part_cpp(pos, w, L, m.mesh_disp, L / c["bohr"], m.pme_disp[0] / c["bohr"],
-                                                    "c6", -c["hartree"], KdK)
-                return e.sum(), (g.astype(w.dtype), jnp.stack(f, -1).astype(R.dtype), s.astype(eps.dtype), L0, KdK)
             pos3 = tuple((R * (1 + eps))[:, a] for a in range(3))
             if kind == 0:
-                e, g, f, s = E.pme_electrostatics(pos3, w, L, m.mesh_el, m.pme_el[0], c["ke"], dt)
+                e, g, f, s = E.pme_electrostatics(pos3, w, L, mesh_el, m.pme_el[0], c["ke"], dt,
+                                                  bspline=m.pme_bspline)
             else:
-                e, g, f, s = E.pme_dispersion(pos3, w, L, m.mesh_disp, m.pme_disp[0], c["bohr"], c["hartree"], dt)
-            # dE/dR is minus the forces; dE/d(eps) the mesh's strain derivative, which already
-            # holds the positions' share (so none flows through R * (1 + eps) here)
-            return e.sum(), (g.astype(w.dtype), jnp.stack(f, -1).astype(R.dtype), s.astype(eps.dtype), L0, KdK)
-        part = jax.custom_vjp(lambda R, w, eps, L0, KdK, kind: run(R, w, eps, L0, KdK, kind)[0], nondiff_argnums=(5,))
-        part.defvjp(lambda R, w, eps, L0, KdK, kind: run(R, w, eps, L0, KdK, kind),
-                    lambda kind, res, ct: (-res[1] * ct, res[0] * ct, res[2] * ct, jnp.zeros_like(res[3]),
-                                           jax.tree_util.tree_map(jnp.zeros_like, res[4])))
-        kerns = kerns or (None, None)
+                e, g, f, s = E.pme_dispersion(pos3, w, L, mesh_disp, m.pme_disp[0], c["bohr"], c["hartree"], dt)
+            return e.sum(), (g.astype(w.dtype), jnp.stack(f, -1).astype(R.dtype), s.astype(eps.dtype), L0)
+        part = jax.custom_vjp(lambda R, w, eps, L0, kind: run(R, w, eps, L0, kind)[0], nondiff_argnums=(4,))
+        part.defvjp(lambda R, w, eps, L0, kind: run(R, w, eps, L0, kind),
+                    lambda kind, res, ct: (-res[1] * ct, res[0] * ct, res[2] * ct, jnp.zeros_like(res[3])))
         e = jnp.zeros((), dt)
         if m.pme_el:
-            e = e + part(R, q, eps, L0, kerns[0], 0)
+            e = e + part(R, q, eps, L0, 0)
         if m.pme_disp:
             if w_disp is None:
                 w_disp = jnp.sqrt(jnp.maximum(m.c6tab[self.z - 1] * c6, 0.0))
-            e = e + part(R, w_disp, eps, L0, kerns[1], 1)
+            e = e + part(R, w_disp, eps, L0, 1)
         return e
 
     def pme_kernels(self, L):
-        """The PME meshes' kernels (K, dK/dk^2) for the box L (computed once per box)."""
+        """The PME meshes' kernels (K, dK/dk^2) for box L and active meshes (computed once per box)."""
         m, c = self.m, self.lr
         if not (m.pme_el or m.pme_disp):
             return (None, None)
-        key = tuple(np.asarray(L, np.float64).tolist())
+        meshes = self.meshes
+        key = (tuple(np.asarray(L, np.float64).tolist()), meshes)
         if self._kern_key != key:
             if self._kern_fn is None:
-                def f(L):
-                    el = self._pme_kernel(m.mesh_el, L, m.pme_el[0], "coulomb") if m.pme_el else None
-                    disp = (self._pme_kernel(m.mesh_disp, L / c["bohr"], m.pme_disp[0] / c["bohr"], "c6")
+                def f(L, ms):
+                    el = (self._pme_kernel(ms[0], L, m.pme_el[0], "coulomb", bspline=m.pme_bspline)
+                          if m.pme_el else None)
+                    disp = (self._pme_kernel(ms[1], L / c["bohr"], m.pme_disp[0] / c["bohr"], "c6")
                             if m.pme_disp else None)
                     return el, disp
-                self._kern_fn = jax.jit(f)
-            self._kern = self._kern_fn(jnp.asarray(L, self.position_dtype))
+                self._kern_fn = jax.jit(f, static_argnums=1)
+            self._kern = self._kern_fn(jnp.asarray(L, self.position_dtype), meshes)
             self._kern_key = key
         return self._kern
 
-    def _energy_cpp(self, R, L, eps, sr, kerns=None, strain=True):
-        """_energy with the C++ kernels: the short-range geometry, layer 0, the attention layers,
-        the repulsion and the long range; the per-atom network and the PME meshes in XLA.
-        sr: the short-range rows (indices, reverse slots, pair schedule or pair indices, counts;
-        the long range finds its own pairs). strain False: for calls that do not differentiate
-        by eps (the PME meshes skip their virial sums)."""
+    def _energy_cpp(self, R, L, eps, sr, kerns, state, meshes, strain=True):
+        """Fused C++ forward/backward energy pipeline (GeoL0 -> PostProj/Attn -> PostHeads -> Rep/LR/PME)."""
         m, dt = self.m, self.dtype
+        com = state["common"]
         nbr, rev, pidx, cnt = sr
         Rs = R * (1 + eps)
         Ls = jnp.zeros(3, R.dtype) if L is None else L * (1 + eps)
-        if self._cpp_geol0 is not None:
-            o = self._cpp_geol0(Rs, Ls, nbr, cnt, rev)                       # the geometry and layer 0
-            rr, pe, ev1 = o[-3:]
-            slots = [None] + [o[3 * c:3 * c + 3] for c in range(self.statics["num_layers"] - 1)]
-        else:
-            geo = self._cpp_geo(Rs, Ls, nbr, cnt, rev)
-            rr = geo[-1]
-            slots = [geo[3 * c:3 * c + 3] for c in range(self._geo_copies)]      # each layer's (ce, rt, u)
-            slots = slots * (self.statics["num_layers"] // len(slots))
-            pe, ev1 = self._cpp_l0(nbr, *slots[0])
-        pp = self._cpp_postproj
-        if pp is not None:
-            # the post blocks with the next layer's projections inside (_make_cpp_postproj), the last
-            # without
-            nl = self.statics["num_layers"]
-            ph = self._cpp_postheads
-            outs = pp[0](pe, ev1)
+        o = self._cpp_geol0(Rs, Ls, nbr, cnt, rev, (state["geol0"], com))
+        rr, pe, ev1 = o[-3:]
+        nl = self.statics["num_layers"]
+        slots = [None] + [o[3 * c:3 * c + 3] for c in range(nl - 1)]
+        if self._cpp_postproj is not None:
+            outs = self._cpp_postproj[0](pe, ev1, (state["postproj"][0], com))
             for li in range(1, nl):
                 x_res, ev, ev_res, q1, k1, v1, q2, k2 = outs
-                mx, mev = self._cpp_layers[li](nbr, rev, pidx, *slots[li], q1, k1, v1, q2, k2, ev.astype(dt))
-                last = (ph if ph is not None else self._cpp_postx[li]) if li == nl - 1 else pp[li]
-                outs = last(x_res, mx, ev_res, mev)
-            # the heads' outputs (_make_cpp_postheads), or x
-            heads_out, x = (outs, None) if ph is not None else (None, outs[0])
-        elif self._cpp_postx is not None:
-            heads_out = None
-            outs = self._cpp_postx[0](pe, ev1)
-            for li in range(1, self.statics["num_layers"]):
-                x_in, x_res, ev, ev_res = outs
-                q1, k1, v1, q2, k2 = self._project(li, x_in)
-                mx, mev = self._cpp_layers[li](nbr, rev, pidx, *slots[li],
-                                               *(o.astype(dt) for o in (q1, k1, v1, q2, k2)), ev.astype(dt))
-                outs = self._cpp_postx[li](x_res, mx, ev_res, mev)
-            x = outs[0]
+                mx, mev = self._cpp_layers[li](nbr, rev, pidx, *slots[li], q1, k1, v1, q2, k2, ev.astype(dt),
+                                               (state["layers"][li], com))
+                if li == nl - 1:
+                    outs = self._cpp_postheads(x_res, mx, ev_res, mev, (state["postheads"], com))
+                else:
+                    outs = self._cpp_postproj[li](x_res, mx, ev_res, mev, (state["postproj"][li], com))
         else:
-            heads_out = None
-            x1 = m._x_in(0, None, self.elem) + jnp.einsum("neh,ehg->nhg", pe, self._layer0[1]).reshape(self.n, -1)
-            x, ev = self._post(0, x1, ev1)
-            for li in range(1, self.statics["num_layers"]):
-                x_in = m._x_in(li, x, self.elem)
+            x1 = m._x_in(0, None, com.elem) + jnp.einsum("neh,ehg->nhg", pe, self._layer0[1]).reshape(self.n, -1)
+            x, ev = m._post(0, x1, ev1)
+            for li in range(1, nl):
+                x_in = m._x_in(li, x, com.elem)
                 q1, k1, v1, q2, k2 = self._project(li, x_in)
                 mx, mev = self._cpp_layers[li](nbr, rev, pidx, *slots[li],
-                                               *(o.astype(dt) for o in (q1, k1, v1, q2, k2)), ev.astype(dt))
-                x, ev = self._post(li, x_in + mx, ev + mev)
+                                               *(v.astype(dt) for v in (q1, k1, v1, q2, k2)), ev.astype(dt),
+                                               (state["layers"][li], com))
+                x, ev = m._post(li, x_in + mx, ev + mev)
         acc = jnp.promote_types(R.dtype, dt)
-        if self._cpp_heads is not None:
-            e2, q, al, c6s, *pme = heads_out if heads_out is not None else self._cpp_heads(x)
+        if self._cpp_postheads is not None:
+            e2, q, al, c6s, *pme = outs
             e_loc = e2[0].astype(acc) + e2[1].astype(acc)
             q_mesh = pme.pop(0) if m.pme_el else None
             w_disp = pme.pop(0) if m.pme_disp else None
         else:
-            e_heads, raw_q, a0, c6 = m._heads(x, self.z)
+            e_heads, raw_q, a0, c6 = m._heads(x, com.z)
             e_loc = e_heads.astype(acc).sum()
             q = q_mesh = m._equilibrated(raw_q)
-            al, c6s = (m.alphas[self.z - 1] * a0).astype(dt), (m.c6tab[self.z - 1] * c6).astype(dt)
-            w_disp = jnp.sqrt(jnp.maximum(m.c6tab[self.z - 1] * c6, 0.0)) if m.pme_disp else None
-        e_lr = self._cpp_lr(R, eps, jnp.zeros(3, R.dtype) if L is None else L, q.astype(dt), al, c6s)
-        e = e_loc + self._cpp_rep(nbr, rr).astype(acc) + e_lr.astype(acc)
+            al = (m.alphas[com.z - 1] * a0).astype(dt)
+            c6s = (m.c6tab[com.z - 1] * c6).astype(dt)
+            w_disp = jnp.sqrt(jnp.maximum(m.c6tab[com.z - 1] * c6, 0.0)) if m.pme_disp else None
+        e = e_loc + self._cpp_rep(nbr, rr, (state["rep"], com)).astype(acc)
+        if m.elec or m.disp:
+            e_lr = self._cpp_lr(R, eps, jnp.zeros(3, R.dtype) if L is None else L, q.astype(dt), al, c6s, state["lr"])
+            e = e + e_lr.astype(acc)
         if m.pme_el or m.pme_disp:
-            e = e + self._mesh(R, L, eps, q_mesh, None, kerns, w_disp=w_disp, strain=strain).astype(acc)
+            e = e + self._mesh_cpp(R, L, eps, q_mesh, w_disp, kerns, strain, meshes, state["pme"]).astype(acc)
         return e
 
-    def _energy(self, R, L, eps, sr, lr):
+    def _energy(self, R, L, eps, sr, lr, meshes):
         """The energy at positions R in the box L (None: free space) strained by eps per
         axis (positions and box scaled by 1 + eps; derivative at 0), the partners sr, lr."""
         m = self.m
@@ -1525,187 +1381,204 @@ class CpuSO3LR:
         e_lr = self._long_range(rl, okl, lr[0], q, a0, c6)
         e = e_loc.astype(acc).sum() + self._repulsion(r, ok, nbr).astype(acc) + e_lr.astype(acc)
         if m.pme_el or m.pme_disp:
-            e = e + self._mesh(R, L, eps, q, c6).astype(acc)
+            e = e + self._mesh(R, L, eps, q, c6, meshes=meshes).astype(acc)
         return e
 
     # ---- calls ----------------------------------------------------------------------------
-    def energy_forces_strain(self, R, box=None):
+    def energy_forces_strain(self, R, box=None, *, as_arrays=False):
         """(energy, forces [n, 3], dE/d(strain) per axis [3]) at positions R (A) in the
-        engine's box, or ``box`` (an orthorhombic box of the same PME mesh)."""
-        return self._evaluate(R, box, True)
+        engine's box, or ``box`` (an orthorhombic box of the same PME mesh).
+        as_arrays: return JAX arrays directly without NumPy conversion."""
+        e, F, geps = self._evaluate(R, box, True)
+        if as_arrays:
+            return e, F, geps
+        return float(e), np.asarray(F, np.float64), np.asarray(geps, np.float64)
 
-    def energy_forces(self, R, box=None):
+    def energy_forces(self, R, box=None, *, as_arrays=False):
         """(energy, forces [n, 3]) as energy_forces_strain, from a compiled call that does not
         differentiate by the strain (the C++ kernels; the jnp path's call is the same)."""
-        e, f, _ = self._evaluate(R, box, False)
-        return e, f
+        e, F, _ = self._evaluate(R, box, False)
+        if as_arrays:
+            return e, F
+        return float(e), np.asarray(F, np.float64)
 
     def _box(self, box):
-        """The box's lengths (the engine's when None), checked once per box."""
+        """The box's lengths (the engine's when None; accepts 3x3 or 3 side lengths), checked once per box."""
         if box is None:
             return self.box
-        key = np.asarray(box, np.float64).tobytes()
+        arr = np.asarray(box, np.float64)
+        key = (arr.shape, arr.tobytes())
         if key != self._box_key:
-            why = box_problem(box, self.rc, self.rc_lr)
-            if why or not self.periodic:
-                raise ValueError(f"CPU engine: {why or 'a box for an engine built for free space'}")
-            self._box_L = np.diag(np.asarray(box, np.float64).reshape(3, 3)).copy()
+            sides = _checked_sides(arr, self.rc, self.rc_lr)
+            if not self.periodic:
+                raise ValueError("CPU engine: a box for an engine built for free space")
+            self._box_L = sides
             self._box_key = key
         return self._box_L
 
     def _evaluate(self, R, box, strain):
-        R = np.asarray(R, np.float64).reshape(self.n, 3)
-        if self.perm is not None:
-            R = np.take(R.reshape(-1), self._pidx3, mode="clip").reshape(self.n, 3)
         L = self._box(box)
         pd = self.position_dtype
+        if not np.isfinite(R).all():
+            acc = jnp.promote_types(pd, self.dtype)
+            return (jnp.asarray(jnp.nan, acc), jnp.full((self.n, 3), jnp.nan, pd),
+                    jnp.full((3,), jnp.nan, pd) if strain else None)
         # the box and eps (zeros) as device arrays, made again only when the box changes
         lkey = None if L is None else L.tobytes()
         if self._dev is None or self._dev_key != lkey:
             self._dev = (None if L is None else jnp.asarray(L, pd), jnp.zeros(3, pd))
             self._dev_key = lkey
         Lj, eps = self._dev
-        geps = None
         if self.kernels == "cpp":
             # the run-time team (serial.cc; the process's, for calls traced with self.workers:
             # set before every call, other engines may share the traced value)
+            self._lib.so3lr_pin_compact(int(self._compact))
             self._lib.so3lr_team_set(int(self.workers), int(self.team))
-            # rows, energy and gradients in one program; rows cut short (more partners than K)
-            # widen and the call runs again
+            # rows, energy, forces (permuted/negated/net-free inside jit) in one program; rows cut
+            # short (more partners than K) widen and the call runs again
             if self.K["sr"] is None:
-                self._rows_cpp("sr", self.rc, R, L)
+                # Neighbour count per atom is invariant under atom permutation.
+                self._rows_cpp("sr", self.rc, np.asarray(R, np.float64).reshape(self.n, 3), L, size_only=True)
             new = (len(self._calls), self.builds)
-            # the positions in as numpy and the outputs out by np.asarray: the jitted call's own (C++)
-            # dispatch moves them, where jnp.asarray and jax.device_get took ~0.2 ms a call in Python
-            # (a 40-atom molecule on one core ~10% faster a call, the same bits)
-            Rn = np.ascontiguousarray(R, pd)
+            # the positions in as numpy (or an already-matching JAX array) and the outputs out by
+            # np.asarray: the jitted call's own (C++) dispatch moves them, where jnp.asarray and
+            # jax.device_get took ~0.2 ms a call in Python (a 40-atom molecule on one core ~10%
+            # faster a call, the same bits)
+            if isinstance(R, jax.Array) and R.dtype == pd and R.shape == (self.n, 3):
+                Rn = R
+            else:
+                Rn = np.ascontiguousarray(R, pd).reshape(self.n, 3)
+            kerns = self.pme_kernels(L) if self.periodic else (None, None)
             t0 = time.perf_counter()
             while True:
-                out = self._call_cpp(self.K["sr"], strain)(
-                    Rn, Lj, eps, self.pme_kernels(L) if self.periodic else (None, None))
-                e, gR, geps, most = (None if o is None else np.asarray(o) for o in out)
+                e, F, geps, most = self._call_cpp(self.K["sr"], strain, self.meshes)(
+                    Rn, Lj, eps, kerns, self._state)
                 if int(most) <= self.K["sr"]:
                     break
                 self._widen("sr", int(most))
             if self._tuning is not None:
                 self._tune(time.perf_counter() - t0, strain, new == (len(self._calls), self.builds))
-        else:
-            sr, lr = self.rows(R, L)
-            e, (gR, geps) = self._vg(jnp.asarray(R, pd), Lj, eps, sr, lr)
-        if self.perm is not None:          # the caller's order (np.take: R's), then negated in place
-            F = np.take(np.asarray(gR, np.float64).reshape(-1), self._uidx3, mode="clip")
-            F = np.negative(F, out=F).reshape(self.n, 3)
-        else:
-            F = -np.asarray(gR, np.float64)
-        return float(e), F, None if geps is None else np.asarray(geps, np.float64)
+            return e, F, geps
+        R = np.asarray(R, np.float64).reshape(self.n, 3)
+        if self.perm is not None:
+            R = np.take(R.reshape(-1), self._pidx3, mode="clip").reshape(self.n, 3)
+        sr, lr = self.rows(R, L)
+        return self._call_jnp(self.meshes)(jnp.asarray(R, pd), Lj, eps, sr, lr)
 
-    def _set_team(self, threads, release=True):
+    def _call_jnp(self, meshes):
+        """Jitted jnp (energy, forces, dE/d(strain)) keyed by PME meshes, with unperm/net-force fused."""
+        if meshes not in self._vg_calls:
+            unperm = None if self._unperm is None else jnp.asarray(self._unperm, jnp.int32)
+            net_free = self._remove_net_force
+            net_weights = self._net_weights
+
+            def call(R, L, eps, sr, lr):
+                e, (gR, geps) = jax.value_and_grad(
+                    lambda R_, eps_: self._energy(R_, L, eps_, sr, lr, meshes), argnums=(0, 1))(R, eps)
+                F = -gR
+                if unperm is not None:
+                    F = F[unperm]
+                if net_free:
+                    F = remove_net_force_array(F, net_weights)
+                return e, F, geps
+            self._vg_calls[meshes] = jax.jit(call)
+        return self._vg_calls[meshes]
+
+    def _set_team(self, threads, release=True, stop_tuning=True):
         """The calls from now on on `threads` threads (serial.cc's run-time team; the traced
-        team, self.workers, is the program's): no timing of teams after. release: the heap's free
-        pages given back first (cpp.release_memory: the next call faults them in where the new
-        team's threads run)."""
+        team, self.workers, is the program's). release: the heap's free pages given back first
+        (cpp.release_memory: the next call faults them in where the new team's threads run)."""
         threads = max(1, int(threads))
         if threads != self.team and release:
             from . import cpp
             cpp.release_memory()
         self.team = threads
-        self._tuning = None
+        if stop_tuning:
+            self._tuning = None
         if self.kernels == "cpp":
             self._lib.so3lr_team_set(int(self.workers), threads)
 
-    def _use(self, cand, release=True):
-        """The calls from now on with cand = (threads, keep width): the run-time team (_set_team)
-        and the gather path's keep for it (attn.cc's run-time table, so3lr_attn_keep_team), the
-        timing (if any) going on."""
-        tu = self._tuning
-        self._set_team(cand[0], release=release)
-        self._tuning = tu
-        if self.kernels == "cpp":
-            self._lib.so3lr_attn_keep_team(int(cand[0]), int(cand[1] == 0))
-
     def _tune(self, dt, strain, clean):
-        """After each call while the candidates (_cands: (team, keep) pairs, _keep_plan) are timed:
-        the call's time dt (s) kept for its candidate (clean: it compiled nothing and widened no
-        rows; calls of the first timed kind, forces only or with the strain, only), then the next
-        candidate. The first call (it compiles) and the first after a change (its pages fault in
-        where the team runs, or the keep buffer's) are not timed. TUNE_CALLS calls on each
-        candidate, the start first, after TUNE_WARM calls; the fastest is kept where its median call
-        is TUNE_MARGIN faster than the start's, else the calls go back to the start; then the heap's
-        free pages are given back (cpp.release_memory). A few calls never run on another
-        candidate: the second runs from the eighth. The cost, over the steady state, of
-        two teams: 12k water 0.2-0.3 s, 41k 0.3-0.4 s; its steady state matched an engine fixed on
-        the chosen team (within ~3% at 12k)."""
+        """Time candidate thread teams (one socket vs all) and pick the faster one."""
         tu = self._tuning
         tu["calls"] += 1
-        if tu["calls"] <= TUNE_WARM:                # compiled, warming up
-            return
-        if not clean or strain != tu.setdefault("kind", strain) or tu.pop("settle", False):
+        if tu["calls"] <= TUNE_WARM or not clean:
             return
         cands = self._cands
+        if "kind" in tu and strain != tu["kind"]:
+            # Call kind changed mid-tuning (e.g. FIRE ended and NPT began): restart timing for the
+            # new kind from cands[0] so the engine is never left stranded on a trial team.
+            tu["kind"] = strain
+            tu["times"] = {}
+            tu["i"] = 0
+            if self.team != cands[0]:
+                self._set_team(cands[0], stop_tuning=False)
+                tu["settle"] = True
+                return
+            tu.pop("settle", None)
+        else:
+            tu.setdefault("kind", strain)
+        if tu.pop("settle", False):
+            return
         times = tu["times"].setdefault(cands[tu["i"]], [])
         times.append(dt)
         if len(times) < TUNE_CALLS:
             return
-        if tu["i"] + 1 < len(cands):                # on to the next candidate
+        if tu["i"] + 1 < len(cands):
             tu["i"] += 1
-            self._use(cands[tu["i"]])
+            self._set_team(cands[tu["i"]], stop_tuning=False)
             tu["settle"] = True
             return
         med = {k: float(np.median(v)) for k, v in tu["times"].items()}
         first = cands[0]
         best = min(med, key=med.get)
         pick = best if med[best] < (1.0 - TUNE_MARGIN) * med[first] else first
-        self._use(pick, release=False)
-        self._tuning = None
-        self._keep_fixed = pick[1]
-        label = lambda c: f"{c[0]} threads, {'filters' if c[1] else 'none'} kept"
-        self.team_times = {(t, "filters" if w else "none"): v for (t, w), v in med.items()}
-        self._fix_keep()
-        if self.kernels == "cpp":                   # the timing's pages given back: the chosen
-            from . import cpp                       # program's fault in where its team runs
+        self._set_team(pick, release=False, stop_tuning=True)
+        self.team_times = med
+        if self.kernels == "cpp":
+            from . import cpp
             cpp.release_memory()
         import logging
         logging.getLogger("SO3LR").info(
-            "CPU engine: %d atoms, the calls on %s (median call %s)", self.n, label(pick),
-            ", ".join(f"{label(k)} {1e3 * v:.1f} ms" for k, v in med.items()))
+            "CPU engine: %d atoms, running on %d threads (median call %s)", self.n, pick,
+            ", ".join(f"{k}t {1e3 * v:.1f} ms" for k, v in med.items()))
 
-    def _fix_keep(self):
-        """Once the teams are timed (_tune): layers made with the run-time keep buffer (the two
-        teams differ in attn.cc's so3lr_attn_keep: [pairs 2F + 16], whichever the call's team
-        keeps) made again with the chosen team's fixed buffer, the calls traced again (one compile,
-        ~1 s at 12k atoms). With the run-time buffer the steps were ~4% slower at 12k and 6k water
-        than with the fixed [1] one, the same two-socket team keeping none in every call
-        (SO3LR_ATTN_KEEP=none)."""
-        if self.kernels != "cpp" or not self._keep_mixed:
-            return
-        with jax.ensure_compile_time_eval():
-            self._cpp_layers = {li: self._make_cpp_attend(li) for li in range(1, self.statics["num_layers"])}
-        self._calls.clear()
-        self.builds += 1
-
-    def _call_cpp(self, K, strain=True):
-        """The jitted (energy, dE/dR, dE/d(strain), most partners) with rows of K built in the
-        program (rows.cc's FFI call); strain False: dE/d(strain) None, not computed (the
-        energy's gradient by the positions only; the PME meshes without their virial sums)."""
-        key = K if strain else (K, False)
+    def _call_cpp(self, K, strain, meshes):
+        """The jitted (energy, forces, dE/d(strain), most partners) with rows of K built in the
+        program (rows.cc's FFI call), atom permutation/negation/net-force removal fused inside the
+        jitted call, weights/tables passed as explicit pytree args, and keyed by (K, strain, meshes).
+        strain False: dE/d(strain) None (PME meshes skip virial sums)."""
+        key = (K, bool(strain), meshes)
         if key not in self._calls:
             sds = jax.ShapeDtypeStruct
             n = self.n
             sfx = "F64" if self.position_dtype == np.float64 else "F32"
             S = self._attn_sched(K)
+            has_perm = self.perm is not None
+            net_free = self._remove_net_force
             rows = jax.ffi.ffi_call(f"{self._prefix}_rows_{sfx}", (sds((n, K), jnp.int32), sds((n,), jnp.int32),
                                                                   sds((n, K), jnp.int32),
                                                                   sds((n, K) if S is None else (S,), jnp.int32),
                                                                   sds((1,), jnp.int32)))
 
-            def call(R, L, eps, kerns):
-                box = jnp.zeros(3, R.dtype) if L is None else L
-                nbr, cnt, rev, pidx, most = rows(R, box, cut=np.float64(self.rc), threads=np.int64(self.workers))
+            def call(R, L, eps, kerns, state):
+                R_ord = R[state["perm"]] if has_perm else R
+                box = jnp.zeros(3, R_ord.dtype) if L is None else L
+                nbr, cnt, rev, pidx, most = rows(R_ord, box, cut=np.float64(self.rc), threads=np.int64(self.workers))
                 sr = (nbr, rev, pidx, cnt)
                 if not strain:
-                    e, gR = jax.value_and_grad(lambda R_: self._energy_cpp(R_, L, eps, sr, kerns, strain=False))(R)
-                    return e, gR, None, most[0]
-                e, (gR, geps) = jax.value_and_grad(self._energy_cpp, argnums=(0, 2))(R, L, eps, sr, kerns)
-                return e, gR, geps, most[0]
+                    e, gR = jax.value_and_grad(
+                        lambda R_: self._energy_cpp(R_, L, eps, sr, kerns, state, meshes, strain=False))(R_ord)
+                    geps = None
+                else:
+                    e, (gR, geps) = jax.value_and_grad(
+                        lambda R_, eps_: self._energy_cpp(R_, L, eps_, sr, kerns, state, meshes, strain=True),
+                        argnums=(0, 1))(R_ord, eps)
+                F = -gR
+                if has_perm:
+                    F = F[state["unperm"]]
+                if net_free:
+                    F = remove_net_force_array(F, state.get("net_weights"))
+                return e, F, geps, most[0]
             self._calls[key] = jax.jit(call)
         return self._calls[key]

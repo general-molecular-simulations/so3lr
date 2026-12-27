@@ -177,11 +177,24 @@ stacknet_sparse = StackNetSparse(
     prop_keys=None
 )
 
-energy_and_force_fn = get_energy_and_force_fn_sparse(stacknet_sparse)
-params = stacknet_sparse.init(jax.random.PRNGKey(0), graph_to_input(graph3, lr3))
+energy_and_force_fn = jax.jit(get_energy_and_force_fn_sparse(stacknet_sparse))
 
 
-def test_rotation_and_translation_symmetry():
+@pytest.fixture(scope="module")
+def model_params():
+    return stacknet_sparse.init(jax.random.PRNGKey(0), graph_to_input(graph3, lr3))
+
+
+@pytest.fixture(scope="module")
+def single_graph_outputs(model_params):
+    return (
+        energy_and_force_fn(model_params, **graph_to_input(graph1, lr1)),
+        energy_and_force_fn(model_params, **graph_to_input(graph2, lr2)),
+        energy_and_force_fn(model_params, **graph_to_input(graph3, lr3)),
+    )
+
+
+def test_rotation_and_translation_symmetry(model_params):
     """Energy is invariant and forces rotate with the molecule under a rigid
     rotation followed by a translation."""
     inputs = graph_to_input(graph3, lr3)
@@ -190,8 +203,8 @@ def test_rotation_and_translation_symmetry():
     inputs_moved = inputs.copy()
     inputs_moved['positions'] = inputs['positions'] @ rot + jnp.array([2.5, 1.0, -0.7])[None]
 
-    out = energy_and_force_fn(params, **inputs)
-    out_moved = energy_and_force_fn(params, **inputs_moved)
+    out = energy_and_force_fn(model_params, **inputs)
+    out_moved = energy_and_force_fn(model_params, **inputs_moved)
 
     npt.assert_equal(out.get('energy').shape, (1,))
     npt.assert_equal(out.get('forces').shape, (4, 3))
@@ -203,7 +216,8 @@ def test_rotation_and_translation_symmetry():
 
 
 @pytest.mark.parametrize("max_num_graphs", [2, 3, 4])
-def test_batching(max_num_graphs: int):
+def test_batching(max_num_graphs: int, model_params, single_graph_outputs):
+    params = model_params
     max_num_nodes = 19
     max_num_edges = 25
     batched_graphs = dynamically_batch_with_lr(
@@ -214,13 +228,7 @@ def test_batching(max_num_graphs: int):
         n_pairs=100
     )
 
-    inputs1 = graph_to_input(graph1, lr1)
-    inputs2 = graph_to_input(graph2, lr2)
-    inputs3 = graph_to_input(graph3, lr3)
-
-    out1 = energy_and_force_fn(params, **inputs1)
-    out2 = energy_and_force_fn(params, **inputs2)
-    out3 = energy_and_force_fn(params, **inputs3)
+    out1, out2, out3 = single_graph_outputs
 
     if max_num_graphs == 2:
         # First graph.

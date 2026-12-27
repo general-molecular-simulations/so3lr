@@ -1,5 +1,5 @@
-// The CPU engine's OpenMP teams pinned (attn.cc's pin_plan / pin_self, shared by the other
-// kernels): the worker threads (not the master, XLA's thread) each to a CPU of the master's
+// The CPU engine's OpenMP teams pinned (shared by the kernels): the worker threads (not the master,
+// XLA's thread) each to a CPU of the master's
 // affinity mask (not the master's own), one per physical core first, nearby cores in a row. A
 // team that was asleep (OMP_WAIT_POLICY=PASSIVE) is woken onto CPUs near the waker, often two
 // threads on a core while others idle, for longer than a call. A team that spans the mask's cores
@@ -10,12 +10,12 @@
 // and every XLA thread.
 //
 // Use: by the master before the region, `const cpupin::Plan& pins = cpupin::plan(threads);`, and
-// first thing in the region `cpupin::pin(pins);`. The plan is the master's thread's, cached for its
+// first thing in the region `cpupin::pin(pins, t);`. The plan is the master's thread's, cached for its
 // mask, CPU and team size (a syscall a region).
-// Also here: cpupin::scratch, a thread's own arrays kept between calls, for the regions' per-thread
-// buffers (a malloc in a parallel region queues the team on the process's one malloc arena); the
-// atoms' split over a team that the per-atom kernels share with the attention (run_atoms,
-// my_atoms, my_blocks); a barrier of part of a team (Barrier).
+// Also here: cpupin::scratch and KeptBuf, per-thread mmap arrays kept between calls (a malloc in a
+// parallel region queues the team on the process's one malloc arena); the atoms' split over a team
+// that the per-atom kernels share with the attention (run_atoms, run_blocks); a barrier of part of
+// a team (Barrier); and small shared env/thread helpers (env_int, nthreads).
 #pragma once
 #include "omp_shim.h"
 #include "sched.h"
@@ -25,12 +25,24 @@
 #include <algorithm>
 #include <atomic>
 #include <climits>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <mutex>
 #include <new>
 #include <thread>
 #include <vector>
+#if defined(__APPLE__)
+#include <pthread.h>
+#include <pthread/qos.h>
+#if defined(__clang__) && defined(__has_include) && !defined(CPUPIN_MAC_FUTEX)
+#if __has_include(<os/os_sync_wait_on_address.h>)
+#include <os/os_sync_wait_on_address.h>
+#define CPUPIN_MAC_FUTEX 1
+#endif
+#endif
+#endif
 #if defined(__linux__)
 #include <linux/futex.h>
 #include <sys/syscall.h>
@@ -39,15 +51,124 @@
 #if defined(__linux__) && defined(_OPENMP)
 #include <pthread.h>
 #include <sched.h>
-
-#include <mutex>
 #endif
 
 namespace cpupin {
 
+#if defined(__APPLE__) && defined(__aarch64__)
+constexpr size_t CACHE_LINE = 128;
+#else
+constexpr size_t CACHE_LINE = 64;
+#endif
+
+#if defined(__APPLE__)
+constexpr int BARRIER_SPIN = 2000;
+constexpr int PME_BARRIER_SPIN = 2000;
+#else
+constexpr int BARRIER_SPIN = 4000;
+constexpr int PME_BARRIER_SPIN = 100000;
+#endif
+
+inline void relax() {
+#if defined(__x86_64__) || defined(__i386__)
+  __builtin_ia32_pause();
+#elif defined(__aarch64__)
+  asm volatile("yield");
+#endif
+}
+
+// Striped condvar fallback for platforms without native futex (macOS < 14.4, Homebrew GCC on macOS,
+// or non-Linux non-Apple builds): zero busy-spin when idle, lost-wakeup free via bucket mutex.
+struct alignas(CACHE_LINE) WaitBucket {
+  std::mutex mu;
+  std::condition_variable cv;
+};
+inline WaitBucket& wait_bucket(const void* addr) {
+  static auto* buckets = new WaitBucket[64];
+  const size_t h = (reinterpret_cast<uintptr_t>(addr) >> 6) & 63u;
+  return buckets[h];
+}
+
+template <typename T>
+inline void futex_wait(std::atomic<T>* addr, T expected) {
+  static_assert(sizeof(T) == 4 || sizeof(T) == 8, "futex_wait supports 32- or 64-bit atomics");
+#if defined(__linux__)
+  // Linux SYS_futex waits on a 32-bit word; 64-bit callers place the changing sequence counter in
+  // the low 32 bits (little-endian).
+  syscall(SYS_futex, reinterpret_cast<uint32_t*>(addr), FUTEX_WAIT_PRIVATE, (uint32_t)expected, nullptr, nullptr, 0);
+  return;
+#elif defined(CPUPIN_MAC_FUTEX) && CPUPIN_MAC_FUTEX
+  if (__builtin_available(macOS 14.4, *)) {
+    os_sync_wait_on_address(addr, (uint64_t)expected, sizeof(T), OS_SYNC_WAIT_ON_ADDRESS_NONE);
+    return;
+  }
+#endif
+  auto& b = wait_bucket(addr);
+  std::unique_lock<std::mutex> lk(b.mu);
+  if (addr->load(std::memory_order_seq_cst) == expected) b.cv.wait(lk);
+}
+
+template <typename T>
+inline void futex_wake_all(std::atomic<T>* addr) {
+  static_assert(sizeof(T) == 4 || sizeof(T) == 8, "futex_wake_all supports 32- or 64-bit atomics");
+#if defined(__linux__)
+  syscall(SYS_futex, reinterpret_cast<uint32_t*>(addr), FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0);
+  return;
+#elif defined(CPUPIN_MAC_FUTEX) && CPUPIN_MAC_FUTEX
+  if (__builtin_available(macOS 14.4, *)) {
+    os_sync_wake_by_address_all(addr, sizeof(T), OS_SYNC_WAKE_BY_ADDRESS_NONE);
+    return;
+  }
+#endif
+  auto& b = wait_bucket(addr);
+  { std::lock_guard<std::mutex> lk(b.mu); }
+  b.cv.notify_all();
+}
+
+// Wait until *a == want: spin `spin` times, then sleep via futex_wait.
+inline void wait_for(std::atomic<uint32_t>& a, uint32_t want, int spin) {
+  for (int s = 0; s < spin; ++s) {
+    if (a.load(std::memory_order_acquire) == want) return;
+    relax();
+  }
+  for (;;) {
+    const uint32_t v = a.load(std::memory_order_acquire);
+    if (v == want) return;
+    futex_wait(&a, v);
+  }
+}
+
+// RAII USER_INTERACTIVE QoS scope for calling threads on macOS (avoids permanently mutating XLA/Python
+// thread QoS; nested guards are no-ops).
+struct QosGuard {
+#if defined(__APPLE__)
+  pthread_override_t ov = nullptr;
+  static inline int& depth() { static thread_local int d = 0; return d; }
+  QosGuard() {
+    if (depth()++ == 0 && qos_class_self() != QOS_CLASS_USER_INTERACTIVE)
+      ov = pthread_override_qos_class_start_np(pthread_self(), QOS_CLASS_USER_INTERACTIVE, 0);
+  }
+  ~QosGuard() {
+    if (--depth() == 0 && ov) pthread_override_qos_class_end_np(ov);
+  }
+  QosGuard(const QosGuard&) = delete;
+  QosGuard& operator=(const QosGuard&) = delete;
+#endif
+};
+
+inline int nthreads(int64_t threads) { return threads > 0 ? (int)threads : omp_get_max_threads(); }
+
+inline int64_t env_int(const char* name, int64_t dflt) {
+  const char* e = std::getenv(name);
+  return e && *e ? (int64_t)std::atoll(e) : dflt;
+}
+
 struct Plan {
   bool on = false;
   std::vector<int> cpus;                   // the workers' CPUs: worker t (t >= 1) on cpus[(t - 1) % size]
+#if defined(__linux__) && defined(_OPENMP)
+  cpu_set_t master_mask{};                 // the master's affinity mask (restored when switching to unpinned)
+#endif
 };
 
 #if defined(__linux__) && defined(_OPENMP)
@@ -60,6 +181,31 @@ inline int sysfs_int(int cpu, const char* what) {
   return v;
 }
 
+// Process-wide sysfs topology table built once via std::call_once so per-thread plan()/team_pkgs()
+// caches never re-open sysfs files across XLA threads or affinity changes.
+struct CpuTopo { int pkg, core; };
+inline CpuTopo read_cpu_topo(int c) {
+  int pkg = sysfs_int(c, "physical_package_id"), core = sysfs_int(c, "core_id");
+  return {pkg < 0 ? 0 : pkg, core < 0 ? c : core};
+}
+
+inline const std::vector<CpuTopo>& sysfs_topo() {
+  static std::once_flag once;
+  static std::vector<CpuTopo> tab;
+  std::call_once(once, [] {
+    long nconf = sysconf(_SC_NPROCESSORS_CONF);
+    int n = (nconf > 0 && nconf < CPU_SETSIZE) ? (int)nconf : CPU_SETSIZE;
+    tab.resize((size_t)n);
+    for (int c = 0; c < n; ++c) tab[(size_t)c] = read_cpu_topo(c);
+  });
+  return tab;
+}
+
+inline CpuTopo cpu_topo(int c) {
+  const auto& tab = sysfs_topo();
+  return (c >= 0 && (size_t)c < tab.size()) ? tab[(size_t)c] : read_cpu_topo(c);
+}
+
 // the CPUs of a mask ordered: one per physical core first (by package, the package with the
 // most of the mask's cores first, then by core: a core's chiplet's cores in a row), then the
 // cores' second hardware threads; and the number of cores. The packages by size: a team of one
@@ -70,9 +216,8 @@ inline void ordered_cpus(const cpu_set_t& set, std::vector<int>& out, int& cores
   std::vector<C> v;
   for (int c = 0; c < CPU_SETSIZE; ++c)
     if (CPU_ISSET(c, &set)) {
-      int pkg = sysfs_int(c, "physical_package_id"), core = sysfs_int(c, "core_id");
-      if (core < 0) { pkg = 0; core = c; }
-      v.push_back({c, pkg, core, 0, 0});
+      const CpuTopo tp = cpu_topo(c);
+      v.push_back({c, tp.pkg, tp.core, 0, 0});
     }
   std::sort(v.begin(), v.end(), [](const C& a, const C& b) {
     return a.pkg != b.pkg ? a.pkg < b.pkg : (a.core != b.core ? a.core < b.core : a.cpu < b.cpu); });
@@ -114,8 +259,8 @@ inline std::atomic<int>& compact() {
 // by the master, before the region: the plan for a team of `threads` (cached per master thread for
 // its last mask, CPU and team size: one sched_getaffinity a call)
 inline const Plan& plan(int threads) {
-  static const Plan off;
-#if defined(__linux__) && defined(_OPENMP) && !defined(NO_CPUPIN)    // -DNO_CPUPIN: every kernel's pins off
+  static const Plan off{};
+#if defined(__linux__) && defined(_OPENMP)
   if (threads <= 1 || !enabled()) return off;
   struct Cache {
     cpu_set_t set;
@@ -138,6 +283,7 @@ inline const Plan& plan(int threads) {
   const int cmp = compact().load(std::memory_order_relaxed);
   if (c.master != master || c.threads != threads || c.compact != cmp) {
     c.plan = Plan();
+    c.plan.master_mask = set;
     if (threads >= c.cores) {
       for (int cpu : c.ordered)
         if (cpu != master) c.plan.cpus.push_back(cpu);
@@ -160,12 +306,17 @@ inline const Plan& plan(int threads) {
 #endif
 }
 
-// by each thread of the team, first thing in the region
-inline void pin(const Plan& pl) {
+// by each thread t of the team, first thing in the region
+inline void pin(const Plan& pl, int t) {
 #if defined(__linux__) && defined(_OPENMP)
-  const int t = omp_get_thread_num();
-  if (!pl.on || t == 0) return;
+  if (t == 0) return;
   static thread_local int pinned = -1;
+  if (!pl.on) {
+    if (pinned != -1 && CPU_COUNT(&pl.master_mask) > 0 &&
+        pthread_setaffinity_np(pthread_self(), sizeof(pl.master_mask), &pl.master_mask) == 0)
+      pinned = -1;
+    return;
+  }
   const int cpu = pl.cpus[(size_t)(t - 1) % pl.cpus.size()];
   if (pinned == cpu) return;
   cpu_set_t one;
@@ -173,7 +324,7 @@ inline void pin(const Plan& pl) {
   CPU_SET(cpu, &one);
   if (pthread_setaffinity_np(pthread_self(), sizeof(one), &one) == 0) pinned = cpu;
 #else
-  (void)pl;
+  (void)pl; (void)t;
 #endif
 }
 
@@ -204,6 +355,14 @@ struct MmapAlloc {
 template <typename X>
 using tvector = std::vector<X, MmapAlloc<X>>;
 
+// Round element count up to a stride whose byte size is an odd multiple of 128 B, preventing
+// multi-array L1D cache-set aliasing on 4 KiB and 16 KiB set-associative caches.
+template <typename X>
+inline size_t stagger_stride(size_t n) {
+  const size_t blk = 256 / sizeof(X);
+  return ((n + blk - 1) & ~(blk - 1)) + (128 / sizeof(X));
+}
+
 // the calling thread's own array of at least n X, kept (grown, never shrunk) between calls; Tag
 // tells a caller's arrays apart. Its contents are left from the last use (not zeroed).
 template <typename X, typename Tag>
@@ -212,6 +371,31 @@ inline X* scratch(size_t n) {
   if (v.size() < n) v.resize(n);
   return v.data();
 }
+
+// Grow-only, page-aligned mmap buffer kept between calls (never zeroed, avoids heap fragmentation
+// around XLA's per-call scratch).
+struct KeptBuf {
+  void* p = nullptr;
+  size_t cap = 0;
+  KeptBuf() = default;
+  KeptBuf(const KeptBuf&) = delete;
+  KeptBuf& operator=(const KeptBuf&) = delete;
+  ~KeptBuf() { if (p) munmap(p, cap); }
+  void* get_bytes(size_t bytes) {
+    const size_t need = std::max<size_t>(64, (bytes + 4095) & ~(size_t)4095);
+    if (need <= cap) return p;
+    if (p) munmap(p, cap);
+    p = nullptr;
+    cap = 0;
+    void* q = mmap(nullptr, need, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (q == MAP_FAILED) throw std::bad_alloc();
+    p = q;
+    cap = need;
+    return p;
+  }
+  template <typename X>
+  X* get(size_t count) { return static_cast<X*>(get_bytes(count * sizeof(X))); }
+};
 
 // [lo, hi) of thread t of k in a static contiguous split of [0, count)
 inline void split(int count, int t, int k, int& lo, int& hi) {
@@ -239,11 +423,6 @@ inline void run_blocks(int n, int B, int t, int nt, int& b0, int& b1) {
   b0 = (run_start(n, t, nt) + B - 1) / B;
   b1 = (run_start(n, t + 1, nt) + B - 1) / B;
 }
-// the calling thread's (in a region) atoms / blocks of the split
-inline void my_atoms(int n, int& lo, int& hi) { run_atoms(n, omp_get_thread_num(), omp_get_num_threads(), lo, hi); }
-inline void my_blocks(int n, int B, int& b0, int& b1) {
-  run_blocks(n, B, omp_get_thread_num(), omp_get_num_threads(), b0, b1);
-}
 
 // The cache lines of [p, p + bytes) fetched for writing (PREFETCHW) some time before a kernel
 // stores to them: its outputs' lines are mostly still in other cores' caches (the kernels that read
@@ -255,14 +434,11 @@ inline void my_blocks(int n, int B, int& b0, int& b1) {
 // changes held) and within the noise on two: the stores are only a part of what moves, the reads
 // of the partners' rows the larger (with proj_fwd's rows not written at all, a timing-only
 // ablation, the attention's passes were ~1.5 ms a layer faster: those rows' lines then stay shared
-// in the readers' caches). -DNO_PREFETCHW: off.
+// in the readers' caches).
 inline void prefetchw_span(void* p, size_t bytes) {
-#ifndef NO_PREFETCHW
   const uintptr_t a = reinterpret_cast<uintptr_t>(p), e = a + bytes;
-  for (uintptr_t c = a & ~(uintptr_t)63; c < e; c += 64) __builtin_prefetch(reinterpret_cast<void*>(c), 1, 3);
-#else
-  (void)p; (void)bytes;
-#endif
+  for (uintptr_t c = a & ~(uintptr_t)(CACHE_LINE - 1); c < e; c += CACHE_LINE)
+    __builtin_prefetch(reinterpret_cast<void*>(c), 1, 3);
 }
 
 // The socket (package) of each thread of a team of `threads`, thread t on the t-th CPU of the
@@ -285,7 +461,7 @@ inline std::vector<int> team_pkgs(int threads) {
     pk.assign((size_t)threads, 0);
     multi = false;
     for (int t = 0; t < threads && !ordered.empty(); ++t) {
-      pk[(size_t)t] = sysfs_int(ordered[std::min<size_t>((size_t)t, ordered.size() - 1)], "physical_package_id");
+      pk[(size_t)t] = cpu_topo(ordered[std::min<size_t>((size_t)t, ordered.size() - 1)]).pkg;
       multi = multi || pk[(size_t)t] != pk[0];
     }
     last = set;
@@ -333,10 +509,9 @@ inline void steal_order(int t, int R, const int* pkg, Fn&& fn) {
 // 3): ~2% faster on 47 cores of one socket, ~4% on 47 + 28. A block's results do not depend on
 // which thread computes it (no sums across blocks in the region), so the outputs are the same bits
 // whoever takes it (12k water, float32: the same digest as without stealing). The cursors are the
-// master's, made per region (Steal st(n, B, threads) before it; st.claim(fn) in it).
-// -DNO_STEAL: the static split.
+// master's, made per region (Steal st(n, B, threads) before it; st.claim(t, fn) in it).
 struct Steal {
-  struct alignas(64) Cur { std::atomic<int> v{0}; };
+  struct alignas(CACHE_LINE) Cur { std::atomic<int> v{0}; };
   int n, B, R;
   std::vector<Cur> cur;
   std::vector<int> pkgs;                   // each run's socket (team_pkgs; empty: one)
@@ -347,14 +522,7 @@ struct Steal {
   Steal(const Steal&) = delete;
   Steal& operator=(const Steal&) = delete;
   template <typename Fn>
-  void claim(Fn&& fn) {
-    const int t = omp_get_thread_num(), nt = omp_get_num_threads();
-#ifdef NO_STEAL
-    int b0, b1;
-    run_blocks(n, B, t, nt, b0, b1);
-    for (int b = b0; b < b1; ++b) fn(b);
-#else
-    (void)nt;
+  void claim(int t, Fn&& fn) {
     steal_order(t, R, pkg, [&](int u) {
       int b0, b1;
       run_blocks(n, B, u, R, b0, b1);
@@ -367,39 +535,33 @@ struct Steal {
         fn(b);
       }
     });
-#endif
   }
 };
 
 // A barrier of some of a team's threads (the first k of a region whose other threads have
 // nothing to do: they go on to the region's end), as attn.cc's: spins a little, then sleeps
 // (futex). Not OpenMP's: that one waits for the whole team.
-struct alignas(64) Barrier {
-  std::atomic<int> count{0};
-  alignas(64) std::atomic<int> gen{0};
-  void wait(int k, int spin = 4000) {
+struct alignas(CACHE_LINE) Barrier {
+  std::atomic<uint32_t> count{0};
+  alignas(CACHE_LINE) std::atomic<uint32_t> gen{0};
+  alignas(CACHE_LINE) std::atomic<uint32_t> waiters{0};
+  void wait(int k, int spin = BARRIER_SPIN) {
     if (k <= 1) return;
-    const int g = gen.load(std::memory_order_acquire);
-    if (count.fetch_add(1, std::memory_order_acq_rel) == k - 1) {
+    const uint32_t g = gen.load(std::memory_order_acquire);
+    if (count.fetch_add(1, std::memory_order_acq_rel) == (uint32_t)(k - 1)) {
       count.store(0, std::memory_order_relaxed);
-      gen.store(g + 1, std::memory_order_release);
-#if defined(__linux__)
-      syscall(SYS_futex, reinterpret_cast<int*>(&gen), FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0);
-#endif
+      gen.store(g + 1, std::memory_order_seq_cst);
+      if (waiters.load(std::memory_order_seq_cst) > 0) futex_wake_all(&gen);
       return;
     }
     for (int s = 0; s < spin; ++s) {
       if (gen.load(std::memory_order_acquire) != g) return;
-#if defined(__x86_64__) || defined(__i386__)
-      __builtin_ia32_pause();
-#endif
+      relax();
     }
     while (gen.load(std::memory_order_acquire) == g) {
-#if defined(__linux__)
-      syscall(SYS_futex, reinterpret_cast<int*>(&gen), FUTEX_WAIT_PRIVATE, g, nullptr, nullptr, 0);
-#else
-      std::this_thread::yield();
-#endif
+      waiters.fetch_add(1, std::memory_order_seq_cst);
+      if (gen.load(std::memory_order_seq_cst) == g) futex_wait(&gen, g);
+      waiters.fetch_sub(1, std::memory_order_relaxed);
     }
   }
 };

@@ -28,10 +28,10 @@ def test_config(tmp_path):
     with open(DEFAULT_CONFIG) as f:
         cfg = yaml.safe_load(f)
 
-    cfg['training']['num_epochs'] = 2
+    cfg['training']['num_epochs'] = 1
     cfg['training']['use_wandb'] = False
-    cfg['training']['eval_every_num_steps'] = 5
-    cfg['training']['batch_max_num_graphs'] = 4
+    cfg['training']['eval_every_num_steps'] = 2
+    cfg['training']['batch_max_num_graphs'] = 3
 
     config_path = tmp_path / 'test_finetune.yaml'
     with open(config_path, 'w') as f:
@@ -46,10 +46,10 @@ def test_config_water(tmp_path):
     with open(DEFAULT_CONFIG) as f:
         cfg = yaml.safe_load(f)
 
-    cfg['training']['num_epochs'] = 2
+    cfg['training']['num_epochs'] = 1
     cfg['training']['use_wandb'] = False
-    cfg['training']['eval_every_num_steps'] = 5
-    cfg['training']['batch_max_num_graphs'] = 4
+    cfg['training']['eval_every_num_steps'] = 2
+    cfg['training']['batch_max_num_graphs'] = 3
     cfg['data']['neighbors_lr_cutoff'] = 12.0
     # On periodic data the model must switch the long-range terms off where the
     # pair list ends, as MD and eval at lr_cutoff=12 do.
@@ -119,15 +119,21 @@ def _assert_finetuning_succeeded(result, workdir, max_loss=0.1):
 # (everything trainable) runs in test_cli_finetune_water_pbc (--full).
 @pytest.mark.parametrize('strategy', ['last_layer'])
 def test_cli_finetune(workdir, test_config, strategy):
-    """Run `so3lr finetune` on ac.xyz with 20 train / 5 valid and verify it completes."""
+    """Run `so3lr finetune` on ac.xyz with 4 train / 2 valid and verify it completes."""
+    import numpy as np
+    import jax
+    from so3lr.model_registry import resolve_model
+    from so3lr.mlff.utils import checkpoint_utils
+
     result = subprocess.run(
         [
             'so3lr', 'finetune',
             '--datafile', str(DATAFILE),
             '--workdir', str(workdir),
-            '--num-train', '20',
-            '--num-valid', '5',
+            '--num-train', '4',
+            '--num-valid', '2',
             '--config', str(test_config),
+            '--model', 'so3lr-tauri-s-2606',
             '--strategy', strategy,
         ],
         capture_output=True,
@@ -140,7 +146,7 @@ def test_cli_finetune(workdir, test_config, strategy):
 
     # Pin what the strategy actually selected. Asserting only on exit code and
     # loss would pass even if `last_layer` resolved to a `layers_N` that does
-    # not exist: every parameter would be frozen, two epochs of zero updates
+    # not exist: every parameter would be frozen, training of zero updates
     # would complete, and the pretrained loss would sit well under the bound.
     total, trainable = _parse_param_counts(result)
     assert total is not None, (
@@ -150,33 +156,45 @@ def test_cli_finetune(workdir, test_config, strategy):
         f"strategy={strategy} trained {trainable}/{total} parameters"
     )
 
+    # Verify frozen layers stay bit-identical and the selected last layer changed.
+    before = checkpoint_utils.load_params_from_workdir(resolve_model('so3lr-tauri-s-2606').dir)['params']
+    after = checkpoint_utils.load_params_from_workdir(workdir)['params']
+    for x, y in zip(jax.tree_util.tree_leaves(before['layers_0']),
+                    jax.tree_util.tree_leaves(after['layers_0'])):
+        np.testing.assert_array_equal(np.asarray(x), np.asarray(y), err_msg='layers_0 should be frozen')
+    last_changed = any(
+        not np.array_equal(np.asarray(x), np.asarray(y))
+        for x, y in zip(jax.tree_util.tree_leaves(before['layers_1']),
+                        jax.tree_util.tree_leaves(after['layers_1']))
+    )
+    assert last_changed, 'layers_1 (last_layer) did not update during fine-tuning'
+
 
 def test_cli_finetune_refuses_a_strategy_that_freezes_everything(workdir, test_config):
     """The headline fail-loudly behavior: a whitelist strategy matching nothing
     must raise before any data is loaded, not run a full training job of zero
     updates and exit 0. The legacy `so3lr` checkpoint has no `observables_3`,
     so `--strategy obs_3` selects nothing there."""
-    result = subprocess.run(
+    from click.testing import CliRunner
+    from so3lr.cli.so3lr_cli import finetune_model
+
+    result = CliRunner().invoke(
+        finetune_model,
         [
-            'so3lr', 'finetune',
             '--datafile', str(DATAFILE),
             '--workdir', str(workdir),
-            '--num-train', '20',
-            '--num-valid', '5',
+            '--num-train', '4',
+            '--num-valid', '2',
             '--config', str(test_config),
             '--model', 'so3lr',
             '--strategy', 'obs_3',
         ],
-        capture_output=True,
-        text=True,
-        timeout=180,
-        env=so3lr_subprocess_env(),
     )
-    assert result.returncode != 0, (
-        f"obs_3 on the legacy checkpoint must fail, not run a no-op training.\n"
-        f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+    detail = f"{result.output}\n{result.exception!r}"
+    assert result.exit_code != 0, (
+        f"obs_3 on the legacy checkpoint must fail, not run a no-op training.\n{detail}"
     )
-    assert 'would freeze every parameter' in (result.stdout + result.stderr)
+    assert 'would freeze every parameter' in (result.output + str(result.exception or '')), detail
 
 
 @pytest.mark.slow
@@ -209,21 +227,27 @@ def test_cli_finetune_water_pbc(workdir, test_config_water):
 
 
 def test_cli_finetune_refuses_periodic_data_cut_short_of_cutoff_lr(workdir, test_config_water, tmp_path):
-    """Without model.cutoff_lr the pretrained 1000 A stays, and on a crystal the 12 A pair
+    """Without model.cutoff_lr the pretrained 1000 A stays, and on a crystal the finite pair
     list would cut the long-range terms off instead of switching them off smoothly."""
+    from click.testing import CliRunner
+    from so3lr.cli.so3lr_cli import finetune_model
+
     with open(test_config_water) as f:
         cfg = yaml.safe_load(f)
     del cfg['model']
+    cfg['data']['neighbors_lr_cutoff'] = 6.0
     config = tmp_path / 'no_cutoff_lr.yaml'
     with open(config, 'w') as f:
         yaml.dump(cfg, f)
-    result = subprocess.run(
-        ['so3lr', 'finetune', '--datafile', str(DATAFILE_WATER), '--workdir', str(workdir),
-         '--num-train', '13', '--num-valid', '2', '--config', str(config), '--strategy', 'full'],
-        capture_output=True, text=True, timeout=240, env=so3lr_subprocess_env(),
+    result = CliRunner().invoke(
+        finetune_model,
+        ['--datafile', str(DATAFILE_WATER), '--workdir', str(workdir),
+         '--num-train', '2', '--num-valid', '1', '--config', str(config),
+         '--model', 'so3lr-tauri-s-2606', '--strategy', 'full'],
     )
-    assert result.returncode != 0
-    assert 'exceeds data.neighbors_lr_cutoff' in (result.stdout + result.stderr)
+    detail = f"{result.output}\n{result.exception!r}"
+    assert result.exit_code != 0, detail
+    assert 'exceeds data.neighbors_lr_cutoff' in (result.output + str(result.exception or '')), detail
 
 
 @pytest.mark.slow
@@ -285,9 +309,10 @@ def test_cli_finetune_readout_only_keeps_the_long_range_heads(workdir, test_conf
             'so3lr', 'finetune',
             '--datafile', str(DATAFILE),
             '--workdir', str(workdir),
-            '--num-train', '20',
-            '--num-valid', '5',
+            '--num-train', '4',
+            '--num-valid', '2',
             '--config', str(config),
+            '--model', 'so3lr-tauri-s',
             '--strategy', 'readout_only',
         ],
         capture_output=True,
@@ -298,7 +323,7 @@ def test_cli_finetune_readout_only_keeps_the_long_range_heads(workdir, test_conf
     _assert_finetuning_succeeded(result, workdir, max_loss=0.1)
     assert 'Residual energy readout: initialised' in (result.stdout + result.stderr)
 
-    before = checkpoint_utils.load_params_from_workdir(resolve_model(None).dir)['params']
+    before = checkpoint_utils.load_params_from_workdir(resolve_model('so3lr-tauri-s-2606').dir)['params']
     after = checkpoint_utils.load_params_from_workdir(workdir)['params']
     for path in (('observables_0', 'electrostatic_energy'), ('observables_2',),
                  ('observables_3',), ('layers_0',)):

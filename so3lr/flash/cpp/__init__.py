@@ -1,34 +1,43 @@
-"""The CPU engine's C++ kernels (OpenMP, XLA FFI on the CPU), built with the system's C++
-compiler on first use and cached by the source, flags, the compiler's version, the CPU model
-(``-march=native``; OpenMP where the compiler has it, else one thread) and the JAX version
-(``$SO3LR_CPU_CACHE``, default ``~/.cache/so3lr/flash_cpu``). ``$SO3LR_CXX`` names the compiler
-(default g++, then c++). The kernels are C++17 with GCC vector extensions and
-``__builtin_bit_cast``: GCC 11 or newer (11.3, 11.5, 12.3, 13.3 and 14.2 build them; the system
-g++ 8.5 of RHEL 8 does not: load a newer GCC, or point ``$SO3LR_CXX`` at one). A first build
-takes a few minutes. Apple's clang builds them without OpenMP (one thread)."""
+"""The CPU engine's C++ kernels (OpenMP on Linux, native C++ thread pool on macOS, XLA FFI on the
+CPU), built with the system's C++ compiler on first use and cached by the source, flags, the
+compiler's version, the CPU model (``-march=native``; plus ``+sme2`` / ``+sme-f64f64`` where
+supported) and the JAX version (``$SO3LR_CPU_CACHE``, default ``~/.cache/so3lr/flash_cpu``).
+``$SO3LR_CXX`` names the compiler (default g++, then c++). The kernels are C++17 with GCC vector
+extensions and ``__builtin_bit_cast``: GCC 11 or newer (11.3, 11.5, 12.3, 13.3 and 14.2 build
+them; the system g++ 8.5 of RHEL 8 does not: load a newer GCC, or point ``$SO3LR_CXX`` at one),
+or Apple clang on macOS. A first build takes a few minutes."""
 import ctypes
 import functools
 import hashlib
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
+import tempfile
+import threading
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 
 import jax
 
+_UMASK = os.umask(0o022)
+os.umask(_UMASK)
+_LOAD_LOCK = threading.Lock()
+
 logger = logging.getLogger("SO3LR")
 HERE = os.path.dirname(os.path.abspath(__file__))
-FLAGS = ["-O3", "-std=c++17", "-fPIC", "-shared", "-fno-math-errno", "-fno-trapping-math", "-Wno-unknown-pragmas"]
-SOURCES = ("attn.cc", "terms.cc", "rows.cc", "pme.cc", "post.cc", "fft.cc", "proj.cc", "heads.cc", "serial.cc",
-           "attn_none.cc")
-HEADERS = ("cells.h", "omp_shim.h", "dense.h", "fft.h", "sched.h", "pin.h", "projblk.h", "headsblk.h", "shro.h",
-           "ylm.h")
-SYMBOLS = {"attn_fwd": "AttnFwd", "attn_bwd": "AttnBwd", "l0_fwd": "L0Fwd", "l0_bwd": "L0Bwd", "rep": "Rep",
-           "post_fwd": "PostFwd", "post_bwd": "PostBwd", "rfft3": "Rfft3", "irfft3": "Irfft3",
-           "proj_fwd": "ProjFwd", "proj_bwd": "ProjBwd", "heads_fwd": "HeadsFwd", "heads_bwd": "HeadsBwd",
-           "postx_fwd": "PostXFwd", "postx_bwd": "PostXBwd", "postproj_fwd": "PostProjFwd",
-           "projpost_bwd": "ProjPostBwd", "postheads_fwd": "PostHeadsFwd", "headspost_bwd": "HeadsPostBwd"}
+FLAGS = ["-O3", "-std=c++17", "-fPIC", "-fno-math-errno", "-fno-trapping-math", "-Wno-unknown-pragmas"]
+SOURCES = ("attn.cc", "terms.cc", "rows.cc", "pme.cc", "post.cc", "serial.cc")
+WIDTH_MACROS = ("VF", "VNH", "VM", "VSH")
+_WIDTH_MACRO_RE = re.compile(rb"\b(?:VF|VNH|VM|VSH)\b")
+SYMBOLS = {"attn_fwd": "AttnFwd", "attn_bwd": "AttnBwd", "l0_bwd": "L0Bwd", "rep": "Rep",
+           "postproj_fwd": "PostProjFwd", "projpost_bwd": "ProjPostBwd",
+           "postheads_fwd": "PostHeadsFwd", "headspost_bwd": "HeadsPostBwd"}
 LR_SYMBOLS = ("F32", "F64", "D32")   # the long range, geometry: positions and model float32, float64, or 64 and 32
 
 
@@ -37,15 +46,35 @@ class BuildError(RuntimeError):
 
 
 def compiler():
-    for cand in (os.environ.get("SO3LR_CXX"), shutil.which("g++"), shutil.which("c++")):
-        if cand and os.path.isfile(cand):
+    env = (os.environ.get("SO3LR_CXX") or "").strip()
+    if env:
+        return shutil.which(env)
+    for name in ("g++", "c++"):
+        cand = shutil.which(name)
+        if cand:
             return cand
     return None
 
 
 @functools.cache
 def compiler_version(cxx):
-    return subprocess.run([cxx, "--version"], capture_output=True, text=True).stdout
+    try:
+        r = subprocess.run([cxx, "--version"], capture_output=True, text=True)
+    except OSError:
+        return ""
+    return r.stdout if r.returncode == 0 else ""
+
+
+@functools.cache
+def sysctl(key):
+    """Return the stripped stdout of ``sysctl -n <key>`` on macOS, or None if unavailable."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        r = subprocess.run(["sysctl", "-n", key], capture_output=True, text=True)
+    except OSError:
+        return None
+    return r.stdout.strip() or None if r.returncode == 0 else None
 
 
 @functools.cache
@@ -64,16 +93,30 @@ def cpu_model():
         k = ln.split(":")[0].strip()
         if k in keys and k not in seen:          # the first CPU's (the build's flags hold for its kind)
             seen[k] = ln
+    if sys.platform == "darwin":
+        parts = []
+        for key in ("machdep.cpu.brand_string", "hw.optional.arm.FEAT_SME2", "hw.optional.arm.FEAT_SME_F64F64"):
+            val = sysctl(key)
+            if val:
+                parts.append(f"{key}={val}")
+        if parts:
+            return "\n".join(parts)
     return "\n".join(seen.values()) or platform.processor() + platform.machine()
 
 
-@functools.cache
 def problem():
     """Why the kernels cannot be built here (None: they can)."""
+    return _problem((os.environ.get("SO3LR_CXX") or "").strip())
+
+
+@functools.cache
+def _problem(env_cxx):
     if not sys.platform.startswith(("linux", "darwin")):
         return f"the C++ kernels are built on Linux and macOS only (this is {sys.platform})"
     cxx = compiler()
     if cxx is None:
+        if env_cxx:
+            return f"SO3LR_CXX={env_cxx!r} not found (not an executable file or on PATH)"
         return "no C++ compiler (set SO3LR_CXX, or install g++)"
     major = gcc_major(cxx)
     if major is not None and major < MIN_GCC:
@@ -82,18 +125,29 @@ def problem():
     return None
 
 
+def jax_started():
+    """Whether JAX has already initialized its backends in this process."""
+    try:
+        from jax._src import xla_bridge
+        return bool(xla_bridge.backends_are_initialized())
+    except (ImportError, AttributeError):
+        return True
+
+
 MIN_GCC = 11          # the kernels use __builtin_bit_cast, which GCC has from 11 on
 
 
 def gcc_major(cxx):
     """GCC's major version of the compiler cxx, None where it is not GCC (clang) or does not say."""
-    import re
     try:
         first = compiler_version(cxx).splitlines()[0]
     except (IndexError, OSError):
         return None
-    m = re.search(r"\((?:GCC|Ubuntu|Debian)[^)]*\)\s+(\d+)\.", first) or re.match(r"g\+\+\S*\s.*?\s(\d+)\.\d+", first)
-    return int(m.group(1)) if m and "clang" not in first.lower() else None
+    if "clang" in first.lower():
+        return None
+    m = (re.search(r"\([^)]*(?:gcc|ubuntu|debian|suse)[^)]*\)\s+(\d+)\.", first, re.IGNORECASE)
+         or re.match(r"(?:\S*-)?g\+\+\S*\s.*?\s(\d+)\.\d+", first))
+    return int(m.group(1)) if m else None
 
 
 def cache_root():
@@ -120,33 +174,57 @@ def compile_cache():
     return path
 
 
-@functools.cache
-def platform_flags(cxx):
-    """-march=native and OpenMP where the compiler takes them (Apple's clang has no OpenMP:
-    the kernels then run on one thread). The probe compiles test programs (a second or two in a
-    new process), so its answer is kept in the cache, by the compiler's path and version and the
-    CPU."""
-    key = hashlib.sha256((cxx + compiler_version(cxx) + cpu_model()).encode()).hexdigest()[:16]
-    path = os.path.join(cache_root(), f"flags_{key}.txt")
+def _disk_cache(filename, compute):
+    """Read a small probe text file from cache_root(), computing and atomically writing on miss."""
+    root = cache_root()
+    path = os.path.join(root, filename)
     try:
         with open(path) as f:
-            return tuple(f.read().split())
+            return f.read()
     except OSError:
         pass
-    flags = _probe_flags(cxx)
+    val = compute()
+    tmp = None
     try:
-        os.makedirs(cache_root(), exist_ok=True)
-        tmp = f"{path}.{os.getpid()}.tmp"
-        with open(tmp, "w") as f:
-            f.write(" ".join(flags) + "\n")
+        os.makedirs(root, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=f".{filename}.", suffix=".tmp", dir=root)
+        with os.fdopen(fd, "w") as f:
+            f.write(val)
+        os.chmod(tmp, 0o666 & ~_UMASK)
         os.replace(tmp, path)
+        tmp = None
     except OSError:
         pass
-    return flags
+    finally:
+        if tmp is not None:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+    return val
 
 
-def _probe_flags(cxx):
-    import tempfile
+def _sme_enabled():
+    return os.environ.get("SO3LR_CPU_SME", "1").strip().lower() not in ("0", "false", "off", "no")
+
+
+def platform_flags(cxx):
+    """-march=native (plus +sme2/+sme-f64f64 where supported and $SO3LR_CPU_SME is enabled) and
+    OpenMP where the compiler takes them (Apple's clang has no OpenMP: the kernels then use
+    serial.cc's native C++ thread pool). The probe compiles test programs (a second or two in a new
+    process), so its answer is kept in the cache, by the compiler's path and version, the CPU, and
+    $SO3LR_CPU_SME."""
+    return _platform_flags(cxx, "1" if _sme_enabled() else "0")
+
+
+@functools.cache
+def _platform_flags(cxx, sme_env):
+    key = hashlib.sha256((cxx + compiler_version(cxx) + cpu_model() + f"sme={sme_env}").encode()).hexdigest()[:16]
+    return tuple(_disk_cache(f"flags_{key}.txt", lambda: " ".join(_probe_flags(cxx, sme_env)) + "\n").split())
+
+
+def _probe_flags(cxx, sme_env="1"):
+    import platform
     flags = []
     with tempfile.TemporaryDirectory() as d:
         plain, omp = os.path.join(d, "a.cc"), os.path.join(d, "b.cc")
@@ -155,18 +233,43 @@ def _probe_flags(cxx):
         with open(omp, "w") as f:
             f.write("#include <omp.h>\nint main() { return omp_get_max_threads() > 0 ? 0 : 1; }\n")
 
-        def builds(extra, src):
-            return subprocess.run([cxx, *extra, src, "-o", os.path.join(d, "t")], capture_output=True).returncode == 0
+        def builds(extra, src, run=False):
+            out = os.path.join(d, "t")
+            if subprocess.run([cxx, *extra, src, "-o", out], capture_output=True).returncode != 0:
+                return False
+            return True if not run else subprocess.run([out], capture_output=True).returncode == 0
+
         for cand in ("-march=native", "-mcpu=native"):
             if builds([cand], plain):
                 flags.append(cand)
                 break
+        can_sme = (sme_env != "0" and "-march=native" in flags
+                   and platform.machine().lower() in ("arm64", "aarch64")
+                   and (sys.platform != "darwin" or sysctl("hw.optional.arm.FEAT_SME2") == "1"))
+        if can_sme:
+            sme_src, sme64_src = os.path.join(d, "sme.cc"), os.path.join(d, "sme64.cc")
+            with open(sme_src, "w") as f:
+                f.write('#include <arm_sme.h>\n'
+                        '__arm_locally_streaming __arm_new("za") static int f() { svzero_za(); return (int)svcntw(); }\n'
+                        'int main() { return f() == 16 ? 0 : 1; }\n')
+            if builds(["-O2", "-march=native+sme2"], sme_src, run=True):
+                with open(sme64_src, "w") as f:
+                    f.write('#include <arm_sme.h>\n'
+                            '__arm_locally_streaming __arm_new("za") static double f() { svbool_t p = svptrue_b64(); '
+                            'svzero_za(); svmopa_za64_f64_m(0, p, p, svdup_f64(2.0), svdup_f64(3.0)); '
+                            'double o[8]; svst1_hor_za64(0, 0, p, o); return o[0]; }\n'
+                            'int main() { return (svcntsd() == 8 && f() == 6.0) ? 0 : 1; }\n')
+                if builds(["-O2", "-march=native+sme2+sme-f64f64"], sme64_src, run=True):
+                    flags[flags.index("-march=native")] = "-march=native+sme2+sme-f64f64"
+                    flags.append("-DSO3LR_SME2_F64=1")
+                else:
+                    flags[flags.index("-march=native")] = "-march=native+sme2"
         if builds(["-fopenmp"], omp):
             flags.append("-fopenmp")
         elif builds(["-fopenmp-simd"], plain):
             flags.append("-fopenmp-simd")             # the simd pragmas without the runtime
     if "-fopenmp" not in flags:
-        logger.info("CPU engine: %s has no OpenMP: the C++ kernels run on one thread", cxx)
+        logger.info("CPU engine: %s has no OpenMP; using native C++ thread pool", cxx)
     return tuple(flags)
 
 
@@ -178,31 +281,129 @@ def load(variant):
     why = problem()
     if why:
         raise BuildError(f"CPU kernels: {why}")
-    return _load(tuple(int(v) for v in variant))
+    with _LOAD_LOCK:
+        return _load(tuple(int(v) for v in variant))
+
+
+@functools.cache
+def _local_deps(src):
+    """Local headers in HERE transitively included by src (src first, headers sorted)."""
+    seen, stack = {src}, [src]
+    while stack:
+        path = stack.pop()
+        with open(path) as f:
+            for ln in f:
+                s = ln.lstrip()
+                if s.startswith('#include "'):
+                    inc = s.split('"', 2)[1]
+                    cand = os.path.join(HERE, inc)
+                    if cand not in seen and os.path.isfile(cand):
+                        seen.add(cand)
+                        stack.append(cand)
+    return (src,) + tuple(sorted(seen - {src}))
+
+
+@functools.cache
+def _ffi_header_hash():
+    """Hash of JAX's XLA FFI C++ headers (stable across JAX patch releases that do not change FFI)."""
+    try:
+        inc_dir = jax.ffi.include_dir()
+        files = []
+        for base, _, names in os.walk(inc_dir):
+            for n in names:
+                if n.endswith((".h", ".hpp")):
+                    p = os.path.join(base, n)
+                    files.append((os.path.relpath(p, inc_dir), p))
+        if files:
+            h = hashlib.sha256()
+            for rel, p in sorted(files):
+                h.update(rel.encode())
+                with open(p, "rb") as f:
+                    h.update(f.read())
+            return h.hexdigest()
+    except Exception:
+        pass
+    return jax.__version__
+
+
+@functools.cache
+def _target_key(cxx, pflags):
+    """Resolved CPU codegen target for the cache key (avoids kernel-only /proc/cpuinfo flags),
+    cached on disk alongside platform_flags so warm processes skip spawning the compiler."""
+    if "-march=native" not in pflags:
+        return cpu_model()
+    key = hashlib.sha256((cxx + compiler_version(cxx) + cpu_model()).encode()).hexdigest()[:16]
+
+    def probe():
+        try:
+            r = subprocess.run([cxx, "-march=native", "-Q", "--help=target"], capture_output=True, text=True)
+            if r.returncode == 0 and r.stdout.strip():
+                return r.stdout
+        except OSError:
+            pass
+        return cpu_model()
+    return _disk_cache(f"target_{key}.txt", probe)
+
+
+@functools.cache
+def _source_defines(src):
+    """Derive width macros (VF, VNH, VM, VSH) used by src and its transitive local headers."""
+    found = set()
+    for path in _local_deps(src):
+        with open(path, "rb") as f:
+            found.update(m.decode() for m in _WIDTH_MACRO_RE.findall(f.read()))
+    return tuple(k for k in WIDTH_MACROS if k in found)
+
+
+def _object_plan(variant, cxx, pflags, extra_flags, root):
+    """Per-source (src, compile_flags, obj_path) and shared-library key for variant."""
+    F, NH, M, SH = variant
+    vmap = {"VF": F, "VNH": NH, "VM": M, "VSH": SH}
+    base_flags = FLAGS + list(pflags)
+    ver = compiler_version(cxx)
+    target = _target_key(cxx, pflags)
+    ffi_h = _ffi_header_hash()
+    obj_dir = os.path.join(root, "obj")
+    plan = []
+    lh = hashlib.sha256()
+    for name in SOURCES:
+        src = os.path.join(HERE, name)
+        defs = [f"-D{k}={vmap[k]}" for k in _source_defines(src)]
+        cflags = base_flags + defs + extra_flags
+        h = hashlib.sha256()
+        for path in _local_deps(src):
+            h.update(os.path.basename(path).encode())
+            with open(path, "rb") as f:
+                h.update(f.read())
+        h.update((" ".join(cflags) + ver + target + ffi_h).encode())
+        okey = h.hexdigest()[:16]
+        obj = os.path.join(obj_dir, f"{os.path.splitext(name)[0]}_{okey}.o")
+        plan.append((src, cflags, obj))
+        lh.update(f"{name}:{okey}:".encode())
+    link_flags = [f for f in base_flags + extra_flags if not f.startswith("-D")] + ["-shared"]
+    lh.update((" ".join(link_flags) + ver + target).encode())
+    return plan, link_flags, lh.hexdigest()[:16]
+
+
+_REGISTERED = {}       # process-level guard against duplicate dlopen / FFI registration after _load.cache_clear()
 
 
 @functools.cache
 def _load(variant):
-    F, NH, M, SH = variant
     cxx = compiler()
-    flags = FLAGS + list(platform_flags(cxx)) + [f"-DVF={F}", f"-DVNH={NH}", f"-DVM={M}", f"-DVSH={SH}"] + \
-        os.environ.get("SO3LR_CPU_FLAGS", "").split()
-    srcs = [os.path.join(HERE, name) for name in SOURCES]
-    h = hashlib.sha256()
-    for path in srcs + [os.path.join(HERE, h) for h in HEADERS]:
-        with open(path, "rb") as f:
-            h.update(f.read())
-    h.update((" ".join(flags) + compiler_version(cxx) + cpu_model() + jax.__version__).encode())
-    key = h.hexdigest()[:16]
+    pflags = platform_flags(cxx)
+    extra_flags = os.environ.get("SO3LR_CPU_FLAGS", "").split()
     root = cache_root()
-    os.makedirs(root, exist_ok=True)
+    plan, link_flags, key = _object_plan(variant, cxx, pflags, extra_flags, root)
     out = os.path.join(root, f"lib_cpu_{key}.so")
     if not os.path.isfile(out):
-        import fcntl
-        with open(os.path.join(root, ".lock"), "w") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            if not os.path.isfile(out):
-                _build(cxx, srcs, flags, out)
+        try:
+            os.makedirs(os.path.join(root, "obj"), exist_ok=True)
+            _build(cxx, plan, link_flags, out, os.path.join(root, f"{key}.lock"))
+        except OSError as exc:
+            raise BuildError(f"CPU kernels: cannot write cache {root} ({exc})") from exc
+    if key in _REGISTERED:
+        return _REGISTERED[key]
     # OpenMP's threads sleep between calls instead of spinning (XLA's own pool runs the rest),
     # after a short spin (libgomp's GOMP_SPINCOUNT, which PASSIVE's zero gives way to; ~0.1 ms): a
     # call runs ~45 parallel regions back to back, and waking a sleeping team costs ~70 us at 32
@@ -221,8 +422,7 @@ def _load(variant):
     targets = [(f"{prefix}_{name}_{sfx}", sym + sfx) for name, sym in SYMBOLS.items() for sfx in ("F32", "F64")]
     targets += [(f"{prefix}_rows_{sfx}", "Rows" + sfx) for sfx in ("F32", "F64")]
     targets += [(f"{prefix}_{name}_{sfx}", sym + sfx) for sfx in LR_SYMBOLS
-                for name, sym in (("lr", "Lr"), ("geo_fwd", "GeoFwd"), ("geo_bwd", "GeoBwd"), ("geox_bwd", "GeoXBwd"),
-                                  ("pme_spread", "PmeSpread"), ("pme_gather", "PmeGather"), ("pme_mesh", "PmeMesh"),
+                for name, sym in (("lr", "Lr"), ("geox_bwd", "GeoXBwd"), ("pme_mesh", "PmeMesh"),
                                   ("geol0_fwd", "GeoL0Fwd"))]
     # each target twice: called directly, and on the library's own thread (serial.cc's server)
     # under SERVER_SUFFIX (CpuSO3LR takes those for large systems: use_server)
@@ -244,17 +444,9 @@ def _load(variant):
             jax.ffi.register_ffi_target(target, jax.ffi.pycapsule(fn), platform="cpu")
     lib.so3lr_rows.restype = ctypes.c_int
     lib.so3lr_rows.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_double, ctypes.c_int,
-                               ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
-    lib.so3lr_pairs.restype = ctypes.c_int
-    lib.so3lr_pairs.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-                                ctypes.c_void_p, ctypes.c_void_p]
-    lib.so3lr_attn_colour.restype = ctypes.c_int
-    lib.so3lr_attn_colour.argtypes = [ctypes.c_int, ctypes.c_int]
-    lib.so3lr_attn_keep.restype = ctypes.c_int
-    lib.so3lr_attn_keep.argtypes = [ctypes.c_int, ctypes.c_int]
-    lib.so3lr_attn_keep_team.argtypes = [ctypes.c_int, ctypes.c_int]
-    lib.so3lr_attn_keep_calls.restype = ctypes.c_longlong
-    lib.so3lr_attn_keep_calls.argtypes = [ctypes.c_int]
+                               ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+    lib.so3lr_attn_hybrid.restype = ctypes.c_int
+    lib.so3lr_attn_hybrid.argtypes = [ctypes.c_int, ctypes.c_int]
     lib.so3lr_sched_size.restype = ctypes.c_int64
     lib.so3lr_sched_size.argtypes = [ctypes.c_int64, ctypes.c_int64]
     lib.so3lr_sched.restype = ctypes.c_int64
@@ -269,9 +461,10 @@ def _load(variant):
     lib.so3lr_team_set.restype = ctypes.c_int
     lib.so3lr_team_set.argtypes = [ctypes.c_int, ctypes.c_int]
     lib.so3lr_team_calls.restype = ctypes.c_int64
-    for name in ("so3lr_rows", "so3lr_pairs", "so3lr_sched"):     # the same on the server (serial.cc)
+    for name in ("so3lr_rows", "so3lr_sched"):     # the same on the server (serial.cc)
         srv = getattr(lib, name + "_srv")
         srv.restype, srv.argtypes = getattr(lib, name).restype, getattr(lib, name).argtypes
+    _REGISTERED[key] = (prefix, lib)
     return prefix, lib
 
 
@@ -336,7 +529,11 @@ def use_server(n, threads, subset=False):
         raise ValueError(f"SO3LR_CPU_SERIAL must be auto, server or off (not {v!r})")
     if threads <= 1 or v in ("off", "0"):
         return False
-    return v in ("server", "1") or n >= SERVER_ATOMS or (subset and n >= SUBSET_SERVER_ATOMS)
+    if v in ("server", "1"):
+        return True
+    if not sys.platform.startswith("linux"):
+        return False
+    return n >= SERVER_ATOMS or (subset and n >= SUBSET_SERVER_ATOMS)
 
 
 _ARENA = {}
@@ -362,12 +559,7 @@ def single_arena():
     if os.environ.get("MALLOC_ARENA_MAX") or "arena_max" in os.environ.get("GLIBC_TUNABLES", ""):
         ok = True                                   # the user's own setting
     elif os.environ.get("SO3LR_CPU_KEEP_MEMORY", "1") != "0" and sys.platform.startswith("linux"):
-        try:
-            from jax._src import xla_bridge
-            started = xla_bridge.backends_are_initialized()
-        except (ImportError, AttributeError):
-            started = True
-        if started:
+        if jax_started():
             ok = False                              # too late to help: malloc left as it is
         else:
             try:
@@ -414,15 +606,22 @@ def _set_interleave(nodes):
     for nd in nodes:
         mask[nd // 64] |= 1 << (nd % 64)
     try:
-        return ctypes.CDLL(None, use_errno=True).syscall(nr, 3, mask, 1025) == 0     # 3: MPOL_INTERLEAVE
+        libc = ctypes.CDLL(None, use_errno=True)
+        fn = libc.syscall
+        fn.restype = ctypes.c_long
+        fn.argtypes = [ctypes.c_long, ctypes.c_long, ctypes.c_void_p, ctypes.c_ulong]
+        return fn(nr, 3, ctypes.byref(mask), 1025) == 0     # 3: MPOL_INTERLEAVE
     except (OSError, AttributeError):
         return False
 
 
 def numa_interleave(n):
-    """For a run of n atoms, before JAX starts its CPU client: the process's pages interleaved
-    over NUMA nodes (set_mempolicy, which every thread started after inherits: XLA's, the
-    kernels' teams), where its CPUs span several. With first touch a kernel's per-atom pages stay
+    """For a run of n atoms (int, None to skip, or a zero-argument callable returning int or
+    None, evaluated only in ``auto`` mode after cheap platform/env/JAX/topology gates pass so
+    explicit ``socket``/``all`` modes avoid reading the input file), before JAX starts its CPU
+    client: the process's pages interleaved over NUMA nodes (set_mempolicy, which every thread
+    started after inherits: XLA's, the kernels' teams), where its CPUs span several. With first
+    touch a kernel's per-atom pages stay
     wherever they were first written, and XLA reuses its scratch for arrays of other shapes, so
     a page faulted for one thread's rows serves another's: on a two-socket node of 2x 64 cores in
     NPS4 (8 nodes), 35-57% of each kernel's pages sat on the node of the thread that used them at 12k
@@ -452,12 +651,11 @@ def numa_interleave(n):
         raise ValueError(f"SO3LR_CPU_INTERLEAVE must be auto, socket, all or 0 (not {mode!r})")
     if os.environ.get("SO3LR_CPU_THREADS") or os.environ.get("SO3LR_CPU_PIN", "1").strip() == "0":
         return None
+    if jax_started():
+        return None
     try:
-        from jax._src import xla_bridge
-        if xla_bridge.backends_are_initialized():
-            return None
         cpus = os.sched_getaffinity(0)
-    except (ImportError, AttributeError):
+    except AttributeError:
         return None
     topo = _cpu_topology(cpus)
     if not topo:
@@ -479,13 +677,18 @@ def numa_interleave(n):
         want = one
     elif mode == "all":
         want = every
-    elif n >= INTERLEAVE_ATOMS:
-        return None
-    elif socks == "1" or (socks != "all" and len(cores[first]) >= 32
-                          and n < INTERLEAVE_SOCKET_ATOMS * sum(map(len, cores.values()))):
-        want = one
     else:
-        want = every
+        if callable(n):
+            n = n()
+            if n is None:
+                return None
+        if n >= INTERLEAVE_ATOMS:
+            return None
+        elif socks == "1" or (socks != "all" and len(cores[first]) >= 32
+                              and n < INTERLEAVE_SOCKET_ATOMS * sum(map(len, cores.values()))):
+            want = one
+        else:
+            want = every
     if len(want) < 2 or not _set_interleave(want):
         return None
     _INTERLEAVE["nodes"] = want
@@ -505,41 +708,83 @@ def numa_interleave_wide():
     return _INTERLEAVE.get("sockets", 0) > 1
 
 
-def _build(cxx, srcs, flags, out):
-    """The library at out: each source compiled to an object by a compiler process of its own, as
-    many at once as this process has CPUs, then linked (the same flags throughout: the same library
-    as one compiler call on all the sources, in about the time of the slowest source)."""
-    import tempfile
-    tmp = f"{out}.{os.getpid()}.tmp"
-    inc = f"-I{jax.ffi.include_dir()}"
-    logger.info("CPU engine: building the C++ kernels (once), each source as `%s -c SOURCE`, then "
-                "linked to %s: %s", " ".join([cxx, *flags, inc]), out, " ".join(srcs))
-    with tempfile.TemporaryDirectory(dir=os.path.dirname(out)) as d:
-        procs = []                              # (process, source, object, its stderr: a file, never a full pipe)
+def _produce(target, lock_path, cmd, label, live=None, live_lock=None, cancel=None):
+    """Run cmd to produce target once, guarded by flock and atomic rename."""
+    if os.path.isfile(target) or (cancel is not None and cancel.is_set()):
+        return
+    with open(lock_path, "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if os.path.isfile(target) or (cancel is not None and cancel.is_set()):
+            return
+        target_dir = os.path.dirname(target) or "."
+        fd, tmp = tempfile.mkstemp(prefix=f".{os.path.basename(target)}.", suffix=".tmp", dir=target_dir)
+        os.close(fd)
+        proc = None
         try:
-            cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
-            for i in range(0, len(srcs), cpus):
-                batch = []
-                for src in srcs[i:i + cpus]:
-                    obj, log = (os.path.join(d, os.path.basename(src) + ext) for ext in (".o", ".err"))
-                    with open(log, "w") as err:
-                        batch.append((subprocess.Popen([cxx, *flags, inc, "-c", src, "-o", obj],
-                                                       stdout=subprocess.DEVNULL, stderr=err), src, obj, log))
-                    procs.append(batch[-1])           # killed in the finally block if a later start fails
-                for proc, src, _, log in batch:
-                    if proc.wait() != 0:
-                        with open(log) as err:
-                            raise BuildError(f"CPU kernels: the compiler failed on {os.path.basename(src)}:\n"
-                                             f"{err.read()[-4000:]}")
-            link = subprocess.run([cxx, *flags, *(obj for _, _, obj, _ in procs), "-o", tmp], capture_output=True,
-                                  text=True)
-            if link.returncode != 0:
-                raise BuildError(f"CPU kernels: the link failed:\n{link.stderr[-4000:]}")
-            os.replace(tmp, out)
+            proc = subprocess.Popen([*cmd, "-o", tmp], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            if live is not None:
+                with live_lock:
+                    live.add(proc)
+                    if cancel is not None and cancel.is_set():
+                        proc.kill()
+            _, err = proc.communicate()
+            if cancel is not None and cancel.is_set():
+                return
+            if proc.returncode != 0:
+                raise BuildError(f"CPU kernels: {label} failed:\n{err[-4000:]}")
+            os.chmod(tmp, (0o777 if target.endswith(".so") else 0o666) & ~_UMASK)
+            os.replace(tmp, target)
+            tmp = None
         finally:
-            for proc, _, _, _ in procs:
+            if proc is not None:
+                if live is not None:
+                    with live_lock:
+                        live.discard(proc)
                 if proc.poll() is None:
                     proc.kill()
                     proc.wait()
-            if os.path.exists(tmp):
-                os.remove(tmp)
+            if tmp is not None:
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+
+
+def _build(cxx, plan, link_flags, out, lock_path):
+    """Compile any missing per-source objects in a rolling pool (shared across variants), then
+    link into out atomically under its per-library lock. Cancels/kills in-flight compilers on
+    failure or interrupt."""
+    from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
+    inc = f"-I{jax.ffi.include_dir()}"
+    missing = [(src, cflags, obj) for src, cflags, obj in plan if not os.path.isfile(obj)]
+    if missing:
+        logger.info("CPU engine: building %d/%d C++ kernel objects for %s: %s",
+                    len(missing), len(plan), out, " ".join(os.path.basename(s) for s, _, _ in missing))
+        cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
+        live, live_lock, cancel = set(), threading.Lock(), threading.Event()
+        pool = ThreadPoolExecutor(max_workers=min(cpus, len(missing)))
+        try:
+            futs = [pool.submit(_produce, obj, f"{obj}.lock", [cxx, *cflags, inc, "-c", src],
+                                f"the compiler on {os.path.basename(src)}", live, live_lock, cancel)
+                    for src, cflags, obj in missing]
+            done, pending = wait(futs, return_when=FIRST_EXCEPTION)
+            for fut in done:
+                fut.result()
+            for fut in pending:
+                fut.result()
+        except BaseException:
+            cancel.set()
+            pool.shutdown(wait=False, cancel_futures=True)
+            with live_lock:
+                procs = list(live)
+            for proc in procs:
+                try:
+                    proc.kill()
+                    proc.wait()
+                except OSError:
+                    pass
+            raise
+        else:
+            pool.shutdown(wait=True)
+    objs = [obj for _, _, obj in plan]
+    _produce(out, lock_path, [cxx, *link_flags, *objs], "the link")

@@ -175,6 +175,40 @@ def resolve_ensemble(settings: dict) -> dict:
     return settings
 
 
+def normalize_verlet_skin(value) -> Optional[float]:
+    """verlet_skin in Angstroms: None (off, including False or 0) or a positive finite float."""
+    if value is None or value is False:
+        return None
+    if isinstance(value, bool) or not isinstance(value, Real) or not math.isfinite(value) or value < 0:
+        raise ValueError(f"verlet_skin must be a non-negative finite distance in Angstrom (e.g. 0.8), "
+                         f"or null/0 for off (received {value!r}).")
+    val = float(value)
+    return None if val == 0.0 else val
+
+
+def normalize_respa_lr(value) -> int:
+    """respa_lr: integer >= 1 (1 or None: off; n >= 2: evaluate long-range + PME every n steps
+    via single-VJP symplectic r-RESPA)."""
+    if value is None:
+        return 1
+    if isinstance(value, bool) or not isinstance(value, Integral) or int(value) < 1:
+        raise ValueError(f"respa_lr must be a positive integer >= 1 (received {value!r}).")
+    return int(value)
+
+
+def flash_only_md(settings):
+    """What of the MD settings only the flash engine runs (Verlet neighbor-list skin or
+    r-RESPA long-range splitting), or None: the neighbour-list engine refuses them rather
+    than run without."""
+    respa = normalize_respa_lr(settings.get('respa_lr'))
+    if respa > 1:
+        return f"respa_lr {respa}"
+    skin = normalize_verlet_skin(settings.get('verlet_skin'))
+    if skin is not None:
+        return f"verlet_skin {skin:g}"
+    return None
+
+
 def validate_md_counts(settings) -> None:
     """Require positive integer MD counts and a positive timestep (Click checks CLI
     flags; YAML/Python land here)."""
@@ -185,6 +219,11 @@ def validate_md_counts(settings) -> None:
     dt = settings.get('md_dt')
     if dt is not None and (isinstance(dt, bool) or not isinstance(dt, Real) or not math.isfinite(dt) or dt <= 0):
         raise ValueError(f"md_dt must be a positive, finite timestep (received {dt!r}).")
+    normalize_verlet_skin(settings.get('verlet_skin'))
+    respa = normalize_respa_lr(settings.get('respa_lr'))
+    md_steps = settings.get('md_steps')
+    if respa > 1 and md_steps is not None and int(md_steps) % respa != 0:
+        raise ValueError(f"md_steps ({int(md_steps)}) must be a multiple of respa_lr ({respa}).")
 
 
 class _SettingsLoader(yaml.SafeLoader):

@@ -14,6 +14,7 @@ from collections import defaultdict
 import numpy as np
 
 from so3lr.cli.presentation import get_reporter
+from so3lr.cli.so3lr_eval import finite_label_errors
 from so3lr.structure_info import charge_and_multiplicity
 from so3lr.mlff.nn.observable.dispersion_ref_data import (
     check_atomic_numbers_supported, supported_atomic_numbers_for_model)
@@ -92,10 +93,11 @@ def evaluate_flash(frames, settings, targets, keep_predictions=False):
         for target, value in (("energy", e), ("forces", F)):
             y = labels.get(target)
             if target in targets and y is not None:
-                d = np.asarray(value, np.float64) - np.asarray(y, np.float64)
-                tot_abs[target] += float(np.abs(d).sum())
-                tot_sq[target] += float((d * d).sum())
-                tot_n[target] += int(d.size)
+                d = finite_label_errors(value, y)
+                if d.size:
+                    tot_abs[target] += float(np.abs(d).sum())
+                    tot_sq[target] += float((d * d).sum())
+                    tot_n[target] += int(d.size)
         if keep_predictions:
             atoms.calc = None
             atoms.info["energy_so3lr"], atoms.arrays["forces_so3lr"] = e, F

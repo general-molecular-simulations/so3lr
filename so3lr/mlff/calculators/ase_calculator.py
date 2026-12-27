@@ -17,6 +17,7 @@ from so3lr.md_settings_validation import (
     available_precision, canonical_precision, model_precision, state_precision)
 from so3lr.mlff.nn.observable.dispersion_ref_data import check_atomic_numbers_supported
 from so3lr.pbc import is_fully_periodic, lattice_rows
+from so3lr.structure_info import info_changes, recorded_charge_and_unpaired, spin_key_note
 
 from glp.calculators.utils import get_strain, strain_system
 from glp import System, atoms_to_system
@@ -83,8 +84,14 @@ def calculator_precision(precision, dtype=None):
     return available_precision({'precision': precision})
 
 
+_INFO_STATE_KEYS = ('charge', 'multiplicity', 'spin', 'k_grid', 'k_smearing')
+
+
 class AseCalculatorSparse(Calculator):
     implemented_properties = ['energy', 'forces', 'stress', 'free_energy', 'hessian']
+    calculate_stress = False
+    _spin_key_note = ''
+    matmul_precision = 'highest'
 
     @classmethod
     def create_from_workdir(
@@ -113,6 +120,7 @@ class AseCalculatorSparse(Calculator):
             charge_equilibration_total_charge: Optional[float] = None,
             neighbor_backend: str = 'auto',
             precision: Optional[str] = None,
+            matmul_precision: str = 'highest',
             **kwargs
     ):
         # before the model loads; the older default: a float64 model
@@ -176,6 +184,7 @@ class AseCalculatorSparse(Calculator):
                    kspace_spacing=kspace_spacing,
                    neighbor_backend=neighbor_backend,
                    precision=precision,
+                   matmul_precision=matmul_precision,
                    )
 
     def __init__(
@@ -196,6 +205,7 @@ class AseCalculatorSparse(Calculator):
             kspace_spacing: Optional[float] = None,
             neighbor_backend: str = 'auto',
             precision: Optional[str] = None,
+            matmul_precision: str = 'highest',
             *args,
             **kwargs
     ):
@@ -208,18 +218,25 @@ class AseCalculatorSparse(Calculator):
             'exact' explicit periodic images (matscipy/ASE ``neighbor_list('ijS')``),
                     exact for any cell size and shape, rebuilt every call.
             'auto'  (default) 'exact' whenever the minimum image would be wrong
-                    (non-orthorhombic cell, or any height <= 2 * cutoff), else 'glp'.
+                    (non-orthorhombic cell, or any height <= 2 * cutoff) or where glp would have
+                    to compare all pairs of a large system (ALL_PAIRS_ATOMS), else 'glp'.
                     Finite systems always use 'glp'.
 
         precision: the run's, as in so3lr's MD: float32 or float64 throughout, or mixed, a float32
         model whose positions, displacements, energy sum and results are float64
         (calculator_precision, which also reads dtype, the model's).
+
+        matmul_precision: what float32 matrix products run in, as in so3lr's MD. 'highest' is full
+        float32; JAX's 'default' may use TF32 on GPU, which is faster but rounds the products of the
+        cell and the positions too: in a float32 run periodic distances are off by up to 0.03 A.
         """
         if neighbor_backend not in ('auto', 'glp', 'exact'):
             raise ValueError(f"neighbor_backend must be 'auto', 'glp' or 'exact', got {neighbor_backend!r}.")
         self.neighbor_backend = neighbor_backend
+        self.matmul_precision = matmul_precision
         self._exact_nb = None
         self._exact_nb_natoms = None
+        self._large_box_reported = False
 
         super(AseCalculatorSparse, self).__init__(*args, **kwargs)
 
@@ -273,13 +290,14 @@ class AseCalculatorSparse(Calculator):
             def calculate_fn(system, neighbors):
                 penergy_fn = partial(energy_at, system=system, neighbors=neighbors)
                 out, grads = jax.value_and_grad(penergy_fn, allow_int=True, has_aux=has_aux)(system.R)
+                penergy_no_aux = partial(energy_at, system=system, neighbors=neighbors, aux=False)
                 if end_index is None:
-                    hessian = jax.hessian(penergy_fn, has_aux=has_aux)(system.R)
+                    hessian = jax.hessian(penergy_no_aux, has_aux=False)(system.R)
                 else:
                     # Hessian of the energy in the positions of atoms start_index:end_index.
                     def energy_of_slice(r):
-                        return penergy_fn(jax.lax.dynamic_update_slice_in_dim(system.R, r, start_index, axis=0))
-                    hessian = jax.hessian(energy_of_slice, has_aux=has_aux)(system.R[start_index:end_index])
+                        return penergy_no_aux(jax.lax.dynamic_update_slice_in_dim(system.R, r, start_index, axis=0))
+                    hessian = jax.hessian(energy_of_slice, has_aux=False)(system.R[start_index:end_index])
                 return pack(out, forces=-grads[start_index:end_index], hessian=hessian)
 
         elif calculate_obs_grads:
@@ -342,9 +360,11 @@ class AseCalculatorSparse(Calculator):
                 return pack(out, forces=-grads.R)
 
         self.calculate_fn = calculate_fn
+        self.calculate_stress = calculate_stress
         self.neighbors = None
         self.spatial_partitioning = None
-        self._glp_periodic = None   # whether glp's list was allocated with a cell
+        self._glp_cell = None   # the cell of glp's list; None in free space
+        self._glp_natoms = None
         self.capacity_multiplier = capacity_multiplier
         self.buffer_size_multiplier = buffer_size_multiplier
         self.skin = skin
@@ -396,17 +416,31 @@ class AseCalculatorSparse(Calculator):
         self.kspace_smearing = kspace_smearing
         self.kspace_spacing = kspace_spacing
         self._kspace_reported_source = None
+        self._spin_key_note = ''
 
         if self.kspace_electrostatics is not None:
             if self.kspace_smearing is None or self.kspace_spacing is None:
                 raise ValueError('kspace_electrostatics requires both kspace_smearing and '
                                  'kspace_spacing when passed to the ASE calculator.')
 
+    def check_state(self, atoms, tol=1e-15):
+        return list(super().check_state(atoms, tol=tol)) + info_changes(
+            self.atoms, atoms, _INFO_STATE_KEYS
+        )
+
     def calculate(self, atoms=None, *args, **kwargs):
         super(AseCalculatorSparse, self).calculate(atoms, *args, **kwargs)
+        if atoms is None:
+            atoms = self.atoms
 
         pbc_periodic = is_fully_periodic(
             atoms.get_pbc(), context=f'{type(self).__name__}.calculate')
+
+        if self.calculate_stress and not pbc_periodic:
+            raise ValueError(
+                f'{type(self).__name__} cannot compute stress for a non-periodic structure '
+                '(set pbc=True in all three axes or disable calculate_stress).'
+            )
 
         # Reject elements the free-atom reference tables do not cover, here where
         # the structure is still eager and nameable. Past this point the lookups are
@@ -418,7 +452,23 @@ class AseCalculatorSparse(Calculator):
             context=f'{type(self).__name__}.calculate',
         )
 
-        system = atoms_to_system(atoms, dtype=self.dtype)
+        charge, unpaired = recorded_charge_and_unpaired(atoms)
+        total_charge = 0.0 if charge is None else float(charge)
+        num_unpaired = 0.0 if unpaired is None else float(unpaired)
+        note = spin_key_note(atoms)
+        if note and self._spin_key_note != note:
+            logger.info(note)
+            self._spin_key_note = note
+        if 'charge' in atoms.info and charge is None:
+            glp_atoms = atoms.copy()
+            glp_atoms.info.pop('charge', None)
+            system = atoms_to_system(glp_atoms, dtype=self.dtype)
+        else:
+            system = atoms_to_system(atoms, dtype=self.dtype)
+        system = system._replace(
+            total_charge=jnp.array([total_charge], dtype=self.dtype),
+            num_unpaired_electrons=jnp.array([num_unpaired], dtype=self.dtype),
+        )
 
         # Select the inference level-of-theory head. glp's atoms_to_system seeds
         # theory_mask with a default head that is not necessarily the production
@@ -478,36 +528,50 @@ class AseCalculatorSparse(Calculator):
 
         if pbc_periodic:
             cell = jnp.array(np.array(atoms.get_cell()), dtype=self.dtype).T  # (3, 3)
+            system = system._replace(cell=cell)
         else:
             cell = None
             # glp keeps any nonzero atoms.cell and would minimum-image the
             # edges of a pbc=False molecule that carries a bounding box.
             system = system._replace(cell=None)
 
-        if pbc_periodic and self._use_exact(atoms):
-            neighbors = self._exact_neighbors(atoms)
-        else:
-            neighbors = self._glp_neighbors(system, cell)
+        with jax.default_matmul_precision(self.matmul_precision):
+            if pbc_periodic and self._use_exact(atoms):
+                neighbors = self._exact_neighbors(atoms)
+            else:
+                neighbors = self._glp_neighbors(system, cell)
 
-        output = self.calculate_fn(system, neighbors)
+            output = self.calculate_fn(system, neighbors)
+
         def _to_numpy(x):
             arr = np.array(x, self.dtype)
             return arr.item() if arr.ndim == 0 else arr
         self.results = jax.tree_util.tree_map(_to_numpy, output)
+        if self.results.get('energy') is not None:
+            self.results['free_energy'] = self.results['energy']
 
 
     def _glp_neighbors(self, system, cell):
-        """glp's minimum-image neighbour list, (re)allocated when it is incomplete or the
-        structure goes between free space and a box (glp's update keeps the periodicity of
-        the allocation: a list allocated without a cell takes no periodic images)."""
-        if self.spatial_partitioning is not None and self._glp_periodic == (cell is not None):
-            neighbors = self.spatial_partitioning.update_fn(system.R, self.neighbors, new_cell=cell)
+        """glp's minimum-image neighbour list, (re)allocated when it is incomplete, the
+        atom count changes, or the structure goes between free space and a box (glp's
+        update keeps the periodicity of the allocation: a list allocated without a cell
+        takes no periodic images). glp's update looks at the atoms' movement alone, so a new
+        cell around unmoved atoms has to force it."""
+        n_atoms = int(system.R.shape[0])
+        if (
+            self.spatial_partitioning is not None
+            and (self._glp_cell is None) == (cell is None)
+            and self._glp_natoms == n_atoms
+        ):
+            cell_changed = cell is not None and not np.array_equal(cell, self._glp_cell)
+            neighbors = self.spatial_partitioning.update_fn(
+                system.R, self.neighbors, new_cell=cell, force_update=cell_changed)
             # On update glp folds an over-full or too-small cell list into overflow.
             if not neighbors.overflow:
-                self.neighbors = neighbors
+                self.neighbors, self._glp_cell = neighbors, cell
                 return neighbors
             logger.info('Re-allocating neighbours.')
-        self.neighbors, self.spatial_partitioning = neighbor_list(
+        neighbors, spatial_partitioning = neighbor_list(
             positions=system.R,
             cell=cell,
             cutoff=self.cutoff,
@@ -516,14 +580,16 @@ class AseCalculatorSparse(Calculator):
             buffer_size_multiplier=self.buffer_size_multiplier,
             lr_cutoff=self.lr_cutoff,
         )
-        self._glp_periodic = cell is not None
         # On allocation it does not, so check the cell list here as well.
-        cell_list = self.neighbors.cell_list
-        if self.neighbors.overflow or (cell_list is not None and cell_list.reallocate):
+        cell_list = neighbors.cell_list
+        if neighbors.overflow or (cell_list is not None and cell_list.reallocate):
             raise RuntimeError(
                 'glp could not allocate a complete neighbour list (cell too small for the cutoffs, or a '
                 "cell over-full at allocation). Use neighbor_backend='exact'.")
-        return self.neighbors
+        # Kept only when complete: the next call would reuse it as it is if no atom moves.
+        self.neighbors, self.spatial_partitioning = neighbors, spatial_partitioning
+        self._glp_cell, self._glp_natoms = cell, n_atoms
+        return neighbors
 
     # ------------------------------------------------------------------ exact PBC
     def _long_range_cutoff(self):
@@ -540,8 +606,17 @@ class AseCalculatorSparse(Calculator):
         """Whether a fully periodic structure needs explicit periodic images."""
         if self.neighbor_backend != 'auto':
             return self.neighbor_backend == 'exact'
-        return exact_neighbors.needs_exact(
-            np.array(atoms.get_cell()), self.cutoff, self._long_range_cutoff(), self.skin)
+        cell = np.array(atoms.get_cell())
+        if exact_neighbors.needs_exact(cell, self.cutoff, self._long_range_cutoff(), self.skin):
+            return True
+        if len(atoms) <= ALL_PAIRS_ATOMS or cell_list_is_complete(
+                jnp.asarray(cell, self.dtype), self.cutoff, self.lr_cutoff, self.skin):
+            return False
+        if not self._large_box_reported:
+            logger.info("%d atoms in a box glp's cell list gets wrong: using the exact neighbour list, "
+                        "which is rebuilt on the CPU every call (about a second for 10,000 atoms).", len(atoms))
+            self._large_box_reported = True
+        return True
 
     def _exact_neighbors(self, atoms):
         prev = self._exact_nb if self._exact_nb_natoms == len(atoms) else None
@@ -575,6 +650,24 @@ def _system_to_graph(system, neighbors):
         theory_mask=system.theory_mask)
 
 
+# Above this many atoms 'auto' takes the exact list rather than let glp compare all pairs: that needs
+# about 90 bytes per pair of atoms, 9 GB here, as much as so3lr-tauri-m itself, and grows as N^2.
+ALL_PAIRS_ATOMS = 10_000
+# glp indexes the pairs with int32.
+MAX_ALL_PAIRS_ATOMS = 46_340
+
+
+def cell_list_is_complete(cell, cutoff, lr_cutoff, skin=0.):
+    """Whether glp's cell list finds every pair in an orthorhombic cell. It numbers its cells
+    x-fastest but reads them back z-fastest, so atoms land in the wrong cells unless x and z hold
+    equally many; with fewer than three along an axis it counts pairs twice. Once the pinned glp
+    numbers its cells z-fastest, the comparison of x and z can go."""
+    from glp.neighborlist import cast, cell_dimensions
+    # The counts as glp makes them: a float64 estimate can differ where a side is a multiple of the cutoff.
+    n_x, n_y, n_z = np.asarray(cell_dimensions(cell, cast(max(cutoff, lr_cutoff)) + cast(skin))[2])
+    return bool(n_x == n_z and min(n_x, n_y, n_z) >= 3)
+
+
 def neighbor_list(
         positions: jnp.ndarray,
         cutoff: float,
@@ -603,12 +696,17 @@ def neighbor_list(
     except ImportError:
         raise ImportError('For neighborhood list, please install the glp package from ...')
 
+    use_cell_list = cell is not None and cell_list_is_complete(cell, cutoff, lr_cutoff, skin)
+    if not use_cell_list and len(positions) > MAX_ALL_PAIRS_ATOMS:
+        raise ValueError(
+            f"glp's neighbour list would compare all pairs of {len(positions)} atoms, more than the "
+            f"{MAX_ALL_PAIRS_ATOMS} it can index. For a periodic system use neighbor_backend='exact'.")
     allocate, update = quadratic_neighbor_list(
         cell,
         cutoff,
         skin,
         capacity_multiplier=capacity_multiplier,
-        use_cell_list=True,
+        use_cell_list=use_cell_list,
         lr_cutoff=lr_cutoff,
         buffer_size_multiplier=buffer_size_multiplier
     )

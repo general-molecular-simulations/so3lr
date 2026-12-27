@@ -7,7 +7,7 @@ not compute.
 
 The tasks (``TASKS``): ``md`` (``so3lr nve|nvt|nvt-langevin|npt``), ``opt`` (``so3lr opt``),
 ``eval`` (``so3lr eval``: energies and forces only), ``ase`` (``calculator.FlashCalculator``) and
-``tune`` (``so3lr tune-ewald``: PME electrostatics only).
+``tune`` (``so3lr tune-ewald``: PME or 4-node P3M electrostatics only).
 
 ``engine: cpu`` runs ``md`` and ``opt`` on the CPU engine instead (``so3lr.flash.cpu``: C++/OpenMP
 kernels on the host, driven by the same MD and FIRE loops in ``so3lr.flash.md``), and ``ase``
@@ -20,7 +20,7 @@ import os
 
 import numpy as np
 
-from so3lr.md_settings_validation import normalize_npt_coupling
+from so3lr.md_settings_validation import normalize_npt_coupling, normalize_respa_lr, normalize_verlet_skin
 
 # NPT: the cell grid is laid out for a box this much smaller, so the box moves without
 # a compile (and is laid out again if it leaves the margin)
@@ -69,6 +69,8 @@ HANDLED = {
     "engine", "flash_mode", "flash_mixed", "flash_devices", "flash_kernels", "md_precision",
     "do_enhanced_sampling", "pysages_input", "restart_pysages_load_path", "restart_pysages_save_path",
     "buffer_size_multiplier_sr", "buffer_sr",       # the coordinationnumber CV's neighbour list
+    "verlet_skin",         # exact Verlet neighbor-list skin on CUDA flash kernels (md.py / engine.py)
+    "respa_lr",            # single-VJP symplectic r-RESPA long-range/PME splitting (md.py / engine.py)
 }
 # settings that only concern the neighbour-list engine, other commands sharing a settings
 # file (eval, tune-ewald), or act only together with a declined setting below (the
@@ -180,24 +182,20 @@ def prepare_cpu_engine(settings):
     platform = "JAX_PLATFORMS" not in os.environ
     if platform:
         os.environ["JAX_PLATFORMS"] = "cpu"
-    from so3lr.flash.cpp import compile_cache, numa_interleave, single_arena
+    from so3lr.flash.cpp import compile_cache, jax_started, numa_interleave, single_arena
     single_arena()
-    numa_interleave(_structure_atoms(settings.get("input_file")))     # several NUMA nodes: pages interleaved
+    path = settings.get("input_file")
+    numa_interleave(None if not path else lambda: _structure_atoms(path))   # lazy: skipped when gates exit early
     if platform:            # JAX reads $JAX_PLATFORMS when it is imported: also where it already was
         import jax
-        try:
-            from jax._src import xla_bridge
-            started = xla_bridge.backends_are_initialized()
-        except (ImportError, AttributeError):
-            started = True
-        if not started:
+        if not jax_started():
             jax.config.update("jax_platforms", "cpu")
     compile_cache()
 
 
 def _structure_atoms(path):
-    """The atoms of the first structure in path, or None, before JAX starts: an xyz file's first
-    line, else ASE's read of a file under 8 MiB (a larger one is no small system)."""
+    """The atom count of the structure in path, or None, before JAX starts: an xyz file's first
+    line, else ASE's read of the last frame for a file under 8 MiB (a larger one is no small system)."""
     try:
         if not path or not os.path.isfile(path):
             return None
@@ -206,24 +204,37 @@ def _structure_atoms(path):
                 return int(f.readline().split()[0])
         if os.path.getsize(path) < 8 << 20:
             from ase.io import read
-            return len(read(path, index=0))
+            return len(read(path, index=-1))
     except Exception:           # unreadable here: the run reports it where it reads the file
         return None
     return None
 
 
+class CpuBoxLimitError(ValueError):
+    """The box does not satisfy the CPU engine's orthorhombic / minimum-image limits."""
+
+
 def cpu_box_problem(box, cutoff, lr_cutoff):
-    """Why the CPU engine cannot take this box (lattice vectors as rows; None: free space), or
-    None: it takes orthorhombic boxes at least twice the larger cutoff across (its rows keep
-    one image of each partner, the minimum image)."""
+    """Why the CPU engine cannot take this box (3x3 lattice vectors as rows, or 3 orthorhombic
+    side lengths; None: free space), or None: it takes orthorhombic boxes at least twice the
+    larger cutoff across (its rows keep one image of each partner, the minimum image)."""
     if box is None:
         return None
-    box = np.asarray(box, np.float64).reshape(3, 3)
-    if np.abs(box - np.diag(np.diag(box))).max() > 1e-9:
-        return "it takes orthorhombic boxes only"
+    arr = np.asarray(box, np.float64)
+    if not np.all(np.isfinite(arr)):
+        return "the box has non-finite entries"
+    if arr.shape == (3,):
+        L = arr
+    else:
+        arr = arr.reshape(3, 3)
+        L = np.diag(arr)
+        if np.abs(arr - np.diag(L)).max() > 1e-9:
+            return "it takes orthorhombic boxes only"
+    if L.min() <= 0.0:
+        return f"the box ({', '.join(f'{v:g}' for v in L)} A) has non-positive side lengths"
     reach = max(float(cutoff), float(lr_cutoff))
-    if np.diag(box).min() < 2.0 * reach:
-        return (f"the box ({', '.join(f'{v:g}' for v in np.diag(box))} A) is under twice the long-range "
+    if L.min() < 2.0 * reach:
+        return (f"the box ({', '.join(f'{v:g}' for v in L)} A) is under twice the long-range "
                 f"cutoff ({reach:g} A) across (the minimum image)")
     return None
 
@@ -250,6 +261,15 @@ def cpu_problem(settings, atoms, task="md"):
         return "it has no enhanced sampling (PySAGES runs inside the flash engine's jitted loop)"
     if int(settings.get("flash_devices") or 1) > 1:
         return "it runs on the CPUs of one node (flash_devices is the flash engine's)"
+    if task == "md" and normalize_verlet_skin(settings.get("verlet_skin")) is not None:
+        return "verlet_skin requires CUDA flash kernels, not the CPU engine"
+    if task == "md" and normalize_respa_lr(settings.get("respa_lr")) > 1:
+        return "respa_lr requires the GPU flash engine, not the CPU engine"
+    if task == "ase":
+        import jax
+        if jax.default_backend() != "cpu":
+            return (f"it runs on JAX's CPU backend, and this process's default is "
+                    f"{jax.default_backend()} (set JAX_PLATFORMS=cpu)")
     problem = model_problem(settings.get("model_path"))
     if problem:
         return problem
@@ -279,8 +299,11 @@ def settings_problem(settings, task="md"):
     ens = s.get("ensemble")
     if task == "md" and ens not in ("nve", "nvt", "nvt-langevin", "npt"):
         return f"it runs nve, nvt, nvt-langevin and npt, not {ens}"
-    if task == "tune" and s.get("kspace_electrostatics") != "pme":
-        return f"it tunes PME, not {s.get('kspace_electrostatics') or 'cutoff dispersion'}"
+    if task == "tune":
+        if s.get("kspace_electrostatics") not in ("pme", "p3m"):
+            return f"it tunes PME/P3M, not {s.get('kspace_electrostatics') or 'cutoff dispersion'}"
+        if int(s.get("nodes_lo") or 4) != 4 or int(s.get("nodes_hi") or 4) != 4:
+            return f"its {s['kspace_electrostatics'].upper()} tunes with 4 nodes"
     if task == "eval":
         other = [t for t in _targets(s.get("targets")) if t not in EVAL_TARGETS]
         if other:
@@ -330,12 +353,36 @@ def settings_problem(settings, task="md"):
             normalize_npt_coupling(s.get("npt_coupling") or "isotropic")    # isotropic or semi-isotropic
         except ValueError:
             return f"its NPT is isotropic or semi-isotropic, not {s.get('npt_coupling')}"
-    for key, nodes in (("kspace_electrostatics", "kspace_interp_nodes"),
-                       ("kspace_dispersion", "kspace_dispersion_interp_nodes")):
-        if s.get(key) not in (None, "pme"):
-            return f"it has PME but not {s.get(key)} ({key})"
-        if s.get(key) and int(s.get(nodes) or 4) != 4:
-            return f"its PME interpolates with 4 nodes, not {s.get(nodes)}"
+    # exact Verlet neighbor-list skin (CUDA flash kernels, jitted fast mode, single or multi-GPU)
+    skin = normalize_verlet_skin(s.get("verlet_skin")) if task == "md" else None
+    if skin is not None:
+        if not _off(s.get("do_enhanced_sampling")):
+            return "its verlet_skin does not run with enhanced sampling"
+        if (s.get("flash_kernels") or "auto") == "pallas":
+            return "its verlet_skin requires CUDA kernels (flash_kernels auto or cuda)"
+        if (s.get("flash_mode") or "auto") not in ("auto", "fast"):
+            return f"its verlet_skin runs flash_mode fast, not {s.get('flash_mode')}"
+    # single-VJP symplectic r-RESPA long-range/PME splitting (jitted fast mode, single or multi-GPU)
+    respa = normalize_respa_lr(s.get("respa_lr")) if task == "md" else 1
+    if respa > 1:
+        if not _off(s.get("do_enhanced_sampling")):
+            return "its respa_lr does not run with enhanced sampling"
+        if int(s.get("flash_devices") or 1) > 1 and (s.get("flash_kernels") or "auto") == "pallas":
+            return "its multi-GPU respa_lr requires CUDA kernels (flash_kernels auto or cuda)"
+        if not _off(s.get("fixed_atom_indices")):
+            return "its respa_lr does not run with fixed atoms"
+        if (s.get("flash_mode") or "auto") not in ("auto", "fast"):
+            return f"its respa_lr runs flash_mode fast, not {s.get('flash_mode')}"
+        if ens == "npt":
+            return "its respa_lr does not run with MTK NPT (MTK needs the full virial every step)"
+    for key, nodes, allowed in (("kspace_electrostatics", "kspace_interp_nodes", ("pme", "p3m")),
+                                ("kspace_dispersion", "kspace_dispersion_interp_nodes", ("pme",))):
+        method = s.get(key)
+        if method is not None and method not in allowed:
+            supported = " and ".join(m.upper() for m in allowed)
+            return f"it supports {supported}, not {method} ({key})"
+        if method and int(s.get(nodes) or 4) != 4:
+            return f"its {method.upper()} interpolates with 4 nodes, not {s.get(nodes)}"
     if ens == "npt" and not _jax_md_keeps_dudv():
         return "its NPT needs a jax-md whose NPT state carries dUdV from the previous step"
     return None
@@ -444,6 +491,9 @@ def box_problem(L, rc, rc_lr, images=True):
     every side is at least 2 rc_lr and the cell grid (``cell_grid``) exists, both ranges
     take the minimum image; otherwise (images) they sum over the periodic images
     (``image_grid``). Free space's box (images False) is always the minimum image's."""
+    if not all(math.isfinite(v) and v > 0.0 for v in L):
+        shown = [round(v, 2) if math.isfinite(v) else v for v in L]
+        return f"box {shown} A must have finite positive sides"
     if not images:
         if min(L) < 2.0 * max(rc, rc_lr):
             return f"box {[round(v, 2) for v in L]} A narrower than twice the cutoff {max(rc, rc_lr)} A"
@@ -521,7 +571,12 @@ def _restart_box(settings):
 def _periodic_problem(atoms):
     """Why a structure with a box is not one the engines take (None if it is): periodic in all
     three directions."""
-    if not atoms.pbc.all() or atoms.cell.rank < 3:
+    if not atoms.pbc.all():
+        return "it needs a box periodic in all three directions, or no box"
+    cell = np.asarray(atoms.cell[:], np.float64)
+    if not np.isfinite(cell).all():
+        return "the box has non-finite entries"
+    if atoms.cell.rank < 3:
         return "it needs a box periodic in all three directions, or no box"
     return None
 
@@ -568,7 +623,15 @@ def structure_problem(settings, atoms, rc):
     cell = np.asarray(atoms.cell[:])
     if np.abs(cell - np.diag(np.diag(cell))).max() > 1e-9:
         return "it needs an orthorhombic box"
-    return grid_problem([float(v) for v in np.diag(_run_box(settings, cell))], rc, rc_lr, n=len(atoms))
+    run_L = [float(v) for v in np.diag(_run_box(settings, cell))]
+    problem = grid_problem(run_L, rc, rc_lr, n=len(atoms))
+    if problem:
+        return problem
+    skin = normalize_verlet_skin(settings.get("verlet_skin"))
+    if skin is not None and settings.get("ensemble") is not None and min(run_L) < 3.0 * (rc + skin):
+        return (f"verlet_skin {skin:g} A needs box sides at least 3 * (rc + skin) = "
+                f"{3.0 * (rc + skin):.2f} A (min side with NPT margin: {min(run_L):.2f} A)")
+    return None
 
 
 @functools.cache

@@ -6,16 +6,22 @@ vs the continuous run they continue (must match). The runs are shared by the
 module fixture below; each one happens at most once, on first use, and a
 restart run first launches the run whose files it loads.
 
-Every run: one benzoic acid molecule in a periodic 25 A box, float64, 100 steps
+Every run: one benzoic acid molecule in a periodic 25 A box, float64, 10 steps
 per cycle and no relaxation (for speed; a restart skips relaxation, so only the
-first half of a restart would relax). The logs print E/KE/PE/H with 3 decimals
-and T with 1, so the 1e-6 tolerances on log rows mean the printed rows are
-identical; restarts are also compared on the final full-precision frame.
+first half of a restart would relax). ``vanilla_4`` runs as a cold CLI
+subprocess to verify end-to-end entry-point wiring; the remaining runs execute
+in-process via ``so3lr_cli.load_md_settings`` and ``so3lr_md.run`` to reuse the
+Python/JAX runtime. The logs print E/KE/PE/H with 3 decimals and T with 1, so
+the 1e-6 tolerances on log rows mean the printed rows are identical; restarts
+are also compared on the final full-precision frame.
 """
+import contextlib
+import logging
 import pathlib
 import shutil
 import subprocess
 
+import jax
 import numpy as np
 import pytest
 import yaml
@@ -27,15 +33,18 @@ from subprocess_env import so3lr_subprocess_env  # noqa: E402
 
 GEOMETRY = pathlib.Path(__file__).resolve().parent / 'test_data' / 'benzoic_acid_aq_1.xyz'
 SUBPROCESS_TIMEOUT = 1500
+# Keep one cold subprocess smoke run so the `so3lr` CLI entry point is verified end to end.
+SUBPROCESS_RUNS = frozenset({'vanilla_4'})
 
 BASE_SETTINGS = {
+    'model_path': 'so3lr-tauri-s-2606',
     'precision': 'float64',
     'total_charge': 0.0,
     'lr_cutoff': 12.0,
     'relax_before_run': False,
     'md_dt': 0.5,  # fs (the CLI/YAML convention; converted fs->ps internally)
     'md_T': 300,
-    'md_steps': 100,
+    'md_steps': 10,
     'input_file': GEOMETRY.name,
     'output_file': 'traj.xyz',
     'log_file': 'out.log',
@@ -98,7 +107,28 @@ def _parse_md_rows(log_path):
 def run(tmp_path_factory):
     """``run(name)`` -> the MD log rows of that `so3lr` run, launched once
     (``run.dirs[name]`` is its directory). A failed run is not relaunched."""
+    from so3lr.cli import so3lr_cli, so3lr_md
+    from so3lr.cli.so3lr_pysages_interface import reset_pysages_runner
+
     run_dirs, failures = {}, {}
+    old_x64 = jax.config.jax_enable_x64
+
+    def _run_in_process(name, run_dir):
+        try:
+            reset_pysages_runner()
+            with contextlib.chdir(run_dir):
+                settings = so3lr_cli.load_md_settings('md_settings.yaml')
+                so3lr_md.run(settings)
+        except (Exception, SystemExit) as exc:
+            failures[name] = (
+                f"In-process SO3LR run '{name}' failed in {run_dir}: "
+                f"{type(exc).__name__}: {exc}"
+            )
+            pytest.fail(failures[name])
+        finally:
+            reset_pysages_runner()
+            for handler in logging.getLogger('SO3LR').handlers:
+                handler.flush()
 
     def get(name):
         if name in failures:
@@ -117,21 +147,32 @@ def run(tmp_path_factory):
         with open(run_dir / 'md_settings.yaml', 'w') as f:
             yaml.dump({**BASE_SETTINGS, **overrides}, f)
         if method is not None:
+            pysages_cfg = {'method': method, 'cv': CV}
+            if method == 'abf':
+                # With 40 total steps (4 cycles x 10 steps), ramp ABF bias quickly
+                # so the biased trajectory diverges clearly above log resolution.
+                pysages_cfg['method_args'] = {'N': 5}
             with open(run_dir / 'pysages_input.yaml', 'w') as f:
-                yaml.dump({'method': method, 'cv': CV}, f)
-        result = subprocess.run(
-            ['so3lr', '--settings', 'md_settings.yaml'], cwd=run_dir, capture_output=True,
-            text=True, env=so3lr_subprocess_env(), timeout=SUBPROCESS_TIMEOUT,
-        )
-        if result.returncode != 0:
-            failures[name] = (f"SO3LR run '{name}' failed in {run_dir} with return code "
-                              f"{result.returncode}\nSTDERR:\n{result.stderr}")
-            pytest.fail(failures[name])
+                yaml.dump(pysages_cfg, f)
+        if name in SUBPROCESS_RUNS:
+            result = subprocess.run(
+                ['so3lr', '--settings', 'md_settings.yaml'], cwd=run_dir, capture_output=True,
+                text=True, env=so3lr_subprocess_env(), timeout=SUBPROCESS_TIMEOUT,
+            )
+            if result.returncode != 0:
+                failures[name] = (f"SO3LR run '{name}' failed in {run_dir} with return code "
+                                  f"{result.returncode}\nSTDERR:\n{result.stderr}")
+                pytest.fail(failures[name])
+        else:
+            _run_in_process(name, run_dir)
         run_dirs[name] = run_dir
         return _parse_md_rows(run_dir / 'out.log')
 
     get.dirs = run_dirs
-    return get
+    try:
+        yield get
+    finally:
+        jax.config.update('jax_enable_x64', old_x64)
 
 
 ATOL = {'E': 1e-6, 'KE': 1e-6, 'PE': 1e-6, 'H': 1e-6, 'T': 0.1}
@@ -161,7 +202,7 @@ def test_abf_diverges_from_vanilla(run):
     test_vanilla_and_unbiased_match shows that without a bias the printed rows
     are identical, so any difference above the print resolution (1e-3 eV, 0.1 K)
     is the bias. Requiring a fixed size would depend on how fast this system
-    diverges in 400 steps.
+    diverges in 40 steps.
     """
     vanilla, abf = run('vanilla_4'), run('abf_4')
     assert [r['step'] for r in vanilla] == [r['step'] for r in abf]
@@ -195,7 +236,7 @@ def test_restart_matches_continuous(run, continuous, restarted, keys):
     assert len(restarted_rows) >= 2, f"Expected >= 2 rows in {restarted}, got {len(restarted_rows)}"
     _assert_rows_match(continuous_rows[-2:], restarted_rows[-2:], f"{restarted} vs {continuous}", keys)
 
-    # The log rows only resolve 1e-3 eV; the last trajectory frame (step 400 of
+    # The log rows only resolve 1e-3 eV; the last trajectory frame (step 40 of
     # both runs) holds the full-precision state, so a small restart error in
     # positions or momenta cannot hide below the print resolution.
     final = {n: read(run.dirs[n] / 'traj.xyz', index=-1) for n in (continuous, restarted)}

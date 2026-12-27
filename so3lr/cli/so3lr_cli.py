@@ -21,14 +21,15 @@ from .. import __version__
 from ..finetuning_strategies import FINETUNING_STRATEGY_NAMES, REMOVED_FINETUNING_STRATEGIES
 from ..md_observables import MD_OBSERVABLES
 from ..md_settings_validation import (
-    DEFAULT_PRECISION, DEFAULT_PRESSURE, PRECISIONS, load_settings_yaml, resolve_ensemble, validate_md_counts)
+    DEFAULT_PRECISION, DEFAULT_PRESSURE, PRECISIONS, load_settings_yaml, normalize_respa_lr,
+    normalize_verlet_skin, resolve_ensemble, validate_md_counts)
 from ..flash.check import ENGINES, FLASH_MODES, KERNELS, prepare_cpu_engine, reserve_gpu
 from ..flash.many import MD as MANY_MD, OPT as MANY_OPT     # so3lr many's defaults (it imports the stdlib only)
 # Import-cheap (standard library only); the --model help is built from it so the
 # listed names and the default cannot go stale when a release lands.
 from ..model_registry import DEFAULT_MODEL, available_models
 from .help import GroupedCommand, NVT_EXAMPLE, format_overview
-from .setup_physics import PME_LR_CUTOFF, PME_SMEARING, PME_SPACING, REAL_SPACE_LR_CUTOFF
+from .setup_physics import AUTO_KSPACE_METHOD, PME_LR_CUTOFF, PME_SMEARING, PME_SPACING, REAL_SPACE_LR_CUTOFF
 from . import presentation
 from .formatting import show_command as show_argument
 
@@ -327,12 +328,12 @@ def common_model_options(f: Callable) -> Callable:
                      callback=_validate_model_choice, help=MODEL_HELP)(f)
     f = click.option('--precision', default=DEFAULT_PRECISION, type=click.Choice(PRECISIONS), help=PRECISION_HELP)(f)
     f = click.option('--lr-cutoff', default=DEFAULT_LR_CUTOFF, type=float,
-                     help=f'Long-range (real-space) cutoff distance in Å. With PME for electrostatics and '
+                     help=f'Long-range (real-space) cutoff distance in Å. With k-space electrostatics and '
                           f'dispersion (the default for periodic structures) it defaults to {PME_LR_CUTOFF:g} Å '
                           f'with a {PME_SMEARING:g} Å smearing and {PME_SPACING:g} Å mesh, or to a cutoff and '
                           f'mesh that fit a smaller cell; for gas-phase / non-periodic systems use '
                           f'--lr-cutoff 100 so the long-range electrostatics and dispersion are not '
-                          f'artificially truncated. [default: {PME_LR_CUTOFF:g} with PME, '
+                          f'artificially truncated. [default: {PME_LR_CUTOFF:g} with k-space, '
                           f'{DEFAULT_LR_CUTOFF:g} otherwise, and for the original so3lr model, which keeps '
                           f'real space on periodic structures]')(f)
     f = click.option('--dispersion-damping', 'dispersion_damping', default=DEFAULT_DISPERSION_DAMPING, type=float,
@@ -389,6 +390,15 @@ def common_md_options(f: Callable) -> Callable:
                           'The names zbl_repulsion (legacy so3lr) and nlh_repulsion '
                           '(so3lr-tauri-s/m/l) are the same quantity under the two '
                           'model generations\' output keys. [default: none]')(f)
+    f = click.option('--verlet-skin', 'verlet_skin', default=None, type=click.FloatRange(min=0.0),
+                     help='Exact Verlet neighbor-list skin in Å (flash CUDA kernels, single GPU; e.g. 0.8): '
+                          'caches sorted short-range skin lists and rebuilds automatically on displacement or '
+                          'box drift (exact neighbor set; forces match a fresh build up to float rounding). '
+                          '0 or omitted: off. [default: off]')(f)
+    f = click.option('--respa-lr', 'respa_lr', default=None, type=click.IntRange(min=1),
+                     help='Single-VJP symplectic r-RESPA interval for long-range + PME forces (flash GPU engine, '
+                          'single GPU; e.g. 2, 3, 4; requires --md-steps divisible by --respa-lr; NVE/NVT/Langevin). '
+                          '1 or omitted: off. [default: 1]')(f)
     f = click.option('--help', '-h', is_flag=True, help='Show command help.')(f)
     return f
 
@@ -426,49 +436,56 @@ def langevin_options(f: Callable) -> Callable:
     return f
 
 
-def flash_options(f: Callable) -> Callable:
+def flash_options(f: Optional[Callable] = None, *, allow_cpu: bool = True) -> Callable:
     """The engine: SO3LR-Flash (millions of atoms) or the neighbour-list potential."""
-    f = click.option('--engine', 'engine', default='auto', type=click.Choice(list(ENGINES)),
-                     help='auto: the flash engine (GPU kernels with their own cell grid and '
-                          'no per-edge arrays: 2.5x faster, and tens of millions of atoms on one '
-                          'GPU) whenever it computes what the other options ask for -- an NVIDIA '
-                          'GPU or an AMD MI355X, a periodic orthorhombic box or none (gas phase), '
-                          'real-space long range or PME, '
-                          'so3lr-tauri-s/m/l or the legacy so3lr; for MD nve/nvt/nvt-langevin/isotropic or '
-                          'semi-isotropic npt, for eval the targets energy and forces -- else the neighbour-list potential; the '
-                          'log says which and why. flash or standard forces one. cpu (md and opt): the CPU engine, '
-                          'C++/OpenMP kernels on the host (orthorhombic boxes at least twice the cutoff across or none, '
-                          'real space or PME; built with the system C++ compiler on first use, GCC 11 or newer), '
-                          'usually much faster than the neighbour-list potential on CPU-only nodes. [default: auto]')(f)
-    f = click.option('--flash-mode', 'flash_mode', default='auto',
-                     type=click.Choice(list(FLASH_MODES)),
-                     help='SO3LR-Flash memory mode, fastest first; auto picks the fastest that fits. '
-                          '[default: auto]')(f)
-    f = click.option('--flash-mixed/--no-flash-mixed', 'flash_mixed', default=None,
-                     help='Deprecated: --precision mixed (on) or float32 (off).')(f)
-    f = click.option('--flash-kernels', 'flash_kernels', default='auto',
-                     type=click.Choice(list(KERNELS)),
-                     help='SO3LR-Flash kernels: cuda (so3lr-tauri-s/m/l and so3lr, fast mode, a GPU of compute '
-                          'capability 8.0 or newer with nvcc: tensor-core attention, 3x faster, built on first '
-                          'use) or pallas (Triton, any GPU); auto takes cuda where it applies, else pallas, and '
-                          'says which. [default: auto]')(f)
-    f = click.option('--flash-devices', 'flash_devices', default=1, type=click.IntRange(min=1),
-                     help='SO3LR-Flash on this many GPUs of the node: each computes an equal share '
-                          'of the atoms, for systems that fit on one GPU but should run faster. '
-                          '[default: 1]')(f)
-    return f
+    def decorator(fn: Callable) -> Callable:
+        choices = list(ENGINES) if allow_cpu else [e for e in ENGINES if e != 'cpu']
+        fn = click.option('--engine', 'engine', default='auto', type=click.Choice(choices),
+                          help='auto: the flash engine (GPU kernels with their own cell grid and '
+                               'no per-edge arrays: 2.5x faster, and tens of millions of atoms on one '
+                               'GPU) whenever it computes what the other options ask for -- an NVIDIA '
+                               'GPU or an AMD MI355X, a periodic orthorhombic box or none (gas phase), '
+                               'real-space long range or PME/P3M, '
+                               'so3lr-tauri-s/m/l or the legacy so3lr; for MD nve/nvt/nvt-langevin/isotropic or '
+                               'semi-isotropic npt, for eval the targets energy and forces -- else the neighbour-list potential; the '
+                               'log says which and why. flash or standard forces one.'
+                               + (' cpu (md and opt): the CPU engine, '
+                                  'C++/OpenMP kernels on the host (orthorhombic boxes at least twice the cutoff across or none, '
+                                  'real space or PME/P3M; built with the system C++ compiler on first use, GCC 11 or newer), '
+                                  'usually much faster than the neighbour-list potential on CPU-only nodes.' if allow_cpu else '')
+                               + ' [default: auto]')(fn)
+        fn = click.option('--flash-mode', 'flash_mode', default='auto',
+                          type=click.Choice(list(FLASH_MODES)),
+                          help='SO3LR-Flash memory mode, fastest first; auto picks the fastest that fits. '
+                               '[default: auto]')(fn)
+        fn = click.option('--flash-mixed/--no-flash-mixed', 'flash_mixed', default=None,
+                          help='Deprecated: --precision mixed (on) or float32 (off).')(fn)
+        fn = click.option('--flash-kernels', 'flash_kernels', default='auto',
+                          type=click.Choice(list(KERNELS)),
+                          help='SO3LR-Flash kernels: cuda (so3lr-tauri-s/m/l and so3lr, fast mode, a GPU of compute '
+                               'capability 8.0 or newer with nvcc: tensor-core attention, 3x faster, built on first '
+                               'use) or pallas (Triton, any GPU); auto takes cuda where it applies, else pallas, and '
+                               'says which. [default: auto]')(fn)
+        fn = click.option('--flash-devices', 'flash_devices', default=1, type=click.IntRange(min=1),
+                          help='SO3LR-Flash on this many GPUs of the node: each computes an equal share '
+                               'of the atoms, for systems that fit on one GPU but should run faster. '
+                               '[default: 1]')(fn)
+        return fn
+    return decorator(f) if f is not None else decorator
 
 
-KSPACE_AUTO_HELP = ('auto: PME for a periodic structure (none for the original so3lr model), '
-                    'none (real space only) otherwise; '
-                    'none turns it off. [default: auto]')
+def _kspace_auto_help(key):
+    """Help for the 'auto' default of the k-space option for key (AUTO_KSPACE_METHOD)."""
+    return (f'auto: {AUTO_KSPACE_METHOD[key].upper()} for a periodic structure (none for the original '
+            'so3lr model), none (real space only) otherwise; none turns it off. [default: auto]')
 
 
 def _kspace_electrostatics(automatic: bool) -> Callable:
     """Reciprocal-space electrostatics options (MD, opt, eval). automatic: the 'auto' default
-    (PME for periodic structures) and 'none'; tune-ewald keeps an explicit method, where
+    (P3M for periodic structures) and 'none'; tune-ewald keeps an explicit method, where
     unset means tuning the cutoff."""
-    choices, default, suffix = ((['auto', 'none'], 'auto', '; ' + KSPACE_AUTO_HELP) if automatic
+    choices, default, suffix = ((['auto', 'none'], 'auto', '; ' + _kspace_auto_help('kspace_electrostatics'))
+                                if automatic
                                 else ([], None, '. [default: None]'))
 
     def decorate(f):
@@ -506,7 +523,8 @@ def kspace_dispersion_options(f: Callable) -> Callable:
     """Reciprocal-space dispersion for periodic systems."""
     f = click.option('--kspace-dispersion', 'kspace_dispersion', default='auto',
                      type=click.Choice(['auto', 'none', 'ewald', 'pme'], case_sensitive=False),
-                     help='K-space method for long-range dispersion: "ewald" or "pme"; ' + KSPACE_AUTO_HELP)(f)
+                     help='K-space method for long-range dispersion: "ewald" or "pme"; '
+                          + _kspace_auto_help('kspace_dispersion'))(f)
     f = click.option('--kspace-dispersion-smearing', 'kspace_dispersion_smearing',
                      default=_KS.DEFAULT_KSPACE_DISPERSION_SMEARING, type=float,
                      help=f'Smearing width for k-space dispersion in Å. [default: {_KS.DEFAULT_KSPACE_DISPERSION_SMEARING}]')(f)
@@ -587,7 +605,7 @@ def _given(names):
 
 
 def _resolve_long_range(settings, structure_path, explicit=None, **options):
-    """PME for periodic structures and a cutoff that fits small cells, unless the user set
+    """K-space for periodic structures and a cutoff that fits small cells, unless the user set
     them (explicit: the setting names given, by default the running command's options).
     Returns the note for the log."""
     from .setup_physics import LONG_RANGE_KEYS, resolve_long_range
@@ -699,6 +717,7 @@ KNOWN_YAML_KEYS_EXTRA: set = {
     'force_convergence',
     # flash engine
     'engine', 'flash_mode', 'flash_mixed', 'flash_devices', 'flash_kernels',
+    'verlet_skin', 'respa_lr',
     # retired: a value raises with what replaced it (md_settings_validation.resolve_precision)
     'md_precision',
     # Eval keys (allowed in the same YAML even though `so3lr eval` does not use
@@ -1193,12 +1212,18 @@ def _execute_md(settings: Dict[str, Any], settings_source=None, long_range_note=
     """Share presentation lifetime between YAML and flag-based MD invocations."""
     # The display starts before the lazy MD import initializes JAX.
     # engine cpu: before the display, whose logger imports so3lr_md (jax_md starts JAX's CPU client)
-    prepare_cpu_engine(settings)
+    prep_err = None
+    try:
+        prepare_cpu_engine(settings)
+        reserve_gpu(settings)       # before the display too: JAX reads the pool size when it starts
+    except Exception as exc:
+        prep_err = exc
     with _command_display(settings, failure='Simulation failed', log_file=settings.get('log_file'), record=True):
+        if prep_err is not None:
+            raise prep_err
         if settings_source is not None:
             logger.info(f'Loading settings from {settings_source}')
         log_simulation_settings(settings, long_range_note)
-        reserve_gpu(settings)       # before JAX starts
         get_hardware_info()
         time_start = time.time()
         run(settings)
@@ -1211,6 +1236,30 @@ def _execute_md(settings: Dict[str, Any], settings_source=None, long_range_note=
 # ============================================================================
 # Settings logging
 # ============================================================================
+
+def _to_yaml_plain(value: Any) -> Any:
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, dict):
+        return {_to_yaml_plain(k): _to_yaml_plain(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_to_yaml_plain(v) for v in value]
+    if hasattr(value, 'tolist') and not isinstance(value, (str, bytes)):
+        return value.tolist()
+    return value
+
+
+def _format_yaml_value(value: Any) -> str:
+    """Format a setting value as single-line YAML parseable by ``load_settings_yaml``."""
+    plain = _to_yaml_plain(value)
+    try:
+        dumped = yaml.safe_dump(plain, default_flow_style=True, sort_keys=True, width=10**9).strip()
+    except yaml.representer.RepresenterError:
+        dumped = yaml.safe_dump(str(value), default_flow_style=True, width=10**9).strip()
+    if dumped.endswith('\n...'):
+        dumped = dumped[:-4].strip()
+    return dumped
+
 
 def log_simulation_settings(s: Dict[str, Any], long_range_note: str = '') -> None:
     """Log all simulation settings from the internal settings dict."""
@@ -1257,6 +1306,13 @@ def log_simulation_settings(s: Dict[str, Any], long_range_note: str = '') -> Non
         logger.info(f"Center of Mass Motion Removal: {s.get('langevin_removecmmotion', DEFAULT_LANGEVIN_REMOVECMMOTION)}")
         _gamma = 1.0 / (dt_ps * s.get('langevin_thermo', DEFAULT_LANGEVIN_THERMO))
         logger.info(f"Langevin friction (gamma): {_gamma:.4g} 1/ps")
+    verlet_skin = normalize_verlet_skin(s.get('verlet_skin'))
+    if verlet_skin is not None:
+        logger.info(f"Verlet skin:               {verlet_skin:g} Å (exact CUDA skin cache)")
+    respa_lr = normalize_respa_lr(s.get('respa_lr'))
+    if respa_lr > 1:
+        logger.info(f"r-RESPA long-range:        every {respa_lr} steps "
+                    f"(outer dt = {respa_lr * dt_fs:.4g} fs)")
     logger.info(f"Random seed:               {s.get('seed', DEFAULT_SEED)}")
     logger.info(f"Observables:               {s.get('observables', DEFAULT_OBSERVABLES)}")
     if s.get('restart_load_path'):
@@ -1292,11 +1348,7 @@ def log_simulation_settings(s: Dict[str, Any], long_range_note: str = '') -> Non
         elif _k == 'model_path' and _v is None:
             # CLI default is None; the real model resolved is _model (see above).
             _v = _model
-        elif _k == 'observables' and isinstance(_v, tuple):
-            # CLI's --observable is multiple=True (tuple); coerce so the dump
-            # is a YAML list, not a Python tuple repr.
-            _v = list(_v)
-        logger.info(f"    {_k}: {_v}")
+        logger.info(f"    {_k}: {_format_yaml_value(_v)}")
     logger.info("=" * 60)
 
 # ============================================================================
@@ -1362,6 +1414,9 @@ def run_md_simulation(
     flash_mixed: Optional[bool] = None,
     flash_devices: int = 1,
     flash_kernels: str = 'auto',
+    # flash exact Verlet skin and symplectic r-RESPA long-range splitting
+    verlet_skin: Optional[float] = None,
+    respa_lr: Optional[int] = None,
 ) -> None:
     """Shared runner for NVT, NVT-Langevin, NPT, and NVE MD simulations."""
     if _help_or_require_input(help, **{'--input': input_file}):
@@ -1453,6 +1508,11 @@ def run_md_simulation(
     if ensemble == 'nvt-langevin':
         settings['langevin_removecmmotion'] = langevin_removecmmotion
         settings['langevin_thermo'] = langevin_thermo
+
+    if verlet_skin is not None and verlet_skin > 0:
+        settings['verlet_skin'] = verlet_skin
+    if respa_lr is not None and respa_lr > 1:
+        settings['respa_lr'] = respa_lr
 
     _refuse_existing_outputs(settings)
     _execute_md(settings, long_range_note=_resolve_long_range(settings, settings['input_file']))
@@ -1586,9 +1646,16 @@ def fire_optimization(
     _refuse_existing_outputs(settings, task='opt')
     long_range_note = _resolve_long_range(settings, input_file)
 
-    prepare_cpu_engine(settings)    # engine cpu: before the display starts JAX (see _execute_md)
+    prep_err = None
+    try:
+        prepare_cpu_engine(settings)    # engine cpu: before the display starts JAX (see _execute_md)
+        reserve_gpu(settings, task='opt')
+    except Exception as exc:
+        prep_err = exc
     with _command_display(settings, failure='Optimization failed', log_file=log_file, record=True,
                           operation='optimization'):
+        if prep_err is not None:
+            raise prep_err
         logger.info("=" * 60)
         logger.info(f"SO3LR Geometry Optimization (v{__version__})")
         logger.info("=" * 60)
@@ -1621,7 +1688,6 @@ def fire_optimization(
         logger.info(f"Short-range buffer:        {buffer_sr}")
         logger.info(f"Long-range buffer:         {buffer_lr}")
         logger.info("=" * 60)
-        reserve_gpu(settings, task='opt')   # before JAX starts
         get_hardware_info()
         # Run optimization
         time_start = time.time()
@@ -1808,7 +1874,7 @@ def many_command(inputs, out, model_path, precision, lr_cutoff, cores_per_worker
 @click.option('--precision', default=DEFAULT_PRECISION, type=click.Choice(PRECISIONS), help=PRECISION_HELP)
 @click.option('--lr-cutoff', default=DEFAULT_LR_CUTOFF, type=float,
               help=f'Long-range cutoff distance in Å. [default: {PME_LR_CUTOFF:g} when every structure is '
-                   f'periodic (PME), {DEFAULT_LR_CUTOFF:g} otherwise and for the original so3lr model, '
+                   f'periodic (k-space), {DEFAULT_LR_CUTOFF:g} otherwise and for the original so3lr model, '
                    f'which keeps real space]')
 @click.option('--dispersion-damping', 'dispersion_damping', default=DEFAULT_DISPERSION_DAMPING, type=float,
               help=f'Dispersion interactions start to switch off at (lr_cutoff - dispersion_damping) Å. [default: {DEFAULT_DISPERSION_DAMPING}].')
@@ -1847,7 +1913,7 @@ def many_command(inputs, out, model_path, precision, lr_cutoff, cores_per_worker
                    '--charge-embed-total-charge.')
 @kspace_electrostatics_options
 @kspace_dispersion_options
-@flash_options
+@flash_options(allow_cpu=False)
 # Help option
 @click.option('--help', '-h', is_flag=True, help='Show command help.')
 def eval_model(
@@ -1935,15 +2001,22 @@ def eval_model(
         kspace_dispersion_spacing=kspace_dispersion_spacing,
         kspace_dispersion_interp_nodes=kspace_dispersion_interp_nodes,
         engine=engine, flash_mode=flash_mode, flash_mixed=flash_mixed, flash_devices=flash_devices, flash_kernels=flash_kernels)
-    # PME for a dataset of periodic structures only (a mixed one keeps real space) unless set otherwise
+    # K-space for a dataset of periodic structures only (a mixed one keeps real space) unless set otherwise
     long_range_note = _resolve_long_range(settings, datafile, fit_cell=False, index=None)
     from so3lr.model_registry import DEFAULT_MODEL, available_models
     _model = model_path or DEFAULT_MODEL
     _kind = 'bundled' if _model in available_models() else 'custom path'
     # Evaluation shows the live display like MD, but keeps no run journal.
     display_settings = dict(settings, input_file=datafile, output_file=save_to)
+    prep_err = None
+    try:
+        reserve_gpu(settings, task='eval')  # before the display, whose logger starts JAX (see _execute_md)
+    except Exception as exc:
+        prep_err = exc
     with _command_display(display_settings, failure='Evaluation failed', log_file=log_file,
                           operation='evaluation', model=_model):
+        if prep_err is not None:
+            raise prep_err
         if save_to:
             Path(save_to).parent.mkdir(parents=True, exist_ok=True)
         # Log all settings
@@ -1971,8 +2044,6 @@ def eval_model(
         _log_long_range(settings, long_range_note)
         logger.info("=" * 60)
 
-        # before JAX starts: what flash may run (the structures are checked once read)
-        reserve_gpu(settings, task='eval')
         # Log hardware info
         get_hardware_info()
 
@@ -2173,11 +2244,11 @@ def train_model(
 @click.option('--jit-compile/--no-jit-compile', 'jit_compile', default=True,
               help='Use JIT compilation for speed. [default: enabled]')
 @click.option('--engine', 'engine', default='auto', type=click.Choice([e for e in ENGINES if e != 'cpu']),
-              help='auto: tune PME on the flash engine (its charges, and timings of its force calls, '
+              help='auto: tune PME or 4-node P3M on the flash engine (its charges, and timings of its force calls, '
                    'with no per-edge arrays: tens of thousands of atoms fit a GPU) whenever flash takes the '
                    'structure, else on the neighbour-list potential; the log says which and why. standard '
                    'forces the neighbour lists, flash forces flash (an error where it cannot run, e.g. for '
-                   'Ewald, P3M or cutoff tuning, which auto runs on the neighbour lists). [default: auto]')
+                   'Ewald or cutoff tuning, which auto runs on the neighbour lists). [default: auto]')
 @click.option('--help', '-h', is_flag=True, help='Show command help.')
 @click.pass_context
 def tune_ewald(
@@ -2271,9 +2342,9 @@ def tune_ewald(
         else:
             settings_dict.setdefault(internal_key, val)
     # A settings file written for MD (the shipped template) may say auto: tune-ewald takes
-    # periodic structures only, where auto means PME.
+    # periodic structures only, where auto means AUTO_KSPACE_METHOD's electrostatics.
     if str(settings_dict.get('kspace_electrostatics')).strip().lower() == 'auto':
-        settings_dict['kspace_electrostatics'] = 'pme'
+        settings_dict['kspace_electrostatics'] = AUTO_KSPACE_METHOD['kspace_electrostatics']
 
     # Default the log file to the settings YAML name with a .log extension when
     # a settings file is given (e.g. `tune.yaml` -> `tune.log`); otherwise fall
@@ -2288,9 +2359,16 @@ def tune_ewald(
     display_settings = dict(settings_dict, output_file=None)
     method = settings_dict.get('kspace_electrostatics') or settings_dict.get('kspace_dispersion')
     from so3lr.model_registry import DEFAULT_MODEL
+    prep_err = None
+    try:
+        reserve_gpu(settings_dict, task='tune')  # before the display, whose logger starts JAX (see _execute_md)
+    except Exception as exc:
+        prep_err = exc
     with _command_display(display_settings, failure='Tuning failed', log_file=settings_dict.get('log_file'),
                           operation='tuning', model=settings_dict.get('model_path') or DEFAULT_MODEL,
                           plan=f'tune {str(method).upper()} long-range settings'):
+        if prep_err is not None:
+            raise prep_err
         model_path = settings_dict.get('model_path')
         logger.info("=" * 60)
         logger.info(f"Tuner for k-space electrostatics for SO3LR (v{__version__})")
@@ -2306,7 +2384,6 @@ def tune_ewald(
         logger.info(f"Spin (unpaired e-):        {settings_dict.get('num_unpaired_electrons')}")
         logger.info(f"JIT compilation:           {'Enabled' if settings_dict.get('jit_compile') else 'Disabled'}")
 
-        reserve_gpu(settings_dict, task='tune')   # before JAX starts
         # Log hardware info
         get_hardware_info()
 

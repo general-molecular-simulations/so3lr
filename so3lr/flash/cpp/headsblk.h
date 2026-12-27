@@ -1,8 +1,5 @@
-// The heads (heads.cc) for one block of HB atoms, forward and backward: the bodies of heads.cc's
-// kernels, and of post.cc's last post block with the heads folded in (PostHeads: the block's rows
-// of x, just written, through the heads while they are in the thread's cache; HeadsPost: the
-// block's dE/dx from the heads computed into the thread's own rows, then the post block's
-// backward). The same arithmetic in both: the same values.
+// Tauri output heads for one block of HB atoms, forward and backward, fused into post.cc's
+// PostHeads / HeadsPost kernels so x stays in cache between the last post block and the heads.
 #pragma once
 #include <cmath>
 #include <cstdint>
@@ -13,10 +10,10 @@
 #include "pin.h"
 
 #ifndef VF
-#define VF 128
+#error "VF must be defined"
 #endif
 constexpr int HF = VF;
-constexpr int HMR = 6, HNB = 2, HB = 24;            // post.cc's register tile and block
+constexpr int HMR = DENSE_MR, HNB = DENSE_NB, HB = DENSE_AB;
 static_assert(HB % HMR == 0, "a block is whole register tiles");
 
 template <typename T>
@@ -36,12 +33,18 @@ static inline T dot(const T* a, const T* b, int n) {
   return s;
 }
 
-// the block's hidden layer before silu: pre[HB][HP] (rows past nb zero)
+// the block's hidden layer before silu: pre[nb..R][HP] (SME2: exact nb rows; SIMD: rounded to HMR)
 template <typename T>
 static inline void hidden(const Heads<T>& p, int i0, int nb, T* xb, T* pre) {
-  std::memcpy(xb, p.x + (size_t)i0 * HF, sizeof(T) * nb * HF);
-  std::memset(xb + (size_t)nb * HF, 0, sizeof(T) * (HB - nb) * HF);
-  dense_rt<T, HMR, HNB>(xb, HF, p.W1, HF, p.HP, p.b1, pre, p.HP, HB);
+  if (HNB == 2 && sme2::dense_rows(p.x + (size_t)i0 * HF, HF, p.W1, HF, p.HP, p.b1, pre, p.HP, nb)) return;
+  const int R = ((nb + HMR - 1) / HMR) * HMR;
+  const T* xin = p.x + (size_t)i0 * HF;
+  if (nb < R) {
+    std::memcpy(xb, xin, sizeof(T) * nb * HF);
+    std::memset(xb + (size_t)nb * HF, 0, sizeof(T) * (R - nb) * HF);
+    xin = xb;
+  }
+  dense_rt<T, HMR, HNB>(xin, HF, p.W1, HF, p.HP, p.b1, pre, p.HP, R);
 }
 
 // atoms [i0, i0 + nb) (rows of p.x): q (before the equilibration's shift), alpha, C6, w (null: not
@@ -58,8 +61,22 @@ static inline void heads_fwd_block(const Heads<T>& p, int i0, int nb, T* xb, T* 
   double se = 0, sq = 0;                              // (locals: es, qs are the team's, a line per 8 blocks)
   for (int a = 0; a < nb; ++a) {
     T* s = pre + (size_t)a * p.HP;
+#ifdef DENSE_VEC_SIG
+    {
+      constexpr int W = W8<T>;
+      int u = 0;
+      for (; u + W <= p.H; u += W) {
+        const PV<T> z = pload(s + u);
+        pstore(s + u, z * psig(z));
+      }
+      for (; u < p.H; ++u) s[u] = s[u] * sigm(s[u]);
+    }
+#else
+    {
 #pragma omp simd
-    for (int u = 0; u < p.H; ++u) s[u] = s[u] * sigm(s[u]);
+      for (int u = 0; u < p.H; ++u) s[u] = s[u] * sigm(s[u]);
+    }
+#endif
     const int i = i0 + a;
     const T* t = p.tab + 8 * p.elem[i];
     const T e = dot(s, p.w2, p.he) * t[0] + t[1];
@@ -117,15 +134,29 @@ static inline void heads_bwd_block(const Heads<T>& p, int i0, int nb, T ge, cons
     std::memcpy(pre, p.kept + (size_t)i0 * p.HP, sizeof(T) * nb * p.HP);
   else
     hidden(p, i0, nb, xb, pre);
-  for (int a = 0; a < HB; ++a) {
+  T* const sgb = cpupin::scratch<T, struct HeadsSgB>((size_t)p.HP);
+  for (int a = 0; a < nb; ++a) {
     T* g = pre + (size_t)a * p.HP;                   // pre in, dE/dpre out
-    if (a >= nb) { std::memset(g, 0, sizeof(T) * p.HP); continue; }
     const int i = i0 + a;
     const T* t = p.tab + 8 * p.elem[i];
     // the A and C heads' signs (|.|'s derivative) need their values: s . w again
+#ifdef DENSE_VEC_SIG
+    {
+      constexpr int W = W8<T>;
+      int u = 0;
+      for (; u + W <= p.H; u += W) pstore(sgb + u, psig(pload(g + u)));
+      for (; u < p.H; ++u) sgb[u] = sigm(g[u]);
+    }
+#else
+    {
+      for (int u = 0; u < p.H; ++u) sgb[u] = sigm(g[u]);
+    }
+#endif
     T sa = 0, sc = 0;
-    for (int u = ao; u < co; ++u) { const T z = g[u]; sa += z * sigm(z) * p.w2[u]; }
-    for (int u = co; u < p.H; ++u) { const T z = g[u]; sc += z * sigm(z) * p.w2[u]; }
+#pragma omp simd reduction(+ : sa)
+    for (int u = ao; u < co; ++u) sa += g[u] * sgb[u] * p.w2[u];
+#pragma omp simd reduction(+ : sc)
+    for (int u = co; u < p.H; ++u) sc += g[u] * sgb[u] * p.w2[u];
     const T pa = (sa + ba) + t[3], pc = (sc + bc) + t[4];
     const T C6 = t[6] * std::abs(pc);
     T gC6 = gc6[i];
@@ -134,13 +165,19 @@ static inline void heads_bwd_block(const Heads<T>& p, int i0, int nb, T ge, cons
     const T cQ = gq1[i] + (gq2 ? gq2[i] : T(0)) - gmean;
     const T cA = gal[i] * t[5] * (pa > T(0) ? T(1) : (pa < T(0) ? T(-1) : T(0)));
     const T cC = gC6 * t[6] * (pc > T(0) ? T(1) : (pc < T(0) ? T(-1) : T(0)));
+    const int bounds[5] = {0, qo, ao, co, p.H};
+    const T cs[4] = {cE, cQ, cA, cC};
+    for (int seg = 0; seg < 4; ++seg) {
+      const T c = cs[seg];
 #pragma omp simd
-    for (int u = 0; u < p.H; ++u) {
-      const T z = g[u], sg = sigm(z);
-      const T c = u < qo ? cE : (u < ao ? cQ : (u < co ? cA : cC));
-      g[u] = c * p.w2[u] * (sg * (T(1) + z * (T(1) - sg)));
+      for (int u = bounds[seg]; u < bounds[seg + 1]; ++u) {
+        const T z = g[u], sg = sgb[u];
+        g[u] = c * p.w2[u] * (sg * (T(1) + z * (T(1) - sg)));
+      }
     }
     for (int u = p.H; u < p.HP; ++u) g[u] = 0;
   }
-  dense_rt<T, HMR, HNB>(pre, p.HP, p.W1t, p.HP, HF, nullptr, out, HF, HB);
+  const int R = (HNB == 2 && sme2::can_dense<T>(HF)) ? nb : ((nb + HMR - 1) / HMR) * HMR;
+  if (nb < R) std::memset(pre + (size_t)nb * p.HP, 0, sizeof(T) * (R - nb) * p.HP);
+  dense_rt<T, HMR, HNB>(pre, p.HP, p.W1t, p.HP, HF, nullptr, out, HF, R);
 }
