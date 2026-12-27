@@ -29,7 +29,7 @@ from ..flash.check import ENGINES, FLASH_MODES, KERNELS, prepare_cpu_engine, res
 from ..model_registry import DEFAULT_MODEL, available_models
 from .help import GroupedCommand, NVT_EXAMPLE, format_overview
 from .setup_physics import AUTO_KSPACE_METHOD, PME_LR_CUTOFF, PME_SMEARING, PME_SPACING, REAL_SPACE_LR_CUTOFF
-from . import presentation
+from . import compile_cache, presentation
 from .formatting import show_command as show_argument
 
 MODEL_HELP = (f"Model to use: a bundled name ({', '.join(available_models())}) "
@@ -120,6 +120,7 @@ def log_banner():
 # Ignore FutureWarnings or warnings that do not affect the model's performance
 warnings.filterwarnings("ignore", message="scatter inputs have incompatible types")
 warnings.filterwarnings("ignore", message="Explicitly requested dtype.*truncated")
+warnings.filterwarnings("ignore", message="Error (reading|writing) persistent compilation cache")  # one per program
 warnings.filterwarnings("ignore", category=SyntaxWarning)
 warnings.filterwarnings("ignore", category=DeprecationWarning)
 
@@ -1212,6 +1213,7 @@ def _execute_md(settings: Dict[str, Any], settings_source=None, long_range_note=
     # The display starts before the lazy MD import initializes JAX.
     # engine cpu: before the display, whose logger imports so3lr_md (jax_md starts JAX's CPU client)
     prep_err = None
+    compile_cache.enable()          # before anything imports JAX
     try:
         prepare_cpu_engine(settings)
         reserve_gpu(settings)       # before the display too: JAX reads the pool size when it starts
@@ -1646,6 +1648,7 @@ def fire_optimization(
     long_range_note = _resolve_long_range(settings, input_file)
 
     prep_err = None
+    compile_cache.enable()
     try:
         prepare_cpu_engine(settings)    # engine cpu: before the display starts JAX (see _execute_md)
         reserve_gpu(settings, task='opt')

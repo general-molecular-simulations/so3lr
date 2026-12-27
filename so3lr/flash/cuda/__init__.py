@@ -382,7 +382,8 @@ def _var_tag(var):
 
 def _register_targets(prefix, targets):
     for name, (lib, sym) in targets.items():
-        jax.ffi.register_ffi_target(f"{prefix}_{name}", jax.ffi.pycapsule(getattr(lib, sym)), platform="CUDA")
+        if hasattr(lib, sym):       # post.cu holds the blocks and heads of the model's width alone
+            jax.ffi.register_ffi_target(f"{prefix}_{name}", jax.ffi.pycapsule(getattr(lib, sym)), platform="CUDA")
 
 
 def ffi_prefix(var, precision=None, qk16=None):

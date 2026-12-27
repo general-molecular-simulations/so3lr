@@ -22,10 +22,10 @@ TIMEOUT = 2.0               # seconds for one request
 _BATCH_VARIABLES = (*SCHEDULER_VARIABLES, 'CI')
 
 
-def cache_path(environ=None):
+def cache_path(environ=None, name='latest-release.json'):
     environ = os.environ if environ is None else environ
     root = environ.get('XDG_CACHE_HOME') or os.path.join(os.path.expanduser('~'), '.cache')
-    return Path(root) / 'so3lr' / 'latest-release.json'
+    return Path(root) / 'so3lr' / name
 
 
 def allowed(environ=None, stdin=None, stderr=None, quiet=False):

@@ -11,6 +11,9 @@
 
 #include "ffi_common.cuh"
 
+// VF: the model's features (build.kernel_flags); the blocks and heads of the other width
+// (128 or 256) are left out of the build
+
 namespace post_proj {
 
 __host__ __device__ static constexpr size_t align128(size_t x) { return (x + 127) & ~size_t(127); }
@@ -2309,6 +2312,7 @@ __global__ void __launch_bounds__(PNW * 32, SMEM_W ? 1 : (PNW == 2 ? 4 : 2)) fus
   }
 }
 
+#if VF == 128
 static ffi::Error FusedPostFwdV2Impl(
     cudaStream_t stream, F32 x1, F32 ev1, F16Buf W_hi, F16Buf W_lo, F32 b1, F32 b2, F32 Wex, F32 bex,
     S32 mdeg, F32 cdeg, S32 elem, F32 x0_tab,
@@ -2476,6 +2480,7 @@ static ffi::Error FusedHeadsBwdImpl(
   }
   return launch_status();
 }
+#endif
 
 // ===================================================================================== //
 // 1b. Weight-Stationary 3-Stage FusedPostFwd & FusedPostBwd for F=256, ND=8, M=48 (Tauri-L)
@@ -2929,6 +2934,7 @@ struct Post256S3FwdSmem {
   float Wes[PND2][PF2];
 };
 
+#if VF == 256
 __global__ void __launch_bounds__(PNW2 * 32, 1) post256_fwd_s3(
     const float* __restrict__ x_mlp, const float* __restrict__ l0_eu,
     const __half* __restrict__ Wxs_hi, const __half* __restrict__ Wxs_lo,
@@ -2977,6 +2983,7 @@ __global__ void __launch_bounds__(PNW2 * 32, 1) post256_fwd_s3(
     store_acc256_half_coalesced(c, wb, y_x, base_row, col_off, n, lane, g, tig);
   }
 }
+#endif
 
 // ---- Stage 3 Bwd: y_ev + g_x_mlp = gx + gx @ Wxs^T + geu @ Wxe^T ---------------------
 struct Post256S3BwdSmem {
@@ -2988,6 +2995,7 @@ struct Post256S3BwdSmem {
   int mdeg[PM2];
 };
 
+#if VF == 256
 __global__ void __launch_bounds__(PNW2_B3 * 32, 1) post256_bwd_s3(
     const float* __restrict__ ev1, const float* __restrict__ gx_out, const float* __restrict__ gev_out,
     const float* __restrict__ l0_eu, const __half* __restrict__ Wxs_hi, const __half* __restrict__ WxsT_lo,
@@ -3127,6 +3135,7 @@ __global__ void __launch_bounds__(PNW2_B3 * 32, 1) post256_bwd_s3(
     store_acc256_half_coalesced(c, wb, g_x_mlp_out, base_row, col_off, n, lane, g, tig);
   }
 }
+#endif
 
 // ---- Stage 2 Bwd: g_z1 = (g_x_mlp @ W2^T) * dsilu(z1) --------------------------------
 struct Post256S2BwdSmem {
@@ -3134,6 +3143,7 @@ struct Post256S2BwdSmem {
   WarpBuf256 wb[PWP2];
 };
 
+#if VF == 256
 __global__ void __launch_bounds__(PNW2 * 32, 1) post256_bwd_s2(
     const float* __restrict__ g_x_mlp, const float* __restrict__ z1,
     const __half* __restrict__ W2_hi, const __half* __restrict__ W2T_lo,
@@ -3329,6 +3339,7 @@ static ffi::Error FusedPostBwd256Impl(
   }
   return launch_status();
 }
+#endif
 
 // ===================================================================================== //
 // 1b-256. Single-Launch L1/SMEM-Panel FusedPostFwdV2_256 / BwdV2_256 & FoldedHeads_256 (FP16x3)
@@ -4703,6 +4714,7 @@ __global__ void __launch_bounds__(PWP * 64, PWP == 1 ? 4 : 2) fused_heads_bwd_v2
   }
 }
 
+#if VF == 256
 static ffi::Error FusedPostFwdV2_256Impl(
     cudaStream_t stream, F32 x1, F32 ev1, F16Buf W_hi, F16Buf W_lo, F32 b1, F32 b2, F32 Wex, F32 bex,
     S32 mdeg, F32 cdeg, S32 elem, F32 x0_tab,
@@ -4851,6 +4863,7 @@ static ffi::Error FusedHeadsBwdV2_256Impl(
   }
   return launch_status();
 }
+#endif
 
 
 
@@ -5072,6 +5085,7 @@ __device__ __forceinline__ void load_heads128_once(
   __syncthreads();
 }
 
+#if VF == 128
 __global__ void __launch_bounds__(H_NW_F128 * 32, 1) heads128_fwd(
     const float* __restrict__ x, const int* __restrict__ z,
     const __half* __restrict__ W_hi, const __half* __restrict__ W_lo_fwd,
@@ -5279,6 +5293,7 @@ static ffi::Error FusedHeadsBwd128Impl(
       b1.typed_data(), w2.typed_data(), b2.typed_data(), ztab.typed_data(), gx_out->typed_data(), n);
   return launch_status();
 }
+#endif
 
 
 // ---- F=256 FusedHeadsFwd & FusedHeadsBwd (3 chunks of 128 cols) -----------------------
@@ -5310,6 +5325,7 @@ __device__ __forceinline__ void load_heads256_chunk(
   __syncthreads();
 }
 
+#if VF == 256
 __global__ void __launch_bounds__(H_NW_F256 * 32, 1) heads256_fwd(
     const float* __restrict__ x, const int* __restrict__ z,
     const __half* __restrict__ W_hi, const __half* __restrict__ W_lo_fwd,
@@ -5520,6 +5536,7 @@ static ffi::Error FusedHeadsBwd256Impl(
   }
   return launch_status();
 }
+#endif
 
 // ===================================================================================== //
 // 2. Per-Head 2D-Grid FusedProjectFwd & FusedProjectBwd (ANY NH, 0B stack, 3-4x occ!)
@@ -6408,6 +6425,13 @@ extern "C" int InitPostSmem(int dev) {
   const int hdb_w5  = (int)(align128(sizeof(HeadsSmemT<6>))     + (size_t)5 * PF * PF * sizeof(__half));
   struct Entry { const void* fn; int req; };
   const Entry entries[] = {
+      {(const void*)fused_project_fwd_f32<true, false>,          pjf_smem},
+      {(const void*)fused_project_bwd_f32<true, false>,          pjb_smem},
+      {(const void*)fused_project_fwd_f16<true, true, true>,     pjf16_x3_smem},
+      {(const void*)fused_project_bwd_f16<true, true>,           pjb16_x3_smem},
+      {(const void*)fused_project_fwd_f16<true, false, true>,    pjf16_x3_smem},
+      {(const void*)fused_project_bwd_f16<true, false>,          pjb16_qk32_smem},
+#if VF == 128
       {(const void*)fused_post_fwd_f128<true,  true>,            pf_smem},
       {(const void*)fused_post_fwd_f128<true,  false>,           pf_smem},
       {(const void*)fused_post_bwd_f128<true,  true>,            pb_smem},
@@ -6430,6 +6454,13 @@ extern "C" int InitPostSmem(int dev) {
       {(const void*)fused_post_bwd_v2_f128<false, true,  4>,     pbv2_4},
       {(const void*)fused_heads_fwd_f128<4>,                     hdf_4},
       {(const void*)fused_heads_bwd_f128<4>,                     hd_4},
+      {(const void*)heads128_fwd,                                hf128_smem},
+      {(const void*)heads128_bwd,                                hb128_smem},
+      {(const void*)fused_post_fwd_saved_f128<true>,             pf_smem},
+      {(const void*)fused_post_bwd_saved_f128<true, false>,      pb_saved_smem},
+      {(const void*)fused_post_bwd_saved_f128<true, true>,       pb_saved_smem},
+#endif
+#if VF == 256
       {(const void*)fused_post_fwd_v2_f256<true,  false, 2>,     pfv2_256},
       {(const void*)fused_post_fwd_v2_f256<false, true,  2>,     pfv2_256},
       {(const void*)fused_post_fwd_v2_f256<false, false, 2>,     pfv2_256},
@@ -6439,8 +6470,6 @@ extern "C" int InitPostSmem(int dev) {
       {(const void*)fused_post_bwd_v2_f256<false, true,  2>,     pbv2_256},
       {(const void*)fused_heads_fwd_v2_f256<2>,                  hdf_256},
       {(const void*)fused_heads_bwd_v2_f256<2>,                  hdb_256},
-      {(const void*)heads128_fwd,                                hf128_smem},
-      {(const void*)heads128_bwd,                                hb128_smem},
       {(const void*)post256_fwd_s1<true>,                        p2s1_smem},
       {(const void*)post256_fwd_s1<false>,                       p2s1_smem},
       {(const void*)post256_fwd_s2<true>,                        p2s2f_smem},
@@ -6454,15 +6483,6 @@ extern "C" int InitPostSmem(int dev) {
       {(const void*)heads256_bwd_stage<0>,                       hb256_smem},
       {(const void*)heads256_bwd_stage<1>,                       hb256_smem},
       {(const void*)heads256_bwd_stage<2>,                       hb256_smem},
-      {(const void*)fused_project_fwd_f32<true, false>,          pjf_smem},
-      {(const void*)fused_project_bwd_f32<true, false>,          pjb_smem},
-      {(const void*)fused_project_fwd_f16<true, true, true>,     pjf16_x3_smem},
-      {(const void*)fused_project_bwd_f16<true, true>,           pjb16_x3_smem},
-      {(const void*)fused_project_fwd_f16<true, false, true>,    pjf16_x3_smem},
-      {(const void*)fused_project_bwd_f16<true, false>,          pjb16_qk32_smem},
-      {(const void*)fused_post_fwd_saved_f128<true>,             pf_smem},
-      {(const void*)fused_post_bwd_saved_f128<true, false>,      pb_saved_smem},
-      {(const void*)fused_post_bwd_saved_f128<true, true>,       pb_saved_smem},
       {(const void*)fused_post_fwd_v2_f256_panel<true,  false>,  pfv2_256_panel},
       {(const void*)fused_post_fwd_v2_f256_panel<false, true>,   pfv2_256_panel},
       {(const void*)fused_post_fwd_v2_f256_panel<false, false>,  pfv2_256_panel},
@@ -6470,6 +6490,7 @@ extern "C" int InitPostSmem(int dev) {
       {(const void*)fused_post_bwd_v2_f256_panel<false, false>,  pbv2_256_panel},
       {(const void*)fused_post_bwd_v2_f256_panel<true,  true>,   pbv2_256_panel},
       {(const void*)fused_post_bwd_v2_f256_panel<false, true>,   pbv2_256_panel},
+#endif
   };
   for (const auto& en : entries) {
     if (en.req > 49152 && en.req <= max_optin) {
@@ -6534,6 +6555,7 @@ using F16Arg = ffi::Buffer<ffi::F16>;
       .Arg<F16Arg>().Arg<F16Arg>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>() \
       .Ret<F32>().Attr<int64_t>("nh").Attr<int64_t>("do_norm")
 
+#if VF == 128
 SO3LR_FFI_HANDLER(FusedPostFwdFP16X3, post_proj::FusedPostFwdImpl<true>, POST_FWD_BIND());
 SO3LR_FFI_HANDLER(FusedPostBwdFP16X3, post_proj::FusedPostBwdImpl<true>, POST_BWD_BIND());
 SO3LR_FFI_HANDLER(FusedPostFwdSavedFP16X3, post_proj::FusedPostFwdSavedImpl<true>,
@@ -6562,7 +6584,17 @@ SO3LR_FFI_HANDLER(FusedPostBwdV2FP16X3, post_proj::FusedPostBwdV2Impl, POST_BWD_
 SO3LR_FFI_HANDLER(FusedPostBwdV2FP16X3_G16, post_proj::FusedPostBwdV2G16Impl, POST_BWD_V2_G16_BIND());
 SO3LR_FFI_HANDLER(FusedHeadsFwdFP16X3, post_proj::FusedHeadsFwdImpl, HEADS_FWD_BIND());
 SO3LR_FFI_HANDLER(FusedHeadsBwdFP16X3, post_proj::FusedHeadsBwdImpl, HEADS_BWD_BIND());
+SO3LR_FFI_HANDLER(FusedHeadsFwd128, post_proj::FusedHeadsFwd128Impl,
+    ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>()
+        .Arg<F32>().Arg<S32>().Arg<F16Arg>().Arg<F16Arg>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>()
+        .Ret<F32>().Ret<F32>().Ret<F32>().Ret<F32>());
+SO3LR_FFI_HANDLER(FusedHeadsBwd128, post_proj::FusedHeadsBwd128Impl,
+    ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>()
+        .Arg<F32>().Arg<S32>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>()
+        .Arg<F16Arg>().Arg<F16Arg>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>().Ret<F32>());
+#endif
 
+#if VF == 256
 SO3LR_FFI_HANDLER(FusedPostFwdV2_256_FP16X3, post_proj::FusedPostFwdV2_256Impl, POST_FWD_V2_BIND());
 SO3LR_FFI_HANDLER(FusedPostBwdV2_256_FP16X3, post_proj::FusedPostBwdV2_256Impl, POST_BWD_V2_BIND());
 SO3LR_FFI_HANDLER(FusedPostBwdV2_256_FP16X3_G16, post_proj::FusedPostBwdV2_256G16Impl, POST_BWD_V2_G16_BIND());
@@ -6582,14 +6614,6 @@ SO3LR_FFI_HANDLER(FusedPostBwd256, post_proj::FusedPostBwd256Impl,
         .Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<S32>().Arg<F32>()
         .Ret<F32>().Ret<F32>().Ret<F32>().Ret<F32>()
         .Attr<int64_t>("ln1").Attr<int64_t>("ln2").Attr<int64_t>("rms_norm"));
-SO3LR_FFI_HANDLER(FusedHeadsFwd128, post_proj::FusedHeadsFwd128Impl,
-    ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>()
-        .Arg<F32>().Arg<S32>().Arg<F16Arg>().Arg<F16Arg>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>()
-        .Ret<F32>().Ret<F32>().Ret<F32>().Ret<F32>());
-SO3LR_FFI_HANDLER(FusedHeadsBwd128, post_proj::FusedHeadsBwd128Impl,
-    ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>()
-        .Arg<F32>().Arg<S32>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>()
-        .Arg<F16Arg>().Arg<F16Arg>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>().Ret<F32>());
 SO3LR_FFI_HANDLER(FusedHeadsFwd256, post_proj::FusedHeadsFwd256Impl,
     ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>()
         .Arg<F32>().Arg<S32>().Arg<F16Arg>().Arg<F16Arg>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>()
@@ -6599,6 +6623,7 @@ SO3LR_FFI_HANDLER(FusedHeadsBwd256, post_proj::FusedHeadsBwd256Impl,
         .Arg<F32>().Arg<S32>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>()
         .Arg<F16Arg>().Arg<F16Arg>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>()
         .Ret<F32>().Attr<int64_t>("do_disp"));
+#endif
 
 SO3LR_FFI_HANDLER(FusedProjectFwdTF32X3_F32, post_proj::FusedProjectFwdF32Impl<true>,
     ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>().Arg<F32>().Arg<F32>()

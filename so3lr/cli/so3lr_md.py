@@ -29,6 +29,8 @@ import numpy as np
 from ase.io import read
 import jax
 import jax.numpy as jnp
+from .compile_cache import write_whole_entries
+write_whole_entries()       # before jax_md, which compiles programs when it is imported
 import jax_md
 from jax_md import units, partition
 from jax_md.space import DisplacementOrMetricFn, raw_transform
