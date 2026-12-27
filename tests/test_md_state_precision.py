@@ -108,7 +108,8 @@ def _precisions(fn, *args, setting=None):
 @pytest.mark.parametrize('kspace', [None, 'ewald', 'pme', 'p3m'])
 def test_jax_md_potential_runs_in_full_float32(kspace):
     """TF32, which JAX's default may be on GPU, put distances in a 3x3 box off by 0.01 A. A jitted
-    energy differentiated from outside traces the derivative rule of jax-md's transform again."""
+    energy differentiated from outside traces the derivative rule of jax-md's transform again, and
+    so does every second derivative (Hessians, elastic constants)."""
     from so3lr import So3lrPotential
     R = jnp.asarray(np.random.default_rng(0).random((6, 3)), jnp.float32)
     neighbor_fn, _, energy_fn = to_jax_md(
@@ -120,33 +121,60 @@ def test_jax_md_potential_runs_in_full_float32(kspace):
 
     def energy(R, strain):
         return energy_fn(R, neighbors.idx, neighbors.idx, box=BOX, perturbation=strain, **grid)
+
+    def along_R(grad):
+        return lambda R, strain: jax.jvp(lambda R: grad(R, strain), (R,), (R,))[1]
     strain = jnp.eye(3, dtype=jnp.float32)
-    for fn in (jax.value_and_grad(energy, (0, 1)), jax.grad(jax.jit(energy), (0, 1))):
+    for fn in (jax.value_and_grad(energy, (0, 1)), jax.grad(jax.jit(energy), (0, 1)),
+               along_R(jax.grad(jax.jit(energy))), along_R(jax.jit(jax.grad(energy))),
+               jax.grad(lambda R, strain: jax.grad(jax.jit(energy), 1)(R, strain)[0, 0], 1)):
         assert _precisions(fn, R, strain) == {'HIGHEST'}
         assert 'DEFAULT' in _precisions(fn, R, strain, setting='default')  # the caller's choice
     assert _precisions(lambda R: neighbors.update(R).idx, R) == {'HIGHEST'}
 
 
+class _Quartic:
+    """A potential of the edges alone."""
+    cutoff = long_range_cutoff = 3.5
+
+    def __call__(self, graph, has_aux=False):
+        return jnp.sum(graph.edges ** 4)
+
+
+QUARTIC_R = jnp.asarray(np.random.default_rng(0).random((8, 3)), jnp.float32)
+QUARTIC_PAIRS = jnp.array([[0, 1, 2, 5], [1, 0, 7, 6]])
+
+
 def test_the_box_may_be_captured_from_outside():
-    """The displacement function's own derivative rule may not break a box traced around to_jax_md."""
-    class Potential:
-        cutoff = long_range_cutoff = 3.5
-
-        def __call__(self, graph, has_aux=False):
-            return jnp.sum(graph.edges ** 4)
-
-    R = jnp.asarray(np.random.default_rng(0).random((8, 3)), jnp.float32)
-    pairs = jnp.array([[0, 1, 2, 5], [1, 0, 7, 6]])
-
+    """to_jax_md inside a function of the box: the derivative through the displacement function."""
     def energy(outer_box, **kwargs):
         displacement = space.periodic_general(outer_box, fractional_coordinates=True)[0]
-        return to_jax_md(Potential(), displacement, outer_box, species=jnp.ones(8, int),
-                         disable_cell_list=True)[2](R, pairs, pairs, **kwargs)
+        return to_jax_md(_Quartic(), displacement, outer_box, species=jnp.ones(8, int),
+                         disable_cell_list=True)[2](QUARTIC_R, QUARTIC_PAIRS, QUARTIC_PAIRS, **kwargs)
     with jax.default_matmul_precision(None):
         captured = jax.grad(energy)(BOX)
         passed = jax.grad(lambda box: energy(BOX, box=box))(BOX)
     assert np.abs(passed).max() > 0
     np.testing.assert_allclose(captured, passed, rtol=1e-5)
+
+
+def test_the_displacement_function_may_have_a_custom_vjp():
+    """A user's own displacement function with a derivative rule for reverse mode only."""
+    side = 10.0
+
+    @jax.custom_vjp
+    def nearest(d):
+        return d - side * jnp.round(d / side)
+    nearest.defvjp(lambda d: (nearest(d), None), lambda _, g: (g,))
+
+    def forces(displacement):
+        energy_fn = to_jax_md(_Quartic(), displacement, side, species=jnp.ones(8, int), disable_cell_list=True,
+                              fractional_coordinates=False)[2]
+        with jax.default_matmul_precision(None):
+            return jax.grad(energy_fn)(QUARTIC_R * side, QUARTIC_PAIRS, QUARTIC_PAIRS)
+    own = forces(lambda a, b, **kwargs: nearest(a - b))
+    assert np.abs(own).max() > 0
+    np.testing.assert_allclose(own, forces(space.periodic(side)[0]), rtol=1e-5)
 
 
 def test_so3lr_runs_in_full_float32():

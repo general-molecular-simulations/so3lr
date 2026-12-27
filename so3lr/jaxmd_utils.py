@@ -7,11 +7,16 @@ from jax_md.space import DisplacementOrMetricFn, Box, transform
 import numpy as np
 
 from so3lr.graph import Graph
+from so3lr.mlff.calculators.potential import cast_float_params, full_float32
 from so3lr.mlff.utils.kspace_utils import (
     _net_force_dtype,
     net_force_weights,
     remove_net_force_array,
 )
+
+# JAX traces the derivative rule of jax-md's transform where a derivative is taken: outside energy_fn,
+# and its precision, in grad(jit(energy_fn)) and in a Hessian. So the rule sets the precision itself.
+transform.defjvp(full_float32(transform.jvp))
 
 # Per-overflow neighbour-list headroom (extra_capacity), added at each reallocation in a
 # row and reset once a step runs (so3lr md and So3lrEngine).
@@ -85,31 +90,6 @@ def without_net_force(R, masses=None, *, weights=None):
     return _without_net_force_weighted(R, weights)
 
 
-@partial(jax.custom_jvp, nondiff_argnums=(0,))
-def _call_geometry(fn, *args):
-    return fn(*args)
-
-
-@_call_geometry.defjvp
-def _call_geometry_jvp(fn, primals, tangents):
-    with jax.default_matmul_precision('highest'):
-        return jax.jvp(fn, primals, tangents)
-
-
-def _full_float32_geometry(fn):
-    """potential.full_float32 for a function that calls jax-md's space.transform, and for its
-    derivative: JAX traces transform's own rule where the derivative is taken, outside fn in
-    grad(jit(energy_fn)), so fn gets a rule that sets the precision itself."""
-    def wrapped(*args, **kwargs):
-        if jax.config.jax_default_matmul_precision is not None:  # the caller's choice
-            return fn(*args, **kwargs)
-        with jax.default_matmul_precision('highest'):
-            # what fn captures (a traced box) has to be an argument of a custom_jvp function
-            traced, captured = jax.closure_convert(partial(fn, **kwargs), *args)
-        return _call_geometry(traced, *args, *captured)
-    return wrapped
-
-
 def neighbor_list_featurizer(
         displacement_fn,
         species,
@@ -131,9 +111,8 @@ def neighbor_list_featurizer(
             the model. ``None`` leaves the graph in ``R.dtype`` (PotentialSparse
             casts it to its own dtype).
     """
-    from so3lr.mlff.calculators.potential import cast_float_params, full_float32
-    displacement_fn = _full_float32_geometry(displacement_fn)
-    to_real = _full_float32_geometry(transform)
+    displacement_fn = full_float32(displacement_fn)
+    to_real = full_float32(transform)
 
     def featurize(R, neighbor, neighbor_lr, **kwargs):
         idx_i = neighbor[0]  # shape: P
@@ -255,7 +234,6 @@ def to_jax_md(
     Matrix products run in full float32, as in so3lr's MD, unless the caller has set
     ``jax_default_matmul_precision`` ('tensorfloat32' is faster on GPU, and rounds distances).
     """
-    from so3lr.mlff.calculators.potential import cast_float_params, full_float32
 
     # Handle vacuum systems (box_size=None) by using a large effective box
     # JAX-MD doesn't accept None for box_size, so we use a very large value
