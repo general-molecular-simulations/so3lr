@@ -99,6 +99,48 @@ def normalize_npt_coupling(npt_coupling: str) -> str:
     return coupling
 
 
+CONSTRAINT_MODES = ('none', 'h_bonds', 'water', 'h_bonds_water')
+NPT_BAROSTATS = ('auto', 'mtk', 'mc')
+MC_ENERGY_KERNELS = ('strict', 'md')
+
+
+def normalize_constraints(value) -> str:
+    """The constraints setting as one of CONSTRAINT_MODES: none (unset, false), h_bonds (every
+    X-H bond length), water (rigid waters) or h_bonds_water (both). Flash MD only."""
+    if value is None or value is False:
+        return 'none'
+    mode = str(value).strip().lower().replace('-', '_').replace('+', '_')
+    mode = {'hbonds': 'h_bonds', 'rigid_water': 'water', 'off': 'none'}.get(mode, mode)
+    if mode not in CONSTRAINT_MODES:
+        raise ValueError(f"constraints must be one of {', '.join(CONSTRAINT_MODES)} (received {value!r})")
+    return mode
+
+
+def normalize_npt_barostat(settings) -> str:
+    """The NPT barostat of settings: 'mtk' (jax-md's Nose-Hoover MTK, the default without
+    constraints) or 'mc' (flash's Monte Carlo barostat, the only one with constraints)."""
+    kind = str(settings.get('npt_barostat') or 'auto').strip().lower()
+    if kind not in NPT_BAROSTATS:
+        raise ValueError(f"npt_barostat must be one of {', '.join(NPT_BAROSTATS)} (received {kind!r})")
+    constrained = normalize_constraints(settings.get('constraints')) != 'none'
+    if kind == 'auto':
+        return 'mc' if constrained else 'mtk'
+    if kind == 'mtk' and constrained:
+        raise ValueError("npt_barostat mtk does not take constraints (its box scaling would break them and its "
+                         "pressure lacks the constraint virial): npt_barostat mc (or auto)")
+    return kind
+
+
+def normalize_mc_energy_kernels(value) -> str:
+    """mc_energy_kernels as one of MC_ENERGY_KERNELS: strict (unset: the Monte Carlo barostat's
+    volume moves compare energies from strict flash kernels, whatever kernels the MD steps run)
+    or md (the MD steps' kernels)."""
+    kind = 'strict' if value is None else str(value).strip().lower()
+    if kind not in MC_ENERGY_KERNELS:
+        raise ValueError(f"mc_energy_kernels must be one of {', '.join(MC_ENERGY_KERNELS)} (received {value!r})")
+    return kind
+
+
 HYDROGEN_MASS_SCOPES = ('all', 'solute')
 # hydrogen_mass below this (amu) is refused: lighter H would only shorten the stable timestep
 MIN_HYDROGEN_MASS = 1.0
@@ -220,9 +262,14 @@ def normalize_respa_lr(value) -> int:
 
 
 def flash_only_md(settings):
-    """What of the MD settings only the flash engine runs (Verlet neighbor-list skin or
-    r-RESPA long-range splitting), or None: the neighbour-list engine refuses them rather
-    than run without."""
+    """What of the MD settings only the flash engine runs (constraints, the Monte Carlo
+    barostat, Verlet neighbor-list skin, or r-RESPA long-range splitting), or None: the
+    neighbour-list engine refuses them rather than run without."""
+    mode = normalize_constraints(settings.get('constraints'))
+    if mode != 'none':
+        return f"constraints {mode}"
+    if str(settings.get('ensemble')) == 'npt' and normalize_npt_barostat(settings) == 'mc':
+        return "npt_barostat mc"
     respa = normalize_respa_lr(settings.get('respa_lr'))
     if respa > 1:
         return f"respa_lr {respa}"
@@ -248,6 +295,8 @@ def validate_md_counts(settings) -> None:
         raise ValueError("hydrogen_mass (hydrogen mass repartitioning) is not supported with enhanced "
                          "sampling (do_enhanced_sampling) yet")
     normalize_hydrogen_mass_scope(settings.get('hydrogen_mass_scope'))
+    normalize_constraints(settings.get('constraints'))
+    normalize_mc_energy_kernels(settings.get('mc_energy_kernels'))
     normalize_verlet_skin(settings.get('verlet_skin'))
     respa = normalize_respa_lr(settings.get('respa_lr'))
     md_steps = settings.get('md_steps')

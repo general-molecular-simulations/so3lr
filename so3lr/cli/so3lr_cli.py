@@ -21,9 +21,10 @@ from .. import __version__
 from ..finetuning_strategies import FINETUNING_STRATEGY_NAMES, REMOVED_FINETUNING_STRATEGIES
 from ..md_observables import MD_OBSERVABLES
 from ..md_settings_validation import (
-    DEFAULT_PRECISION, DEFAULT_PRESSURE, HYDROGEN_MASS_SCOPES, MIN_HYDROGEN_MASS, PRECISIONS,
-    load_settings_yaml, normalize_hydrogen_mass_scope, normalize_respa_lr,
-    normalize_verlet_skin, resolve_ensemble, validate_md_counts)
+    CONSTRAINT_MODES, DEFAULT_PRECISION, DEFAULT_PRESSURE, HYDROGEN_MASS_SCOPES, MC_ENERGY_KERNELS,
+    MIN_HYDROGEN_MASS, NPT_BAROSTATS, PRECISIONS, load_settings_yaml, normalize_constraints,
+    normalize_hydrogen_mass_scope, normalize_mc_energy_kernels, normalize_npt_barostat,
+    normalize_respa_lr, normalize_verlet_skin, resolve_ensemble, validate_md_counts)
 from ..flash.check import ENGINES, FLASH_MODES, KERNELS, prepare_cpu_engine, reserve_gpu
 # Import-cheap (standard library only); the --model help is built from it so the
 # listed names and the default cannot go stale when a release lands.
@@ -400,6 +401,13 @@ def common_md_options(f: Callable) -> Callable:
                           'The names zbl_repulsion (legacy so3lr) and nlh_repulsion '
                           '(so3lr-tauri-s/m/l) are the same quantity under the two '
                           'model generations\' output keys. [default: none]')(f)
+    f = click.option('--constraints', 'constraints', default='none',
+                     type=click.Choice(list(CONSTRAINT_MODES)),
+                     help='Holonomic constraints (flash engine; SETTLE + RATTLE): h_bonds (every bond to '
+                          'hydrogen at SO3LR\'s thermal-average length), water (rigid waters via analytical '
+                          'SETTLE), h_bonds_water (both), for a 2-2.5 fs timestep (3-3.5 fs with '
+                          '--hydrogen-mass). Temperature counts 3N - constraints - 3 DOF; NPT runs the '
+                          'Monte Carlo barostat. X-H constraints prevent proton transfer. [default: none]')(f)
     f = click.option('--verlet-skin', 'verlet_skin', default=None, type=click.FloatRange(min=0.0),
                      help='Exact Verlet neighbor-list skin in Å (flash CUDA kernels, single GPU; e.g. 0.8): '
                           'caches sorted short-range skin lists and rebuilds automatically on displacement or '
@@ -432,6 +440,16 @@ def barostat_options(f: Callable) -> Callable:
                      help=f'Simulation pressure in bar. [default: {DEFAULT_PRESSURE}]')(f)
     f = click.option('--nhc-baro', default=DEFAULT_NHC_BARO, type=float,
                      help=f'Barostat damping factor (tau = dt * nhc_baro). [default: {DEFAULT_NHC_BARO}]')(f)
+    f = click.option('--npt-barostat', 'npt_barostat', default='auto', type=click.Choice(list(NPT_BAROSTATS)),
+                     help='mtk: Nose-Hoover (MTK) barostat; mc: Monte Carlo volume moves scaling molecule '
+                          'centres (flash engine; the only one with --constraints); auto: mc with '
+                          'constraints, else mtk. [default: auto]')(f)
+    f = click.option('--mc-barostat-interval', 'mc_barostat_interval', default=None, type=click.IntRange(min=1),
+                     help='Steps between Monte Carlo volume moves (npt_barostat mc). [default: 25]')(f)
+    f = click.option('--mc-energy-kernels', 'mc_energy_kernels', default=None, type=click.Choice(list(MC_ENERGY_KERNELS)),
+                     help='Kernels of the energies the Monte Carlo volume moves compare: strict (a second, '
+                          'strict-kernel engine where the MD steps run fast kernels) or md (the MD steps\' '
+                          'kernels). [default: strict]')(f)
     return f
 
 
@@ -730,6 +748,8 @@ KNOWN_YAML_KEYS_EXTRA: set = {
     # flash engine
     'engine', 'flash_mode', 'flash_mixed', 'flash_devices', 'flash_kernels',
     'verlet_skin', 'respa_lr',
+    # holonomic constraints and the Monte Carlo barostat (flash engine; so3lr/flash/constraints.py)
+    'constraints', 'npt_barostat', 'mc_barostat_interval', 'mc_energy_kernels',
     # retired: a value raises with what replaced it (md_settings_validation.resolve_precision)
     'md_precision',
     # Eval keys (allowed in the same YAML even though `so3lr eval` does not use
@@ -1317,7 +1337,15 @@ def log_simulation_settings(s: Dict[str, Any], long_range_note: str = '') -> Non
         logger.info(f"Nose-Hoover steps:         {s.get('nhc_steps', DEFAULT_NHC_INTEGRATION_STEPS)}")
         logger.info(f"Nose-Hoover Tdamp:         {s.get('nhc_thermo', DEFAULT_NHC_THERMO) * dt_fs:.4g} fs")
     if ensemble == 'npt':
-        logger.info(f"Nose-Hoover Pdamp:         {s.get('nhc_baro', DEFAULT_NHC_BARO) * dt_fs:.4g} fs")
+        _baro = normalize_npt_barostat(s)
+        if _baro == 'mc':
+            logger.info(f"Barostat:                  Monte Carlo, a volume move every "
+                        f"{s.get('mc_barostat_interval') or 25} steps (energies on "
+                        f"{normalize_mc_energy_kernels(s.get('mc_energy_kernels'))} kernels)")
+        else:
+            logger.info(f"Nose-Hoover Pdamp:         {s.get('nhc_baro', DEFAULT_NHC_BARO) * dt_fs:.4g} fs")
+    if normalize_constraints(s.get('constraints')) != 'none':
+        logger.info(f"Constraints:               {normalize_constraints(s.get('constraints'))}")
     if ensemble == 'nvt-langevin':
         logger.info(f"Center of Mass Motion Removal: {s.get('langevin_removecmmotion', DEFAULT_LANGEVIN_REMOVECMMOTION)}")
         _gamma = 1.0 / (dt_ps * s.get('langevin_thermo', DEFAULT_LANGEVIN_THERMO))
@@ -1408,6 +1436,11 @@ def run_md_simulation(
     # Langevin thermostat (NVT-Langevin)
     langevin_removecmmotion: Optional[bool] = None,
     langevin_thermo: Optional[float] = None,
+    # holonomic constraints and the Monte Carlo barostat (flash engine)
+    constraints: str = 'none',
+    npt_barostat: str = 'auto',
+    mc_barostat_interval: Optional[int] = None,
+    mc_energy_kernels: Optional[str] = None,
     # K-space electrostatics
     kspace_electrostatics: Optional[str] = 'auto',
     kspace_smearing: float = DEFAULT_KSPACE_SMEARING,
@@ -1526,6 +1559,15 @@ def run_md_simulation(
     if ensemble == 'npt':
         settings['md_P'] = pressure
         settings['nhc_baro'] = nhc_baro
+        if npt_barostat not in (None, 'auto'):
+            settings['npt_barostat'] = npt_barostat
+        if mc_barostat_interval is not None:
+            settings['mc_barostat_interval'] = mc_barostat_interval
+        if mc_energy_kernels is not None:
+            settings['mc_energy_kernels'] = mc_energy_kernels
+
+    if constraints not in (None, 'none'):
+        settings['constraints'] = constraints
 
     if ensemble == 'nvt-langevin':
         settings['langevin_removecmmotion'] = langevin_removecmmotion
