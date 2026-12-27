@@ -166,7 +166,7 @@ def test_auto_selects_exact_when_glp_would_be_wrong():
     assert needs_exact(_supercell(small).get_cell(), 4.5, LR)           # non-orthogonal
     assert not needs_exact(np.diag([15.0, 15.0, 15.0]), 4.5, LR)        # MIC, no cell list
     assert not needs_exact(np.diag([20.0, 20.0, 20.0]), 4.5, LR)        # cell list, >=3 bins
-    assert needs_exact(np.diag([14.0, 14.0, 40.0]), 4.5, LR)            # glp cell list, <3 bins
+    assert not needs_exact(np.diag([14.0, 14.0, 40.0]), 4.5, LR)        # MIC, too narrow for a cell list
     assert not needs_exact(np.diag([15.0, 15.0, 15.0]), 4.5, None)      # local model
     noisy = np.diag([15.0, 15.0, 15.0]); noisy[0, 1] = 1e-7
     assert not needs_exact(noisy, 4.5, LR)                              # CIF round-off

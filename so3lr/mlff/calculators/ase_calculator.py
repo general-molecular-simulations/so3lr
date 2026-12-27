@@ -16,12 +16,16 @@ from so3lr.mlff.calculators.potential import PotentialSparse
 from so3lr.md_settings_validation import (
     available_precision, canonical_precision, model_precision, state_precision)
 from so3lr.mlff.nn.observable.dispersion_ref_data import check_atomic_numbers_supported
-from so3lr.pbc import is_fully_periodic, lattice_rows
+from so3lr.mlff.utils.kspace_utils import setup_kspace_grid
+from so3lr.mlff.utils.param_utils import MAX_NUM_THEORY_LEVELS
+from so3lr.pbc import cell_heights, is_fully_periodic, lattice_rows
 from so3lr.structure_info import info_changes, recorded_charge_and_unpaired, spin_key_note
 
+import glp.neighborlist
 from glp.calculators.utils import get_strain, strain_system
-from glp import System, atoms_to_system
+from glp import System
 from glp.graph import system_to_graph
+from glp.neighborlist import cast, cell_dimensions, inv33, quadratic_neighbor_list
 
 SpatialPartitioning = namedtuple(
     "SpatialPartitioning",
@@ -213,8 +217,8 @@ class AseCalculatorSparse(Calculator):
         ASE calculator given a StackNet and parameters.
 
         neighbor_backend:
-            'glp'   glp's minimum-image neighbour list. Exact only for orthorhombic
-                    cells whose heights all exceed 2 * (lr_cutoff + skin).
+            'glp'   glp's minimum-image neighbour list, for cells whose heights are all
+                    at least 2 * (lr_cutoff + skin); in others it raises.
             'exact' explicit periodic images (matscipy/ASE ``neighbor_list('ijS')``),
                     exact for any cell size and shape, rebuilt every call.
             'auto'  (default) 'exact' whenever the minimum image would be wrong
@@ -416,6 +420,7 @@ class AseCalculatorSparse(Calculator):
         self.kspace_smearing = kspace_smearing
         self.kspace_spacing = kspace_spacing
         self._kspace_reported_source = None
+        self._k_grid_key, self._k_args = None, {}
         self._spin_key_note = ''
 
         if self.kspace_electrostatics is not None:
@@ -459,25 +464,19 @@ class AseCalculatorSparse(Calculator):
         if note and self._spin_key_note != note:
             logger.info(note)
             self._spin_key_note = note
-        if 'charge' in atoms.info and charge is None:
-            glp_atoms = atoms.copy()
-            glp_atoms.info.pop('charge', None)
-            system = atoms_to_system(glp_atoms, dtype=self.dtype)
-        else:
-            system = atoms_to_system(atoms, dtype=self.dtype)
-        system = system._replace(
-            total_charge=jnp.array([total_charge], dtype=self.dtype),
-            num_unpaired_electrons=jnp.array([num_unpaired], dtype=self.dtype),
+        # NumPy leaves with the dtypes of glp's atoms_to_system: made with eager jnp calls, they
+        # took several times as long as the model.
+        # No cell for a pbc=False molecule that carries a bounding box: glp would
+        # minimum-image its edges.
+        cell = np.array(atoms.get_cell(), dtype=self.dtype).T if pbc_periodic else None
+        system = System(
+            R=atoms.get_positions().astype(self.dtype), Z=atoms.get_atomic_numbers().astype(np.int16), cell=cell,
+            total_charge=np.array([total_charge], dtype=self.dtype),
+            num_unpaired_electrons=np.array([num_unpaired], dtype=self.dtype),
+            k_grid=atoms.info.get('k_grid'), k_smearing=atoms.info.get('k_smearing'),
+            # The level-of-theory head to predict with.
+            theory_mask=np.eye(MAX_NUM_THEORY_LEVELS, dtype=self.dtype)[[self.head_index]],
         )
-
-        # Select the inference level-of-theory head. glp's atoms_to_system seeds
-        # theory_mask with a default head that is not necessarily the production
-        # head; pin it explicitly so multi-head models predict the right level.
-        if getattr(system, 'theory_mask', None) is not None:
-            num_theory_levels = system.theory_mask.shape[-1]
-            system = system._replace(
-                theory_mask=jnp.eye(num_theory_levels, dtype=self.dtype)[self.head_index].reshape(1, -1)
-            )
 
         has_atoms_k_grid = 'k_grid' in atoms.info
         has_atoms_k_smearing = 'k_smearing' in atoms.info
@@ -511,37 +510,24 @@ class AseCalculatorSparse(Calculator):
                 kspace_source = 'kwargs.generated'
                 kspace_message = (f'Generating {self.kspace_electrostatics.upper()} k-space '
                                   'grid from ASE calculator kwargs.')
-                import jaxpme
-                k_smearing = jnp.array([self.kspace_smearing], dtype=self.dtype)
-                k_spacing = jnp.array([self.kspace_spacing])
-                # jaxpme takes the lattice vectors as rows, as ASE stores them.
-                cell = jnp.array(np.array(atoms.get_cell()), dtype=self.dtype)
-                if self.kspace_electrostatics == 'ewald':
-                    k_grid = jaxpme.kspace.get_kgrid_ewald(cell, lr_wavelength=k_spacing)
-                else:
-                    k_grid = jaxpme.kspace.get_kgrid_mesh(cell, mesh_spacing=k_spacing)
-                system = system._replace(k_grid=k_grid, k_smearing=k_smearing)
+                system = system._replace(**self._k_grid(cell))
 
         if kspace_source is not None and self._kspace_reported_source != kspace_source:
             logger.info(kspace_message)
             self._kspace_reported_source = kspace_source
 
-        if pbc_periodic:
-            cell = jnp.array(np.array(atoms.get_cell()), dtype=self.dtype).T  # (3, 3)
-            system = system._replace(cell=cell)
-        else:
-            cell = None
-            # glp keeps any nonzero atoms.cell and would minimum-image the
-            # edges of a pbc=False molecule that carries a bounding box.
-            system = system._replace(cell=None)
-
         with jax.default_matmul_precision(self.matmul_precision):
             if pbc_periodic and self._use_exact(atoms):
                 neighbors = self._exact_neighbors(atoms)
             else:
-                neighbors = self._glp_neighbors(system, cell)
+                try:
+                    neighbors = self._glp_neighbors(
+                        system, allow_exact_fallback=pbc_periodic and self.neighbor_backend == 'auto')
+                except _NeedsExact:
+                    self._report_large_box(len(atoms))
+                    neighbors = self._exact_neighbors(atoms)
 
-            output = self.calculate_fn(system, neighbors)
+            output = jax.device_get(self.calculate_fn(system, neighbors))
 
         def _to_numpy(x):
             arr = np.array(x, self.dtype)
@@ -550,29 +536,54 @@ class AseCalculatorSparse(Calculator):
         if self.results.get('energy') is not None:
             self.results['free_energy'] = self.results['energy']
 
+    def _k_grid(self, cell):
+        """The k-space grid and smearing for this cell, set up again only when the cell or a setting changes."""
+        settings = self.kspace_electrostatics, self.kspace_smearing, self.kspace_spacing
+        key = cell.tobytes(), settings
+        if key != self._k_grid_key:
+            k_grid, k_smearing = setup_kspace_grid(*settings, cell.T, k_grid=self._k_args.get('k_grid'),
+                                                   dtype=self.dtype)
+            self._k_grid_key, self._k_args = key, dict(k_grid=k_grid, k_smearing=k_smearing)
+        return self._k_args
 
-    def _glp_neighbors(self, system, cell):
+    def _glp_neighbors(self, system, allow_exact_fallback=False):
         """glp's minimum-image neighbour list, (re)allocated when it is incomplete, the
         atom count changes, or the structure goes between free space and a box (glp's
         update keeps the periodicity of the allocation: a list allocated without a cell
         takes no periodic images). glp's update looks at the atoms' movement alone, so a new
         cell around unmoved atoms has to force it."""
-        n_atoms = int(system.R.shape[0])
+        R, cell, n_atoms = system.R, system.cell, len(system.R)
+        # glp itself looks at the diagonal of the cell, which in a skewed one exceeds the heights.
+        # The margin is for rounding: a box of exactly two cutoffs is wide enough.
+        needed = 2 * (max(self.cutoff, self.lr_cutoff) + self.skin)
+        if cell is not None and cell_heights(cell.T).min() < needed - 1e-4:
+            raise RuntimeError(f"The cell is too narrow for glp's neighbour list, which needs heights of at least "
+                               f"{needed:g} A. Use neighbor_backend='exact'.")
         if (
             self.spatial_partitioning is not None
             and (self._glp_cell is None) == (cell is None)
             and self._glp_natoms == n_atoms
+            and (cell is None or self.neighbors.cell_list is None or exact_neighbors.is_orthorhombic(cell))
         ):
             cell_changed = cell is not None and not np.array_equal(cell, self._glp_cell)
             neighbors = self.spatial_partitioning.update_fn(
-                system.R, self.neighbors, new_cell=cell, force_update=cell_changed)
+                R, self.neighbors, new_cell=cell, force_update=cell_changed)
             # On update glp folds an over-full or too-small cell list into overflow.
             if not neighbors.overflow:
                 self.neighbors, self._glp_cell = neighbors, cell
                 return neighbors
             logger.info('Re-allocating neighbours.')
+        if (
+            allow_exact_fallback
+            and cell is not None
+            and n_atoms > ALL_PAIRS_ATOMS
+            and not cell_list_is_better(
+                jnp.asarray(R), cell, self.cutoff, self.lr_cutoff, self.skin, self.buffer_size_multiplier)
+        ):
+            self.neighbors = self.spatial_partitioning = None
+            raise _NeedsExact
         neighbors, spatial_partitioning = neighbor_list(
-            positions=system.R,
+            positions=jnp.asarray(R),
             cell=cell,
             cutoff=self.cutoff,
             skin=self.skin,
@@ -602,20 +613,34 @@ class AseCalculatorSparse(Calculator):
                 'defined in vacuum; a periodic system needs a finite lr_cutoff.')
         return self.lr_cutoff
 
+    def _report_large_box(self, n_atoms):
+        if not self._large_box_reported:
+            logger.info("%d atoms in a box glp's cell list does not fit: using the exact neighbour list, "
+                        "which is rebuilt on the CPU every call (about a second for 10,000 atoms).", n_atoms)
+            self._large_box_reported = True
+
     def _use_exact(self, atoms):
         """Whether a fully periodic structure needs explicit periodic images."""
         if self.neighbor_backend != 'auto':
             return self.neighbor_backend == 'exact'
-        cell = np.array(atoms.get_cell())
-        if exact_neighbors.needs_exact(cell, self.cutoff, self._long_range_cutoff(), self.skin):
+        raw_cell = np.array(atoms.get_cell())
+        if exact_neighbors.needs_exact(raw_cell, self.cutoff, self._long_range_cutoff(), self.skin):
             return True
-        if len(atoms) <= ALL_PAIRS_ATOMS or cell_list_is_complete(
-                jnp.asarray(cell, self.dtype), self.cutoff, self.lr_cutoff, self.skin):
+        if len(atoms) <= ALL_PAIRS_ATOMS:
             return False
-        if not self._large_box_reported:
-            logger.info("%d atoms in a box glp's cell list gets wrong: using the exact neighbour list, "
-                        "which is rebuilt on the CPU every call (about a second for 10,000 atoms).", len(atoms))
-            self._large_box_reported = True
+        dtype = getattr(self, 'dtype', np.float32)
+        cell = raw_cell.astype(dtype).T
+        if (
+            self.neighbors is not None
+            and self.neighbors.cell_list is not None
+            and getattr(self, '_glp_natoms', None) == len(atoms)
+            and cell_list_is_complete(cell, self.cutoff, self.lr_cutoff, self.skin)
+        ):
+            return False
+        if cell_list_is_better(
+                atoms.positions.astype(dtype), cell, self.cutoff, self.lr_cutoff, self.skin, self.buffer_size_multiplier):
+            return False
+        self._report_large_box(len(atoms))
         return True
 
     def _exact_neighbors(self, atoms):
@@ -650,6 +675,10 @@ def _system_to_graph(system, neighbors):
         theory_mask=system.theory_mask)
 
 
+class _NeedsExact(Exception):
+    """glp's cell list overflowed into a configuration beyond int32 above ALL_PAIRS_ATOMS."""
+
+
 # Above this many atoms 'auto' takes the exact list rather than let glp compare all pairs: that needs
 # about 90 bytes per pair of atoms, 9 GB here, as much as so3lr-tauri-m itself, and grows as N^2.
 ALL_PAIRS_ATOMS = 10_000
@@ -657,15 +686,51 @@ ALL_PAIRS_ATOMS = 10_000
 MAX_ALL_PAIRS_ATOMS = 46_340
 
 
+def _cell_numbers(cells_per_side):
+    """Multipliers that number glp's cells z-fastest, the order in which it reads them back. Its own
+    are x-fastest, which loses pairs unless x and z hold equally many cells."""
+    _, n_y, n_z = cells_per_side
+    return jnp.array([n_y * n_z, n_z, 1], dtype=jnp.int32)
+
+
+def _cell_capacity(positions, cell, cell_size, buffer_size_multiplier):
+    """Room in each of glp's cells: for the atoms of the fullest, binned as glp does, and a margin.
+    glp's own estimate counts them in other cells: rounding can leave it one fewer along an axis,
+    which splits a cluster in the middle of the box and gives too little room, or elsewhere more
+    than twice too much. It also miscounts atoms from other images."""
+    cells_per_side = jnp.rint(jnp.diag(cell) / jnp.diag(cell_size)).astype(jnp.int32)
+    cells = jnp.floor(jnp.dot(positions, inv33(cell_size).T)).astype(jnp.int32) % cells_per_side
+    atoms_in_cell = np.unique(np.asarray(cells @ _cell_numbers(cells_per_side)), return_counts=True)[1]
+    return jnp.int32(int(atoms_in_cell.max() * buffer_size_multiplier))
+
+
+# To go once the pinned glp numbers its cells and counts their atoms this way.
+glp.neighborlist.compute_hash_constants = _cell_numbers
+glp.neighborlist.estimate_cell_capacity = _cell_capacity
+
+
 def cell_list_is_complete(cell, cutoff, lr_cutoff, skin=0.):
-    """Whether glp's cell list finds every pair in an orthorhombic cell. It numbers its cells
-    x-fastest but reads them back z-fastest, so atoms land in the wrong cells unless x and z hold
-    equally many; with fewer than three along an axis it counts pairs twice. Once the pinned glp
-    numbers its cells z-fastest, the comparison of x and z can go."""
-    from glp.neighborlist import cast, cell_dimensions
-    # The counts as glp makes them: a float64 estimate can differ where a side is a multiple of the cutoff.
-    n_x, n_y, n_z = np.asarray(cell_dimensions(cell, cast(max(cutoff, lr_cutoff)) + cast(skin))[2])
-    return bool(n_x == n_z and min(n_x, n_y, n_z) >= 3)
+    """Whether glp's cell list finds every pair once: in a skewed cell it loses pairs, with fewer
+    than three cells along an axis it counts them twice."""
+    cells_per_side = np.diag(cell) / (max(cutoff, lr_cutoff) + skin)
+    # A little over 3: glp counts in float32, which can put two cells in a side of three cutoffs.
+    return exact_neighbors.is_orthorhombic(cell) and bool(cells_per_side.min() > 3 + 1e-5)
+
+
+def cell_list_is_better(positions, cell, cutoff, lr_cutoff, skin, buffer_size_multiplier):
+    """Whether glp should use its cell list rather than compare all pairs, which cost the same time per
+    pair. The cell list checks 27 cells of ``capacity`` places for every atom, against N, and every
+    place in the box costs about a sixteenth of an atom more, in memory: at even density it is cheaper
+    from about 45 cells. Above ALL_PAIRS_ATOMS it is used wherever it works."""
+    if not cell_list_is_complete(cell, cutoff, lr_cutoff, skin):
+        return False
+    _, cell_size, cells_per_side, _ = cell_dimensions(cell, cast(max(cutoff, lr_cutoff)) + cast(skin))
+    capacity = int(_cell_capacity(positions, cell, cell_size, buffer_size_multiplier))
+    n_atoms, places = len(positions), capacity * np.prod(np.asarray(cells_per_side, float))
+    # Beyond int32 glp's table of neighbours stays empty: every neighbour would silently be atom 0.
+    if 27 * capacity * max(n_atoms + 1, places) >= 2 ** 31:
+        return False
+    return n_atoms > ALL_PAIRS_ATOMS or bool(27 * capacity * (n_atoms + places / 16) < n_atoms ** 2)
 
 
 def neighbor_list(
@@ -691,12 +756,8 @@ def neighbor_list(
     Returns:
 
     """
-    try:
-        from glp.neighborlist import quadratic_neighbor_list
-    except ImportError:
-        raise ImportError('For neighborhood list, please install the glp package from ...')
-
-    use_cell_list = cell is not None and cell_list_is_complete(cell, cutoff, lr_cutoff, skin)
+    use_cell_list = cell is not None and cell_list_is_better(
+        positions, cell, cutoff, lr_cutoff, skin, buffer_size_multiplier)
     if not use_cell_list and len(positions) > MAX_ALL_PAIRS_ATOMS:
         raise ValueError(
             f"glp's neighbour list would compare all pairs of {len(positions)} atoms, more than the "
@@ -710,9 +771,19 @@ def neighbor_list(
         lr_cutoff=lr_cutoff,
         buffer_size_multiplier=buffer_size_multiplier
     )
+    # glp's overflow flag leaves out the long-range pairs: it drops those without room. Two slots more
+    # than it allocates, so that the last but one is taken only when the list is full.
+    n_atoms = len(positions)
     neighbors = allocate(positions)
+    neighbors = neighbors._replace(**{
+        k: jnp.pad(getattr(neighbors, k), (0, 2), constant_values=n_atoms) for k in ('idx_i_lr', 'idx_j_lr')})
+
+    def update_fn(*args, **kwargs):
+        new = update(*args, **kwargs)
+        return new._replace(overflow=new.overflow | (new.idx_i_lr[-2] != n_atoms))
+
     return neighbors, SpatialPartitioning(allocate_fn=allocate,
-                                          update_fn=jax.jit(update),
+                                          update_fn=jax.jit(update_fn),
                                           cutoff=cutoff,
                                           skin=skin,
                                           capacity_multiplier=capacity_multiplier,

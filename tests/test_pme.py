@@ -15,9 +15,7 @@ import numpy.testing as npt
 import pathlib
 import pytest
 import logging
-import sys
 import types
-from collections import namedtuple
 
 from ase import Atoms
 from ase.io import read
@@ -25,7 +23,7 @@ from ase.calculators.calculator import Calculator
 
 from so3lr.mlff.calculators.ase_calculator import AseCalculatorSparse
 from so3lr import So3lrCalculator, So3lrPotential, to_jax_md
-from so3lr.model_registry import resolve_model
+from so3lr.model_registry import DEFAULT_HEAD_INDEX, resolve_model
 
 # Original/legacy SO3LR model, resolved via the registry so the test is
 # decoupled from the on-disk layout (the model now lives under models/so3lr).
@@ -52,13 +50,6 @@ ASE_JAXMD_ENERGY_ATOL = 1e-8
 ASE_JAXMD_FORCES_ATOL = 1e-8
 
 
-DummySystem = namedtuple(
-    'DummySystem',
-    ['R', 'k_grid', 'k_smearing', 'cell', 'total_charge', 'num_unpaired_electrons'],
-    defaults=(None, None, None),
-)
-
-
 def make_stub_ase_calculator():
     calc = object.__new__(AseCalculatorSparse)
     Calculator.__init__(calc)
@@ -80,6 +71,8 @@ def make_stub_ase_calculator():
     calc.kspace_smearing = 4.0
     calc.kspace_spacing = 0.5
     calc._kspace_reported_source = None
+    calc._k_grid_key, calc._k_args = None, {}
+    calc.head_index = DEFAULT_HEAD_INDEX
     calc.supported_atomic_numbers = None
     return calc
 
@@ -399,16 +392,6 @@ class TestASECalculatorKSpaceReporting:
         atoms.info['k_grid'] = np.ones((2, 2, 2))
         atoms.info['k_smearing'] = np.array([4.0])
 
-        dummy_system = DummySystem(
-            R=np.asarray(atoms.get_positions()),
-            k_grid=atoms.info['k_grid'],
-            k_smearing=atoms.info['k_smearing'],
-        )
-        monkeypatch.setattr(
-            'so3lr.mlff.calculators.ase_calculator.atoms_to_system',
-            lambda atoms, dtype: dummy_system,
-        )
-
         dummy_neighbors = types.SimpleNamespace(overflow=False, cell_list=None)
         dummy_partitioning = types.SimpleNamespace(
             update_fn=lambda positions, neighbors, new_cell=None: dummy_neighbors,
@@ -429,16 +412,6 @@ class TestASECalculatorKSpaceReporting:
         atoms.cell = np.eye(3) * 10.0
         atoms.pbc = True
 
-        dummy_system = DummySystem(
-            R=np.asarray(atoms.get_positions()),
-            k_grid=None,
-            k_smearing=None,
-        )
-        monkeypatch.setattr(
-            'so3lr.mlff.calculators.ase_calculator.atoms_to_system',
-            lambda atoms, dtype: dummy_system,
-        )
-
         dummy_neighbors = types.SimpleNamespace(overflow=False, cell_list=None)
         dummy_partitioning = types.SimpleNamespace(
             update_fn=lambda positions, neighbors, new_cell=None: dummy_neighbors,
@@ -447,14 +420,6 @@ class TestASECalculatorKSpaceReporting:
             'so3lr.mlff.calculators.ase_calculator.neighbor_list',
             lambda **kwargs: (dummy_neighbors, dummy_partitioning),
         )
-
-        fake_jaxpme = types.SimpleNamespace(
-            kspace=types.SimpleNamespace(
-                get_kgrid_ewald=lambda cell, lr_wavelength: np.ones((2, 2, 2)),
-                get_kgrid_mesh=lambda cell, mesh_spacing: np.ones((2, 2, 2)),
-            )
-        )
-        monkeypatch.setitem(sys.modules, 'jaxpme', fake_jaxpme)
 
         with caplog.at_level(logging.INFO, logger="SO3LR"):
             calc.calculate(atoms)
@@ -688,8 +653,8 @@ class TestCLIMDPotential:
         settings = _cli_md_settings(kspace_method, smearing, lr_cutoff)
 
         # Record every grid the method's builder makes: first the CLI side's, then
-        # the ASE calculator's (built in calculate(), not stored anywhere). Two
-        # converged but different grids could agree to the energy tolerance.
+        # the ASE calculator's. Two converged but different grids could agree to the
+        # energy tolerance.
         shapes = []
         name = 'get_kgrid_ewald' if kspace_method == 'ewald' else 'get_kgrid_mesh'
         build = getattr(jaxpme.kspace, name)

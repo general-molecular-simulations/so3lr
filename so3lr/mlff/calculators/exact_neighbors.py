@@ -82,20 +82,21 @@ def build(atoms, cutoff: float, lr_cutoff: Optional[float],
     return ExactNeighbors(*_padded(i[sr], j[sr], S[sr], cap, n), *_padded(*lr, cap_lr, n))
 
 
+def is_orthorhombic(cell) -> bool:
+    """Off-diagonals at file/round-off level (e.g. 1e-7 A from a CIF) are not a skewed cell;
+    anything larger is, and glp's cell list bins it wrongly."""
+    cell = np.asarray(cell, float)
+    return np.allclose(cell, np.diag(np.diag(cell)), atol=1e-6)
+
+
 def needs_exact(cell, cutoff: float, lr_cutoff: Optional[float], skin: float = 0.0) -> bool:
     """True when a periodic cell takes the exact list whatever its number of atoms.
 
     glp keeps one image per pair, so it is right only for an orthorhombic cell whose
-    heights all exceed 2 * rc. A cell with heights on both sides of 3 * rc goes here too:
-    glp's cell list would have fewer than three cells along an axis. For the other cells
-    ase_calculator.cell_list_is_complete decides whether glp may use its cell list.
+    heights all exceed 2 * rc. There ase_calculator.neighbor_list decides whether glp uses
+    its cell list or compares all pairs.
     """
-    cell = np.asarray(cell, float)
-    # Off-diagonals at file/round-off level (e.g. 1e-7 A from a CIF) are not a
-    # skewed cell; anything larger is, and glp's cell list bins it wrongly.
-    if not np.allclose(cell, np.diag(np.diag(cell)), atol=1e-6):
+    if not is_orthorhombic(cell):
         return True
     rc = max(cutoff, lr_cutoff or 0.0) + skin
-    h = cell_heights(cell)
-    cell_list_on = bool(np.any(h > 3.0 * rc))
-    return bool(h.min() <= 2.0 * rc or (cell_list_on and h.min() <= 3.0 * rc))
+    return bool(cell_heights(cell).min() <= 2.0 * rc)
