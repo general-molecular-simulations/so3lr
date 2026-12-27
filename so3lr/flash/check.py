@@ -120,6 +120,8 @@ LEGACY_ARCHITECTURE = dict(
     layer_normalization_2=True, use_final_bias_bool=True)
 # what so3lr's model builder takes for these when a model does not set them
 UNSET = {"legacy_so3lr_bool": False, "qk_norm": False, "use_rms_norm": False, "use_residual_scalars": False}
+# the free-atom dispersion tables (loader.load_params passes them to the kernels as arrays)
+DISPERSION_REFS = (None, "vv", "ts")
 # (degrees, heads, features) checked against the neighbour-list potential: one head per
 # degree entry, 32 features each (so3lr-tauri-s/m, and so3lr-tauri-l with each degree twice)
 SHAPES = {((1, 2, 3, 4), 4, 128), ((1, 1, 2, 2, 3, 3, 4, 4), 8, 256)}
@@ -420,6 +422,9 @@ def model_problem(model_path):
         if key in arch:
             if value != arch[key]:
                 return f"its kernels are written for {key} = {arch[key]!r} ({spec.dir.name} has {value!r})"
+        elif key == "dispersion_ref":
+            if value not in DISPERSION_REFS:
+                return f"it does not know the table dispersion_ref = {value!r} ({spec.dir.name})"
         elif key not in SIZES:
             return f"it does not know the model hyperparameter {key!r} ({spec.dir.name})"
     missing = [k for k in arch if k not in model and (k not in UNSET or UNSET[k] != arch[k])]

@@ -406,6 +406,9 @@ def test_every_settings_key_classified():
     ("so3lr-tauri-m-2606", ("some_new_hyperparameter", True), "does not know the model hyperparameter"),
     ("so3lr-tauri-m-2606", ("qk_norm", None), "does not set 'qk_norm'"),
     ("so3lr-tauri-m-2606", ("legacy_so3lr_bool", False), None),
+    ("so3lr-tauri-m-2606", ("dispersion_ref", "ts"), None),
+    ("so3lr-tauri-m-2606", ("dispersion_ref", "vv"), None),
+    ("so3lr-tauri-m-2606", ("dispersion_ref", "bogus"), "dispersion_ref"),
     # declined (the first mismatch it names follows the file's key order)
     ("so3lr-tauri-m-2606", ("legacy_so3lr_bool", True), ""),
     ("so3lr", None, None),
