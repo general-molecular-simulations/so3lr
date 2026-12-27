@@ -29,6 +29,8 @@ import numpy as np
 from ase.io import read
 import jax
 import jax.numpy as jnp
+from .compile_cache import write_whole_entries
+write_whole_entries()       # before jax_md, which compiles programs when it is imported
 import jax_md
 from jax_md import units, partition
 from jax_md.space import DisplacementOrMetricFn, raw_transform
@@ -1882,6 +1884,18 @@ def sync_thermostat_to_mobile(
     return state
 
 
+def free_thermostat(state):
+    """A restarted state whose thermostat counts every atom's 3 degrees of freedom: a checkpoint of a
+    run with constraints (flash) or fixed atoms counts fewer, and continued without them the
+    thermostat would hold the temperature too low by that ratio."""
+    chain = getattr(state, 'chain', None) or getattr(state, 'thermostat', None)
+    dof = int(state.position.size)
+    if chain is None or int(chain.degrees_of_freedom) == dof:
+        return state
+    logger.info(f"Thermostat degrees of freedom {int(chain.degrees_of_freedom)} -> {dof}")
+    return sync_thermostat_to_mobile(state, dof)
+
+
 def wrap_energy_fn_with_frozen_atoms(
     energy_fn: Callable,
     mobile_mask: jnp.ndarray,
@@ -2329,6 +2343,8 @@ def perform_md(
     hdf5_store = None
 
     current_cycle = 0
+    was_restart = bool(restart)
+    input_masses = initial_geometry.get_masses()
     # a restarted PySAGES state keeps the momenta its snapshot holds
     com_free_restart = restart_removes_com_motion(
         all_settings, restart_pysages, mobile_mask is not None and bool(jnp.any(mobile_mask == 0)))
@@ -2351,6 +2367,8 @@ def perform_md(
                 validate_npt_restart_coupling(state, box, npt_coupling)
             if com_free_restart:
                 state = remove_restart_com_motion(state)
+            if mobile_mask is None:
+                state = free_thermostat(state)
             position = state.position
         except RestartInNewEnsembleError as e:
             check_pysages_restart_ensemble(e, restart_pysages, ensemble)
@@ -2387,6 +2405,14 @@ def perform_md(
 
         if restart_pysages:
             restart_data_pysages = load_pysages_restart(restart_pysages_load_path, dtype)
+
+    # Hydrogen mass repartitioning (before cylinder restraints, mass-weighted k-space
+    # net-force removal, state initialization, and trajectory writers).
+    from so3lr.hydrogen_mass import set_run_masses, write_hdf5_masses
+    state, initial_geometry = set_run_masses(
+        all_settings, initial_geometry, input_masses, initial_geometry_dict, state if restart else None,
+        np.asarray(positions_to_cartesian(position, box, fractional_coordinates), np.float64),
+        None if cell is None else np.asarray(lattice_rows(box), np.float64), was_restart)
 
     # Baked constants for the cylindrical / funnel restraint, after restart loading so
     # mass weights come from the live checkpoint while a default axis origin stays
@@ -2500,7 +2526,13 @@ def perform_md(
 
         # Log per-element diagnostics
         import numpy as _np
-        from so3lr.mlff.nn.observable.dispersion_ref_data import C6_coef as _C6_ref
+        from so3lr.mlff.nn.observable.dispersion_ref_data import (
+            dispersion_ref_for_config, get_dispersion_ref_tables)
+        from so3lr.model_config import load_model_config
+        from so3lr.model_registry import resolve_model
+        _dispersion_ref = dispersion_ref_for_config(
+            load_model_config(resolve_model(selected_model).dir)['model'])
+        _, _C6_ref = get_dispersion_ref_tables(_dispersion_ref)
         for _z in _np.unique(_np.asarray(_species)):
             _mask = _np.asarray(_species) == _z
             _hr = _np.asarray(_hirshfeld_ratios)[_mask]
@@ -2515,7 +2547,7 @@ def perform_md(
             )
 
         C6_avg, C8_avg, C10_avg = compute_avg_dispersion_coefficients(
-            _species, _hirshfeld_ratios, _c6_ratios
+            _species, _hirshfeld_ratios, _c6_ratios, _dispersion_ref
         )
         logger.info(f'Tail correction coefficients (a.u.): C6_avg={C6_avg:.2f}, C8_avg={C8_avg:.2f}, C10_avg={C10_avg:.2f}')
 
@@ -2859,6 +2891,7 @@ def perform_md(
                 fractional_coordinates and not output_cartesian_positions
             ),
         )
+        write_hdf5_masses(hdf5_store.datapath, initial_geometry, output_atom_indices)
 
     sr_overflow_extra = 0
     lr_overflow_extra = 0
@@ -3669,7 +3702,26 @@ def save_state(
             thermostat_degrees_of_freedom=state.chain.degrees_of_freedom,
         )
 
-    if ensemble.lower() == 'npt':
+    if ensemble.lower() == 'npt' and hasattr(state, 'mc_scale'):
+        # flash's Monte Carlo barostat (so3lr.flash.constraints.MCNPTState): a Nose-Hoover
+        # chain, the box in the state (Cartesian positions), the energy, the move's key,
+        # size and counters, and the step count (MC moves every so many steps)
+        state_dict.update(
+            thermostat_position=state.chain.position,
+            thermostat_momentum=state.chain.momentum,
+            thermostat_mass=state.chain.mass,
+            thermostat_tau=state.chain.tau,
+            thermostat_kinetic_energy=state.chain.kinetic_energy,
+            thermostat_degrees_of_freedom=state.chain.degrees_of_freedom,
+            npt_barostat='mc',
+            energy=state.energy,
+            rng=state.rng,
+            mc_scale=state.mc_scale,
+            mc_window=state.mc_window,
+            mc_total=state.mc_total,
+            md_step=state.step,
+        )
+    elif ensemble.lower() == 'npt':
         is_flex = isinstance(state, jax_md.simulate.NPTNoseHooverFlexState)
         state_dict.update(
             thermostat_position=state.thermostat.position,
@@ -3741,6 +3793,7 @@ def load_state(
     fractional_coordinates: bool = True,
     precision: jnp.dtype = jnp.float32,
     fix_center_of_mass: Optional[bool] = None,
+    npt_barostat: str = 'mtk',
 ) -> Tuple:
     """
 
@@ -3804,6 +3857,15 @@ def load_state(
         raise RestartInNewEnsembleError(
             loaded_state, ensemble, dropped_fields=_dropped,
         )
+    saved_barostat = str(loaded_state.get('npt_barostat', 'mtk'))
+    if ensemble.lower() == 'npt' and saved_barostat != npt_barostat:
+        logger.info(
+            f"Restart was saved with the {saved_barostat} barostat; loading into the "
+            f"{npt_barostat} barostat; the following fields will be re-initialised: {_dropped}."
+        )
+        raise RestartInNewEnsembleError(
+            loaded_state, ensemble, dropped_fields=_dropped,
+        )
 
     if ensemble.lower() == 'nve':
         try:
@@ -3836,6 +3898,38 @@ def load_state(
                     kinetic_energy=loaded_state['thermostat_kinetic_energy'],
                     degrees_of_freedom=int(np.asarray(loaded_state['thermostat_degrees_of_freedom'])),
                 )
+            )
+        except KeyError as _ke:
+            raise RestartSchemaMismatchError(
+                missing_field=str(_ke).strip("'\""),
+                ensemble=ensemble,
+                available_fields=_avail_fields,
+                path=path_to_load,
+            ) from _ke
+
+    elif ensemble.lower() == 'npt' and npt_barostat == 'mc':
+        from so3lr.flash.constraints import MCNPTState
+        try:
+            state = MCNPTState(
+                position=jnp.array(loaded_state['position']),
+                momentum=jnp.array(loaded_state['momentum']),
+                force=jnp.array(loaded_state['force']),
+                mass=jnp.array(loaded_state['mass']),
+                chain=jax_md.simulate.NoseHooverChain(
+                    position=loaded_state['thermostat_position'],
+                    momentum=loaded_state['thermostat_momentum'],
+                    mass=loaded_state['thermostat_mass'],
+                    tau=loaded_state['thermostat_tau'],
+                    kinetic_energy=loaded_state['thermostat_kinetic_energy'],
+                    degrees_of_freedom=int(np.asarray(loaded_state['thermostat_degrees_of_freedom'])),
+                ),
+                box=jnp.array(loaded_state['box']),
+                energy=jnp.array(loaded_state['energy']),
+                rng=jnp.asarray(loaded_state['rng']),
+                mc_scale=jnp.array(loaded_state['mc_scale']),
+                mc_window=jnp.asarray(loaded_state['mc_window'], jnp.int32),
+                mc_total=jnp.asarray(loaded_state['mc_total'], jnp.int32),
+                step=jnp.asarray(loaded_state['md_step'], jnp.int32),
             )
         except KeyError as _ke:
             raise RestartSchemaMismatchError(
@@ -4019,7 +4113,9 @@ def load_state(
                 f"saved_fractional={saved_fractional}, precision={np.dtype(precision).name}")
     logger.info(f"  position shape: {tuple(np.asarray(state.position).shape)}; "
                 f"box: {np.asarray(box).tolist()}")
-    if ensemble.lower() == 'npt':
+    if ensemble.lower() == 'npt' and npt_barostat == 'mc':
+        logger.info(f"  npt_barostat=mc; step {int(np.asarray(state.step))}")
+    elif ensemble.lower() == 'npt':
         logger.info(f"  npt_flex={bool(loaded_state.get('npt_flex', False))}; "
                     f"box_position shape: {tuple(np.asarray(state.box_position).shape)}")
     logger.info(f"  fields present in .npz: {_avail}")

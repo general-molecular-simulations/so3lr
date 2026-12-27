@@ -6,6 +6,12 @@ the slow force is smooth).  Each macrostep of ``n_respa`` substeps of size ``dt`
 evaluates ``n_respa - 1`` fast force calls (via ``lax.fori_loop``, so XLA traces
 the GNN only once) plus one combined force call returning exact physical
 ``E_total`` and ``F_comb = F_fast + n_respa * F_slow`` in a single GNN backward.
+
+References:
+  - r-RESPA: Tuckerman, Berne & Martyna, J. Chem. Phys. 97, 1990 (1992),
+    https://doi.org/10.1063/1.463137
+  - Constrained MTS Langevin (g-BAOAB): Leimkuhler & Matthews, Proc. R. Soc. A 472, 20160138 (2016),
+    https://doi.org/10.1098/rspa.2016.0138
 """
 from contextlib import contextmanager
 
@@ -13,6 +19,9 @@ import jax.numpy as jnp
 import jax_md
 from jax import lax, random
 
+
+# error on |r|^2 - d^2, relative, past which a constrained step counts as failed (positions NaN)
+FAIL_TOLERANCE = 1e-4
 
 _jaxmd_chain = jax_md.simulate.nose_hoover_chain
 
@@ -87,8 +96,9 @@ def _kinetic(P, mass):
     return jax_md.quantity.kinetic_energy(momentum=P, mass=mass)
 
 
-def respa_vv(eval_fast, eval_comb, dt, n_respa, R, P, F_comb, mass, box, carry):
-    """One symplectic r-RESPA-n velocity-Verlet macrostep (``n_respa`` substeps of ``dt``).
+def respa_vv(eval_fast, eval_comb, dt, n_respa, R, P, F_comb, mass, box, carry, *, cons=None):
+    """One symplectic r-RESPA-n velocity-Verlet macrostep (``n_respa`` substeps of ``dt``),
+    with optional SETTLE/RATTLE constraints (``cons`` may be None or have empty ``groups``).
 
     ``eval_fast(R, carry) -> (F_fast, carry')`` evaluates fast forces (no LR/PME).
     ``eval_comb(R, carry) -> (E_total, F_comb, carry')`` evaluates exact physical ``E_total``
@@ -97,37 +107,50 @@ def respa_vv(eval_fast, eval_comb, dt, n_respa, R, P, F_comb, mass, box, carry):
     ``F_comb(R_n)`` ready for the next macrostep.
     Returns ``(R_n, P_n, E_total_n, F_comb_n, carry_n)``.
     """
+    has_cons = cons is not None and bool(cons.groups)
     mass = _mass(mass, R)
+
+    def _drift(R_cur, P_cur):
+        Ru = R_cur + dt * P_cur / mass
+        if not has_cons:
+            return _wrap(Ru, box), P_cur
+        G, err = cons.shake(R_cur, Ru, box)
+        return jnp.where(err <= FAIL_TOLERANCE, _wrap(Ru + G / mass, box), jnp.nan), P_cur + G / dt
+
+    def _proj(R_cur, P_cur):
+        return cons.project_momenta(R_cur, P_cur, mass, box) if has_cons else P_cur
 
     def inner_step(_, loop_st):
         R_c, P_c, F_c, car = loop_st
-        P_c = P_c + 0.5 * dt * F_c
-        R1 = _wrap(R_c + dt * P_c / mass, box)
+        R1, P_c = _drift(R_c, P_c + 0.5 * dt * F_c)
         F1, car = eval_fast(R1, car)
-        return R1, P_c + 0.5 * dt * F1, F1, car
+        P1 = _proj(R1, P_c + 0.5 * dt * F1)
+        return R1, P1, F1, car
 
-    R, P, F_cur, carry = lax.fori_loop(0, n_respa - 1, inner_step, (R, P, F_comb, carry))
-    P = P + 0.5 * dt * F_cur
-    R = _wrap(R + dt * P / mass, box)
+    if n_respa > 1:
+        R, P, F_cur, carry = lax.fori_loop(0, n_respa - 1, inner_step, (R, P, F_comb, carry))
+    else:
+        F_cur = F_comb
+    R, P = _drift(R, P + 0.5 * dt * F_cur)
     E_n, F_comb_n, carry = eval_comb(R, carry)
-    P = P + 0.5 * dt * F_comb_n
+    P = _proj(R, P + 0.5 * dt * F_comb_n)
     return R, P, E_n, F_comb_n, carry
 
 
-def respa_nve(eval_fast, eval_comb, dt, n_respa, box):
+def respa_nve(eval_fast, eval_comb, dt, n_respa, box, *, cons=None):
     """One r-RESPA-n NVE macrostep ``(state, carry) -> (state', E_total, carry')`` on
     ``jax_md.simulate.NVEState`` (``state.force`` holds ``F_comb`` while inside the RESPA loop)."""
     def macro_step(state, carry):
         dt_s = jnp.asarray(dt, state.position.dtype)
         R, P, E1, F_comb1, carry = respa_vv(
             eval_fast, eval_comb, dt_s, n_respa,
-            state.position, state.momentum, state.force, state.mass, box, carry)
+            state.position, state.momentum, state.force, state.mass, box, carry, cons=cons)
         return state.set(position=R, momentum=P, force=F_comb1), E1, carry
     return macro_step
 
 
 def respa_nvt_nose_hoover(eval_fast, eval_comb, dt, n_respa, kT, box,
-                          chain_length=3, chain_steps=2, sy_steps=3, tau=None):
+                          chain_length=3, chain_steps=2, sy_steps=3, tau=None, *, cons=None):
     """One r-RESPA-n NVT Nose-Hoover macrostep ``(state, carry) -> (state', E_total, carry')``
     on ``jax_md.simulate.NVTNoseHooverState``. The Nose-Hoover chain sits outside the macrostep
     with outer step ``n_respa * dt`` and unchanged physical timescale ``tau``."""
@@ -141,16 +164,19 @@ def respa_nvt_nose_hoover(eval_fast, eval_comb, dt, n_respa, kT, box,
         P, c = chain.half_step(state.momentum, c, kT)
         R, P, E1, F_comb1, carry = respa_vv(
             eval_fast, eval_comb, dt_s, n_respa,
-            state.position, P, state.force, state.mass, box, carry)
+            state.position, P, state.force, state.mass, box, carry, cons=cons)
         c = c.set(kinetic_energy=_kinetic(P, state.mass))
         P, c = chain.half_step(P, c, kT)
         return state.set(position=R, momentum=P, force=F_comb1, chain=c), E1, carry
     return macro_step
 
 
-def respa_nvt_langevin(eval_fast, eval_comb, dt, n_respa, kT, box, gamma, remove_com=True):
-    """One r-RESPA-n Langevin (MTS-BAOAB) macrostep
+def respa_nvt_langevin(eval_fast, eval_comb, dt, n_respa, kT, box, gamma, remove_com=True, *,
+                       cons=None):
+    """One r-RESPA-n Langevin (MTS-BAOAB / MTS-g-BAOAB) macrostep
     ``(state, carry) -> (state', E_total, carry')`` on ``jax_md.simulate.NVTLangevinState``."""
+    has_cons = cons is not None and bool(cons.groups)
+
     def macro_step(state, carry):
         dt_s = jnp.asarray(dt, state.position.dtype)
         h = 0.5 * dt_s
@@ -158,27 +184,41 @@ def respa_nvt_langevin(eval_fast, eval_comb, dt, n_respa, kT, box, gamma, remove
         c1 = jnp.exp(-gamma * dt_s)
         c2 = jnp.sqrt(kT * (1.0 - c1 ** 2))
 
+        def _proj(R_cur, P_cur):
+            return cons.project_momenta(R_cur, P_cur, mass, box) if has_cons else P_cur
+
+        def _drift(R_cur, P_cur):
+            Ru = R_cur + h * P_cur / mass
+            if not has_cons:
+                return _wrap(Ru, box), P_cur
+            G, err = cons.shake(R_cur, Ru, box)
+            R1 = jnp.where(err <= FAIL_TOLERANCE, _wrap(Ru + G / mass, box), jnp.nan)
+            return R1, cons.project_momenta(R1, P_cur + G / h, mass, box)
+
         def _half_bao(R_cur, P_cur, F_cur, key):
-            P_cur = P_cur + h * F_cur
-            R_cur = _wrap(R_cur + h * P_cur / mass, box)
+            P_cur = _proj(R_cur, P_cur + h * F_cur)
+            R_cur, P_cur = _drift(R_cur, P_cur)
             key, split = random.split(key)
             P_cur = c1 * P_cur + c2 * jnp.sqrt(mass) * random.normal(split, P_cur.shape, dtype=P_cur.dtype)
             if remove_com:
                 P_cur = _no_com(P_cur, mass)
-            R_cur = _wrap(R_cur + h * P_cur / mass, box)
+            P_cur = _proj(R_cur, P_cur)
+            R_cur, P_cur = _drift(R_cur, P_cur)
             return R_cur, P_cur, key
 
         def inner_step(_, loop_st):
             R_c, P_c, F_c, key, car = loop_st
             R1, P1, key = _half_bao(R_c, P_c, F_c, key)
             F1, car = eval_fast(R1, car)
-            return R1, P1 + h * F1, F1, key, car
+            P1 = _proj(R1, P1 + h * F1)
+            return R1, P1, F1, key, car
 
         R, P, F_cur, rng = state.position, state.momentum, state.force, state.rng
-        R, P, F_cur, rng, carry = lax.fori_loop(
-            0, n_respa - 1, inner_step, (R, P, F_cur, rng, carry))
+        if n_respa > 1:
+            R, P, F_cur, rng, carry = lax.fori_loop(
+                0, n_respa - 1, inner_step, (R, P, F_cur, rng, carry))
         R, P, rng = _half_bao(R, P, F_cur, rng)
         E1, F_comb1, carry = eval_comb(R, carry)
-        P = P + h * F_comb1
+        P = _proj(R, P + h * F_comb1)
         return state.set(position=R, momentum=P, force=F_comb1, rng=rng), E1, carry
     return macro_step

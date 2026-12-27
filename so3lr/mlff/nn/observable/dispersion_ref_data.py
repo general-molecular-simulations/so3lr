@@ -15,10 +15,12 @@ species = [
     'Es', 'Fm', 'Md', 'No'
 ]
 
-# Legacy SO3LR (v1) free-atom reference polarizabilities and C6 coefficients.
-# The original v1 model was calibrated against these values; the new so3lr-tauri-s/m/l
-# models use the refitted ``alphas``/``C6_coef`` defined below. ``mixing_rules``
-# selects between the two via its ``legacy`` flag.
+# Free-atom reference polarizabilities and C6 coefficients, one pair of tables per
+# ``model.dispersion_ref`` (``get_dispersion_ref_tables``):
+# 'ts', here: Tkatchenko-Scheffler, PRX Intelligence 1, 013003 (2026) Eq. (5); the
+#   default of the legacy SO3LR (v1), which was calibrated against them.
+# 'vv', ``alphas``/``C6_coef`` below: VV10 free atoms; the default of every other model
+#   (so3lr-tauri 2602/2606).
 alphas_legacy = np.array(
     [4.5, 1.38, 164.2, 38., 21., 12., 7.4, 5.4, 3.8,
      2.67, 162.7, 71., 60., 37., 25., 19.6, 15., 11.1,
@@ -121,6 +123,37 @@ MAX_Z_NLH = int(NLH_AA.shape[0])                     # 92 (H..U)
 MAX_Z_DISPERSION = int(np.asarray(alphas).shape[0])   # 86 (H..Rn)
 MAX_Z_DISPERSION_LEGACY = int(np.asarray(alphas_legacy).shape[0])  # 102 (H..Fm)
 
+DISPERSION_REF_TABLES = ('vv', 'ts')
+
+
+def resolve_dispersion_ref(dispersion_ref=None, *, legacy: bool = False) -> str:
+    """The free-atom table's name, ``'vv'`` or ``'ts'``. ``None`` is the model
+    generation's own: ``'ts'`` for ``legacy`` (v1 SO3LR), ``'vv'`` otherwise."""
+    if dispersion_ref is None:
+        return 'ts' if legacy else 'vv'
+    if dispersion_ref not in DISPERSION_REF_TABLES:
+        raise ValueError(
+            f"Unknown dispersion_ref {dispersion_ref!r}; "
+            f"expected one of {DISPERSION_REF_TABLES} or None."
+        )
+    return dispersion_ref
+
+
+def dispersion_ref_for_config(model_cfg) -> str:
+    """The free-atom table's name for a model's ``hyperparameters['model']`` section."""
+    return resolve_dispersion_ref(
+        model_cfg.get('dispersion_ref', None),
+        legacy=model_cfg.get('legacy_so3lr_bool', False) is True,
+    )
+
+
+def get_dispersion_ref_tables(dispersion_ref=None, *, legacy: bool = False):
+    """Return ``(alphas_ref, c6_ref)`` free-atom dispersion reference tables."""
+    if resolve_dispersion_ref(dispersion_ref, legacy=legacy) == 'ts':
+        return alphas_legacy, C6_coef_legacy
+    return alphas, C6_coef
+
+
 # v1 SO3LR was trained on biomolecular chemistry only. This is a SET, not a
 # range: Z <= 17 would wrongly admit Ne, Na, Mg, Al and Si.
 SO3LR_V1_ELEMENTS = frozenset({1, 6, 7, 8, 9, 15, 16, 17})  # H C N O F P S Cl
@@ -149,6 +182,7 @@ def supported_atomic_numbers(legacy: bool = False, dispersion: bool = True):
 
 def supported_atomic_numbers_for_config(model_cfg):
     """Element coverage for a model's ``hyperparameters['model']`` section."""
+    dispersion_ref_for_config(model_cfg)  # every loader comes here: raise on an unknown table
     return supported_atomic_numbers(
         legacy=model_cfg.get('legacy_so3lr_bool', False) is True,
         dispersion=model_cfg.get('dispersion_energy_bool', True) is True,

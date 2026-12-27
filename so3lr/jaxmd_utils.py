@@ -7,11 +7,16 @@ from jax_md.space import DisplacementOrMetricFn, Box, transform
 import numpy as np
 
 from so3lr.graph import Graph
+from so3lr.mlff.calculators.potential import cast_float_params, full_float32
 from so3lr.mlff.utils.kspace_utils import (
     _net_force_dtype,
     net_force_weights,
     remove_net_force_array,
 )
+
+# JAX traces the derivative rule of jax-md's transform where a derivative is taken: outside energy_fn,
+# and its precision, in grad(jit(energy_fn)) and in a Hessian. So the rule sets the precision itself.
+transform.defjvp(full_float32(transform.jvp))
 
 # Per-overflow neighbour-list headroom (extra_capacity), added at each reallocation in a
 # row and reset once a step runs (so3lr md and So3lrEngine).
@@ -106,7 +111,8 @@ def neighbor_list_featurizer(
             the model. ``None`` leaves the graph in ``R.dtype`` (PotentialSparse
             casts it to its own dtype).
     """
-    from so3lr.mlff.calculators.potential import cast_float_params
+    displacement_fn = full_float32(displacement_fn)
+    to_real = full_float32(transform)
 
     def featurize(R, neighbor, neighbor_lr, **kwargs):
         idx_i = neighbor[0]  # shape: P
@@ -139,7 +145,7 @@ def neighbor_list_featurizer(
         # Cartesian positions are needed by real-space observables (dipole_vec)
         # too, not only by the k-space solvers.
         if fractional_coordinates and box is not None:
-            positions = transform(box, R)
+            positions = to_real(box, R)
         else:
             positions = R
 
@@ -155,11 +161,11 @@ def neighbor_list_featurizer(
         if 'perturbation' in kwargs:
             pert = kwargs.get('perturbation')
             if positions is not None:
-                positions = transform(pert, positions)
+                positions = to_real(pert, positions)
             if box is not None:
                 # box is columns, so strain acts from the left; isotropic NPT
                 # passes a scalar perturbation.
-                box = pert * box if jnp.ndim(pert) == 0 else pert @ box
+                box = pert * box if jnp.ndim(pert) == 0 else full_float32(jnp.matmul)(pert, box)
 
         d = jax.vmap(partial(displacement_fn, **kwargs))
         dR = d(Ra, Rb)
@@ -224,7 +230,11 @@ def to_jax_md(
     * ``capacity_multiplier=<float>``: a single capacity multiplier is applied to
       both lists and the per-list values are forwarded as ``buffer_size_multiplier``
       (the legacy behaviour of this helper).
+
+    Matrix products run in full float32, as in so3lr's MD, unless the caller has set
+    ``jax_default_matmul_precision`` ('tensorfloat32' is faster on GPU, and rounds distances).
     """
+
     # Handle vacuum systems (box_size=None) by using a large effective box
     # JAX-MD doesn't accept None for box_size, so we use a very large value
     if box_size is None:
@@ -240,7 +250,7 @@ def to_jax_md(
             cap = capacity_multiplier
             extra['buffer_size_multiplier'] = buffer_mult
         return partition.neighbor_list(
-            displacement_or_metric,
+            full_float32(displacement_or_metric),
             effective_box_size,
             r_cutoff=r_cutoff,
             dr_threshold=dr_threshold,
@@ -272,8 +282,6 @@ def to_jax_md(
         fractional_coordinates=fractional_coordinates,
         num_unpaired_electrons=num_unpaired_electrons,
     )
-
-    from so3lr.mlff.calculators.potential import cast_float_params
 
     net_weights = None
     if remove_net_force and masses is not None:

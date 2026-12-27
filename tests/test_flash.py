@@ -406,6 +406,9 @@ def test_every_settings_key_classified():
     ("so3lr-tauri-m-2606", ("some_new_hyperparameter", True), "does not know the model hyperparameter"),
     ("so3lr-tauri-m-2606", ("qk_norm", None), "does not set 'qk_norm'"),
     ("so3lr-tauri-m-2606", ("legacy_so3lr_bool", False), None),
+    ("so3lr-tauri-m-2606", ("dispersion_ref", "ts"), None),
+    ("so3lr-tauri-m-2606", ("dispersion_ref", "vv"), None),
+    ("so3lr-tauri-m-2606", ("dispersion_ref", "bogus"), "dispersion_ref"),
     # declined (the first mismatch it names follows the file's key order)
     ("so3lr-tauri-m-2606", ("legacy_so3lr_bool", True), ""),
     ("so3lr", None, None),
@@ -2015,6 +2018,7 @@ def test_cuda_fast_tiles_smem_budget(monkeypatch, limits, var, expect_fit, expec
         assert f"-DBWD_DU16={want_du16}" in flags["bwd"][1]
     assert f"-DSMEM={t['bwd'].smem}" in flags["bwd"][1]
     assert f"-DSMEM={t['fwd'].smem}" in flags["fwd"][1]
+    assert f"-DVF={var[0]}" in flags["post"][1]      # the kernels of this width alone
 
 
 def test_cuda_build_preserves_umask_mode(tmp_path, monkeypatch):
@@ -2513,6 +2517,21 @@ def test_flash_precision_routing(monkeypatch):
         with pytest.raises(Stop):
             flash_md.build_engine(atoms, s, dtype)
         assert seen == [("pick", want[0]), ("eng", want)], (env, ens, dtype, seen)
+    # NPT with the Monte Carlo barostat (constraints, or npt_barostat mc): its MD steps on the
+    # thermostatted default (fast); its volume moves' energy engine asks for strict kernels, which
+    # the environment does not override
+    for extra in ({"constraints": "water"}, {"npt_barostat": "mc"}):
+        for env, asked, want in (({}, None, ("fast", "fast")), ({}, "strict", ("strict", "strict")),
+                                 ({"SO3LR_FLASH_PRECISION": "fast"}, "strict", ("strict", "strict")),
+                                 ({"SO3LR_FLASH_PRECISION": "strict"}, None, ("strict", "strict"))):
+            for var in env_vars:
+                monkeypatch.delenv(var, raising=False)
+            for k, v in env.items():
+                monkeypatch.setenv(k, v)
+            seen.clear()
+            with pytest.raises(Stop):
+                flash_md.build_engine(atoms, dict(base, ensemble="npt", **extra), jnp.float32, kernel_precision=asked)
+            assert seen == [("pick", want[0]), ("eng", want)], (extra, env, asked, seen)
 
 
 def test_jitted_npt_overflow_fallback_cpu(monkeypatch, tmp_path):
@@ -4743,6 +4762,12 @@ def test_cuda_replan_and_build_helpers(monkeypatch):
     for cc, expected_arch in (("8.0", "sm_80"), ("9.0", "sm_90a"), ("10.0", "sm_100")):
         monkeypatch.setattr(jax, "local_devices", lambda cc=cc: [SimpleNamespace(compute_capability=cc)])
         assert build.arch() == expected_arch
+        # machine code alone where every GPU is this one; PTX too for another kind beside it
+        assert build.target(expected_arch) == [f"--gpu-architecture={expected_arch.replace('sm_', 'compute_')}",
+                                               f"--gpu-code={expected_arch}"]
+        monkeypatch.setattr(jax, "local_devices", lambda cc=cc: [SimpleNamespace(compute_capability=c)
+                                                                 for c in (cc, "12.0")])
+        assert build.target(expected_arch) == [f"-arch={expected_arch}"]
 
     # build.problem: every branch (clearing @cache before & after)
     try:
