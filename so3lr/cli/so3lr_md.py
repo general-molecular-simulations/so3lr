@@ -1534,13 +1534,37 @@ def compute_quantities(
     current_T = (2.0 * KE / dof) / unit['temperature']
     return KE, PE, H, current_T
 
-def npt_nose_hoover_for(npt_coupling):
+def npt_nose_hoover_fractional(energy_fn, shift_fn, *args, **kwargs):
+    """jax-md's isotropic ``npt_nose_hoover`` for positions in units of the box.
+
+    Its step displaces the positions by R * (L_new / L_old - 1) besides the velocities' part,
+    which scales positions in A with the box. Fractional ones scale with it as they are: they
+    would move that many A too far from the origin. The shift takes the term off again, before
+    the forces at the new positions are computed."""
+    old = []                     # the box a step starts from, while it runs: jax-md's shift gets the new one
+
+    def shift(R, dR, box):
+        growth = jnp.sum((box - old[0]) * old[0]) / jnp.sum(old[0] * old[0])
+        return shift_fn(R, dR - R * growth, box=box)
+    init_fn, step = jax_md.simulate.npt_nose_hoover(energy_fn, shift, *args, **kwargs)
+
+    def apply_fn(state, **step_kwargs):
+        old[:] = [jax_md.simulate.npt_box(state)]
+        try:
+            return step(state, **step_kwargs)
+        finally:
+            old.clear()
+    return init_fn, apply_fn
+
+
+def npt_nose_hoover_for(npt_coupling, fractional_coordinates=True):
     """jax-md's Nose-Hoover NPT for a coupling, as both MD engines (perform_md and flash) run
     it: (the simulator, the box of a state, the conserved quantity). Isotropic: one strain
-    for the cell; semi-isotropic: the flexible cell, x and y coupled, z on its own."""
+    for the cell, on positions in units of the box or in A (``fractional_coordinates``);
+    semi-isotropic: the flexible cell, x and y coupled, z on its own (fractional only)."""
     if normalize_npt_coupling(npt_coupling) == 'isotropic':  # also guards direct Python callers
-        return (jax_md.simulate.npt_nose_hoover, jax_md.simulate.npt_box,
-                jax_md.simulate.npt_nose_hoover_invariant)
+        return (npt_nose_hoover_fractional if fractional_coordinates else jax_md.simulate.npt_nose_hoover,
+                jax_md.simulate.npt_box, jax_md.simulate.npt_nose_hoover_invariant)
     return (partial(jax_md.simulate.npt_nose_hoover_flex, coupling='semi-isotropic'),
             jax_md.simulate.npt_box_flex, jax_md.simulate.npt_nose_hoover_flex_invariant)
 
@@ -1562,9 +1586,10 @@ def create_npt_nhc_fn(
     P,
     nhc_kwargs,
     barostat_kwargs,
-    npt_coupling='isotropic'
+    npt_coupling='isotropic',
+    fractional_coordinates=True
 ):
-    simulate_fn, box_from_state, _ = npt_nose_hoover_for(npt_coupling)
+    simulate_fn, box_from_state, _ = npt_nose_hoover_for(npt_coupling, fractional_coordinates)
     init_fn, apply_fn = simulate_fn(
         energy_fn,
         shift,
@@ -2626,7 +2651,8 @@ def perform_md(
             md_P,
             nhc_kwargs,
             nhc_barostat_kwargs,
-            npt_coupling=npt_coupling
+            npt_coupling=npt_coupling,
+            fractional_coordinates=fractional_coordinates
         )
 
     rng_key = jax.random.PRNGKey(seed)

@@ -32,6 +32,7 @@ jax.config.update('jax_enable_x64', True)
 from ase.io import read
 from jax_md import space, simulate, units, partition
 
+from so3lr.cli.so3lr_md import npt_nose_hoover_for
 from so3lr.jaxmd_utils import neighbor_list_featurizer
 from so3lr.mlff.calculators.potential import PotentialSparse
 from so3lr.model_registry import resolve_model
@@ -190,7 +191,7 @@ def _run_ensemble(ensemble, dtype):
         )
 
     elif ensemble == 'NPT_iso':
-        init_fn, apply_fn = simulate.npt_nose_hoover(
+        init_fn, apply_fn = npt_nose_hoover_for('isotropic')[0](
             energy_fn, shift, dt=dt, pressure=P, kT=kT,
             barostat_kwargs=barostat_kwargs,
             thermostat_kwargs=thermostat_kwargs,

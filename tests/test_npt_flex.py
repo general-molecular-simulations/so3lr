@@ -3,6 +3,8 @@
 The anisotropic mode is rejected by the CLI and by create_npt_nhc_fn
 (tests/test_npt_coupling_safety.py), so its case here only checks the jax-md
 integrator and runs with --full.
+
+Also the isotropic barostat (NPTNoseHooverState) on fractional positions.
 """
 import jax
 import jax.numpy as jnp
@@ -388,3 +390,45 @@ def test_npt_flex_nose_hoover_invariant_conserved_with_frozen_atoms():
     assert drift_raw > 10.0 * drift_fixed, (
         f'Expected raw flex invariant (3*N DOF) to drift more than fixed: {drift_raw} vs {drift_fixed}'
     )
+
+
+@pytest.mark.parametrize("box", [[9.0, 10.0, 11.5], [[9.0, 2.0, -1.5], [0.0, 10.0, 3.0], [0.0, 0.0, 11.5]]],
+                         ids=["orthorhombic", "tilted"])
+def test_isotropic_npt_on_fractional_positions_is_that_on_positions_in_angstrom(box):
+    """jax-md's isotropic step scales positions in A with the box, and is right for those. so3lr
+    integrates fractional ones: the same trajectory with npt_nose_hoover_for, not with jax-md's own."""
+    from so3lr.cli.so3lr_md import npt_nose_hoover_for
+
+    box = jnp.asarray(box)
+    grid = np.stack(np.meshgrid(*[np.arange(3)] * 3, indexing="ij"), -1).reshape(-1, 3)
+    s0 = jnp.asarray((grid + 0.5 + np.random.default_rng(0).uniform(-0.1, 0.1, (27, 3))) / 3)
+    p0 = jnp.asarray(np.random.default_rng(1).normal(size=(27, 3)))
+
+    def run(fractional, simulator, steps=200):
+        displacement, shift = space.periodic_general(box, fractional_coordinates=fractional)
+        pairs = space.map_product(displacement)
+
+        def energy(R, **kwargs):
+            r2 = jnp.sum(pairs(R, R, **kwargs) ** 2, -1) + 100.0 * jnp.eye(27)
+            return 0.5 * jnp.sum(30.0 * jnp.exp(-r2 / 4.0))
+        init, step = simulator(energy, shift, dt=0.01, pressure=0.2, kT=1.0,
+                               thermostat_kwargs=dict(tau=0.5), barostat_kwargs=dict(tau=0.3))
+        state = init(jax.random.PRNGKey(0), s0 if fractional else space.transform(box, s0), box, momenta=p0)
+        state = jax.jit(lambda st: jax.lax.fori_loop(0, steps, lambda _, st: step(st), st))(state)
+        H = simulate.npt_nose_hoover_invariant(energy, state, pressure=0.2, kT=1.0)
+        cell = simulate.npt_box(state)
+        return cell, state.position if fractional else space.transform(space.inverse(cell), state.position), \
+            state.momentum, float(H)
+
+    def apart(a, b):
+        d = a[1] - b[1]
+        return float(jnp.abs(space.transform(a[0], d - jnp.round(d))).max())
+
+    exact = run(False, npt_nose_hoover_for("isotropic", fractional_coordinates=False)[0])
+    ours = run(True, npt_nose_hoover_for("isotropic")[0])
+    assert abs(float(exact[0].ravel()[0] / box.ravel()[0]) - 1.0) > 0.03
+    assert apart(ours, exact) < 1e-9
+    np.testing.assert_allclose(ours[0], exact[0], rtol=1e-10)
+    np.testing.assert_allclose(ours[2], exact[2], atol=1e-9)
+    assert ours[3] == pytest.approx(exact[3], abs=1e-9)
+    assert apart(run(True, simulate.npt_nose_hoover), exact) > 1e-3
