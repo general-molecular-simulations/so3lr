@@ -104,6 +104,13 @@ so3lr nvt --input box.xyz --temperature 300 --dt 1.0 --md-cycles 1000 --md-steps
     --engine cpu
 ```
 
+To optimize and then run MD on many molecules at once, each on its own core, use `so3lr many`.
+It works on molecules in free space only:
+
+```shell
+so3lr many molecules.extxyz --out results --md-steps 1000   # --opt-only: no MD
+```
+
 ## Models
 
 The models are bundled with the package and selected by name. The SO3LR Tauri

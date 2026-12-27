@@ -4,12 +4,12 @@ import click
 
 OPTION_GROUPS = (
     ('Input and output', ('input_file', 'frame', 'datafile', 'config_path', 'settings',
-                          'output_file', 'save_to', 'directory', 'workdir', 'print_only',
-                          'log_file', 'overwrite', 'save_buffer')),
+                          'output_file', 'out', 'save_to', 'directory', 'workdir', 'print_only',
+                          'log_file', 'overwrite', 'save_buffer', 'limit')),
     ('Dynamics', ('ensemble', 'temperature', 'pressure', 'dt', 'duration', 'frame_interval',
-                  'md_cycles', 'md_steps', 'seed', 'keep_velocities')),
+                  'md_cycles', 'md_steps', 'friction', 'traj_every', 'seed', 'keep_velocities')),
     ('Relaxation', ('relax', 'force_conv', 'min_cycles', 'min_steps', 'min_start_dt',
-                    'min_max_dt', 'min_n_min')),
+                    'min_max_dt', 'min_n_min', 'optimizer', 'fmax', 'opt_steps', 'opt_only')),
     ('Checkpoints', ('restart_load', 'restart_save', 'or_start')),
     ('Values to compute', ('targets', 'observable')),
     ('Monitoring', ('once', 'interval', 'as_json')),
@@ -25,7 +25,8 @@ OPTION_GROUPS = (
                                  'kspace_dispersion_spacing', 'kspace_dispersion_interp_nodes')),
     ('Engine and performance', ('engine', 'flash_mode', 'flash_kernels', 'flash_devices',
                                 'flash_mixed', 'verlet_skin', 'respa_lr', 'buffer_sr', 'buffer_lr',
-                                'jit_compile', 'batch_size')),
+                                'jit_compile', 'batch_size', 'cores_per_worker', 'workers', 'smt',
+                                'compile_cache')),
 )
 
 NVT_EXAMPLE = ('so3lr nvt --input molecule.xyz --output trajectory.xyz \\\n'
@@ -86,7 +87,7 @@ def format_overview(command, ctx, formatter, version):
                              f'Use {click.style("so3lr --settings run.yaml", bold=True)} to run a saved setup.')
 
     groups = (
-        ('Set up and run', ('start', 'opt', 'nvt', 'nvt-langevin', 'npt', 'nve')),
+        ('Set up and run', ('start', 'opt', 'nvt', 'nvt-langevin', 'npt', 'nve', 'many')),
         ('Monitor and continue', ('show', 'resume')),
         ('Evaluate and train', ('eval', 'finetune', 'train')),
         ('Tune electrostatics', ('tune-ewald',)),

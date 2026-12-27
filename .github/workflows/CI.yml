@@ -93,8 +93,8 @@ jobs:
             # The CPU engine (so3lr.flash.cpu, --engine cpu): its C++ kernels are built with the
             # runner's compiler on first use (a library per model width, cached under ~/.cache),
             # then checked against the neighbour-list potential.
-            run_short: "uv run --no-sync pytest tests/test_cpu_engine.py tests/test_cpu_cli.py -v --tb=short"
-            run_full: "uv run --no-sync pytest tests/test_cpu_engine.py tests/test_cpu_cli.py -v --tb=short --full"
+            run_short: "uv run --no-sync pytest tests/test_cpu_engine.py tests/test_cpu_many.py tests/test_cpu_cli.py -v --tb=short"
+            run_full: "uv run --no-sync pytest tests/test_cpu_engine.py tests/test_cpu_many.py tests/test_cpu_cli.py -v --tb=short --full"
           - group: 8
             name: "cpu-engine-arm64"
             os: "ubuntu-24.04-arm"
