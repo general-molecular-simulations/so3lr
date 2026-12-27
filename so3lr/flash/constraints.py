@@ -34,9 +34,9 @@ Nose-Hoover chain, the reported temperature and the initial velocities use it.
 NPT. jax-md's MTK step has no place for the constraint forces (their virial) or for keeping
 bond lengths when the box scales, so constrained NPT uses a Monte Carlo barostat (Chow &
 Ferguson 1995; Aqvist et al. 2004, as OpenMM's MonteCarloBarostat) on top of the constrained
-Nose-Hoover step: every ``mc_barostat_interval`` steps a random volume change scales the box and
+Nose-Hoover step: every ``mc_barostat_interval`` steps a random move in ln V scales the box and
 every molecule's centre of mass (molecules translate rigidly, so constraints are kept), and is
-accepted with min(1, exp(-(dU + P dV - N_mol kT ln(V'/V)) / kT)). The largest volume change
+accepted with min(1, exp(-(dU + P dV - (N_mol + 1) kT ln(V'/V)) / kT)). The largest volume change
 adapts to keep the acceptance between 25 and 75 %. A structure bonded to its own periodic image
 (a framework, a covalent crystal, an infinite chain) is refused (``Molecules``): moving it as one
 rigid molecule would stretch only its bonds across the box.
@@ -656,15 +656,16 @@ def mc_npt(cons, mols, dt, kT, pressure, **nhc):
     def trial_fn(st):
         key, k1, k2 = random.split(st.rng, 3)
         V = jnp.prod(st.box)
-        dV = st.mc_scale * V * random.uniform(k1, (), st.box.dtype, -1.0, 1.0)
-        box1 = st.box * ((V + dV) / V) ** (1.0 / 3.0)
+        dlnV = st.mc_scale * random.uniform(k1, (), st.box.dtype, -1.0, 1.0)
+        box1 = st.box * jnp.exp(dlnV / 3.0)
+        dV = jnp.prod(box1) - V
         R1 = mols.scaled(st.position, st.box, box1)
         logu = jnp.log(random.uniform(k2, (), st.box.dtype))
         return st.set(rng=key), box1, R1, dV, logu
 
     def decide_fn(st, box1, R1, dV, logu, E1, F1):
         V = jnp.prod(st.box)
-        dH = (E1 - st.energy) + pressure * dV - mols.n_molecules * kT * jnp.log((V + dV) / V)
+        dH = (E1 - st.energy) + pressure * dV - (mols.n_molecules + 1) * kT * jnp.log((V + dV) / V)
         ok = jnp.isfinite(E1) & jnp.all(jnp.isfinite(F1))
         accept = ok & (logu < -dH / kT)
         st = st.set(position=jnp.where(accept, R1, st.position), force=jnp.where(accept, F1, st.force),

@@ -494,12 +494,15 @@ def test_a_failed_constraint_step_raises_a_constraint_error():
         _shake_checked(lambda st: st.position * jnp.nan)(st)
 
 
-def test_mc_barostat_ideal_gas_volume(monkeypatch):
-    """With no energy the Monte Carlo moves sample p(V) ~ V^N_mol exp(-P V / kT): the mean volume
-    is (N_mol + 1) kT / P (the acceptance counts molecule centres, not atoms)."""
+@pytest.mark.parametrize("n_waters", [64, 4])
+def test_mc_barostat_ideal_gas_volume(monkeypatch, n_waters):
+    """With no energy the Monte Carlo moves in ln V sample p(V) dV ~ V^N_mol exp(-P V / kT) dV:
+    the mean volume is (N_mol + 1) kT / P (also at small N_mol, where missing the dV = V d(ln V)
+    Jacobian or an asymmetric dV ~ V proposal shifts <V> by (N_mol - 1) / (N_mol + 1))."""
     monkeypatch.setattr(C, "MC_ADAPT_EVERY", 10 ** 9)       # a fixed move size: detailed balance
-    atoms = _water64()
+    atoms = _water64()[:3 * n_waters]
     cons, topo = _constraints(atoms, "water")
+    assert topo.n_molecules == n_waters
     R, m, L = _on_constraints(atoms, cons)
     mols = C.Molecules(topo, atoms.get_masses(), jnp.float64)
     kT = _kT(300.0)
@@ -507,17 +510,17 @@ def test_mc_barostat_ideal_gas_volume(monkeypatch):
     P = (mols.n_molecules + 1) * kT / V0                       # <V> = V0
     init, _, trial, decide = C.mc_npt(cons, mols, _dt(1.0), kT, P)
     s = init(jax.random.PRNGKey(0), R, L, m, 0.0, jnp.zeros_like(R))
-    s = s.set(mc_scale=jnp.asarray(0.1))
+    s = s.set(mc_scale=jnp.asarray(0.1 if n_waters > 10 else 0.35))
 
     def move(s, _):
         s, box1, R1, dV, logu = trial(s)
         s, _ = decide(s, box1, R1, dV, logu, jnp.zeros(()), jnp.zeros_like(R1))
         return s, jnp.prod(s.box)
-    s, V = jax.jit(lambda s: jax.lax.scan(move, s, None, length=30000))(s)
-    V = np.asarray(V)[2000:]
-    assert abs(V.mean() / V0 - 1) < 0.03, V.mean() / V0
+    s, V = jax.jit(lambda s: jax.lax.scan(move, s, None, length=40000))(s)
+    V = np.asarray(V)[4000:]
+    assert abs(V.mean() / V0 - 1) < 0.025, V.mean() / V0
     # the variance too: <V^2> - <V>^2 = (N+1) (kT/P)^2
-    assert abs(V.var() / ((mols.n_molecules + 1) * (kT / P) ** 2) - 1) < 0.25
+    assert abs(V.var() / ((mols.n_molecules + 1) * (kT / P) ** 2) - 1) < 0.15
 
 
 # ---- the MD driver (perform_md_flash) on a stand-in engine -------------------------

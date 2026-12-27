@@ -1269,7 +1269,7 @@ def perform_md_flash(all_settings, restart=False, atoms=None):
                 if not accepted:
                     eng.set_box(st.box)
                 V = float(jnp.prod(st.box))
-                ln = mols.n_molecules * float(kT) * np.log((V + float(dV)) / V)
+                ln = (mols.n_molecules + 1) * float(kT) * np.log((V + float(dV)) / V)
                 x_s = -(float(e1) - float(e_old) + float(P) * float(dV) - ln) / float(kT)
                 x_f = -(float(e1_md) - float(e_md) + float(P) * float(dV) - ln) / float(kT)
                 logger.info(f"MC debug: step {int(st.step)} dV {float(dV):+.4f} A^3 log_u {float(logu):.4f} "
