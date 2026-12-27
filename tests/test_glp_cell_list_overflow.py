@@ -202,13 +202,22 @@ def test_cell_list_beyond_int32(always_cell_list):
 @pytest.mark.parametrize('c', [8.3, 12.6])
 def test_skewed_cells(always_cell_list, c):
     """neighbor_backend='glp' in hexagonal cells: glp's cell list would lose pairs across the 120
-    degrees, and in one narrower than two cutoffs glp only notices when the diagonal is too."""
+    degrees (also when an orthorhombic box with a cell list shears into a skewed one), and in one
+    narrower than two cutoffs glp only notices when the diagonal is too."""
     rng = np.random.default_rng(0)
-    atoms = Atoms('H400', cell=cellpar_to_cell([10.0, 10.0, c, 90, 90, 120]), pbc=True)
-    atoms.set_scaled_positions(rng.random((400, 3)))
-    sr, lr = glp_pairs(glp_calculator(), atoms)
-    assert sr == exact_pairs(atoms, CUTOFF)
-    assert lr == exact_pairs(atoms, LR_CUTOFF)
+    ortho = Atoms('H400', cell=[10.0, 10.0, c], pbc=True)
+    ortho.set_scaled_positions(rng.random((400, 3)))
+    calc = glp_calculator()
+    glp_pairs(calc, ortho)
+    assert calc.neighbors.cell_list is not None
+
+    atoms = ortho.copy()
+    atoms.set_cell(cellpar_to_cell([10.0, 10.0, c, 90, 90, 120]), scale_atoms=True)
+    for c_use in (calc, glp_calculator()):
+        sr, lr = glp_pairs(c_use, atoms)
+        assert c_use.neighbors.cell_list is None
+        assert sr == exact_pairs(atoms, CUTOFF)
+        assert lr == exact_pairs(atoms, LR_CUTOFF)
     atoms.set_cell(cellpar_to_cell([5.5, 5.8, c, 90, 90, 120]), scale_atoms=True)
     with pytest.raises(RuntimeError, match="neighbor_backend='exact'"):
         glp_pairs(glp_calculator(), atoms)
@@ -250,6 +259,10 @@ def test_large_boxes_do_not_compare_all_pairs(monkeypatch, caplog):
     assert not calc._use_exact(wide)
     assert glp_pairs(calc, wide)[1] == exact_pairs(wide, LR_CUTOFF)
     assert calc.neighbors.cell_list is not None
+    with monkeypatch.context() as m:
+        m.setattr(ase_calculator, 'cell_list_is_better',
+                  lambda *a: (_ for _ in ()).throw(AssertionError('re-estimated on steady-state step')))
+        assert not calc._use_exact(wide)
     with caplog.at_level('INFO', logger=ase_calculator.logger.name):
         assert calc._use_exact(narrow) and calc._use_exact(narrow)
     assert len(caplog.records) == 1
