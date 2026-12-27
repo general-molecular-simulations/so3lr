@@ -75,7 +75,7 @@ import jaxpme
 from so3lr.flash import blocks
 from so3lr.flash.check import KERNELS, box_problem, grid_problem, is_rocm, layout as grid_layout, vacuum_box, vacuum_fits, vacuum_size
 from so3lr.mlff.nn.embed.embed_sparse import PAIR_FLOOR_WIDTH, nlh_reference_distance
-from so3lr.mlff.nn.observable.observable_sparse import c6_raw_potential
+from so3lr.mlff.nn.observable.observable_sparse import c6_raw_potential, p3m_influence
 from so3lr.mlff.utils.kspace_utils import kspace_grid_shape, net_force_weights, remove_net_force_array
 
 logger = logging.getLogger("SO3LR")
@@ -1318,16 +1318,6 @@ def _bspline4(u, n, dt):
     return idx, jnp.stack(w), jnp.stack(dw)
 
 
-def _p3m_influence(shape, dt):
-    """Separable 4-node cardinal B-spline P3M influence factor prod_a sinc(m_a / N_a)^{-8} on
-    the half-spectrum mesh (matching jaxpme.solvers.p3m(interpolation_nodes=4)). Independent of
-    box lengths L, so d(inf)/d(strain) = 0."""
-    def ax(nn, half=False):
-        f = np.fft.rfftfreq(nn) if half else np.fft.fftfreq(nn)
-        return jnp.asarray(np.sinc(f) ** (-8), dt)
-    return ax(shape[0])[:, None, None] * ax(shape[1])[None, :, None] * ax(shape[2], half=True)[None, None, :]
-
-
 def _pme_mesh(pos3, w, L, shape, Lk, kernel, dt, chunk, at=None, spread_fn=None, gather_fn=None,
               bspline=False, reduce_rho=None, rho_pre=None, kspace_fn=None, smearing=None, is_disp=False):
     """At every atom i, phi_i = sum_m W_i(m) (K * rho)(m) / V and d phi_i / d r_i (three
@@ -1390,7 +1380,7 @@ def _pme_mesh(pos3, w, L, shape, Lk, kernel, dt, chunk, at=None, spread_fn=None,
         k2 = k2a[0] + k2a[1] + k2a[2]
         K, dK = jax.jvp(kernel, (k2,), (jnp.ones_like(k2),))
         if bspline:
-            inf = _p3m_influence(shape, dt)
+            inf = p3m_influence(shape, 4, dt)
             K, dK = K * inf, dK * inf
         # the half spectrum: the planes kz = 0 and n2/2 once, the others twice
         wz = jnp.asarray(np.where((np.arange(n2 // 2 + 1) == 0) | (np.arange(n2 // 2 + 1) * 2 == n2), 1.0, 2.0), dt)

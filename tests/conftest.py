@@ -66,8 +66,8 @@ def pytest_configure(config):
     tight tolerances that hold in exact arithmetic. On GPU, JAX's default f32
     matmul uses reduced-precision tensor-core passes (bf16/TF32-style) that break
     those tolerances, so they pass on CPU (true f32) but fail on GPU. Force full
-    f32 matmul for the test session so results are backend-independent. Production
-    keeps the fast `default` precision via the matmul_precision setting.
+    f32 matmul for the test session so results are backend-independent. MD, eval,
+    So3lrEngine and the calculators default to the same (matmul_precision).
     """
     jax.config.update("jax_default_matmul_precision", "highest")
     config.addinivalue_line(

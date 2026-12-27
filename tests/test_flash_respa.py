@@ -620,3 +620,53 @@ def test_jitted_loop_ignores_overflow_after_nonfinite_divergence(tmp_path, monke
             tmp_path, "nan_div", monkeypatch, atoms,
             _NonOverflowDivergeToy, ensemble="nve", md_cycles=1, md_steps=4)
     assert recover_calls == [], f"unexpected _recover on non-overflow divergence: {recover_calls}"
+
+
+@pytest.mark.parametrize("dtype,tol", [(jnp.float64, 1e-12), (jnp.float32, 2e-5)])
+@pytest.mark.parametrize("chain", [(3, 2, 3), (1, 2, 3), (2, 1, 5), (10, 3, 5)])     # the last keeps a loop
+def test_nose_hoover_chain_matches_jaxmd(chain, dtype, tol):
+    """The written-out Nose-Hoover chain gives jax-md's momenta and chain state (round-off), in
+    jax-md's dtypes and shapes."""
+    P0 = jnp.asarray(np.random.default_rng(0).normal(size=(300, 3)), dtype) * 0.2
+    dt, kT = dtype(0.0982), dtype(0.02585)
+
+    def run(make):
+        fns = make(dt, *chain, dt * 100)
+        half_step = jax.jit(lambda P, state: fns.half_step(P, fns.update_mass(state, kT), kT))
+        P, state = P0, fns.initialize(P0.size, 0.5 * jnp.sum(P0 ** 2), kT)
+        for _ in range(100):
+            P, state = half_step(P, state)
+        return jax.tree.leaves((P, state))
+
+    for new, ref in zip(run(R_int.nose_hoover_chain), run(jax_md.simulate.nose_hoover_chain), strict=True):
+        assert ref.dtype == new.dtype and ref.shape == new.shape
+        np.testing.assert_allclose(new, ref, rtol=0, atol=tol * float(jnp.abs(ref).max()))
+
+
+@pytest.mark.parametrize("integrator", ["nvt", "isotropic", "semi-isotropic"])
+def test_unrolled_chains_reach_jaxmd_integrators(integrator):
+    """jax-md's integrators made inside unrolled_chains() have no chain loops (the slow part of a
+    small system's step), and those made after it are jax-md's own again."""
+    from so3lr.cli.so3lr_md import npt_nose_hoover_for
+    box, R = jnp.full(3, 10.0), jnp.asarray(np.random.default_rng(0).random((8, 3)))
+
+    def energy(R, box=None, perturbation=1.0, **kwargs):
+        return jnp.sum(R ** 2) * jnp.sum(jnp.asarray(perturbation))
+
+    def loops(f, x):
+        return jax.jit(f).lower(x).as_text().count("stablehlo.while")
+
+    def step_loops():
+        if integrator == "nvt":
+            shift = jax_md.space.periodic(box)[1]
+            init, apply = jax_md.simulate.nvt_nose_hoover(energy, shift, 0.01, 0.1, chain_length=3)
+            return loops(apply, init(jax.random.PRNGKey(0), R))
+        shift = jax_md.space.periodic_general(box, fractional_coordinates=True)[1]
+        init, apply = npt_nose_hoover_for(integrator)[0](energy, shift, 0.01, pressure=0.0, kT=0.1)
+        return loops(apply, init(jax.random.PRNGKey(0), R, box=box))
+
+    # the semi-isotropic step inverts its cell, a loop of its own on some backends
+    others = loops(jnp.linalg.inv, jnp.eye(3)) if integrator == "semi-isotropic" else 0
+    with R_int.unrolled_chains():
+        assert step_loops() == others
+    assert step_loops() > others

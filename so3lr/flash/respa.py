@@ -7,9 +7,64 @@ evaluates ``n_respa - 1`` fast force calls (via ``lax.fori_loop``, so XLA traces
 the GNN only once) plus one combined force call returning exact physical
 ``E_total`` and ``F_comb = F_fast + n_respa * F_slow`` in a single GNN backward.
 """
+from contextlib import contextmanager
+
 import jax.numpy as jnp
 import jax_md
 from jax import lax, random
+
+
+_jaxmd_chain = jax_md.simulate.nose_hoover_chain
+
+
+def nose_hoover_chain(dt, chain_length, chain_steps, sy_steps, tau):
+    """``jax_md.simulate.nose_hoover_chain`` with its half step written out: jax-md's nested scans
+    cost a GPU a kernel for every number of every round, more than the forces of a small system.
+    The momenta are scaled once, by the product of the rounds' factors. Same results to round-off."""
+    fns = _jaxmd_chain(dt, chain_length, chain_steps, sy_steps, tau)
+    weights = jnp.asarray(jax_md.simulate.SUZUKI_YOSHIDA_WEIGHTS[sy_steps], jnp.float32)
+    steps = jnp.tile(dt / chain_steps * weights, chain_steps).astype(jnp.float32)    # as jax-md's
+
+    def half_step(P, state, kT):
+        dof_kT, Q = state.degrees_of_freedom * kT, list(state.mass)
+
+        def one_round(carry, d):
+            xi, p, KE, log_scale = carry
+            p = list(p)
+
+            def kick(m):
+                """A quarter step of link m's force between two eighths of drag by the link above."""
+                G = p[m - 1] ** 2 / Q[m - 1] - kT if m else 2 * KE - dof_kT
+                s = jnp.exp(-d / 8 * p[m + 1] / Q[m + 1]) if m + 1 < chain_length else 1.0
+                p[m] = s * (s * p[m] + d / 4 * G)
+
+            for m in reversed(range(chain_length)):
+                kick(m)
+            drag = -d / 2 * p[0] / Q[0]
+            KE = KE + KE * jnp.expm1(2 * drag)
+            xi = [x + d / 2 * pm / q for x, pm, q in zip(xi, p, Q)]
+            for m in range(chain_length):
+                kick(m)
+            return (xi, p, KE, log_scale + drag), None
+
+        # no loop for a usual chain; a long one keeps a loop, or XLA takes minutes to compile it
+        carry = list(state.position), list(state.momentum), state.kinetic_energy, jnp.zeros_like(state.kinetic_energy)
+        (xi, p, KE, log_scale), _ = lax.scan(one_round, carry, steps,
+                                             unroll=min(len(steps), max(1, 30 // chain_length)))
+        return (P + P * jnp.expm1(log_scale),
+                state.set(position=jnp.stack(xi), momentum=jnp.stack(p), kinetic_energy=KE))
+    return fns.set(half_step=half_step)
+
+
+@contextmanager
+def unrolled_chains():
+    """jax-md's integrators made inside take ``nose_hoover_chain`` above for their thermostat and
+    barostat chains (they look theirs up in ``jax_md.simulate`` when made)."""
+    jax_md.simulate.nose_hoover_chain = nose_hoover_chain
+    try:
+        yield
+    finally:
+        jax_md.simulate.nose_hoover_chain = _jaxmd_chain
 
 
 def _wrap(R, box):
@@ -75,7 +130,7 @@ def respa_nvt_nose_hoover(eval_fast, eval_comb, dt, n_respa, kT, box,
     with outer step ``n_respa * dt`` and unchanged physical timescale ``tau``."""
     outer_dt = n_respa * dt
     tau = dt * 100 if tau is None else tau
-    chain = jax_md.simulate.nose_hoover_chain(outer_dt, chain_length, chain_steps, sy_steps, tau)
+    chain = nose_hoover_chain(outer_dt, chain_length, chain_steps, sy_steps, tau)
 
     def macro_step(state, carry):
         dt_s = jnp.asarray(dt, state.position.dtype)
