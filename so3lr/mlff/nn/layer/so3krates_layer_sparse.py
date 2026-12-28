@@ -12,42 +12,27 @@ from so3lr.mlff.sph_ops import make_l0_contraction_fn
 from so3lr.mlff.masking import mask
 
 
-# --- spherical-feature (ev) norm soft-cap --------------------------------------
-# Tauri models (layer_normalization_1=True, use_rms_norm=True, layer_normalization_2=False)
-# bound the invariant stream ``x`` via RMSNorm and QK-norm, but leave the equivariant
-# spherical-harmonic stream ``ev`` unnormalized between layers. On out-of-distribution
-# geometries -- heavy-element mixtures (e.g. 85-element Mendeleev cells), rattled bulk
-# transition metals, or compressed heavy dimers -- the quadratic contraction
-# ``l0(ev) = ||ev||^2 / sqrt(2l+1)`` feeds into the exchange block ``ev * (1 + u(x, l0))``
-# and the next layer's spherical filter ``||ev_j - ev_i||^2``, creating a super-exponential
-# feedback loop that can drive partial charges and forces past 1e10 / NaN (and overflow
-# FP16/WebGPU intermediate buffers).
+# --- soft-cap on the norms of the spherical features ev --------------------------
+# The Tauri models normalize x (RMSNorm, QK-norm) but not ev. Far outside the training data
+# (mixtures of heavy elements, rattled or compressed metals) ev then grows from layer to layer:
+# ||ev||^2 enters the exchange block, which scales ev, and the next layer's spherical filter.
+# Charges and forces reach 1e10 or NaN. So each degree's norm r = ||ev_l|| is capped before and
+# after the exchange block:
 #
-# Bounding each atom's per-degree L2 norm ||ev_{i,h}||_2 with a C1-smooth, radial
-# soft-cap breaks that feedback loop while preserving exact SO(3) equivariance
-# (each degree block is multiplied by a scalar function of its own L2 norm) and
-# exact energy conservation in NVE dynamics. Below ``r_on`` the map is identically
-# the identity (zero sqrt/division on the fast path; bit-for-bit zero intrusion on
-# in-distribution chemistry); above ``r_on`` it bends smoothly onto ``r_on + width``
-# via the rational saturation ``f(r) = r_on + (r - r_on) / (1 + (r - r_on) / width)``,
-# which requires no transcendentals and matches across JAX, C++, CUDA, and WGSL.
+#   f(r) = r                                               r <= r_on
+#   f(r) = r_on + (r - r_on) / (1 + (r - r_on) / width)    above; at most r_on + width
 #
-# Per-architecture thresholds ``EV_CAP_THRESHOLDS[(num_layers, num_features)]`` were
-# calibrated to sit ~10-15% above the largest norms observed across all 11 held-out
-# PBE0+MBD(-NL) test splits, MOFs, reactions, and thermally rattled molecules on all
-# six Tauri checkpoints (s/m/l x 2602/2606), giving max |dE| = 0, max |dF| = 0 on
-# ordinary chemistry while bounding all tested stress cases. Both ``pre`` (after
-# ``ev + ev_att``, before ``l0``) and ``post`` (after ``ev + ev_ex``, before the next
-# layer's spherical filter) are needed: layer 0's ``pre`` is bounded by QK-norm + the
-# descriptor floor (capped loosely at 2.0 to avoid interfering with training), while
-# intermediate layers require both ``pre`` and ``post`` to prevent runaway on rattled
-# bulk metals and heavy-element clusters. The last layer's ``ev_out`` is unused, so
-# its ``post`` cap is disabled (0.0). Legacy SO3LR (layer_normalization_2=True) already
-# bounds ``x`` after exchange and does not exhibit this instability, so it stays uncapped.
+# f and f' are continuous, so forces stay exact, and scaling a degree by a function of its own
+# norm keeps the equivariance. The thresholds r_on sit 10-15% above the largest norms of the
+# held-out test sets, MOFs, reactions and rattled molecules over the six Tauri checkpoints
+# (s/m/l, 2602/2606): there the cap is exactly the identity. Both caps are needed, but
+# the last layer's ev is not used after its exchange block (post 0.0: off), and layer 0's loose
+# 2.0 is a safeguard. The legacy model normalizes x after the exchange block too and needs none.
+# The same formula is in flash/cpp/post.cc and flash/cuda/post.cu.
 EV_CAP_WIDTH = 0.15
 EV_CAP_THRESHOLDS: Dict[Tuple[int, int], Tuple[Tuple[float, ...], Tuple[float, ...]]] = {
     # (num_layers, num_features): (pre_on_per_layer, post_on_per_layer)
-    (2, 128): ((2.00, 4.80), (1.10, 0.0)),            # so3lr-tauri-s
+    (2, 128): ((2.00, 4.80), (1.10, 0.0)),              # so3lr-tauri-s
     (3, 128): ((2.00, 1.85, 2.85), (0.60, 1.55, 0.0)),  # so3lr-tauri-m
     (3, 256): ((2.00, 1.30, 3.55), (0.58, 0.95, 0.0)),  # so3lr-tauri-l
 }
@@ -61,26 +46,19 @@ def ev_cap_thresholds(
     layer_normalization_2: bool,
     use_rms_norm: bool,
 ) -> Tuple[Tuple[float, ...], Tuple[float, ...]]:
-    """Return ``(pre_on, post_on)`` per-layer ev norm cap thresholds for this architecture.
-
-    Active only for Tauri-style architectures (RMSNorm before exchange, no second norm)
-    whose ``(num_layers, num_features)`` is in ``EV_CAP_THRESHOLDS``. Returns all zeros
-    (disabled) for legacy SO3LR and unrecognized custom shapes.
-    """
+    """``(pre_on, post_on)`` per layer: ``EV_CAP_THRESHOLDS`` for the Tauri architectures (RMSNorm
+    before the exchange block, no second norm), else zeros (no cap)."""
+    zeros = (0.0,) * num_layers
     if layer_normalization_1 and use_rms_norm and not layer_normalization_2:
-        entry = EV_CAP_THRESHOLDS.get((int(num_layers), int(num_features)))
-        if entry is not None:
-            return entry
-    zeros = (0.0,) * int(num_layers)
+        return EV_CAP_THRESHOLDS.get((num_layers, num_features), (zeros, zeros))
     return zeros, zeros
 
 
 def soft_cap_ev_scale(s2: jnp.ndarray, r_on: float, width: float = EV_CAP_WIDTH) -> jnp.ndarray:
-    """Radial scale factor ``f(sqrt(s2)) / sqrt(s2)`` for squared degree norms ``s2``.
+    """The cap's factor on ev, ``f(r) / r``, from the squared norms ``s2 = r^2``.
 
-    Identically 1.0 when ``r_on <= 0`` or ``s2 <= r_on^2``, C1-smooth across ``r_on``,
-    and safe to differentiate at ``s2 = 0`` (the inner ``jnp.where`` shields ``sqrt``
-    from zero so reverse-mode AD never forms ``0 * inf``).
+    Exactly 1 where ``s2 <= r_on^2`` or ``r_on <= 0``. The inner ``where`` keeps ``sqrt`` away
+    from 0, where its gradient is infinite.
     """
     if r_on <= 0.0:
         return jnp.ones_like(s2)
@@ -100,19 +78,14 @@ def soft_cap_ev(
     r_on: Optional[float],
     width: float = EV_CAP_WIDTH,
 ) -> jnp.ndarray:
-    """SO(3)-equivariant per-degree L2 norm soft-cap on ``ev`` of shape ``(..., M)``."""
+    """``ev``, shape ``(..., M)``, with each degree's norm capped (``r_on`` None or 0: unchanged)."""
     if r_on is None or r_on <= 0.0:
         return ev
-    repeats = tuple(2 * int(d) + 1 for d in degrees)
-    m_tot = sum(repeats)
-    ind = np.zeros((m_tot, len(degrees)), dtype=np.float64)
-    off = 0
-    for h, rep in enumerate(repeats):
-        ind[off:off + rep, h] = 1.0
-        off += rep
-    s2 = (ev * ev) @ jnp.asarray(ind, dtype=ev.dtype)
-    scale = soft_cap_ev_scale(s2, float(r_on), float(width))
-    return ev * (scale @ jnp.asarray(ind.T, dtype=ev.dtype))
+    # (M, number of degrees): 1 where the component belongs to the degree
+    in_degree = np.repeat(np.eye(len(degrees)), [2 * d + 1 for d in degrees], axis=0)
+    s2 = (ev * ev) @ jnp.asarray(in_degree, dtype=ev.dtype)
+    scale = soft_cap_ev_scale(s2, r_on, width)
+    return ev * (scale @ jnp.asarray(in_degree.T, dtype=ev.dtype))
 
 
 def functional_rms_norm(x: jnp.ndarray, eps: float = 1e-6) -> jnp.ndarray:
@@ -161,9 +134,8 @@ class SO3kratesLayerSparse(BaseSubModule):
     avg_num_neighbors: float = None
     activation_fn: Callable = jax.nn.silu
     behave_like_identity_fn_at_init: bool = False
-    # Optional per-degree L2 norm soft-cap on ev before and after ExchangeBlock.
-    # Not exposed in __dict_repr__ on purpose: derived from architecture (like the
-    # descriptor floor) so existing hyperparameters.json files stay unchanged.
+    # soft_cap_ev's r_on before and after the exchange block. Not in __dict_repr__ on purpose:
+    # they follow from the architecture, so hyperparameters.json stays as it is.
     ev_cap_pre: Optional[float] = None
     ev_cap_post: Optional[float] = None
     ev_cap_width: float = EV_CAP_WIDTH
@@ -234,8 +206,7 @@ class SO3kratesLayerSparse(BaseSubModule):
 
         x = x + x_att  # (num_nodes, num_features)
         ev = ev + ev_att  # (num_nodes, num_orders)
-        if self.ev_cap_pre is not None and self.ev_cap_pre > 0.0:
-            ev = soft_cap_ev(ev, self.degrees, self.ev_cap_pre, self.ev_cap_width)
+        ev = soft_cap_ev(ev, self.degrees, self.ev_cap_pre, self.ev_cap_width)
 
         if self.layer_normalization_1:
             if self.use_rms_norm:
@@ -267,8 +238,7 @@ class SO3kratesLayerSparse(BaseSubModule):
 
         x = x + x_ex  # (num_nodes, num_features)
         ev = ev + ev_ex  # (num_nodes, num_orders)
-        if self.ev_cap_post is not None and self.ev_cap_post > 0.0:
-            ev = soft_cap_ev(ev, self.degrees, self.ev_cap_post, self.ev_cap_width)
+        ev = soft_cap_ev(ev, self.degrees, self.ev_cap_post, self.ev_cap_width)
 
         if self.residual_mlp_2:
             y = self.activation_fn(x)  # (num_nodes, num_features)

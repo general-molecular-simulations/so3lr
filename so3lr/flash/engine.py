@@ -2239,31 +2239,33 @@ class FlashSO3LR:
     def _norm(self, p, x):
         return blocks.functional_rms_norm(x) if self.statics["rms_norm"] else blocks.layer_norm(p, x)
 
+    def ev_cap_attrs(self, li):
+        """Layer li's ev soft-cap, as the C++ and CUDA post kernels' attributes."""
+        return dict(ev_cap_pre=float(self._ev_cap_pre[li]), ev_cap_post=float(self._ev_cap_post[li]),
+                    ev_cap_w=float(self._ev_cap_w))
+
     def _post(self, li, x1, ev1):
         with self._mlp_prec_ctx():
             p = self.params[f"layers_{li}"]
             x = self._norm(p.get("layer_normalization_1"), x1) if self.statics["ln1"] else x1
             x = x + blocks.mlp(p, ("res_mlp_1_layer_1", "res_mlp_1_layer_2"), jax.nn.silu(x))
             w_s, w_e, b_ex = self._ex_folded[li]
-            r_pre = self._ev_cap_pre[li]
-            r_post = self._ev_cap_post[li]
-            if r_pre > 0.0 or r_post > 0.0:
-                s2_pre = (ev1 * ev1) @ self._M_ind
-                sc1 = soft_cap_ev_scale(s2_pre, r_pre, self._ev_cap_w) if r_pre > 0.0 else None
-                r1c_sq = s2_pre * (sc1 * sc1) if sc1 is not None else s2_pre
-                l0 = r1c_sq * self.cdeg
+            r_pre, r_post, w = self._ev_cap_pre[li], self._ev_cap_post[li], self._ev_cap_w
+            capped = r_pre > 0.0 or r_post > 0.0
+            if capped:     # soft_cap_ev before and after the exchange, on the squared norms at hand
+                s2 = (ev1 * ev1) @ self._M_ind
+                scale = soft_cap_ev_scale(s2, r_pre, w)
+                s2 = s2 * (scale * scale)
+                l0 = s2 * self.cdeg
             else:
                 l0 = (ev1 * ev1) @ self._M_l0
-                sc1 = r1c_sq = None
             updates = x @ w_s + l0 @ w_e
             if b_ex is not None:
                 updates = updates + b_ex
             x, eu = updates[:, :self.F], updates[:, self.F:]
             g = 1.0 + eu
-            if r_post > 0.0:
-                g = g * soft_cap_ev_scale((g * g) * r1c_sq, r_post, self._ev_cap_w)
-            if sc1 is not None:
-                g = g * sc1
+            if capped:
+                g = g * soft_cap_ev_scale((g * g) * s2, r_post, w) * scale
             ev = ev1 * (g @ self._M_rep)
             if self.statics["ln2"]:
                 x = self._norm(p.get("layer_normalization_2"), x)

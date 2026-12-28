@@ -1422,9 +1422,7 @@ class CudaKernels:
             x1, ev1, W_hi, W_lo, b1, b2, Wex, bex, mdeg_m, cdeg_f, elem_in, x0_in,
             skip_wxs=np.int64(skip_wxs), fuse_xin=np.int64(fuse_xin),
             res_lam=float(res_lam), x0_lam=float(x0_lam),
-            ev_cap_pre=float(eng._ev_cap_pre[li]),
-            ev_cap_post=float(eng._ev_cap_post[li]),
-            ev_cap_w=float(eng._ev_cap_w))
+            **eng.ev_cap_attrs(li))
 
     def _fused_post_bwd_v2(self, li, x1, ev1, gx, gev_or_gl0, z1, eu, ir, *, skip_wxs, res_scale, want_g16=False):
         eng = self.eng
@@ -1432,18 +1430,14 @@ class CudaKernels:
         S = jax.ShapeDtypeStruct
         W_hi, W_lo, _, _, Wex, _, mdeg_m, cdeg_f = self._post_v2_args[li]
         sz_tag = "_256_" if self._post_v2_kind == 256 else "_"
-        cap_kw = dict(ev_cap_pre=float(eng._ev_cap_pre[li]),
-                      ev_cap_post=float(eng._ev_cap_post[li]),
-                      ev_cap_w=float(eng._ev_cap_w))
+        attrs = dict(skip_wxs=np.int64(skip_wxs), res_scale=float(res_scale), **eng.ev_cap_attrs(li))
         if want_g16 and self.is_fp16:
             outs = (S((n_a, eng.F), jnp.float32), S((n_a, eng.F), jnp.float16), S((n_a, eng.M), jnp.float32))
             return jax.ffi.ffi_call(f"{self.prefix}_post_bwd_v2{sz_tag}fp16x3_g16", outs)(
-                x1, ev1, gx, gev_or_gl0, z1, eu, ir, W_hi, W_lo, Wex, mdeg_m, cdeg_f,
-                skip_wxs=np.int64(skip_wxs), res_scale=float(res_scale), **cap_kw)
+                x1, ev1, gx, gev_or_gl0, z1, eu, ir, W_hi, W_lo, Wex, mdeg_m, cdeg_f, **attrs)
         outs = (S((n_a, eng.F), jnp.float32), S((n_a, eng.M), jnp.float32))
         return jax.ffi.ffi_call(f"{self.prefix}_post_bwd_v2{sz_tag}fp16x3", outs)(
-            x1, ev1, gx, gev_or_gl0, z1, eu, ir, W_hi, W_lo, Wex, mdeg_m, cdeg_f,
-            skip_wxs=np.int64(skip_wxs), res_scale=float(res_scale), **cap_kw)
+            x1, ev1, gx, gev_or_gl0, z1, eu, ir, W_hi, W_lo, Wex, mdeg_m, cdeg_f, **attrs)
 
     def _fused_post_fwd(self, li, x1, ev1):
         eng = self.eng
@@ -1451,10 +1445,7 @@ class CudaKernels:
         n_a = x1.shape[0]
         S, f32 = jax.ShapeDtypeStruct, jnp.float32
         attrs = dict(ln1=np.int64(int(st["ln1"])), ln2=np.int64(int(st["ln2"])),
-                     rms_norm=np.int64(int(st["rms_norm"])),
-                     ev_cap_pre=float(eng._ev_cap_pre[li]),
-                     ev_cap_post=float(eng._ev_cap_post[li]),
-                     ev_cap_w=float(eng._ev_cap_w))
+                     rms_norm=np.int64(int(st["rms_norm"])), **eng.ev_cap_attrs(li))
         if self._fused_post_kind == 256:
             outs = (S((n_a, eng.F), f32), S((n_a, eng.M), f32),
                     S((n_a, eng.F), f32), S((n_a, eng.F), f32),
@@ -1484,10 +1475,7 @@ class CudaKernels:
         n_a = x1.shape[0]
         S, f32 = jax.ShapeDtypeStruct, jnp.float32
         attrs = dict(ln1=np.int64(int(st["ln1"])), ln2=np.int64(int(st["ln2"])),
-                     rms_norm=np.int64(int(st["rms_norm"])),
-                     ev_cap_pre=float(eng._ev_cap_pre[li]),
-                     ev_cap_post=float(eng._ev_cap_post[li]),
-                     ev_cap_w=float(eng._ev_cap_w))
+                     rms_norm=np.int64(int(st["rms_norm"])), **eng.ev_cap_attrs(li))
         if self._fused_post_kind == 256:
             if saved is None:
                 _, _, saved = self._fused_post_fwd(li, x1, ev1)

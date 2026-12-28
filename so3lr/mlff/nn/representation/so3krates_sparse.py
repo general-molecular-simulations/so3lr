@@ -2,7 +2,7 @@ import flax.linen as nn
 from so3lr.mlff.nn.stacknet import StackNetSparse
 from so3lr.mlff.nn.embed import GeometryEmbedSparse
 from so3lr.mlff.nn.layer import SO3kratesLayerSparse
-from so3lr.mlff.nn.layer.so3krates_layer_sparse import EV_CAP_WIDTH, ev_cap_thresholds
+from so3lr.mlff.nn.layer.so3krates_layer_sparse import ev_cap_thresholds
 from so3lr.mlff.nn.observable import EnergySparse
 from so3lr.mlff.nn.observable import ElectrostaticEnergySparse
 from so3lr.mlff.nn.observable import ElectrostaticEnergyKspace
@@ -120,9 +120,8 @@ def init_so3krates_sparse(
         avg_num_neighbors=avg_num_neighbors,
         activation_fn=getattr(nn.activation, activation_fn) if activation_fn != 'identity' else lambda u: u,
         behave_like_identity_fn_at_init=layers_behave_like_identity_fn_at_init,
-        ev_cap_pre=ev_cap_pre[i] or None,
-        ev_cap_post=ev_cap_post[i] or None,
-        ev_cap_width=EV_CAP_WIDTH,
+        ev_cap_pre=ev_cap_pre[i],
+        ev_cap_post=ev_cap_post[i],
     ) for i in range(num_layers)]
 
     partial_charges = PartialChargesSparse(
