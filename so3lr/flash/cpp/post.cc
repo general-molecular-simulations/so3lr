@@ -90,10 +90,11 @@ static inline void dense(const T (*in)[LI], const T* Wp, const T* bias, T (*out)
 }
 
 template <typename T>
-struct PostP {     // forward: weights packed; isn: 1/sqrt(2l+1) per entry
+struct PostP {     // forward: weights packed; isn: 1/sqrt(2l+1) per entry; ev soft-cap params
   const T *W1, *b1, *W2, *b2, *We, *be, *isn;
   const int32_t* md;
   int n, threads;
+  T r_pre, r_post, cap_w;
 };
 
 template <typename T>
@@ -101,7 +102,28 @@ struct PostBP {    // backward: the forward's sp = silu'(hp), upe = up[F:FE]; th
   const T *x1, *ev1, *sp, *upe, *W1t, *W2t, *Wet, *isn;
   const int32_t* md;
   int n, threads;
+  T r_pre, r_post, cap_w;
 };
+
+// C1-smooth radial soft-cap on a degree block's squared L2 norm s2: identity when r_on <= 0 or
+// s2 <= r_on^2 (fast path: no sqrt/div); above r_on, f(r) = r_on + (r - r_on) / (1 + (r - r_on) / w).
+template <typename T>
+static inline bool ev_cap_eval(T s2, T r_on, T w, T& alpha, T& fp, T& r_cap_sq) {
+  if (r_on > T(0) && s2 > r_on * r_on) {
+    const T r = std::sqrt(s2);
+    const T dr = r - r_on;
+    const T inv_t = T(1) / (T(1) + dr / w);
+    const T rc = r_on + dr * inv_t;
+    alpha = rc / r;
+    fp = inv_t * inv_t;
+    r_cap_sq = rc * rc;
+    return true;
+  }
+  alpha = T(1);
+  fp = T(1);
+  r_cap_sq = s2;
+  return false;
+}
 
 // The edges the folded kernels (PostProj, PostHeads) take over from XLA: where x1 and ev1 come
 // from, and what x is written as.
@@ -182,7 +204,7 @@ static void post_forward(const PostP<T>& p, const PostEdges<T>& g, T* x, T* ev, 
   T* hpre = g.hd ? cpupin::scratch<T, struct PostHeadsPre>((size_t)HB * g.hd->HP) : nullptr;
   st.claim(t, [&](int blk) {
     alignas(64) T x1r[F];
-    T ev1[AB][M];
+    T ev1[AB][M], a1[AB][NE], r1c2[AB][NE];
     const int i0 = blk * AB, nb = p.n - i0 < AB ? p.n - i0 : AB;
     const int R = (NB == 2 && sme2::can_dense<T>(F) && sme2::can_dense<T>(FP)) ? nb : ((nb + MR - 1) / MR) * MR;
     cpupin::prefetchw_span(x + (size_t)i0 * F, sizeof(T) * nb * F);          // the outputs' lines (pin.h)
@@ -251,7 +273,13 @@ static void post_forward(const PostP<T>& p, const PostEdges<T>& g, T* x, T* ev, 
       for (int f = 0; f < F; ++f) feat[a][f] += xn[a][f];
       for (int e = F; e < FP; ++e) feat[a][e] = 0;
       for (int m = 0; m < M; ++m) feat[a][F + p.md[m]] += ev1[a][m] * ev1[a][m];
-      for (int e = 0; e < NE; ++e) feat[a][F + e] *= p.isn[e];
+      for (int e = 0; e < NE; ++e) {
+        T al1, fp1, rc2;
+        ev_cap_eval(feat[a][F + e], p.r_pre, p.cap_w, al1, fp1, rc2);
+        a1[a][e] = al1;
+        r1c2[a][e] = rc2;
+        feat[a][F + e] = rc2 * p.isn[e];
+      }
     }
     if (nb < R) std::memset(feat[nb], 0, sizeof(T) * (R - nb) * FP);
     dense<T, FE, FP, FP, FP>(feat, p.We, p.be, up, nb);
@@ -266,8 +294,16 @@ static void post_forward(const PostP<T>& p, const PostEdges<T>& g, T* x, T* ev, 
 #pragma omp simd
         for (int f = 0; f < F; ++f) x[i * F + f] = feat[a][f] + up[a][f];
       }
-      if (ev)
-        for (int m = 0; m < M; ++m) ev[i * M + m] = ev1[a][m] * (T(1) + up[a][F + p.md[m]]);
+      if (ev) {
+        T geff[NE];
+        for (int e = 0; e < NE; ++e) {
+          const T gv = T(1) + up[a][F + e];
+          T al2, fp2, rc2;
+          ev_cap_eval(gv * gv * r1c2[a][e], p.r_post, p.cap_w, al2, fp2, rc2);
+          geff[e] = a1[a][e] * gv * al2;
+        }
+        for (int m = 0; m < M; ++m) ev[i * M + m] = ev1[a][m] * geff[p.md[m]];
+      }
       if (upe) std::memcpy(upe + i * NE, &up[a][F], sizeof(T) * NE);
     }
     if (g.pWf) proj_fwd_block(x + (size_t)i0 * F, i0, nb, g.pWf, g.pnorm, g.pout, g.pinv, pxb, pob);
@@ -318,13 +354,14 @@ static void post_backward(const PostBP<T>& p, const PostBEdges<T>& g, T* gx1, T*
   T* hxb = g.hd ? cpupin::scratch<T, struct PostHeadsXb>((size_t)HB * HF) : nullptr;
   T* hpre = g.hd ? cpupin::scratch<T, struct PostHeadsPre>((size_t)HB * g.hd->HP) : nullptr;
   st.claim(t, [&](int blk) {
-    T ev1[AB][M], gev1b[AB][M];
+    T ev1[AB][M], gev1b[AB][M], c1_ev[AB][NE];
     const int i0 = blk * AB, nb = p.n - i0 < AB ? p.n - i0 : AB;
     const int R = (NB == 2 && sme2::can_dense<T>(F) && sme2::can_dense<T>(FP)) ? nb : ((nb + MR - 1) / MR) * MR;
     if (g.mode != 2) cpupin::prefetchw_span(gx1 + (size_t)i0 * F, sizeof(T) * nb * F);   // the outputs' lines (pin.h)
     cpupin::prefetchw_span(gev1 + (size_t)i0 * M, sizeof(T) * nb * M);
     if (g.proj) proj_bwd_block(g.py, g.pinv, g.pWb, i0, nb, g.pnorm, g.pg, gxp[0], pgo);
     if (g.hd) heads_bwd_block(*g.hd, i0, nb, g.hge, g.hgq1, g.hgq2, g.hgal, g.hgc6, g.hgw, g.hgmean, hxb, hpre, gxp[0]);
+    const bool has_gev = (g.geva != nullptr || g.gevb != nullptr);
     for (int a = 0; a < nb; ++a) {
       const size_t i = (size_t)(i0 + a);
       const T* xa = gxp[a];
@@ -339,12 +376,42 @@ static void post_backward(const PostBP<T>& p, const PostBEdges<T>& g, T* gx1, T*
         for (int f = 0; f < F; ++f) gup[a][f] *= g.lr;
       }
       for (int e = F; e < FP; ++e) gup[a][e] = 0;
+      T s0[NE] = {}, D[NE] = {}, gm_buf[M];
       for (int m = 0; m < M; ++m) {
-        const T gm = (g.geva ? g.geva[i * M + m] : T(0)) + (g.gevb ? g.gevb[i * M + m] : T(0));
         const T v = p.ev1[i * M + m];
         ev1[a][m] = v;
-        gup[a][F + p.md[m]] += gm * v;
-        gev1b[a][m] = gm * (T(1) + p.upe[i * NE + p.md[m]]);
+        const int e = p.md[m];
+        s0[e] += v * v;
+        if (has_gev) {
+          const T gm = (g.geva ? g.geva[i * M + m] : T(0)) + (g.gevb ? g.gevb[i * M + m] : T(0));
+          gm_buf[m] = gm;
+          D[e] += gm * v;
+        }
+      }
+      T a_ev[NE], b0_ev[NE];
+      for (int e = 0; e < NE; ++e) {
+        T al1, fp1, r1c2;
+        const bool c1 = ev_cap_eval(s0[e], p.r_pre, p.cap_w, al1, fp1, r1c2);
+        c1_ev[a][e] = T(2) * al1 * fp1;
+        if (has_gev) {
+          const T gv = T(1) + p.upe[i * NE + e];
+          T al2, fp2, r2c2;
+          const bool c2 = ev_cap_eval(gv * gv * r1c2, p.r_post, p.cap_w, al2, fp2, r2c2);
+          gup[a][F + e] = al1 * fp2 * D[e];
+          a_ev[e] = al1 * gv * al2;
+          b0_ev[e] = ((c1 || c2) && s0[e] > T(0)) ? (gv * D[e] / s0[e]) * (fp1 * fp2 - al1 * al2) : T(0);
+        } else {
+          a_ev[e] = T(0);
+          b0_ev[e] = T(0);
+        }
+      }
+      if (has_gev) {
+        for (int m = 0; m < M; ++m) {
+          const int e = p.md[m];
+          gev1b[a][m] = gm_buf[m] * a_ev[e] + ev1[a][m] * b0_ev[e];
+        }
+      } else {
+        for (int m = 0; m < M; ++m) gev1b[a][m] = T(0);
       }
     }
     if (nb < R) std::memset(gup[nb], 0, sizeof(T) * (R - nb) * FP);
@@ -354,7 +421,7 @@ static void post_backward(const PostBP<T>& p, const PostBEdges<T>& g, T* gx1, T*
       for (int f = 0; f < F; ++f) gx2[a][f] = gup[a][f] + gfeat[a][f];
       for (int m = 0; m < M; ++m) {
         const int e = p.md[m];
-        gev1b[a][m] += T(2) * ev1[a][m] * p.isn[e] * gfeat[a][F + e];
+        gev1b[a][m] += c1_ev[a][e] * ev1[a][m] * p.isn[e] * gfeat[a][F + e];
       }
     }
     if (nb < R) std::memset(gx2[nb], 0, sizeof(T) * (R - nb) * F);
@@ -430,7 +497,8 @@ static ffi::Error PostProjFwdImpl(PBf<DT> xa, PBf<DT> xb, PBf<DT> eva, PBf<DT> e
                                   PBf<DT> W2, PBf<DT> b2, PBf<DT> We, PBf<DT> be, PBf<DT> isn, ffi::Buffer<ffi::S32> md,
                                   PBf<DT> PWf, PRB<DT> x, PRB<DT> ev, PRB<DT> sp, PRB<DT> upe, PRB<DT> x1k,
                                   PRB<DT> ev1k, PRB<DT> q1, PRB<DT> k1, PRB<DT> vv1, PRB<DT> q2, PRB<DT> k2,
-                                  PRB<DT> inv, int64_t mode, int64_t norm, int64_t threads) {
+                                  PRB<DT> inv, int64_t mode, int64_t norm, int64_t threads,
+                                  double ev_cap_pre, double ev_cap_post, double ev_cap_w) {
   using T = ffi::NativeType<DT>;
   const int n = (int)x->dimensions()[0];
   if (!packed<T>(W1.element_count(), F, F) || !packed<T>(We.element_count(), FE, FE)
@@ -439,7 +507,8 @@ static ffi::Error PostProjFwdImpl(PBf<DT> xa, PBf<DT> xb, PBf<DT> eva, PBf<DT> e
   const bool keep = sp->element_count() == (size_t)n * F && upe->element_count() == (size_t)n * NE
                     && x1k->element_count() == (size_t)n * F && ev1k->element_count() == (size_t)n * M;
   PostP<T> p{W1.typed_data(), b1.typed_data(), W2.typed_data(), b2.typed_data(), We.typed_data(),
-             be.typed_data(), isn.typed_data(), md.typed_data(), n, cpupin::nthreads(threads)};
+             be.typed_data(), isn.typed_data(), md.typed_data(), n, cpupin::nthreads(threads),
+             (T)ev_cap_pre, (T)ev_cap_post, (T)ev_cap_w};
   PostEdges<T> g;
   g.mode = (int)mode;
   g.xa = xa.typed_data(); g.xb = xb.typed_data(); g.eva = eva.typed_data(); g.evb = evb.typed_data();
@@ -469,7 +538,7 @@ static ffi::Error ProjPostBwdImpl(PBf<DT> x1k, PBf<DT> ev1k, PBf<DT> sp, PBf<DT>
                                   PBf<DT> lr, PBf<DT> y1, PBf<DT> y2, PBf<DT> y4, PBf<DT> y5, PBf<DT> pinv, PBf<DT> PWb,
                                   PBf<DT> g1, PBf<DT> g2, PBf<DT> g3, PBf<DT> g4, PBf<DT> g5, PBf<DT> gxb,
                                   PBf<DT> geva, PBf<DT> gevb, PRB<DT> go1, PRB<DT> gev1, int64_t mode, int64_t norm,
-                                  int64_t threads) {
+                                  int64_t threads, double ev_cap_pre, double ev_cap_post, double ev_cap_w) {
   using T = ffi::NativeType<DT>;
   const int n = (int)x1k.dimensions()[0];
   if (!packed<T>(W1t.element_count(), F, F) || !packed<T>(Wet.element_count(), FE, FE)
@@ -478,7 +547,8 @@ static ffi::Error ProjPostBwdImpl(PBf<DT> x1k, PBf<DT> ev1k, PBf<DT> sp, PBf<DT>
       || g1.element_count() != (size_t)n * F || (norm && pinv.element_count() != (size_t)n * 4 * PNH))
     return ffi::Error(ffi::ErrorCode::kInvalidArgument, "projpost: the weights or the forward's intermediates do not fit");
   PostBP<T> p{x1k.typed_data(), ev1k.typed_data(), sp.typed_data(), upe.typed_data(), W1t.typed_data(),
-              W2t.typed_data(), Wet.typed_data(), isn.typed_data(), md.typed_data(), n, cpupin::nthreads(threads)};
+              W2t.typed_data(), Wet.typed_data(), isn.typed_data(), md.typed_data(), n, cpupin::nthreads(threads),
+              (T)ev_cap_pre, (T)ev_cap_post, (T)ev_cap_w};
   PostBEdges<T> g;
   g.mode = (int)mode;
   g.gxb = gxb.element_count() == (size_t)n * F ? gxb.typed_data() : nullptr;
@@ -521,7 +591,7 @@ static ffi::Error PostHeadsFwdImpl(PBf<DT> xa, PBf<DT> xb, PBf<DT> eva, PBf<DT> 
                                    PBf<DT> htab, PBf<DT> hcst, PRB<DT> x, PRB<DT> ev, PRB<DT> sp, PRB<DT> upe,
                                    PRB<DT> x1k, PRB<DT> ev1k, PRB<DT> e2, PRB<DT> q, PRB<DT> al, PRB<DT> c6,
                                    PRB<DT> w, PRB<DT> keep, int64_t he, int64_t hq, int64_t ha, int64_t hc,
-                                   int64_t threads) {
+                                   int64_t threads, double ev_cap_pre, double ev_cap_post, double ev_cap_w) {
   using T = ffi::NativeType<DT>;
   const int n = (int)x->dimensions()[0];
   if (!packed<T>(W1.element_count(), F, F) || !packed<T>(We.element_count(), FE, FE)
@@ -532,7 +602,8 @@ static ffi::Error PostHeadsFwdImpl(PBf<DT> xa, PBf<DT> xb, PBf<DT> eva, PBf<DT> 
   const bool kp = sp->element_count() == (size_t)n * F && upe->element_count() == (size_t)n * NE
                   && x1k->element_count() == (size_t)n * F && ev1k->element_count() == (size_t)n * M;
   PostP<T> p{W1.typed_data(), b1.typed_data(), W2.typed_data(), b2.typed_data(), We.typed_data(),
-             be.typed_data(), isn.typed_data(), md.typed_data(), n, cpupin::nthreads(threads)};
+             be.typed_data(), isn.typed_data(), md.typed_data(), n, cpupin::nthreads(threads),
+             (T)ev_cap_pre, (T)ev_cap_post, (T)ev_cap_w};
   PostEdges<T> g;
   g.mode = 1;
   g.xa = xa.typed_data(); g.xb = xb.typed_data(); g.eva = eva.typed_data(); g.evb = evb.typed_data();
@@ -562,7 +633,8 @@ static ffi::Error HeadsPostBwdImpl(PBf<DT> x1k, PBf<DT> ev1k, PBf<DT> sp, PBf<DT
                                    PBf<DT> hW1, PBf<DT> hb1, PBf<DT> hw2, PBf<DT> htab, PBf<DT> hcst, PBf<DT> hW1t,
                                    PBf<DT> kept, PBf<DT> ge, PBf<DT> gq1, PBf<DT> gq2, PBf<DT> gal, PBf<DT> gc6,
                                    PBf<DT> gw, PRB<DT> go1, PRB<DT> gev1, int64_t he, int64_t hq, int64_t ha,
-                                   int64_t hc, int64_t threads) {
+                                   int64_t hc, int64_t threads,
+                                   double ev_cap_pre, double ev_cap_post, double ev_cap_w) {
   using T = ffi::NativeType<DT>;
   const int n = (int)x1k.dimensions()[0];
   if (!packed<T>(W1t.element_count(), F, F) || !packed<T>(Wet.element_count(), FE, FE)
@@ -570,7 +642,8 @@ static ffi::Error HeadsPostBwdImpl(PBf<DT> x1k, PBf<DT> ev1k, PBf<DT> sp, PBf<DT
       || ev1k.element_count() != (size_t)n * M)
     return ffi::Error(ffi::ErrorCode::kInvalidArgument, "headspost: the weights or the forward's intermediates do not fit");
   PostBP<T> p{x1k.typed_data(), ev1k.typed_data(), sp.typed_data(), upe.typed_data(), W1t.typed_data(),
-              W2t.typed_data(), Wet.typed_data(), isn.typed_data(), md.typed_data(), n, cpupin::nthreads(threads)};
+              W2t.typed_data(), Wet.typed_data(), isn.typed_data(), md.typed_data(), n, cpupin::nthreads(threads),
+              (T)ev_cap_pre, (T)ev_cap_post, (T)ev_cap_w};
   Heads<T> h{nullptr, hW1.typed_data(), hb1.typed_data(), hw2.typed_data(), htab.typed_data(), hcst.typed_data(),
              hW1t.typed_data(), elem.typed_data()};
   if (!heads_setup(h, n, hW1.element_count(), hW1t.element_count(), he, hq, ha, hc, p.threads)
@@ -598,14 +671,16 @@ static ffi::Error HeadsPostBwdImpl(PBf<DT> x1k, PBf<DT> ev1k, PBf<DT> sp, PBf<DT
           .Arg<ffi::Buffer<ffi::S32>>() PA_(DT)                                                        \
           .Ret<PBf<DT>>().Ret<PBf<DT>>().Ret<PBf<DT>>().Ret<PBf<DT>>().Ret<PBf<DT>>().Ret<PBf<DT>>()   \
           .Ret<PBf<DT>>().Ret<PBf<DT>>().Ret<PBf<DT>>().Ret<PBf<DT>>().Ret<PBf<DT>>().Ret<PBf<DT>>()   \
-          .Attr<int64_t>("mode").Attr<int64_t>("norm").Attr<int64_t>("threads"));                      \
+          .Attr<int64_t>("mode").Attr<int64_t>("norm").Attr<int64_t>("threads")                        \
+          .Attr<double>("ev_cap_pre").Attr<double>("ev_cap_post").Attr<double>("ev_cap_w"));           \
   XLA_FFI_DEFINE_HANDLER_SYMBOL(ProjPostBwd##SFX, ProjPostBwdImpl<DT>,                                 \
       ffi::Ffi::Bind() PA_(DT) PA_(DT) PA_(DT) PA_(DT) PA_(DT) PA_(DT) PA_(DT) PA_(DT)                 \
           .Arg<ffi::Buffer<ffi::S32>>() PA_(DT) PA_(DT) PA_(DT)                                        \
           PA_(DT) PA_(DT) PA_(DT) PA_(DT) PA_(DT) PA_(DT)                                              \
           PA_(DT) PA_(DT) PA_(DT) PA_(DT) PA_(DT) PA_(DT) PA_(DT) PA_(DT)                              \
           .Ret<PBf<DT>>().Ret<PBf<DT>>().Attr<int64_t>("mode").Attr<int64_t>("norm")                   \
-          .Attr<int64_t>("threads"));
+          .Attr<int64_t>("threads")                                                                    \
+          .Attr<double>("ev_cap_pre").Attr<double>("ev_cap_post").Attr<double>("ev_cap_w"));
 #define DEFINE_POSTHEADS(SFX, DT)                                                                      \
   XLA_FFI_DEFINE_HANDLER_SYMBOL(PostHeadsFwd##SFX, PostHeadsFwdImpl<DT>,                               \
       ffi::Ffi::Bind() PA_(DT) PA_(DT) PA_(DT) PA_(DT) .Arg<ffi::Buffer<ffi::S32>>()                   \
@@ -614,14 +689,16 @@ static ffi::Error HeadsPostBwdImpl(PBf<DT> x1k, PBf<DT> ev1k, PBf<DT> sp, PBf<DT
           .Ret<PBf<DT>>().Ret<PBf<DT>>().Ret<PBf<DT>>().Ret<PBf<DT>>().Ret<PBf<DT>>().Ret<PBf<DT>>()   \
           .Ret<PBf<DT>>().Ret<PBf<DT>>().Ret<PBf<DT>>().Ret<PBf<DT>>().Ret<PBf<DT>>().Ret<PBf<DT>>()   \
           .Attr<int64_t>("he").Attr<int64_t>("hq").Attr<int64_t>("ha").Attr<int64_t>("hc")             \
-          .Attr<int64_t>("threads"));                                                                  \
+          .Attr<int64_t>("threads")                                                                    \
+          .Attr<double>("ev_cap_pre").Attr<double>("ev_cap_post").Attr<double>("ev_cap_w"));           \
   XLA_FFI_DEFINE_HANDLER_SYMBOL(HeadsPostBwd##SFX, HeadsPostBwdImpl<DT>,                               \
       ffi::Ffi::Bind() PA_(DT) PA_(DT) PA_(DT) PA_(DT) PA_(DT) PA_(DT) PA_(DT) PA_(DT)                 \
           .Arg<ffi::Buffer<ffi::S32>>() .Arg<ffi::Buffer<ffi::S32>>()                                  \
           PA_(DT) PA_(DT) PA_(DT) PA_(DT) PA_(DT) PA_(DT) PA_(DT)                                      \
           PA_(DT) PA_(DT) PA_(DT) PA_(DT) PA_(DT) PA_(DT)                                              \
           .Ret<PBf<DT>>().Ret<PBf<DT>>().Attr<int64_t>("he").Attr<int64_t>("hq")                       \
-          .Attr<int64_t>("ha").Attr<int64_t>("hc").Attr<int64_t>("threads"));
+          .Attr<int64_t>("ha").Attr<int64_t>("hc").Attr<int64_t>("threads")                            \
+          .Attr<double>("ev_cap_pre").Attr<double>("ev_cap_post").Attr<double>("ev_cap_w"));
 DEFINE_POSTPROJ(F32, ffi::F32)
 DEFINE_POSTPROJ(F64, ffi::F64)
 DEFINE_POSTHEADS(F32, ffi::F32)

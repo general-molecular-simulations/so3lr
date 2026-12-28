@@ -343,7 +343,13 @@ struct MmapAlloc {
   MmapAlloc(const MmapAlloc<U>&) {}
   X* allocate(size_t n) {
     void* p = mmap(nullptr, n * sizeof(X), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (p == MAP_FAILED) throw std::bad_alloc();
+    if (p == MAP_FAILED) {
+#ifdef __cpp_exceptions
+      throw std::bad_alloc();
+#else
+      std::abort();
+#endif
+    }
     return static_cast<X*>(p);
   }
   void deallocate(X* p, size_t n) { munmap(p, n * sizeof(X)); }
@@ -388,7 +394,13 @@ struct KeptBuf {
     p = nullptr;
     cap = 0;
     void* q = mmap(nullptr, need, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (q == MAP_FAILED) throw std::bad_alloc();
+    if (q == MAP_FAILED) {
+#ifdef __cpp_exceptions
+      throw std::bad_alloc();
+#else
+      std::abort();
+#endif
+    }
     p = q;
     cap = need;
     return p;
