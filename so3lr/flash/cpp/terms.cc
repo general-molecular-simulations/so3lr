@@ -259,6 +259,7 @@ struct Geo {
   const int32_t *nbr, *cnt, *rev, *z;
   const T *rmin, *cst;
   int n, K, zmax, threads;
+  bool tilted;                                // the box: a tilted cell's six numbers (cells.h), not three sides
 };
 
 template <typename PT, typename T>
@@ -276,10 +277,21 @@ static inline Slot<PT, T> slot_geometry(const Geo<PT, T>& p, int i, int j, bool 
   Slot<PT, T> s;
   const T rc = p.cst[0], inv_nc = p.cst[1], W = p.cst[2];
   PT d[3];
-  for (int a = 0; a < 3; ++a) {
-    d[a] = p.R[3 * j + a] - p.R[3 * i + a];
-    s.img[a] = pbc ? std::floor(d[a] * inv_box[a] + PT(0.5)) : PT(0);
-    d[a] -= p.box[a] * s.img[a];
+  if (p.tilted) {                             // c off by z, b by y, a by x
+    for (int a = 0; a < 3; ++a) d[a] = p.R[3 * j + a] - p.R[3 * i + a];
+    const PT *L = p.box, xy = p.box[3], xz = p.box[4], yz = p.box[5];
+    s.img[2] = std::floor(d[2] * inv_box[2] + PT(0.5));
+    d[0] -= xz * s.img[2]; d[1] -= yz * s.img[2]; d[2] -= L[2] * s.img[2];
+    s.img[1] = std::floor(d[1] * inv_box[1] + PT(0.5));
+    d[0] -= xy * s.img[1]; d[1] -= L[1] * s.img[1];
+    s.img[0] = std::floor(d[0] * inv_box[0] + PT(0.5));
+    d[0] -= L[0] * s.img[0];
+  } else {
+    for (int a = 0; a < 3; ++a) {
+      d[a] = p.R[3 * j + a] - p.R[3 * i + a];
+      s.img[a] = pbc ? std::floor(d[a] * inv_box[a] + PT(0.5)) : PT(0);
+      d[a] -= p.box[a] * s.img[a];
+    }
   }
   const T dx = (T)d[0], dy = (T)d[1], dz = (T)d[2];
   const T r2 = dx * dx + dy * dy + dz * dz;
@@ -385,13 +397,14 @@ struct SlotCot {
 template <typename PT, typename T>
 static void geo_backward(const Geo<PT, T>& p, const SlotCot<T>& cot, const T* grr, T* gR, T* gL) {
   const int nblk = (p.n + GB - 1) / GB;
-  std::vector<double> lsum((size_t)3 * nblk);
+  const int nl = p.tilted ? 6 : 3;            // the box's numbers
+  std::vector<double> lsum((size_t)nl * nblk);
   const cpupin::Plan& pins = cpupin::plan(p.threads);
   cpupin::Steal st(p.n, GB, p.threads);
   par::run(p.threads, [&](int t, int) {
   cpupin::pin(pins, t);
   st.claim(t, [&](int blk) {
-  double l0 = 0, l1 = 0, l2 = 0;
+  double l0 = 0, l1 = 0, l2 = 0, lxy = 0, lxz = 0, lyz = 0;
   const bool pbc = p.box[0] > PT(0);
   const PT inv_box[3] = {pbc ? PT(1) / p.box[0] : PT(0), pbc ? PT(1) / p.box[1] : PT(0), pbc ? PT(1) / p.box[2] : PT(0)};
   const T inv_rc = T(1) / p.cst[0], inv_rc_nc = p.cst[1] * inv_rc;
@@ -405,11 +418,16 @@ static void geo_backward(const Geo<PT, T>& p, const SlotCot<T>& cot, const T* gr
       T gd[3], gce, grt, gu[3];
       cot.at(a, gce, grt, gu);
       slot_gd(s, gce, grt, gu, grr[a], gd);
-      // the box: d = R_j - R_i - L img (each slot once, as its own atom's)
+      // the box: d = R_j - R_i - (img of its lattice vectors) (each slot once, as its own atom's)
       for (int c = 0; c < 3; ++c) f[c] -= gd[c];
       l0 -= (double)gd[0] * (double)s.img[0];
       l1 -= (double)gd[1] * (double)s.img[1];
       l2 -= (double)gd[2] * (double)s.img[2];
+      if (p.tilted) {
+        lxy -= (double)gd[0] * (double)s.img[1];
+        lxz -= (double)gd[0] * (double)s.img[2];
+        lyz -= (double)gd[1] * (double)s.img[2];
+      }
       const int r = p.rev[a];
       if (r >= 0) {
         // j's slot of i: its d is -d (its geometry the same; u the opposite way)
@@ -423,12 +441,14 @@ static void geo_backward(const Geo<PT, T>& p, const SlotCot<T>& cot, const T* gr
     }
     for (int c = 0; c < 3; ++c) gR[3 * i + c] = (T)f[c];
   }
-  lsum[(size_t)3 * blk] = l0; lsum[(size_t)3 * blk + 1] = l1; lsum[(size_t)3 * blk + 2] = l2;
+  const double l[6] = {l0, l1, l2, lxy, lxz, lyz};
+  std::copy(l, l + nl, lsum.data() + (size_t)nl * blk);
   });
   });
-  double l0 = 0, l1 = 0, l2 = 0;
-  for (int b = 0; b < nblk; ++b) { l0 += lsum[(size_t)3 * b]; l1 += lsum[(size_t)3 * b + 1]; l2 += lsum[(size_t)3 * b + 2]; }
-  gL[0] = (T)l0; gL[1] = (T)l1; gL[2] = (T)l2;
+  double l[6] = {0, 0, 0, 0, 0, 0};
+  for (int b = 0; b < nblk; ++b)
+    for (int a = 0; a < nl; ++a) l[a] += lsum[(size_t)nl * b + a];
+  for (int a = 0; a < nl; ++a) gL[a] = (T)l[a];
 }
 
 // ===================================================================================== //
@@ -484,8 +504,9 @@ static T repulsion(const int32_t* nbr, const T* r, const int32_t* z, const T* ra
   return (T)etot;
 }
 
-// lr: from the positions R (PT: float64, or float32) in the box (orthorhombic, the minimum image;
-// box[0] = 0: free space), every pair within rc by its own cell list; cst = [rc, phs, ke,
+// lr: from the positions R (PT: float64, or float32) in the box (three sides, or a tilted cell's six
+// numbers, cells.h; box[0] = 0: free space), every pair within rc by its own cell list, the
+// minimum image; cst = [rc, phs, ke,
 // dstart, gsc, fs, hartree, bohr, r_tab]; flags: 1 electrostatics, 2 dispersion, 4 dispersion PME
 // residual, 8 phi past its table in closed form. Returns the energy; dE/dR [n, 3] and dE/d(strain)
 // per axis [3] (positions and box scaled together); per atom dE/dq, dE/dalpha, dE/dC6.
@@ -494,6 +515,7 @@ struct LR {
   const PT *R, *box;
   const T *q, *al, *c6, *phi_v, *phi_d, *c6lr_v, *c6lr_d, *cst;
   int n, nodes, threads, flags;
+  bool tilted;
 };
 
 // ---- the long range's pairs a vector of W at a time (GCC/clang vector extensions: the same on
@@ -838,7 +860,9 @@ static inline void lswitch(LV<T> x, T on, T off, LV<T>& f, LV<T>& df) {
 // share) and the atoms of the half shell of cells around it (the offsets after (0, 0, 0) in z,
 // y, x order; a cell across a periodic edge shifted by the box), offsets whose cells are rc
 // apart or more skipped. Candidates are tested LW at a time (the displacement in the positions'
-// precision, r^2 in the model's, as before).
+// precision, r^2 in the model's, as before). A tilted cell's grid runs along its lattice vectors
+// (cells.h: slices between its faces); an axis's cells are found in fractional coordinates, which
+// the images along the other two do not change, so either kind of axis goes with any other.
 #ifndef LR_REACH
 #define LR_REACH 2
 #endif
@@ -871,7 +895,9 @@ template <typename PT>
 struct LrGrid {
   int n = 0, nc[3] = {1, 1, 1}, k[3] = {0, 0, 0}, ncell = 1;
   bool pbc = false, mi = false;               // mi: an axis by the minimum image
+  bool tilted = false;
   PT L[3] = {0, 0, 0}, iL[3] = {0, 0, 0};     // the box; 1 / L on the minimum-image axes (else 0)
+  PT xy = 0, xz = 0, yz = 0;                  // a tilted cell's tilts
   double lo[3] = {0, 0, 0}, ext[3] = {1, 1, 1}, cs[3] = {1, 1, 1};   // cs: cells per unit length
   cpupin::tvector<int> start;                 // each cell's first slot
   LrBuf<int> order, cell, cof;                // order: the atom at each slot; cell: each slot's
@@ -880,10 +906,11 @@ struct LrGrid {
   cpupin::tvector<int> offs;                  // the half shell: (x, y, z) offset triples
 
   // the cells, the reach and the half shell (one thread)
-  void shape(const PT* R, int n_, const PT* box, double rc) {
+  void shape(const PT* R, int n_, const PT* box, bool tilt, double rc) {
     n = n_;
     pbc = box != nullptr && box[0] > PT(0);
-    double w[3];
+    tilted = pbc && tilt;
+    double w[3], across[3];                   // a cell's width; the box's, between its faces
     for (int a = 0; a < 3; ++a) {
       if (pbc) {
         lo[a] = 0.0; ext[a] = (double)box[a]; L[a] = box[a];
@@ -892,6 +919,11 @@ struct LrGrid {
         for (int i = 1; i < n; ++i) { mn = std::min(mn, (double)R[3 * i + a]); mx = std::max(mx, (double)R[3 * i + a]); }
         lo[a] = mn; ext[a] = std::max(mx - mn, 1e-9);
       }
+      across[a] = ext[a];
+    }
+    if (tilted) {
+      tilted_widths(box, across);
+      xy = box[3]; xz = box[4]; yz = box[5];
     }
     // cells per axis: rc / k wide (a hair more: rounding never makes them narrower), at most
     // max(4096, 8n) of them (else k = 1, then fewer)
@@ -901,7 +933,7 @@ struct LrGrid {
       for (int a = 0; a < 3; ++a) {
         k[a] = 0; nc[a] = 1;
         for (int kk = reach; kk >= 1 && k[a] == 0; --kk) {
-          const double v = std::floor(ext[a] * kk / rce);
+          const double v = std::floor(across[a] * kk / rce);
           if (!pbc || v >= 2 * kk + 1) { k[a] = kk; nc[a] = floor_clamp(v, 1, 1024); }
         }
         total *= nc[a];
@@ -914,7 +946,7 @@ struct LrGrid {
     }
     mi = false;
     for (int a = 0; a < 3; ++a) {
-      w[a] = ext[a] / nc[a];
+      w[a] = across[a] / nc[a];
       cs[a] = nc[a] / ext[a];
       const bool by_image = pbc && k[a] == 0;
       iL[a] = by_image ? PT(1) / L[a] : PT(0);
@@ -941,7 +973,8 @@ struct LrGrid {
           double g2 = 0.0;
           for (int a = 0; a < 3; ++a) {
             const double gap = std::max(std::abs(o[a]) - 1, 0) * w[a];
-            g2 += gap * gap;
+            // (between a tilted cell's slices the gaps are not at right angles: the largest)
+            g2 = tilted ? std::max(g2, gap * gap) : g2 + gap * gap;
           }
           if (g2 > rc2) continue;
           offs.push_back(ox); offs.push_back(oy); offs.push_back(oz);
@@ -952,6 +985,22 @@ struct LrGrid {
   // within its cell's rounding of it serves, the displacements are of the stored positions)
   void bin(const PT* R, int i) {
     int c[3];
+    if (tilted) {
+      const double r[3] = {(double)R[3 * i], (double)R[3 * i + 1], (double)R[3 * i + 2]};
+      const double H[6] = {(double)L[0], (double)L[1], (double)L[2], (double)xy, (double)xz, (double)yz};
+      double f[3], off[3];
+      tilted_fractional(r, H, f, off);
+      for (int a = 0; a < 3; ++a) {
+        c[a] = floor_clamp(f[a] * nc[a], 0, nc[a] - 1);
+        if (k[a] == 0) off[a] = 0.0;
+      }
+      PT* q = pos.get() + 3 * (size_t)i;
+      q[0] = (PT)(r[0] - off[0] * H[0] - off[1] * H[3] - off[2] * H[4]);
+      q[1] = (PT)(r[1] - off[1] * H[1] - off[2] * H[5]);
+      q[2] = (PT)(r[2] - off[2] * H[2]);
+      cof[i] = (c[2] * nc[1] + c[1]) * nc[0] + c[0];
+      return;
+    }
     for (int a = 0; a < 3; ++a) {
       PT v = R[3 * i + a];
       double u;
@@ -1034,6 +1083,32 @@ static inline unsigned lr_test(const LrGrid<PT>& g, int s, PT xi, PT yi, PT zi, 
     o[l] = tx; o[LW + l] = ty; o[2 * LW + l] = tz; o[3 * LW + l] = r2;
     bits |= (unsigned)(r2 < rc2 && r2 > T(0)) << l;
   }
+  return bits;
+}
+
+// lr_test in a tilted cell with an axis by the minimum image (cells.h's: c off by z, b by y, a by x;
+// iL = 0 on the axes of several cells takes nothing off there): plain loops of LW, which the
+// compiler turns into vectors on any CPU
+template <typename PT, typename T>
+static inline unsigned lr_test_tilted(const LrGrid<PT>& g, int s, PT xi, PT yi, PT zi, T rc2, T* o) {
+  const PT *X = g.x[0] + s, *Y = g.x[1] + s, *Z = g.x[2] + s;
+  const PT L0 = g.L[0], L1 = g.L[1], L2 = g.L[2], i0 = g.iL[0], i1 = g.iL[1], i2 = g.iL[2];
+  const PT xy = g.xy, xz = g.xz, yz = g.yz, half = PT(0.5);
+  alignas(64) PT x[LW], y[LW], z[LW];
+  for (int l = 0; l < LW; ++l) {
+    const PT dz = Z[l] - zi, kc = std::floor(dz * i2 + half);
+    const PT dy = Y[l] - yi - kc * yz, kb = std::floor(dy * i1 + half);
+    const PT dx = X[l] - xi - kc * xz - kb * xy;
+    x[l] = dx - L0 * std::floor(dx * i0 + half);
+    y[l] = dy - kb * L1;
+    z[l] = dz - kc * L2;
+  }
+  for (int l = 0; l < LW; ++l) {
+    const T tx = (T)x[l], ty = (T)y[l], tz = (T)z[l];
+    o[l] = tx; o[LW + l] = ty; o[2 * LW + l] = tz; o[3 * LW + l] = tx * tx + ty * ty + tz * tz;
+  }
+  unsigned bits = 0;
+  for (int l = 0; l < LW; ++l) bits |= (unsigned)(o[3 * LW + l] < rc2 && o[3 * LW + l] > T(0)) << l;
   return bits;
 }
 
@@ -1123,13 +1198,14 @@ static inline float32x4_t lr_disp4_p(const float* P, float c, [[maybe_unused]] f
 #endif
 
 // the slots [s0, s1) within rc of (xi, yi, zi) (the cell's shift already in it) appended to J, V
-// from m, with their per-slot values (by: NBY arrays by slot); the new count (caller pre-ensured cap)
-template <int NBY, typename PT, typename T>
-static inline int lr_filter(const LrGrid<PT>& g, const T* const* by, int s0, int s1, PT xi, PT yi, PT zi, T rc2,
-                            int* __restrict__ J, T* const* __restrict__ V, int m) {
+// from m, with their per-slot values (by: NBY arrays by slot); the new count (caller pre-ensured
+// cap). TILT: by lr_test_tilted (every CPU's way there), else lr_test
+template <int NBY, bool TILT, typename PT, typename T>
+static inline int lr_filter_any(const LrGrid<PT>& g, const T* const* by, int s0, int s1, PT xi, PT yi, PT zi, T rc2,
+                                int* __restrict__ J, T* const* __restrict__ V, int m) {
   alignas(64) T o[4 * LW];
   for (int s = s0; s < s1; s += LW) {
-    unsigned bits = lr_test(g, s, xi, yi, zi, rc2, o);
+    unsigned bits = TILT ? lr_test_tilted(g, s, xi, yi, zi, rc2, o) : lr_test(g, s, xi, yi, zi, rc2, o);
     if (s1 - s < LW) bits &= (1u << (s1 - s)) - 1u;
     while (bits) {
       const int l = __builtin_ctz(bits);
@@ -1141,6 +1217,11 @@ static inline int lr_filter(const LrGrid<PT>& g, const T* const* by, int s0, int
     }
   }
   return m;
+}
+template <int NBY, typename PT, typename T>
+static inline int lr_filter(const LrGrid<PT>& g, const T* const* by, int s0, int s1, PT xi, PT yi, PT zi, T rc2,
+                            int* __restrict__ J, T* const* __restrict__ V, int m) {
+  return lr_filter_any<NBY, false>(g, by, s0, s1, xi, yi, zi, rc2, J, V, m);
 }
 
 #ifdef LR_AVX2
@@ -1378,6 +1459,13 @@ static int lr_runs(const LrGrid<PT>& g, int c, LrRun<PT>* out) {
       nb[a] = v;
     }
     if (skip) continue;
+    if (g.tilted) {                           // sh: how far along x, y, z the lattice vectors crossed go
+      if (sh[1] != PT(0)) sh[0] += sh[1] > PT(0) ? g.xy : -g.xy;
+      if (sh[2] != PT(0)) {
+        const PT up = sh[2] > PT(0) ? PT(1) : PT(-1);
+        sh[0] += up * g.xz; sh[1] += up * g.yz;
+      }
+    }
     const int cn = (nb[2] * g.nc[1] + nb[1]) * g.nc[0] + nb[0];
     const int r0 = g.start[cn], r1 = g.start[cn + 1];
     if (r0 == r1) continue;
@@ -1556,7 +1644,8 @@ static T long_range_t(const LR<PT, T>& p, T* gR, T* gW, T* gq, T* gal, T* gc6) {
   static thread_local LrGrid<PT> g_keep;      // (kept: its arrays grown only)
   static thread_local cpupin::KeptBuf k_by, k_own, k_eu, k_acc, k_tch;
   LrGrid<PT>& g = g_keep;
-  g.shape(p.R, n, p.box, (double)rc);
+  g.shape(p.R, n, p.box, p.tilted, (double)rc);
+  const bool tilt_mi = g.tilted && g.mi;
   // the atoms' q, alpha, C6, sqrt(C6), 1 / (2 sqrt(C6)) by slot (odd-128B staggered stride to avoid L1D aliasing)
   const size_t by_s = cpupin::stagger_stride<T>((size_t)n + LW);
   T *Q = k_by.get<T>(5 * by_s), *AL = Q + by_s, *C6 = AL + by_s, *SQ = C6 + by_s, *HQ = SQ + by_s;
@@ -1721,11 +1810,15 @@ static T long_range_t(const LR<PT, T>& p, T* gR, T* gW, T* gq, T* gal, T* gc6) {
       h.ensure(half + run_cand + 2 * LW);
       int* __restrict__ J = h.jp;
       T* const* V = h.vp;
-      int m = lr_filter<NBY>(g, by, si + 1, std::min(si + 1 + half, c1), xi, yi, zi, rc2, J, V, 0);
-      if (si + 1 + half > c1) m = lr_filter<NBY>(g, by, c0, c0 + (si + 1 + half - c1), xi, yi, zi, rc2, J, V, m);
+      auto filter = [&](int s0, int s1, PT x, PT y, PT z, int m) {
+        return tilt_mi ? lr_filter_any<NBY, true>(g, by, s0, s1, x, y, z, rc2, J, V, m)
+                       : lr_filter<NBY>(g, by, s0, s1, x, y, z, rc2, J, V, m);
+      };
+      int m = filter(si + 1, std::min(si + 1 + half, c1), xi, yi, zi, 0);
+      if (si + 1 + half > c1) m = filter(c0, c0 + (si + 1 + half - c1), xi, yi, zi, m);
       for (int r = 0; r < nrun; ++r) {
         const LrRun<PT>& u = runs[r];
-        m = lr_filter<NBY>(g, by, u.s0, u.s1, xi - u.sh[0], yi - u.sh[1], zi - u.sh[2], rc2, J, V, m);
+        m = filter(u.s0, u.s1, xi - u.sh[0], yi - u.sh[1], zi - u.sh[2], m);
       }
       if (m == 0) {
         double* ai = own + (size_t)si * OWN;
@@ -2031,7 +2124,7 @@ static ffi::Error LrImpl(B<PD> R, B<PD> box, B<DT> q, B<DT> al, B<DT> c6, B<DT> 
     return ffi::Error::Success();
   }
   LR<ffi::NativeType<PD>, T> p;
-  p.R = R.typed_data(); p.box = box.typed_data();
+  p.R = R.typed_data(); p.box = box.typed_data(); p.tilted = box.element_count() == 6;
   p.q = q.typed_data(); p.al = al.typed_data(); p.c6 = c6.typed_data();
   p.phi_v = phi_v.typed_data(); p.phi_d = phi_d.typed_data(); p.c6lr_v = c6lr_v.typed_data();
   p.c6lr_d = c6lr_d.typed_data(); p.cst = cst.typed_data();
@@ -2072,6 +2165,7 @@ static Geo<ffi::NativeType<PD>, ffi::NativeType<DT>> geo_params(B<PD> R, B<PD> b
   p.R = R.typed_data(); p.box = box.typed_data(); p.nbr = nbr.typed_data(); p.cnt = cnt.typed_data();
   p.rev = rev.typed_data(); p.z = z.typed_data(); p.rmin = rmin.typed_data(); p.cst = cst.typed_data();
   p.n = (int)nbr.dimensions()[0]; p.K = (int)nbr.dimensions()[1]; p.zmax = (int)zmax;
+  p.tilted = box.element_count() == 6;
   p.threads = cpupin::nthreads(threads);
   return p;
 }

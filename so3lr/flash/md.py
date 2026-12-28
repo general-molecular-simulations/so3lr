@@ -101,7 +101,7 @@ from .check import (CpuBoxLimitError, NPT_BOX_MARGIN, cpu_problem, cpu_structure
                     model_cutoff, structure_problem, vacuum_box, vacuum_size)
 from .engine import (
     MODES, FlashSO3LR, SkinLayoutError, lr_scratch_bytes, mode_kib, pick_mode, pme_bytes,
-    resolve_kernel_precision, spatial_order, _dot3, _turned)
+    check_strain_axes, resolve_kernel_precision, spatial_order, strain_per_axis, _dot3, _turned)
 from .loader import load_params
 from so3lr.cli.presentation import get_reporter
 
@@ -265,9 +265,9 @@ class CpuEngine:
     jitted calls around one force call from Python, so the integrators, thermostats, barostats,
     logs, trajectories and restart files are flash's (and perform_md's). Its forces are the
     model's with mass-weighted net-force removal under PME where ``remove_kspace_net_force`` says so, as on the other
-    engines. The box is an argument of every call; under NPT the engine keeps its PME meshes
-    while each side stays within NPT_BOX_MARGIN of the box they were made for, and outside that
-    switches PME meshes in place (reusing CpuSO3LR, compiling once per distinct mesh)."""
+    engines. The box (of any shape) is an argument of every call; under NPT the engine keeps its PME
+    meshes while each side stays within NPT_BOX_MARGIN of the box they were made for, and outside
+    that switches PME meshes in place (reusing CpuSO3LR, compiling once per distinct mesh)."""
     device_mesh = None              # (one host: replicated() leaves the MD state as it is)
 
     def __init__(self, atoms, settings, dtype, position_dtype, positions=None):
@@ -291,10 +291,12 @@ class CpuEngine:
         self._kw.update(position_dtype=np.dtype(position_dtype), kernels="cpp", remove_net_force=self.net_free,
                         masses=atoms.get_masses())
         R = np.asarray(atoms.get_positions() if positions is None else positions, np.float64)
-        L = None if self.vacuum else np.diag(np.asarray(atoms.cell[:], np.float64)).copy()
+        # the box: its sides, or the lattice vectors (rows) of one that is not orthorhombic; L0: the
+        # kernels' numbers for the one the PME meshes were made for
+        L, self.L0 = (None, None) if self.vacuum else self._given(atoms.cell[:])
         from .cpu import CpuSO3LR
         self.cpu = CpuSO3LR(self.params, self.statics, self.numbers, L, positions=R, **self._kw)
-        self.L0 = self.box = L
+        self.box = L
         self._seen_meshes = {self.cpu.meshes}
         self._evictions = 0
         self.builds = 1
@@ -311,14 +313,24 @@ class CpuEngine:
     def _meshes(self, L):
         return self.cpu.meshes_for(L)
 
+    @staticmethod
+    def _given(L):
+        """(the sides of an orthorhombic box along x, y and z or the lattice vectors of any other, the
+        kernels' numbers (cell.py) for it)."""
+        L = np.array(L, np.float64)
+        if L.ndim == 2 and not is_orthorhombic(L):
+            return L, np.array(numbers_of(L))
+        L = np.diag(L).copy() if L.ndim == 2 else L
+        return L, L
+
     def set_box(self, L, exact_mesh=False):
-        """The box (its sides, or the lattice vectors of an orthorhombic one) for the next calls (an
+        """The box (its sides, or its lattice vectors as rows) for the next calls (an
         NPT step; exact_mesh: its own PME meshes, as SinglePoints asks for): switches PME mesh
         shapes in place without rebuilding CpuSO3LR."""
-        L = np.asarray(L, np.float64)
-        L = (np.diag(L) if L.ndim == 2 else L).copy()
-        if exact_mesh or np.abs(L / self.L0 - 1.0).max() > NPT_BOX_MARGIN:
-            meshes = self.cpu.meshes_for(L)
+        L, now = self._given(L)
+        if (exact_mesh or now.size != self.L0.size
+                or np.abs(now[:3] / self.L0[:3] - 1.0).max() > NPT_BOX_MARGIN):
+            meshes = self.cpu.meshes_for(now)
             if self.cpu._evictions != self._evictions:
                 self._seen_meshes = {self.cpu.meshes}
                 self._evictions = self.cpu._evictions
@@ -328,7 +340,7 @@ class CpuEngine:
                 if meshes not in self._seen_meshes:
                     self._seen_meshes.add(meshes)
                     self.builds += 1
-            self.L0 = L
+            self.L0 = now
         self.box = L
 
     def energy_forces_staged(self, R):
@@ -338,8 +350,11 @@ class CpuEngine:
     def energy_forces_strain_staged(self, R, diag=False):
         """(energy, forces, dE/d(strain)): box and positions scaled together, per axis with diag
         (shape [3], semi-isotropic NPT), else their sum (isotropic)."""
+        rot = self.cpu.rotation(self.box)
+        if diag:
+            check_strain_axes(rot)
         e, F, w = self.cpu.energy_forces_strain(R, self.box, as_arrays=True)
-        return e, F, w if diag else w.sum()
+        return e, F, strain_per_axis(w, rot) if diag else w.sum()
 
     energy_forces, energy_forces_strain = energy_forces_staged, energy_forces_strain_staged
 

@@ -921,7 +921,7 @@ def check_cell(
         lr_cutoff (float): The long-range cutoff distance.
         kspace_electrostatics (str): Type of k-space electrostatics to use.
         kspace_smearing (float): K-space smearing value.
-        any_shape (bool): Take cells that are not orthorhombic too (the flash engine).
+        any_shape (bool): Take cells that are not orthorhombic too (the flash and CPU engines).
 
     Returns:
         np.ndarray: The validated cell matrix if all checks pass, or None if the cell is zero.
@@ -939,8 +939,8 @@ def check_cell(
     # Create a mask with True only on the diagonal
     mask = np.eye(cell.shape[0], dtype=bool)
     if np.any(cell[~mask] != 0) and not any_shape:
-        raise ValueError(f'JAX-MD currently supports only orthogonal cells (the flash engine takes '
-                         f'any cell, on one GPU). Provided cell: {cell}')
+        raise ValueError(f'JAX-MD currently supports only orthogonal cells (the flash engine, on one GPU, '
+                         f'and --engine cpu take any cell). Provided cell: {cell}')
 
     return cell
 
@@ -1261,7 +1261,7 @@ def validate_npt_restart_coupling(state, box, npt_coupling: str, any_shape: bool
     The state class separates the isotropic from the flexible barostat, and the
     flexible barostat's degrees of freedom separate semi-isotropic (2) from
     anisotropic (6), so an anisotropic checkpoint cannot resume as semi-isotropic.
-    ``any_shape``: the engine takes cells that are not orthorhombic (flash).
+    ``any_shape``: the engine takes cells that are not orthorhombic (flash, the CPU engine).
     """
     is_flex = isinstance(state, jax_md.simulate.NPTNoseHooverFlexState)
     if not any_shape:

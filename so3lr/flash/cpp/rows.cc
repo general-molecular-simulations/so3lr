@@ -1,6 +1,7 @@
 // Neighbour rows for the CPU engine (FFI and ctypes): each atom's partners within a cutoff via a
 // threaded cell list, sorted ascending with counts, optional reverse slots / pair indices, and
-// optional SCH2 halo schedule (sched.h). Periodic: orthorhombic box >= 2*cut; free space: box null.
+// optional SCH2 halo schedule (sched.h). Periodic: a box (cells.h: three sides, or a tilted cell's
+// six numbers) at least 2*cut wide; free space: box null.
 #include "omp_shim.h"
 
 #include <algorithm>
@@ -56,7 +57,8 @@ static const PackLut pack_lut;
 // minimum image, so dx / box + 0.5 is 0.1 or more from an integer). GUARD (an axis of fewer
 // cells): steps with a lane within 1e-7 of an integer divide instead. The lanes found are packed
 // to the front (pshufb) and stored four at a time, no branch per partner.
-template <bool PBC, bool GUARD>
+// TILT: a tilted cell's minimum image (cells.h; bx, ib: the sides, then bx[3..5] the tilts).
+template <bool PBC, bool GUARD, bool TILT = false>
 static inline int scan(const double* xs, const double* ys, const double* zs, const int* js, int a, int b, double xi,
                        double yi, double zi, const double* bx, const double* ib, double cut2, int i, int32_t* cand,
                        int m, int cap) {
@@ -65,14 +67,26 @@ static inline int scan(const double* xs, const double* ys, const double* zs, con
   const __m256d vxi = _mm256_set1_pd(xi), vyi = _mm256_set1_pd(yi), vzi = _mm256_set1_pd(zi);
   const __m256d vc2 = _mm256_set1_pd(cut2), zero = _mm256_setzero_pd(), half = _mm256_set1_pd(0.5);
   const __m256d iota = _mm256_setr_pd(0.0, 1.0, 2.0, 3.0);
-  __m256d vb[3], vib[3];
+  __m256d vb[3], vib[3], vt[3];
   if (PBC)
     for (int q = 0; q < 3; ++q) { vb[q] = _mm256_set1_pd(bx[q]); vib[q] = _mm256_set1_pd(ib[q]); }
+  if (TILT)
+    for (int q = 0; q < 3; ++q) vt[q] = _mm256_set1_pd(bx[3 + q]);
   for (int s = a; s < b; s += 4) {
     const __m256d valid = _mm256_cmp_pd(iota, _mm256_set1_pd((double)(b - s)), _CMP_LT_OQ);
     __m256d d[3] = {_mm256_sub_pd(_mm256_loadu_pd(xs + s), vxi), _mm256_sub_pd(_mm256_loadu_pd(ys + s), vyi),
                     _mm256_sub_pd(_mm256_loadu_pd(zs + s), vzi)};
-    if (PBC)
+    if (TILT) {
+      __m256d k = _mm256_floor_pd(_mm256_fmadd_pd(d[2], vib[2], half));
+      d[0] = _mm256_fnmadd_pd(vt[1], k, d[0]);
+      d[1] = _mm256_fnmadd_pd(vt[2], k, d[1]);
+      d[2] = _mm256_fnmadd_pd(vb[2], k, d[2]);
+      k = _mm256_floor_pd(_mm256_fmadd_pd(d[1], vib[1], half));
+      d[0] = _mm256_fnmadd_pd(vt[0], k, d[0]);
+      d[1] = _mm256_fnmadd_pd(vb[1], k, d[1]);
+      k = _mm256_floor_pd(_mm256_fmadd_pd(d[0], vib[0], half));
+      d[0] = _mm256_fnmadd_pd(vb[0], k, d[0]);
+    } else if (PBC)
       for (int q = 0; q < 3; ++q) {
         const __m256d v = _mm256_add_pd(_mm256_mul_pd(d[q], vib[q]), half);
         __m256d f = _mm256_floor_pd(v);
@@ -100,13 +114,25 @@ static inline int scan(const double* xs, const double* ys, const double* zs, con
 #if defined(__ARM_NEON)
   const float64x2_t vxi = vdupq_n_f64(xi), vyi = vdupq_n_f64(yi), vzi = vdupq_n_f64(zi);
   const float64x2_t vc2 = vdupq_n_f64(cut2), zero = vdupq_n_f64(0.0), half = vdupq_n_f64(0.5);
-  float64x2_t vb[3], vib[3];
+  float64x2_t vb[3], vib[3], vt[3];
   if (PBC)
     for (int q = 0; q < 3; ++q) { vb[q] = vdupq_n_f64(bx[q]); vib[q] = vdupq_n_f64(ib[q]); }
+  if (TILT)
+    for (int q = 0; q < 3; ++q) vt[q] = vdupq_n_f64(bx[3 + q]);
   for (; s + 2 <= b; s += 2) {
     float64x2_t d[3] = {vsubq_f64(vld1q_f64(xs + s), vxi), vsubq_f64(vld1q_f64(ys + s), vyi),
                         vsubq_f64(vld1q_f64(zs + s), vzi)};
-    if (PBC)
+    if (TILT) {
+      float64x2_t k = vrndmq_f64(vfmaq_f64(half, d[2], vib[2]));
+      d[0] = vfmsq_f64(d[0], vt[1], k);
+      d[1] = vfmsq_f64(d[1], vt[2], k);
+      d[2] = vfmsq_f64(d[2], vb[2], k);
+      k = vrndmq_f64(vfmaq_f64(half, d[1], vib[1]));
+      d[0] = vfmsq_f64(d[0], vt[0], k);
+      d[1] = vfmsq_f64(d[1], vb[1], k);
+      k = vrndmq_f64(vfmaq_f64(half, d[0], vib[0]));
+      d[0] = vfmsq_f64(d[0], vb[0], k);
+    } else if (PBC)
       for (int q = 0; q < 3; ++q) {
         const float64x2_t v = vfmaq_f64(half, d[q], vib[q]);
         float64x2_t f = vrndmq_f64(v);
@@ -134,7 +160,13 @@ static inline int scan(const double* xs, const double* ys, const double* zs, con
   for (; s < b; ++s) {
     const int j = js[s];
     double dx = xs[s] - xi, dy = ys[s] - yi, dz = zs[s] - zi;
-    if (PBC) {
+    if (TILT) {
+      double k = std::floor(dz * ib[2] + 0.5);
+      dx -= k * bx[4]; dy -= k * bx[5]; dz -= k * bx[2];
+      k = std::floor(dy * ib[1] + 0.5);
+      dx -= k * bx[3]; dy -= k * bx[1];
+      dx -= bx[0] * std::floor(dx * ib[0] + 0.5);
+    } else if (PBC) {
       dx -= bx[0] * std::floor(dx / bx[0] + 0.5);
       dy -= bx[1] * std::floor(dy / bx[1] + 0.5);
       dz -= bx[2] * std::floor(dz / bx[2] + 0.5);
@@ -221,12 +253,12 @@ static inline int count_below(const int32_t* row, int c, int K, int32_t v) {
 // Fused cell-list neighbour rows, reverse slots, and pair indices in a single OpenMP parallel
 // region (deterministic across thread counts; returns max neighbour count so caller can widen K).
 template <typename PT>
-static int rows_fused(const PT* R, int n, const PT* box, double cut, int K, int threads, int32_t* nbr, int32_t* cnt,
-                      int32_t* rev, int32_t* pidx) {
+static int rows_fused(const PT* R, int n, const PT* box, bool tilted, double cut, int K, int threads, int32_t* nbr,
+                      int32_t* cnt, int32_t* rev, int32_t* pidx) {
   using namespace rowsk;
   if (n <= 0) return 0;
   CellList cl;
-  cl.shape(R, n, box, cut);
+  cl.shape(R, n, box, tilted, cut);
   const bool pbc = cl.pbc;
   const bool guard = pbc && std::min({cl.nc[0], cl.nc[1], cl.nc[2]}) < 5;
   const int ncell = cl.cells();
@@ -248,9 +280,11 @@ static int rows_fused(const PT* R, int n, const PT* box, double cut, int K, int 
   int* bsum = cpupin::scratch<int, BsumTag>(nblk);
   for (int q = n; q < n + 4; ++q) { xs[q] = ys[q] = zs[q] = 0.0; js[q] = -1; }
   const double cut2 = cut * cut;
-  double bx[3] = {1, 1, 1}, ib[3] = {1, 1, 1};
+  double bx[6] = {1, 1, 1, 0, 0, 0}, ib[3] = {1, 1, 1};
   if (pbc)
     for (int a = 0; a < 3; ++a) { bx[a] = (double)box[a]; ib[a] = 1.0 / bx[a]; }
+  if (cl.tilted)
+    for (int a = 3; a < 6; ++a) bx[a] = (double)box[a];
   constexpr size_t MOST_STRIDE = cpupin::CACHE_LINE / sizeof(int);
   std::vector<int> most_t((size_t)nt * MOST_STRIDE, 0);
   cpupin::Barrier bar;
@@ -328,6 +362,7 @@ static int rows_fused(const PT* R, int n, const PT* box, double cut, int K, int 
             for (int r = 0; r < nr; ++r) {
               const int a0 = start[base + run0[r]], a1 = start[base + run1[r] + 1];
               m = !pbc ? scan<false, false>(xs, ys, zs, js, a0, a1, xi, yi, zi, bx, ib, cut2, i, cand, m, K)
+                  : cl.tilted ? scan<true, false, true>(xs, ys, zs, js, a0, a1, xi, yi, zi, bx, ib, cut2, i, cand, m, K)
                   : guard ? scan<true, true>(xs, ys, zs, js, a0, a1, xi, yi, zi, bx, ib, cut2, i, cand, m, K)
                           : scan<true, false>(xs, ys, zs, js, a0, a1, xi, yi, zi, bx, ib, cut2, i, cand, m, K);
             }
@@ -393,9 +428,11 @@ static int rows_fused(const PT* R, int n, const PT* box, double cut, int K, int 
   return most;
 }
 
+// box: null, or six numbers (cells.h; an orthorhombic box's tilts zero)
 extern "C" int so3lr_rows(const double* R, int n, const double* box, double cut, int K, int threads, int32_t* nbr,
                           int32_t* cnt, int32_t* rev, int32_t* pidx) {
-  return rows_fused(R, n, box, cut, K, threads, nbr, cnt, rev, pidx);
+  const bool tilted = box && (box[3] != 0.0 || box[4] != 0.0 || box[5] != 0.0);
+  return rows_fused(R, n, box, tilted, cut, K, threads, nbr, cnt, rev, pidx);
 }
 
 // ---- the attention's pair schedule (sched.h) ------------------------------------------------
@@ -583,8 +620,9 @@ static ffi::Error RowsImpl(ffi::Buffer<PD> R, ffi::Buffer<PD> box, ffi::ResultBu
   const bool full = pidx->element_count() == (size_t)n * K;     // the pair indices, else a schedule
   if (!full && (int64_t)pidx->element_count() != sched::size(n, K))
     return ffi::Error(ffi::ErrorCode::kInvalidArgument, "rows: the third output is neither [n, K] nor a schedule's size");
-  const int m = rows_fused(R.typed_data(), n, b[0] > 0 ? b : nullptr, cut, K, nt, nbr->typed_data(), cnt->typed_data(),
-                           rev->typed_data(), full ? pidx->typed_data() : nullptr);
+  const int m = rows_fused(R.typed_data(), n, b[0] > 0 ? b : nullptr, box.element_count() == 6, cut, K, nt,
+                           nbr->typed_data(), cnt->typed_data(), rev->typed_data(),
+                           full ? pidx->typed_data() : nullptr);
   if (m > K) {
     // Row overflow: clear rows so downstream XLA ops do zero pair work before cpu.py widens K;
     // hybrid mode falls through to hsched_impl to emit a valid empty SCH2 schedule.

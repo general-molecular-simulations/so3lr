@@ -27,7 +27,7 @@ as for ``so3lr md`` and ``so3lr eval``: auto also falls back, for good, where fl
 import or fails (to start, or to lay out a new box). ``engine="cpu"``: the CPU engine
 (``so3lr.flash.cpu``: flash's model with C++/OpenMP kernels on the host, built and kept as
 ``so3lr md --engine cpu`` builds it: ``flash.md.SinglePoints`` on ``flash.md.CpuEngine``;
-orthorhombic boxes at least twice the long-range cutoff across, or no box without k-space set;
+boxes of any shape at least twice the long-range cutoff across, or no box without k-space set;
 real space or PME), raising where it cannot run (``flash.check.cpu_problem``: e.g. Ewald, or no
 C++ compiler). Build it before any JAX computation in the process (or set
 ``MALLOC_ARENA_MAX=1``), and run JAX on its CPU backend.

@@ -1,8 +1,8 @@
 """The CPU engine (``so3lr.flash.cpu``) against the neighbour-list model (So3lrEngine's standard
 way), float64 on the CPU: energy, forces and dE/d(strain) for the default, large and legacy
 models (the small one: the default's widths and C++ kernels, one layer fewer), periodic (real
-space and PME) and in free space (12 and 1000 A), mixed elements with a charge, contacts at
-the descriptor floor, and rows that widen."""
+space and PME; boxes of other shapes against the exact images) and in free space (12 and 1000 A),
+mixed elements with a charge, contacts at the descriptor floor, and rows that widen."""
 import functools
 import pathlib
 
@@ -22,6 +22,26 @@ def _water():
     a = read(DATA / "water_64.xyz")
     a.positions += np.random.default_rng(0).normal(0, 0.02, a.positions.shape)
     return a
+
+
+def _tilted(reps=(1, 1, 1), tilts=(-0.2, -0.2, 0.2), Q=np.eye(3)):
+    """Copies of the 12.4 A box of waters, sheared by xy, xz, yz (per side, each water rigid) and
+    turned by Q, some atoms in another cell than their molecule's."""
+    a = _water()
+    R = a.positions.reshape(-1, 3, 3)
+    R -= 12.4 * np.round((R - R[:, :1]) / 12.4)                    # whole, then repeated
+    a.positions = R.reshape(-1, 3)
+    a = a.repeat(reps)
+    R, sides = a.positions.reshape(-1, 3, 3), np.diag(a.cell[:])
+    cell = np.array([[1.0, 0.0, 0.0], [tilts[0], 1.0, 0.0], [tilts[1], tilts[2], 1.0]]) * sides
+    R = ((R[:, 0] / sides @ cell)[:, None] + R - R[:, :1]).reshape(-1, 3)
+    a.set_cell(cell @ Q.T)
+    a.positions = (R + np.random.default_rng(1).integers(-1, 2, (len(a), 3)) @ cell) @ Q.T
+    return a
+
+
+TURN = np.linalg.qr(np.random.default_rng(5).normal(size=(3, 3)))[0]
+TURN *= np.linalg.det(TURN)
 
 
 def _molecule():
@@ -112,32 +132,115 @@ def test_cpu_engine_with_pme(kernels):
     _close(atoms, _cpu(atoms, pme=True, kernels=kernels).energy_forces(atoms.get_positions()), _standard(atoms, pme=True))
 
 
+@pytest.mark.parametrize("shape,kernels", [
+    ("left-handed", "jax"), ("P3M", "jax"),
+    *(pytest.param(s, "cpp", marks=(NEED_CPP, CPU_ARCH)) for s in ("left-handed", "cells", "P3M"))])
+def test_cpu_engine_in_boxes_of_other_shapes(shape, kernels):
+    """Tilted boxes, as given, turned, or their vectors in a left-handed order, small ones and ones
+    with cells of the pair search in them: the exact images' energy and forces."""
+    from so3lr.flash.cpu import CpuSO3LR
+    atoms = {"left-handed": lambda: _tilted(),
+             "cells": lambda: _tilted((3, 2, 2), (-0.4, 0.45, -0.35), TURN),
+             "P3M": lambda: _tilted((2, 1, 1), (0.3, 0.2, -0.35), TURN)}[shape]()
+    lr, kw, kspace = 5.5, {}, {}
+    if shape == "left-handed":
+        atoms.set_cell(np.asarray(atoms.cell[:])[[1, 0, 2]])
+    if shape == "P3M":
+        kw = dict(pme_electrostatics=(1.0, 0.8), pme_bspline=True)
+        kspace = dict(kspace_electrostatics="p3m", kspace_smearing=1.0, kspace_spacing=0.8)
+    from so3lr import So3lrEngine
+    R, box = atoms.get_positions(), np.asarray(atoms.cell[:])
+    params, statics = _params("so3lr-tauri-s-2606", "float64", lr)
+    eng = CpuSO3LR(params, statics, atoms.numbers, box, positions=R, kernels=kernels, **kw)
+    ref = So3lrEngine(atoms.numbers, model="so3lr-tauri-s-2606", precision="float64", lr_cutoff=lr, engine="standard",
+                      **kspace)
+    _close(atoms, eng.energy_forces(R), ref(R, box), f_tol=2e-8)       # (closer contacts than _water's)
+
+
+@NEED_CPP
+@CPU_ARCH
+@pytest.mark.parametrize("precision", ["float64", "float32"])
+def test_cpu_engine_same_crystal_by_other_lattice_vectors(precision, monkeypatch):
+    """An orthorhombic box described by a, b + a, c + a + b, its tilts not reduced (six numbers):
+    energy, forces and dE/d(strain) per axis are the box's."""
+    from so3lr.flash import cell
+    from so3lr.flash.cpu import CpuSO3LR
+    atoms = _tilted((2, 2, 2), (0.0, 0.0, 0.0))
+    R, box = atoms.get_positions(), np.asarray(atoms.cell[:])
+    params, statics = _params("so3lr-tauri-s-2606", precision, 5.5)
+    ref = CpuSO3LR(params, statics, atoms.numbers, box, positions=R, kernels="cpp")
+    monkeypatch.setattr(cell, "reduced", lambda H: np.array(H))
+    eng = CpuSO3LR(params, statics, atoms.numbers, np.array([[1, 0, 0], [1, 1, 0], [1, 1, 1]]) @ box, positions=R,
+                   kernels="cpp")
+    assert ref.box.size == 3 and eng.box.size == 6
+    exact = precision == "float64"
+    for a, b, tol in zip(eng.energy_forces_strain(R), ref.energy_forces_strain(R),
+                         (1e-12, 1e-9, 1e-9) if exact else (1e-6, 1e-4, 3e-4)):
+        assert np.abs(a - b).max() <= tol * np.abs(b).max(), (np.abs(a - b).max(), np.abs(b).max())
+
+
+@NEED_CPP
+@CPU_ARCH
+@pytest.mark.parametrize("sides,cut", [((9.5, 11.0, 10.0), 4.5), ((30.0, 13.0, 21.0), 4.5), ((34.0, 36.0, 31.0), 4.5)])
+def test_cpu_engine_rows_in_a_tilted_box(sides, cut):
+    """rows.cc's partners in a tilted box, by the minimum image and over its cells, are those whose
+    nearest image is within the cutoff."""
+    from so3lr.flash import cpp
+    _, lib = cpp.load((128, 4, 24, 32))
+    rng = np.random.default_rng(2)
+    n = int(0.03 * np.prod(sides))
+    for tilts in ((0.35, -0.3, 0.25), (-0.5, 0.5, 0.5), (0.0, 0.0, 0.2)):
+        numbers = np.array([*sides, tilts[0] * sides[0], tilts[1] * sides[0], tilts[2] * sides[1]])
+        H = np.array([[sides[0], 0, 0], [numbers[3], sides[1], 0], [numbers[4], numbers[5], sides[2]]])
+        if 1.0 / np.linalg.norm(np.linalg.inv(H), axis=0).max() < 2 * cut:
+            continue
+        R = np.ascontiguousarray(rng.uniform(-1.0, 2.0, (n, 3)) @ H)
+        d = np.linalg.solve(H.T, (R[None] - R[:, None]).reshape(-1, 3).T).T
+        d = (d - np.round(d)).reshape(n, n, 3) @ H
+        r = np.min([np.linalg.norm(d + s @ H, axis=-1) for s in np.array(list(np.ndindex(3, 3, 3))) - 1], axis=0)
+        np.fill_diagonal(r, np.inf)
+        want, K = r < cut, 64
+        nbr, cnt, rev = np.empty((n, K), np.int32), np.empty(n, np.int32), np.empty((n, K), np.int32)
+        most = lib.so3lr_rows(R.ctypes.data, n, numbers.ctypes.data, cut, K, 2, nbr.ctypes.data, cnt.ctypes.data,
+                              rev.ctypes.data, None)
+        assert most == want.sum(1).max() <= K
+        np.testing.assert_array_equal(cnt, want.sum(1))
+        for i in range(n):
+            np.testing.assert_array_equal(nbr[i, :cnt[i]], np.flatnonzero(want[i]))
+            assert (nbr[nbr[i, :cnt[i]], rev[i, :cnt[i]] % K] == i).all()
+
+
 @pytest.mark.parametrize("kernels", KERNELS)
-@pytest.mark.parametrize("pme", [False, True])
+@pytest.mark.parametrize("pme", [False, True, "tilted"])
 def test_cpu_engine_strain_follows_the_energy(pme, kernels):
     """dE/d(strain) per axis (positions and box scaled together) against finite differences
     of the engine's energy. With the C++ kernels energy_forces runs its own compiled call, which
     does not differentiate by the strain (the PME meshes skip their virial sums): the same energy
-    and forces as energy_forces_strain's call, on the engine's box and on a strained one."""
-    atoms = _water()
-    eng = _cpu(atoms, pme=pme, kernels=kernels)
+    and forces as energy_forces_strain's call, on the engine's box and on a strained one, and the jnp
+    path's. In a tilted box (PME) the axes are its standard form's, here the box as given."""
+    atoms = _tilted() if pme == "tilted" else _water()
+    eng = _cpu(atoms, lr=5.5 if pme == "tilted" else LR, pme=bool(pme), kernels=kernels)
+    assert eng.box.size == (6 if pme == "tilted" else 3) and eng.rotation() is None
     R, box = atoms.get_positions(), np.asarray(atoms.cell[:])
     _, _, strain = eng.energy_forces_strain(R)
     h = 1e-5
     for a in range(3):
         s = np.ones(3)
         s[a] += h
-        ep = eng.energy_forces(R * s, box * s[:, None])[0]
+        ep = eng.energy_forces(R * s, box * s)[0]
         s[a] -= 2 * h
-        em = eng.energy_forces(R * s, box * s[:, None])[0]
+        em = eng.energy_forces(R * s, box * s)[0]
         assert abs(strain[a] - (ep - em) / (2 * h)) < 1e-5 * max(1.0, abs(strain[a])), (a, strain[a], (ep - em) / (2 * h))
     if kernels == "cpp":
         for s in (np.ones(3), np.array([1.01, 0.99, 1.02])):
-            e0, f0, st = eng.energy_forces_strain(R * s, box * s[:, None])
-            e1, f1 = eng.energy_forces(R * s, box * s[:, None])
+            e0, f0, st = eng.energy_forces_strain(R * s, box * s)
+            e1, f1 = eng.energy_forces(R * s, box * s)
             assert abs(e1 - e0) <= 1e-13 * abs(e0), (e1, e0)
             assert np.abs(f1 - f0).max() <= 1e-13 * np.abs(f0).max()
             assert np.abs(st).max() > 0
+        e1, f1, st1 = _cpu(atoms, lr=eng.rc_lr, pme=bool(pme)).energy_forces_strain(R * s, box * s)
+        assert abs(e1 - e0) <= 1e-12 * abs(e0)
+        assert np.abs(f1 - f0).max() <= 1e-10 * np.abs(f0).max() and np.abs(st1 - st).max() <= 1e-10 * np.abs(st).max()
         K = eng.K["sr"]
         assert (K, True, eng.meshes) in eng._calls and (K, False, eng.meshes) in eng._calls     # each compiled apart
 
@@ -257,7 +360,7 @@ def _boxed_cluster(nmol, side=None):
 
 @NEED_CPP
 @CPU_ARCH
-@pytest.mark.parametrize("case", ["cells", "mixed", "sparse", "free"])
+@pytest.mark.parametrize("case", ["cells", "mixed", "sparse", "free", "tilted cells", "tilted mixed"])
 def test_cpu_engine_cpp_long_range_cell_grid(case):
     """The C++ long range finds its own pairs on a cell grid (cells half the cutoff wide, each
     pair once by the half shell; a box side under 2.5 cutoffs by the minimum image; few atoms in
@@ -266,8 +369,12 @@ def test_cpu_engine_cpp_long_range_cell_grid(case):
     import jax
     import jax.numpy as jnp
     from ase.io import read
+    from so3lr.flash.cell import numbers_of
     from so3lr.flash.cpu import CpuSO3LR
+    from so3lr.flash.engine import strained_numbers
     atoms, lr = {"cells": (read(DATA / "water_64.xyz"), 4.0),
+                 "tilted cells": (_tilted((2, 2, 2)), 5.0),
+                 "tilted mixed": (_tilted((1, 1, 2), (-0.3, 0.3, 0.1)), 5.5),
                  "mixed": (read(DATA / "water_64.xyz").repeat((1, 1, 2)), 6.0),
                  "sparse": (_boxed_cluster(100, 150.0), 10.0),
                  "free": (_boxed_cluster(100), 12.0)}[case]
@@ -276,17 +383,17 @@ def test_cpu_engine_cpp_long_range_cell_grid(case):
     R = atoms.get_positions() + rng.normal(0, 0.02, (n, 3))
     periodic = case != "free"
     if periodic:                       # some atoms outside the box (MD does not wrap)
-        R[::5] += np.diag(atoms.cell[:]) * rng.integers(-1, 2, (len(R[::5]), 3))
+        R[::5] += rng.integers(-1, 2, (len(R[::5]), 3)) @ np.asarray(atoms.cell[:])
     params, statics = _params(None, "float64", lr)
     box = np.asarray(atoms.cell[:]) if periodic else None
     ej = CpuSO3LR(params, statics, atoms.get_atomic_numbers(), box, kernels="jax")
     ec = CpuSO3LR(params, statics, atoms.get_atomic_numbers(), box, kernels="cpp")
-    L = None if box is None else np.diag(box).copy()
+    L = None if box is None else np.array(numbers_of(box))
     _, rows = ej.rows(R, L)
     Lj = None if L is None else jnp.asarray(L)
 
     def e_jnp(R, eps, q, a0, c6):
-        _, r, ok = ej._geometry(R * (1 + eps), *rows, None if Lj is None else Lj * (1 + eps), ej.rc_lr)
+        _, r, ok = ej._geometry(R * (1 + eps), *rows, None if Lj is None else strained_numbers(Lj, eps), ej.rc_lr)
         return ej._long_range(r, ok, rows[0], q, a0, c6)
 
     def e_cpp(R, eps, q, a0, c6):
@@ -319,7 +426,7 @@ def test_cpu_engine_cpp_attention_halo_schedule(case, monkeypatch):
     rc = check.model_cutoff(None)
     Rd = np.ascontiguousarray(atoms.get_positions(), np.float64)
     n = len(atoms)
-    box = np.ascontiguousarray(np.diag(atoms.cell[:]), np.float64) if atoms.pbc.any() else None
+    box = np.concatenate([np.diag(atoms.cell[:]), np.zeros(3)]) if atoms.pbc.any() else None      # (no tilts)
     box_ptr = None if box is None else box.ctypes.data
     nbr1, cnt1 = np.empty((n, 1), np.int32), np.empty(n, np.int32)
     most = lib.so3lr_rows(Rd.ctypes.data, n, box_ptr, rc, 1, 1, nbr1.ctypes.data, cnt1.ctypes.data, None, None)
@@ -1508,6 +1615,11 @@ def test_cpu_box_problem_and_empty_structure_guards():
     ):
         assert cpu_box_problem(bad, 4.5, 12.0) is not None, bad
     assert cpu_box_problem(np.diag([0.0, 25.0, 25.0]), 0.0, 0.0) is not None
+    # tilted: the distances between opposite faces count, not the sides
+    tilted = np.array([[25.0, 0.0, 0.0], [xy := 12.0, 25.0, 0.0], [0.0, 0.0, 25.0]])
+    assert cpu_box_problem(tilted, 4.5, 11.0) is None
+    assert "between its faces) is under twice the long-range cutoff (12 A)" in cpu_box_problem(tilted, 4.5, 12.0)
+    assert "three dimensions" in cpu_box_problem(np.array([[25.0, 0, 0], [xy, 25.0, 0], [25.0 + xy, 25.0, 0]]), 4.5, 12.0)
 
     params, statics = _params(None, "float64", LR)
     with pytest.raises(ValueError, match="no atoms"):

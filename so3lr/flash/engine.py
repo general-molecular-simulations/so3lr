@@ -1664,6 +1664,29 @@ def _turned(v, rot, back=False):
     return v if rot is None else _dot3(v, rot.T if back else rot)
 
 
+def check_strain_axes(rot):
+    """Raise where dE/d(strain) per axis is asked for in a box the engine turned by rot (None: not
+    turned) other than about z."""
+    if rot is not None and abs(abs(rot[2, 2]) - 1.0) > 1e-9:
+        raise ValueError("dE/d(strain) per axis needs a box with a and b in the xy plane")
+
+
+def strain_per_axis(w, rot):
+    """The kernels' dE/d(strain) per axis in the frame of the box as given, turned by rot into the
+    kernels' (about z: check_strain_axes). x and y then both take their mean, what
+    semi-isotropic NPT, which couples them, needs (the kernels have no xy term to turn)."""
+    if rot is None:
+        return w
+    xy = 0.5 * (w[0] + w[1])
+    return jnp.stack([xy, xy, w[2]])
+
+
+def strained_numbers(L, eps):
+    """A box's three or six numbers (cell.py; traced) with x, y and z scaled by 1 + eps."""
+    s = 1 + eps
+    return L * (s if L.shape[0] == 3 else jnp.stack([s[0], s[1], s[2], s[0], s[0], s[1]]))
+
+
 def spatial_order(R, L):
     """The atoms at R (box L) along a Morton curve of the box (2^10 cells a side):
     atoms near in the order are near in space."""
@@ -1934,7 +1957,7 @@ class FlashSO3LR:
         self._layout_built = bool(layout)
         if not layout:
             self.mesh_el, self.mesh_disp = (None, None) if self.vacuum else check_pme_meshes(
-                self._meshes([float(v) for v in np.diag(box)]))
+                self._meshes(self._oriented(box)[0]))
             return
         if self.vacuum:
             self._fit(size)
@@ -3847,17 +3870,12 @@ class FlashSO3LR:
         return energy, self._net_free(f), (self.per_axis(w3) if diag else w3.sum())
 
     def _check_axes(self, diag):
-        if diag and self._rot is not None and abs(abs(self._rot[2, 2]) - 1.0) > 1e-9:
-            raise ValueError("dE/d(strain) per axis needs a box with a and b in the xy plane")
+        if diag:
+            check_strain_axes(self._rot)
 
     def per_axis(self, w):
-        """The kernels' dE/d(strain) per axis in the frame of the box as given. The two frames may
-        differ by a turn about z (_check_axes): x and y then both take their mean, what
-        semi-isotropic NPT, which couples them, needs (the kernels have no xy term to turn)."""
-        if self._rot is None:
-            return w
-        xy = 0.5 * (w[0] + w[1])
-        return jnp.stack([xy, xy, w[2]])
+        """The kernels' dE/d(strain) per axis in the frame of the box as given (strain_per_axis)."""
+        return strain_per_axis(w, self._rot)
 
     def _staged_rebuilding(self, R, step):
         """(step(Rs)'s result, perm): step -> (result, overflowed) run on the positions with the

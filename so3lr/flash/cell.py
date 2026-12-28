@@ -1,7 +1,7 @@
-"""Cells of any shape on the flash engine (numpy; what a traced program does with them is
-``engine._min_images`` and its neighbours).
+"""Cells of any shape on the flash and CPU engines (numpy; what a traced program does with them is
+``engine._min_images`` and its neighbours, the CPU kernels ``cpp/cells.h``).
 
-The engine takes the lattice vectors (rows) in standard form,
+The engines take the lattice vectors (rows) in standard form,
 
     a = (Lx, 0, 0),  b = (xy, Ly, 0),  c = (xz, yz, Lz),   Lx, Ly, Lz > 0,
 
