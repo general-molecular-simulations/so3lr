@@ -328,6 +328,15 @@ inline void pin(const Plan& pl, int t) {
 #endif
 }
 
+// bad_alloc, or an abort in builds without exceptions (WebAssembly)
+[[noreturn]] inline void out_of_memory() {
+#ifdef __cpp_exceptions
+  throw std::bad_alloc();
+#else
+  std::abort();
+#endif
+}
+
 // Memory straight from mmap, for the arrays the threads keep between calls (scratch, tvector).
 // Not malloc's: the first call makes them while XLA's scratch for the call (~1 GB at 12k atoms)
 // is live, and kept malloc blocks above it would split it from the heap's top, so that a later
@@ -343,13 +352,7 @@ struct MmapAlloc {
   MmapAlloc(const MmapAlloc<U>&) {}
   X* allocate(size_t n) {
     void* p = mmap(nullptr, n * sizeof(X), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (p == MAP_FAILED) {
-#ifdef __cpp_exceptions
-      throw std::bad_alloc();
-#else
-      std::abort();
-#endif
-    }
+    if (p == MAP_FAILED) out_of_memory();
     return static_cast<X*>(p);
   }
   void deallocate(X* p, size_t n) { munmap(p, n * sizeof(X)); }
@@ -394,13 +397,7 @@ struct KeptBuf {
     p = nullptr;
     cap = 0;
     void* q = mmap(nullptr, need, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (q == MAP_FAILED) {
-#ifdef __cpp_exceptions
-      throw std::bad_alloc();
-#else
-      std::abort();
-#endif
-    }
+    if (q == MAP_FAILED) out_of_memory();
     p = q;
     cap = need;
     return p;
