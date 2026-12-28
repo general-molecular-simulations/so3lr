@@ -130,8 +130,9 @@ def inspect_structure(path, frame_index=None):
         raise ValueError('Periodic MD requires a cell with three independent vectors.')
     if periodic:
         standard_cell(cell)     # raises for a box with a negative side, which no engine takes
-    # Without a GPU, MD requires a positive, axis-aligned orthorhombic cell. Match check_cell's
-    # exact off-diagonal check; accepting tiny tilts here would still fail after saving and launching.
+    # The neighbour-list engine's MD requires a positive, axis-aligned orthorhombic cell. Match
+    # check_cell's exact off-diagonal check; accepting tiny tilts here would still fail after saving
+    # and launching.
     orthorhombic = not periodic or not (np.any(np.diag(cell) <= 0) or np.any(cell != np.diag(np.diag(cell))))
     height = minimum_cell_height(cell) if periodic else None
     has_momenta = first.has('momenta') and bool(np.any(first.get_momenta()))
@@ -439,7 +440,7 @@ def _select_structure(console, old):
         if structure.periodic:
             _say(console, 'Cell lengths: ' + ', '.join(f'{length:.6g}' for length in structure.cell_lengths) + ' Å')
         if not structure.orthorhombic:
-            _say(console, 'This cell is not orthorhombic along x, y and z: MD runs on a GPU only.')
+            _say(console, 'This cell is not orthorhombic along x, y and z: MD needs a GPU or --engine cpu.')
         if structure.frame_count > 1:
             _say(console, f'Copying frame {structure.frame_index + 1} of {structure.frame_count}; source stays unchanged.')
         return structure

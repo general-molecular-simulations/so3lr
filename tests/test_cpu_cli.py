@@ -6,7 +6,7 @@ Verlet on the neighbour-list potential's forces (So3lrEngine, engine standard), 
 semi-isotropic NPT and FIRE against the same runs on it (``--engine standard``). Then what the
 engine declines, with its message, before anything is built; that ``auto`` stays on the
 neighbour-list potential without a GPU and says ``--engine cpu`` could run; and the CLI's
-pre-JAX setup."""
+pre-JAX setup. In a tilted box: NVE against the exact images' forces, NPT and its restart."""
 import logging
 import os
 import pathlib
@@ -65,7 +65,7 @@ def _md(tmp_path, monkeypatch, name, ensemble, structure, engine, *args):
     with h5py.File(d / "a.hdf5") as f:
         x, p, b = (np.asarray(f[k]) for k in ("positions", "momenta", "box"))
         if f.attrs.get("fractional_coordinates", False):
-            x = x * b[:, None, :]
+            x = x * b[:, None, :] if b.ndim == 2 else x @ b
     with np.load(d / "a.npz") as r:
         force = np.asarray(r["force"])
     return log, x, p, b, force
@@ -101,16 +101,23 @@ def _verlet(atoms, steps, lr, kspace=None):
 
 
 @RUNS
-@pytest.mark.parametrize("case", ["pme", "free"])
+@pytest.mark.parametrize("case", ["pme", "free", "tilted"])
 def test_nve_on_the_cpu_engine_is_verlet_on_neighbour_list_forces(tmp_path, monkeypatch, case):
     """`so3lr nve --engine cpu`, float64, 6 steps: 64 waters with PME (mass-weighted net force
-    removed, as on the neighbour-list potential) and a 42-atom molecule in free space (12 A cutoff). The
+    removed, as on the neighbour-list potential), a 42-atom molecule in free space (12 A cutoff) and
+    the waters in a turned, tilted box (5.5 A and PME electrostatics, the potential on exact images). The
     trajectory, momenta, logged energies and final forces are velocity Verlet's on the
     neighbour-list potential's forces (So3lrEngine, engine standard)."""
     from ase import units
     from ase.io import read, write
     if case == "pme":
         atoms, extra, kspace = read(DATA / "water_64.xyz"), PME, KSPACE
+    elif case == "tilted":
+        atoms, kspace = _tilted(), {k: v for k, v in KSPACE.items() if "dispersion" not in k}
+        extra = ["--lr-cutoff", "5.5", "--kspace-electrostatics", "pme", "--kspace-smearing", "1", "--kspace-spacing",
+                 "1", "--kspace-dispersion", "none"]
+        write(tmp_path / "in.xyz", atoms)
+        atoms = read(tmp_path / "in.xyz")
     else:
         atoms = read(DATA / "ac.xyz", index=0)
         m = atoms.get_masses()
@@ -120,20 +127,23 @@ def test_nve_on_the_cpu_engine_is_verlet_on_neighbour_list_forces(tmp_path, monk
     write(tmp_path / "in.xyz", atoms)
     log, x, p, b, force = _md(tmp_path, monkeypatch, "cpu", "nve", tmp_path / "in.xyz", "cpu", *extra)
     assert "Engine: CPU (--engine cpu)" in log and "Starting MD simulation (CPU engine)" in log, log[-2000:]
-    ref = _verlet(atoms, 6, 6.0 if case == "pme" else 12.0, kspace)
+    ref = _verlet(atoms, 6, {"pme": 6.0, "free": 12.0, "tilted": 5.5}[case], kspace)
     assert x.shape[0] == 2                                      # a frame each cycle of 3 steps
     for k, frame in ((0, 3), (1, 6)):
         d = x[k] - ref[frame][0]
         if case == "pme":
             d -= b[k] * np.round(d / b[k])
-        assert np.abs(d).max() < 1e-8, (frame, float(np.abs(d).max()))
+        elif case == "tilted":
+            np.testing.assert_allclose(b[k], atoms.cell[:], atol=1e-10)
+            d -= np.round(np.linalg.solve(b[k].T, d.T).T) @ b[k]
+        assert np.abs(d).max() < (3e-8 if case == "tilted" else 1e-8), (frame, float(np.abs(d).max()))    # (larger forces)
         assert np.abs(p[k] - ref[frame][1]).max() < 1e-7 * np.abs(ref[frame][1]).max(), frame
     assert np.abs(force - ref[6][3]).max() < 1e-7 * np.abs(ref[6][3]).max()
     rows = _rows(log)
     np.testing.assert_allclose(rows[:, 3], [ref[k][2] for k in (0, 3, 6)], rtol=0, atol=2e-3)   # PE, as logged
     if case == "pme":
         assert "CPU engine: PME electrostatics, smearing 1.0 A" in log
-    else:
+    elif case == "free":
         assert "CPU engine: no box" in log and not np.any(b)
 
 
@@ -187,6 +197,38 @@ def test_npt_on_the_cpu_engine_follows_neighbour_lists(tmp_path, monkeypatch, co
     _same_npt(*out, L0=np.diag(read(DATA / "water_64.xyz").cell[:]))
     if coupling == "semi-isotropic":
         assert np.all(out[0][3][:, 0] == out[0][3][:, 1]), out[0][3]           # x and y coupled
+
+
+@RUNS
+@pytest.mark.parametrize("coupling", ["isotropic", "semi-isotropic"])
+def test_npt_and_restart_in_a_tilted_box_on_the_cpu_engine(tmp_path, monkeypatch, coupling):
+    """NPT (PME) in a tilted box keeps its shape (semi-isotropic: that of a and b), and its restart
+    goes on as if it had not stopped; `so3lr opt` takes such a box too."""
+    import yaml
+    from ase.io import read, write
+    atoms = _tilted((1, 1, 1), None if coupling == "isotropic" else 0.7)
+    write(tmp_path / "w.xyz", atoms)
+    base = dict(input_file="w.xyz", ensemble="npt", npt_coupling=coupling, md_P=1.0, md_T=300.0, md_dt=0.5, md_steps=3,
+                precision="float64", relax_before_run=False, model_path=MODEL, engine="cpu", output_format="extxyz",
+                **dict(KSPACE, lr_cutoff=5.4))
+    for name, extra in dict(a=dict(md_cycles=2), b=dict(md_cycles=1, restart_save_path="b.npz"),
+                            c=dict(md_cycles=1, restart_load_path="b.npz")).items():
+        (tmp_path / f"{name}.yaml").write_text(yaml.safe_dump(
+            dict(base, output_file=f"{name}.xyz", log_file=f"{name}.log", **extra)))
+        _cli(["--settings", f"{name}.yaml"], monkeypatch, tmp_path)
+        assert "Engine: CPU (--engine cpu)" in (tmp_path / f"{name}.log").read_text()
+    last, resumed = read(tmp_path / "a.xyz"), read(tmp_path / "c.xyz")
+    strain = np.linalg.solve(atoms.cell[:], last.cell[:])
+    assert abs(strain[0, 0] - 1.0) > 1e-7
+    np.testing.assert_allclose(strain, np.diag(np.diag(strain)), atol=1e-7)
+    np.testing.assert_allclose(np.diag(strain)[:2 if coupling == "semi-isotropic" else 3], strain[0, 0], atol=1e-7)
+    np.testing.assert_allclose(resumed.cell[:], last.cell[:], atol=1e-7)
+    d = np.linalg.solve(last.cell[:].T, (resumed.positions - last.positions).T).T
+    assert np.abs((d - np.round(d)) @ last.cell[:]).max() < 1e-6
+    if coupling == "isotropic":
+        _cli(["opt", "--input", "w.xyz", "--model", MODEL, "--precision", "float64", "--min-cycles", "1", "--min-steps",
+              "3", *PME, "--lr-cutoff", "5.4", "--engine", "cpu", "--output", "o.xyz"], monkeypatch, tmp_path)
+        np.testing.assert_allclose(read(tmp_path / "o.xyz").cell[:], atoms.cell[:], atol=1e-6)
 
 
 @RUNS
@@ -270,9 +312,28 @@ def _water(cell=None):
     return a
 
 
+def _tilted(reps=(1, 1, 1), about_z=None):
+    """water_64's waters, each rigid, in a sheared box (10% longer: no close contacts), turned by about_z
+    or (None) off every axis."""
+    a = _water().repeat(reps)
+    sides, R = np.diag(a.cell[:]), a.positions.reshape(-1, 3, 3)
+    R = R - 12.4 * np.round((R - R[:, :1]) / 12.4)
+    cell = np.array([[1.0, 0.0, 0.0], [-0.2, 1.0, 0.0], [-0.2, 0.2, 1.0]]) * 1.1 * sides
+    if about_z is None:
+        Q = np.linalg.qr(np.random.default_rng(5).normal(size=(3, 3)))[0]
+        Q *= np.linalg.det(Q)
+    else:
+        Q = np.array([[np.cos(about_z), -np.sin(about_z), 0.0], [np.sin(about_z), np.cos(about_z), 0.0], [0, 0, 1.0]])
+    a.set_cell(cell @ Q.T)
+    a.positions = ((R[:, 0] / sides @ cell)[:, None] + R - R[:, :1]).reshape(-1, 3) @ Q.T
+    a.set_momenta(a.get_momenta() @ Q.T)
+    return a
+
+
 @pytest.mark.parametrize("atoms,change,reason", [
     (None, {}, None),
-    ([[12.4, 0, 0], [1.0, 12.4, 0], [0, 0, 12.4]], {}, "orthorhombic boxes only"),
+    ([[12.4, 0, 0], [1.0, 12.4, 0], [0, 0, 12.4]], {}, None),
+    ([[12.4, 0, 0], [6.0, 12.4, 0], [0, 0, 12.4]], {}, "between its faces) is under twice the long-range cutoff (6 A)"),
     # the CLI's default for periodic structures: k-space with a 10 A real-space cutoff
     (None, dict(lr_cutoff=10.0), "under twice the long-range cutoff (10 A)"),
     (None, dict(do_enhanced_sampling=True, pysages_input="p.yaml"), "it has no enhanced sampling"),
@@ -311,6 +372,25 @@ def test_engine_cpu_raises_where_it_cannot_run():
     for task, name in (("eval", "so3lr eval"), ("tune", "so3lr tune-ewald")):
         with pytest.raises(ValueError, match=f"--engine cpu: it runs so3lr md .* not {name}"):
             so3lr_md.run_on_flash(_settings(), [_water()], task, never)
+
+
+@RUNS
+def test_engine_cpu_goes_between_box_shapes():
+    """One So3lrEngine(engine="cpu") over boxes of three shapes gives what a new one gives for each,
+    and in a tilted one the exact images' energy and forces."""
+    from so3lr import So3lrEngine
+    kw = dict(model=MODEL, precision="float64", lr_cutoff=5.5, kspace_electrostatics="pme", kspace_smearing=1.0,
+              kspace_spacing=1.0)
+    frames = [_water(), _tilted(), _tilted(about_z=0.4), _water()]
+    eng = So3lrEngine(frames[0].numbers, engine="cpu", **kw)
+    for atoms in frames:
+        R, box = atoms.positions, np.asarray(atoms.cell[:])
+        e, f = eng(R, box)
+        e_ref, f_ref = So3lrEngine(atoms.numbers, engine="cpu", **kw)(R, box)
+        assert eng.backend == "cpu" and abs(e - e_ref) < 1e-9 and np.abs(f - f_ref).max() < 1e-9
+    e, f = eng(frames[1].positions, np.asarray(frames[1].cell[:]))
+    e_ref, f_ref = So3lrEngine(frames[1].numbers, engine="standard", **kw)(frames[1].positions, np.asarray(frames[1].cell[:]))
+    assert abs(e - e_ref) < 1e-8 and np.abs(f - f_ref).max() < 2e-7
 
 
 @pytest.mark.parametrize("cmd,flag", [

@@ -478,7 +478,7 @@ def flash_options(f: Optional[Callable] = None, *, allow_cpu: bool = True) -> Ca
                                'semi-isotropic npt, for eval the targets energy and forces -- else the neighbour-list potential; the '
                                'log says which and why. flash or standard forces one.'
                                + (' cpu (md and opt): the CPU engine, '
-                                  'C++/OpenMP kernels on the host (orthorhombic boxes at least twice the cutoff across or none, '
+                                  'C++/OpenMP kernels on the host (boxes at least twice the cutoff across or none, '
                                   'real space or PME/P3M; built with the system C++ compiler on first use, GCC 11 or newer), '
                                   'usually much faster than the neighbour-list potential on CPU-only nodes.' if allow_cpu else '')
                                + ' [default: auto]')(fn)
@@ -1815,7 +1815,7 @@ def npt_md(**kwargs) -> None:
 
     The box scales equally in all directions by default. Set
     `npt_coupling: semi-isotropic` in settings YAML to use experimental
-    semi-isotropic coupling. A tilted cell (GPU only) keeps its angles, or
+    semi-isotropic coupling. A tilted cell (GPU or --engine cpu) keeps its angles, or
     with semi-isotropic coupling the angle between a and b.
 
     \b

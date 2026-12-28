@@ -320,16 +320,23 @@ def test_shifts_in_a_tilted_cell():
         np.testing.assert_allclose(np.asarray(_from_fractional(s, now)), new, atol=1e-12)
 
 
-def test_cpu_engine_refuses_a_tilted_cell(tmp_path):
-    """A tilted cell, or the box of a restart: a message, not a run."""
-    atoms = _water((3, 3, 3))
-    tilted = _with(atoms, C.box_matrix([37.2, 37.2, 37.2, 5.0, 0.0, 0.0]), atoms.positions)
-    np.savez(tmp_path / "r.npz", box=np.asarray(tilted.cell[:]).T)
-    for structure, settings in ((tilted, dict(ensemble="nvt")), (tilted, dict(ensemble="npt", md_P=1.0)),
-                                (atoms, dict(ensemble="nvt", restart_load_path=str(tmp_path / "r.npz")))):
-        assert "orthorhombic" in check.cpu_problem(dict(settings, engine="cpu"), structure)
-        assert "orthorhombic" in check.cpu_structure_problem(settings, structure, 4.5)
-    assert check.cpu_structure_problem(dict(ensemble="nvt"), atoms, 4.5) is None
+def test_what_the_cpu_engine_takes_in_a_tilted_cell(tmp_path):
+    """The CPU engine runs tilted cells wide enough for the minimum image, also the box of a
+    restart; what flash needs an orthorhombic box for, it does too."""
+    atoms, npt = _water((3, 3, 3)), dict(ensemble="npt", md_P=1.0)
+
+    def tilted(xy, turn=np.eye(3)):
+        return _with(atoms, C.box_matrix([37.2, 37.2, 37.2, xy, 0.0, 0.0]) @ turn.T, atoms.positions)
+    np.savez(tmp_path / "r.npz", box=np.asarray(tilted(18.0).cell[:]).T)
+    restart = dict(ensemble="nvt", restart_load_path=str(tmp_path / "r.npz"))
+    for structure, settings, reason in (
+            (atoms, dict(ensemble="nvt"), None), (tilted(5.0), dict(ensemble="nvt"), None), (tilted(18.0), npt, None),
+            (tilted(18.0, _rotation(1)), npt, None), (atoms, restart, None),
+            (atoms, dict(restart, lr_cutoff=17.0), "between its faces) is under twice the long-range cutoff"),
+            (tilted(18.0, _rotation(1)), dict(npt, npt_coupling="semi-isotropic"), "xy plane"),
+            (tilted(5.0), dict(npt, npt_barostat="mc"), "npt_barostat mc needs an orthorhombic box")):
+        problem = check.cpu_structure_problem(settings, structure, 4.5)
+        assert (problem is None) if reason is None else (reason in problem), (settings, problem)
 
 
 @pytest.mark.parametrize("to_tilted", [True, False], ids=["to tilted", "to orthorhombic"])

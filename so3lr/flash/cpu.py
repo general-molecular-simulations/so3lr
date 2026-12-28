@@ -17,8 +17,9 @@ It runs from
       energy, forces = eng.energy_forces(R)                   # eV, eV/A
       energy, forces, dE_dstrain = eng.energy_forces_strain(R)
 
-It takes orthorhombic boxes at least twice the larger cutoff across (its rows hold one image of
-each partner, the minimum image) or free space (box None); the long range in real space or with
+It takes boxes of any shape and orientation at least twice the larger cutoff across, between every
+pair of opposite faces (its rows hold one image of each partner, the minimum image), or free space
+(box None); the long range in real space or with
 PME or P3M (not Ewald); float32, float64, or a float32 model around float64 positions (mixed).
 energy_forces (MD) runs a compiled call of its own that does not differentiate by the strain,
 energy_forces_strain (NPT, stress) one that does. Rows that fill up widen (one compile). Its
@@ -104,6 +105,7 @@ import numpy as np
 import jax
 import jax.numpy as jnp
 
+from .cell import box_matrix, box_numbers, standard_cell, widths
 from .check import CpuBoxLimitError, cpu_box_problem as box_problem
 from .cpp import compile_cache, single_arena
 
@@ -143,29 +145,36 @@ _GAMMA_FIT = (-0.00433008, 0.24428889, 0.04125273, -0.00078893)    # so3lr's gam
 _WARNED = {}
 
 
-def _checked_sides(box, cutoff, lr_cutoff):
-    """Validate an orthorhombic box (3x3 or 3 side lengths, or None for free space) and return
-    a float64 (3,) copy of its side lengths, or None."""
+def _checked_box(box, cutoff, lr_cutoff):
+    """(cell.py's three or six numbers, float64, the rotation into their frame or None) of a box
+    (lattice vectors as rows, or the sides of an orthorhombic one), checked; (None, None) for free
+    space (None)."""
     if box is None:
-        return None
+        return None, None
     arr = np.asarray(box, np.float64)
     why = box_problem(arr, cutoff, lr_cutoff)
     if why:
         raise CpuBoxLimitError(
             f"CPU engine: {why}. Use --engine flash or --engine standard, or a smaller --lr-cutoff.")
-    return (arr if arr.shape == (3,) else np.diag(arr.reshape(3, 3))).copy()
+    if arr.shape == (3,):
+        return arr.copy(), None
+    H, rot = standard_cell(arr)
+    return np.array(box_numbers(H)), rot
 
 
-def _spatial_order(R, box, cell):
+def _fractional(R, L):
+    """Positions R in the box of numbers L, in units of its lattice vectors."""
+    return R / L if L.size == 3 else R @ np.linalg.inv(box_matrix(L))
+
+
+def _spatial_order(R, L, cell):
     """Atoms by the 3D Hilbert curve index (Skilling 2004) of their cells (cell-wide, the box's
-    or the positions' bounding box), stable within a cell. Continuous distance-1 steps eliminate
-    Morton's octant jump discontinuities, shrinking cross-range halo surfaces ~25-35% and
-    improving partner cache locality."""
-    if box is not None:
-        arr = np.asarray(box, np.float64)
-        L = arr if arr.shape == (3,) else np.diag(arr.reshape(3, 3))
-        x = np.mod(R, L) / L
-        nc = np.maximum(np.floor(L / cell), 1)
+    (its numbers L) or the positions' bounding box), stable within a cell. Continuous distance-1
+    steps eliminate Morton's octant jump discontinuities, shrinking cross-range halo surfaces
+    ~25-35% and improving partner cache locality."""
+    if L is not None:
+        x = np.mod(R, L) / L if L.size == 3 else np.mod(_fractional(R, L), 1.0)
+        nc = np.maximum(np.floor(np.array(widths(L)) / cell), 1)
     else:
         lo, hi = R.min(0), R.max(0)
         ext = np.maximum(hi - lo, 1e-9)
@@ -425,7 +434,7 @@ class _AttendState(NamedTuple):
 
 
 class CpuSO3LR:
-    """Energy, forces and dE/d(strain) of SO3LR for atoms ``z`` in an orthorhombic ``box``
+    """Energy, forces and dE/d(strain) of SO3LR for atoms ``z`` in a periodic ``box`` of any shape
     (lattice vectors as rows, A) or in free space (None). params, statics as for
     ``FlashSO3LR`` (``loader.load_params``: its precision is the model's; float64 positions
     with a float32 model is mixed precision, the displacements formed in float64). total_charge
@@ -445,11 +454,12 @@ class CpuSO3LR:
         self.n = int(z.shape[0])
         if self.n < 1:
             raise ValueError("CPU engine: structure has no atoms")
-        box_L = _checked_sides(box, statics["cutoff"], statics["long_range_cutoff"])
+        # the box as the kernels take it (cell.py's numbers), and the rotation into their frame
+        box_L, rot = _checked_box(box, statics["cutoff"], statics["long_range_cutoff"])
         # atoms in space-filling-curve order of ``positions`` (each atom's partners near it in
         # memory); the calls take and give the caller's order
         self.perm = None if positions is None else _spatial_order(
-            np.asarray(positions, np.float64).reshape(self.n, 3), box_L, float(statics["cutoff"]))
+            self._turn(np.asarray(positions, np.float64).reshape(self.n, 3), rot), box_L, float(statics["cutoff"]))
         self._unperm = None
         if self.perm is not None:
             z = z[self.perm]
@@ -478,12 +488,12 @@ class CpuSO3LR:
         pi = int(os.environ.get("SO3LR_CPU_PAIR_INTERVALS", pi_default))
         # the flash engine's model: its parameters, tables and per-atom functions (no GPU layout/kernels)
         self.m = m = E.FlashSO3LR(
-            params, statics, z, None if box_L is None else np.diag(box_L), total_charge=total_charge,
+            params, statics, z, None if box_L is None else box_matrix(box_L), total_charge=total_charge,
             total_spin=total_spin, equilibration_charge=equilibration_charge,
             pme_electrostatics=pme_electrostatics, pme_dispersion=pme_dispersion, pme_bspline=pme_bspline,
             table_intervals=ti, pair_intervals=pi, layout=False)
         self.params, self.statics = params, statics
-        self.box = box_L
+        self.box, self.rot = box_L, rot
         self.dtype = m.dtype
         self.rc, self.rc_lr = m.rc, m.rc_lr
         self.G, self.ND, self.M = m.G, m.nh, m.M
@@ -518,7 +528,7 @@ class CpuSO3LR:
         self._state = None
         self._cpp_geol0 = self._cpp_postproj = self._cpp_postheads = None
         self.hybrid = False
-        self._box_key = self._box_L = None
+        self._box_key = self._box_now = None
         self._dev = self._dev_key = None
         self._kern = self._kern_key = self._kern_fn = None
         self.kernels = self._kernels(kernels)
@@ -624,7 +634,7 @@ class CpuSO3LR:
                            self.position_dtype)
 
     def meshes_for(self, L):
-        """PME mesh shapes (mesh_el, mesh_disp) for box sides L, honoring zero energy scales."""
+        """PME mesh shapes (mesh_el, mesh_disp) for a box's numbers L, honoring zero energy scales."""
         return self.m._meshes(L)
 
     def set_meshes(self, meshes):
@@ -845,7 +855,7 @@ class CpuSO3LR:
             g0 = self._call("l0_bwd", (sds((n, K), dt), sds((n, K), dt), sds((n, K, 3), dt)),
                             nbr, ce, rt, u, com.elem, *W.l0_tabs, com.md, com.yc, com.spacing,
                             ct[-2].astype(dt), ct[-1].astype(dt))
-            gR, gL = self._call("geox_bwd", (sds(R.shape, dt), sds((3,), dt)),
+            gR, gL = self._call("geox_bwd", (sds(R.shape, dt), sds(L.shape, dt)),
                                 R, L, nbr, cnt, rev, com.z, W.rmin, W.geo_cst, ct[-3], *g0, *ct[:-3], pdt=pdt, **kw)
             return (gR.astype(R.dtype), gL.astype(L.dtype)) + tuple(np.zeros(v.shape, z0) for v in (nbr, cnt, rev))
         return _vjp_with_state(lambda args, st: out(run(args, st)), fwd, bwd), W_pack
@@ -902,7 +912,7 @@ class CpuSO3LR:
         # (exact at eps = 0, where the engine takes it), so none flows through R (1 + eps)
         def lr_all(args, lr_w_):
             R, eps, L0, q, al, c6 = args
-            box = L0 * (1 + eps) if self.periodic else jnp.zeros(3, R.dtype)
+            box = E.strained_numbers(L0, eps) if self.periodic else jnp.zeros(3, R.dtype)
             outs = (sds((), dt), sds((n, 3), dt), sds((3,), dt)) + (sds((n,), dt),) * 3
             return self._call("lr", outs, R * (1 + eps), box, q, al, c6, *lr_w_, pdt=pdt, flags=flags)
 
@@ -966,29 +976,50 @@ class CpuSO3LR:
 
     # ---- neighbour rows (host) ------------------------------------------------------
     def _tree(self, R, L):
+        """(positions, the KD-tree of them, whose atom each of its points is: None, its own)."""
         from scipy.spatial import cKDTree
         if L is None:
-            return R, cKDTree(R)
-        Rw = np.mod(R, L)
-        Rw = np.where(Rw >= L, Rw - L, Rw)          # mod can round onto L
-        return Rw, cKDTree(Rw, boxsize=L)
+            return R, cKDTree(R), None
+        if L.size == 3:
+            Rw = np.mod(R, L)
+            Rw = np.where(Rw >= L, Rw - L, Rw)          # mod can round onto L
+            return Rw, cKDTree(Rw, boxsize=L), None
+        # a tilted cell (cKDTree knows no such box): the atoms and their images within the longer
+        # cutoff of the cell, at most one cell away (the box is at least two cutoffs wide)
+        f = np.mod(_fractional(R, L), 1.0)
+        margin = max(self.rc, self.rc_lr) / np.array(widths(L)) + 1e-9
+        points, owner = [f], [np.arange(self.n)]
+        for shift in np.ndindex(3, 3, 3):
+            g = f + (np.array(shift) - 1)
+            near = np.flatnonzero(((g > -margin) & (g < 1.0 + margin)).all(1))
+            if shift != (1, 1, 1):
+                points.append(g[near])
+                owner.append(near)
+        points = np.concatenate(points) @ box_matrix(L)
+        return points[:self.n], cKDTree(points), np.concatenate(owner + [[self.n]])   # (n: no partner)
 
-    def _rows(self, which, cut, R, L, tree_R):
+    def _rows(self, which, cut, tree_R):
         """Each atom's partners within cut as [n, K] indices and a validity mask, K widened
         (a new compile) when an atom has more than the rows hold."""
-        Rq, tree = tree_R
+        Rq, tree, owner = tree_R
         n = self.n
+
+        def nearest(k):
+            idx = tree.query(Rq, k=k, distance_upper_bound=cut, workers=self.workers)[1].reshape(n, k)
+            return idx if owner is None else owner[idx]
         K = self.K[which]
         if K is not None:
             k = min(K + 1, n)
-            _, idx = tree.query(Rq, k=k, distance_upper_bound=cut, workers=self.workers)
-            idx = idx.reshape(n, k)
+            idx = nearest(k)
             if k == n or (idx[:, -1] >= n).all():          # no row is full: none was cut short
                 return self._pack(idx)
         most = int(tree.query_ball_point(Rq, cut, return_length=True, workers=self.workers).max()) - 1
-        k = min(self._widen(which, most) + 1, n)
-        _, idx = tree.query(Rq, k=k, distance_upper_bound=cut, workers=self.workers)
-        return self._pack(idx.reshape(n, k))
+        return self._pack(nearest(min(self._widen(which, most) + 1, n)))
+
+    @staticmethod
+    def _host_box(L):
+        """The box as rows.cc's host-side builders take it: six numbers, or None."""
+        return None if L is None else np.concatenate([L, np.zeros(6 - L.size)])
 
     def _rows_cpp(self, which, cut, R, L, pairs=False, need_pidx=False, size_only=False):
         """The C++ builder's rows ([n, K] indices, sorted; counts; optionally rev and pidx), K
@@ -996,7 +1027,7 @@ class CpuSO3LR:
         size and set K[which] without building the full rows."""
         n = self.n
         R = np.ascontiguousarray(R, np.float64)
-        box = None if L is None else np.ascontiguousarray(L, np.float64)
+        box = self._host_box(L)
 
         def build(K, with_pairs=False):
             nbr, cnt = np.empty((n, K), np.int32), np.empty(n, np.int32)
@@ -1044,7 +1075,7 @@ class CpuSO3LR:
         return int(self._lib.so3lr_sched_size(self.n, K)) if self.hybrid else None
 
     def rows(self, R, L):
-        """The short- and long-range rows at positions R in the box L (None: free space)."""
+        """The short- and long-range rows at positions R in the box of numbers L (None: free space)."""
         if self.kernels == "cpp":
             nbr, cnt, rev, pidx = self._rows_cpp("sr", self.rc, R, L, pairs=True, need_pidx=not self.hybrid)
             K = nbr.shape[1]
@@ -1052,14 +1083,14 @@ class CpuSO3LR:
                 S = self._attn_sched(K)
                 pidx = np.empty(S, np.int32)
                 Rd = np.ascontiguousarray(R, np.float64)
-                box = None if L is None else np.ascontiguousarray(L, np.float64)
+                box = self._host_box(L)
                 self._host("so3lr_sched")(Rd.ctypes.data, self.n, None if box is None else box.ctypes.data,
                                           float(self.rc), nbr.ctypes.data, cnt.ctypes.data, rev.ctypes.data, K,
                                           int(self.team), pidx.ctypes.data, S)
             valid = np.arange(K)[None, :] < cnt[:, None]
             return tuple(jnp.asarray(v) for v in (nbr, valid, rev, pidx, cnt)), None
         tree = self._tree(R, L)
-        return self._rows("sr", self.rc, R, L, tree), self._rows("lr", self.rc_lr, R, L, tree)
+        return self._rows("sr", self.rc, tree), self._rows("lr", self.rc_lr, tree)
 
     def _pack(self, idx):
         n = self.n
@@ -1072,7 +1103,8 @@ class CpuSO3LR:
         distances (2 cut where invalid) and the mask of real partners."""
         d = R[nbr] - R[:, None, :]
         if L is not None:
-            d = E._min_image(d, L)
+            d = (E._min_image(d, L) if L.shape[0] == 3 else
+                 jnp.stack(E._min_images([d[..., a] for a in range(3)], tuple(L)), -1))
         d = d.astype(self.dtype)
         r2 = (d * d).sum(-1)
         ok = valid & (r2 > 0)
@@ -1266,7 +1298,7 @@ class CpuSO3LR:
         mesh_el, mesh_disp = self.meshes if meshes is None else meshes
 
         def run(R, w, eps, L0, kind):
-            L = L0 * (1 + eps)
+            L = E.strained_numbers(L0, eps)
             pos3 = tuple((R * (1 + eps))[:, a] for a in range(3))
             if kind == 0:
                 e, g, f, s = E.pme_electrostatics(pos3, w, L, mesh_el, m.pme_el[0], c["ke"], dt,
@@ -1287,7 +1319,8 @@ class CpuSO3LR:
         return e
 
     def pme_kernels(self, L):
-        """The PME meshes' kernels (K, dK/dk^2) for box L and active meshes (computed once per box)."""
+        """The PME meshes' kernels (K, dK/dk^2) for a box's numbers L and the active meshes (computed
+        once per box)."""
         m, c = self.m, self.lr
         if not (m.pme_el or m.pme_disp):
             return (None, None)
@@ -1312,7 +1345,7 @@ class CpuSO3LR:
         com = state["common"]
         nbr, rev, pidx, cnt = sr
         Rs = R * (1 + eps)
-        Ls = jnp.zeros(3, R.dtype) if L is None else L * (1 + eps)
+        Ls = jnp.zeros(3, R.dtype) if L is None else E.strained_numbers(L, eps)
         o = self._cpp_geol0(Rs, Ls, nbr, cnt, rev, (state["geol0"], com))
         rr, pe, ev1 = o[-3:]
         nl = self.statics["num_layers"]
@@ -1362,7 +1395,7 @@ class CpuSO3LR:
         """The energy at positions R in the box L (None: free space) strained by eps per
         axis (positions and box scaled by 1 + eps; derivative at 0), the partners sr, lr."""
         m = self.m
-        Ls = None if L is None else L * (1 + eps)
+        Ls = None if L is None else E.strained_numbers(L, eps)
         Rs = R * (1 + eps)
         d, r, ok = self._geometry(Rs, sr[0], sr[1], Ls, self.rc)
         nbr = sr[0]
@@ -1383,8 +1416,9 @@ class CpuSO3LR:
     # ---- calls ----------------------------------------------------------------------------
     def energy_forces_strain(self, R, box=None, *, as_arrays=False):
         """(energy, forces [n, 3], dE/d(strain) per axis [3]) at positions R (A) in the
-        engine's box, or ``box`` (an orthorhombic box of the same PME mesh).
-        as_arrays: return JAX arrays directly without NumPy conversion."""
+        engine's box, or ``box`` (one of the same PME mesh). The axes are those of the box in
+        cell.py's standard form (``rotation``: None where it is given that way; the three add up
+        to the same in any frame). as_arrays: return JAX arrays directly without NumPy conversion."""
         e, F, geps = self._evaluate(R, box, True)
         if as_arrays:
             return e, F, geps
@@ -1399,32 +1433,43 @@ class CpuSO3LR:
         return float(e), np.asarray(F, np.float64)
 
     def _box(self, box):
-        """The box's lengths (the engine's when None; accepts 3x3 or 3 side lengths), checked once per box."""
+        """(the box's numbers, the rotation into their frame) of ``_checked_box`` (the engine's when
+        None), checked once per box."""
         if box is None:
-            return self.box
+            return self.box, self.rot
         arr = np.asarray(box, np.float64)
         key = (arr.shape, arr.tobytes())
         if key != self._box_key:
-            sides = _checked_sides(arr, self.rc, self.rc_lr)
+            now = _checked_box(arr, self.rc, self.rc_lr)
             if not self.periodic:
                 raise ValueError("CPU engine: a box for an engine built for free space")
-            self._box_L = sides
+            self._box_now = now
             self._box_key = key
-        return self._box_L
+        return self._box_now
+
+    def rotation(self, box=None):
+        """The rotation that takes the box (default the engine's) to its standard form (cell.py), None
+        where it is in it already."""
+        return self._box(box)[1]
+
+    @staticmethod
+    def _turn(R, rot):
+        return R if rot is None else R @ rot
 
     def _evaluate(self, R, box, strain):
-        L = self._box(box)
+        L, rot = self._box(box)
         pd = self.position_dtype
         if not np.isfinite(R).all():
             acc = jnp.promote_types(pd, self.dtype)
             return (jnp.asarray(jnp.nan, acc), jnp.full((self.n, 3), jnp.nan, pd),
                     jnp.full((3,), jnp.nan, pd) if strain else None)
         # the box and eps (zeros) as device arrays, made again only when the box changes
-        lkey = None if L is None else L.tobytes()
+        lkey = None if L is None else (L.tobytes(), None if rot is None else rot.tobytes())
         if self._dev is None or self._dev_key != lkey:
-            self._dev = (None if L is None else jnp.asarray(L, pd), jnp.zeros(3, pd))
+            self._dev = (None if L is None else jnp.asarray(L, pd), None if rot is None else jnp.asarray(rot, pd),
+                         jnp.zeros(3, pd))
             self._dev_key = lkey
-        Lj, eps = self._dev
+        Lj, rotj, eps = self._dev
         if self.kernels == "cpp":
             # the run-time team (serial.cc; the process's, for calls traced with self.workers:
             # set before every call, other engines may share the traced value)
@@ -1434,7 +1479,8 @@ class CpuSO3LR:
             # short (more partners than K) widen and the call runs again
             if self.K["sr"] is None:
                 # Neighbour count per atom is invariant under atom permutation.
-                self._rows_cpp("sr", self.rc, np.asarray(R, np.float64).reshape(self.n, 3), L, size_only=True)
+                self._rows_cpp("sr", self.rc, self._turn(np.asarray(R, np.float64).reshape(self.n, 3), rot), L,
+                               size_only=True)
             new = (len(self._calls), self.builds)
             # the positions in as numpy (or an already-matching JAX array) and the outputs out by
             # np.asarray: the jitted call's own (C++) dispatch moves them, where jnp.asarray and
@@ -1448,18 +1494,18 @@ class CpuSO3LR:
             t0 = time.perf_counter()
             while True:
                 e, F, geps, most = self._call_cpp(self.K["sr"], strain, self.meshes)(
-                    Rn, Lj, eps, kerns, self._state)
+                    Rn, Lj, eps, kerns, self._state, rotj)
                 if int(most) <= self.K["sr"]:
                     break
                 self._widen("sr", int(most))
             if self._tuning is not None:
                 self._tune(time.perf_counter() - t0, strain, new == (len(self._calls), self.builds))
             return e, F, geps
-        R = np.asarray(R, np.float64).reshape(self.n, 3)
+        R = self._turn(np.asarray(R, np.float64).reshape(self.n, 3), rot)
         if self.perm is not None:
             R = np.take(R.reshape(-1), self._pidx3, mode="clip").reshape(self.n, 3)
         sr, lr = self.rows(R, L)
-        return self._call_jnp(self.meshes)(jnp.asarray(R, pd), Lj, eps, sr, lr)
+        return self._call_jnp(self.meshes)(jnp.asarray(R, pd), Lj, eps, sr, lr, rotj)
 
     def _call_jnp(self, meshes):
         """Jitted jnp (energy, forces, dE/d(strain)) keyed by PME meshes, with unperm/net-force fused."""
@@ -1468,10 +1514,10 @@ class CpuSO3LR:
             net_free = self._remove_net_force
             net_weights = self._net_weights
 
-            def call(R, L, eps, sr, lr):
+            def call(R, L, eps, sr, lr, rot=None):
                 e, (gR, geps) = jax.value_and_grad(
                     lambda R_, eps_: self._energy(R_, L, eps_, sr, lr, meshes), argnums=(0, 1))(R, eps)
-                F = -gR
+                F = E._turned(-gR, rot, back=True)
                 if unperm is not None:
                     F = F[unperm]
                 if net_free:
@@ -1557,7 +1603,8 @@ class CpuSO3LR:
                                                                   sds((n, K) if S is None else (S,), jnp.int32),
                                                                   sds((1,), jnp.int32)))
 
-            def call(R, L, eps, kerns, state):
+            def call(R, L, eps, kerns, state, rot=None):
+                R = E._turned(R, rot)
                 R_ord = R[state["perm"]] if has_perm else R
                 box = jnp.zeros(3, R_ord.dtype) if L is None else L
                 nbr, cnt, rev, pidx, most = rows(R_ord, box, cut=np.float64(self.rc), threads=np.int64(self.workers))
@@ -1570,7 +1617,7 @@ class CpuSO3LR:
                     e, (gR, geps) = jax.value_and_grad(
                         lambda R_, eps_: self._energy_cpp(R_, L, eps_, sr, kerns, state, meshes, strain=True),
                         argnums=(0, 1))(R_ord, eps)
-                F = -gR
+                F = E._turned(-gR, rot, back=True)
                 if has_perm:
                     F = F[state["unperm"]]
                 if net_free:

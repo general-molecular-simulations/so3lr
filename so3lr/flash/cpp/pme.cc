@@ -2,7 +2,10 @@
 // 4-point Lagrange PME or 4-node cardinal cubic B-spline P3M interpolation): the weights w spread
 // onto the mesh (OpenMP over slabs of x planes, each thread writing its own), and at each atom
 // the mesh potential and its gradient gathered (OpenMP over atoms). Positions (PT) in the box's
-// unit; the mesh periodic, positions need not be wrapped.
+// unit; the mesh periodic, positions need not be wrapped. The box: three sides, or a tilted cell's
+// six numbers (cells.h). There the mesh runs along the lattice vectors, so the atoms are spread
+// from their positions with the tilt taken out (fractional coordinates times the three sides, a
+// shear: the volume the same), and the gradient gathered there is turned back (Shear).
 #include "omp_shim.h"
 
 #include <algorithm>
@@ -171,8 +174,26 @@ static inline void gather_one(const PT* r, const T* m, const PT* sc, const int* 
   oz = sz * (T)sc[2] * inv_v;
 }
 
+// a tilted cell's xy / Ly, xz / Lz and yz / Lz (all 0 in an orthorhombic box, never used there)
+template <typename PT>
+struct Shear {
+  bool on = false;
+  PT xy = 0, xz = 0, yz = 0;
+  // the position with the tilt taken out
+  inline void out(PT* r) const {
+    r[1] -= yz * r[2];
+    r[0] -= xy * r[1] + xz * r[2];
+  }
+  // a gradient by those positions as one by the atom's
+  template <typename T>
+  inline void back(T& gx, T& gy, T& gz) const {
+    gy -= (T)xy * gx;
+    gz -= (T)yz * gy + (T)xz * gx;
+  }
+};
+
 template <bool BSPLINE, typename PT, typename T>
-static void gather_blocks(const PT* pos, const T* pot, const PT* sc, const int* N, T inv_v,
+static void gather_blocks(const PT* pos, const T* pot, const PT* sc, const int* N, T inv_v, const Shear<PT>& shear,
                           const T* wt, T self, T bgw, T half_sign, T sign, T neg_sign,
                           T* og, T* of, double* esum, int n, int blk, int lo, int hi) {
   for (int b = lo; b < hi; ++b) {
@@ -183,6 +204,7 @@ static void gather_blocks(const PT* pos, const T* pot, const PT* sc, const int* 
       const T p2 = ph - self * wt[i] - bgw;
       se += (double)(half_sign * wt[i] * p2);
       og[i] = sign * p2;
+      if (shear.on) shear.back(gxi, gyi, gzi);
       const T sw = neg_sign * wt[i];
       of[3 * i] = sw * gxi; of[3 * i + 1] = sw * gyi; of[3 * i + 2] = sw * gzi;
     }
@@ -246,6 +268,16 @@ static ffi::Error PmeMeshImpl(B<PD> R, B<PD> eps, B<PD> L0, B<DT> w, B<DT> K, B<
     L[a] = L0.typed_data()[a] * (PT(1) + e[a]);
     Lk[a] = L[a] / c[6];
   }
+  // a tilted cell (strained: x components by 1 + e[0], y by 1 + e[1])
+  Shear<PT> shear;
+  T txy = 0, txz = 0, tyz = 0;                 // its tilts in the kernel's unit
+  if (L0.element_count() == 6) {
+    const PT* t = L0.typed_data() + 3;
+    const PT xy = t[0] * (PT(1) + e[0]), xz = t[1] * (PT(1) + e[0]), yz = t[2] * (PT(1) + e[1]);
+    shear.on = true;
+    shear.xy = xy / L[1]; shear.xz = xz / L[2]; shear.yz = yz / L[2];
+    txy = (T)(xy / c[6]); txz = (T)(xz / c[6]); tyz = (T)(yz / c[6]);
+  }
   const PT sc[3] = {PT(n0) / L[0], PT(n1) / L[1], PT(n2) / L[2]};
   const T inv_v = (T)(PT(1) / (Lk[0] * Lk[1] * Lk[2]));
   const PT* r = R.typed_data();
@@ -265,9 +297,11 @@ static ffi::Error PmeMeshImpl(B<PD> R, B<PD> eps, B<PD> L0, B<DT> w, B<DT> K, B<
               &wn = tw_kept<T>((int)n2);
   const T* Kp = K.typed_data();
   const T* dKp = dK.typed_data();
-  auto freq = [](int i, int nn, PT lk) {            // numpy's fftfreq(nn) nn, 2 pi / Lk, in T
-    const int mm = i < (nn + 1) / 2 ? i : i - nn;
-    const T k = (T)(2.0 * M_PI * mm) / (T)lk;
+  auto wave = [](int i, int nn) {                   // numpy's fftfreq(nn) nn, times 2 pi, in T
+    return (T)(2.0 * M_PI * (i < (nn + 1) / 2 ? i : i - nn));
+  };
+  auto freq = [&](int i, int nn, PT lk) {
+    const T k = wave(i, nn) / (T)lk;
     return k * k;
   };
   const int lines0 = (int)(n1 * m2p);
@@ -303,6 +337,7 @@ static ffi::Error PmeMeshImpl(B<PD> R, B<PD> eps, B<PD> L0, B<DT> w, B<DT> K, B<
     std::memset(myh, 0, sizeof(int) * N[0]);
     for (int i = lo; i < hi; ++i) {
       for (int a = 0; a < 3; ++a) pos[3 * i + a] = r[3 * i + a] * (PT(1) + e[a]);
+      if (shear.on) shear.out(pos + 3 * (size_t)i);
       const int fp = first_plane(pos, i, sc[0], N[0], fp_shift, fp_off);
       first[i] = fp;
       ++myh[fp];
@@ -378,6 +413,13 @@ static ffi::Error PmeMeshImpl(B<PD> R, B<PD> eps, B<PD> L0, B<DT> w, B<DT> K, B<
         }
         double ax = 0, ay = 0, az = 0, ak = 0;
         for (int i0 = 0; i0 < (int)n0; ++i0) {
+          if (shear.on) {                     // ky with kx's index too, kz with all three (engine._k2_axes)
+            const T kx = wave(i0, (int)n0) / (T)Lk[0], ky = (wave(ib1, (int)n1) - txy * kx) / (T)Lk[1];
+            for (int l = 0; l < nv; ++l) {
+              const T kz = ((T)(2.0 * M_PI * (k20 + l)) - txz * kx - tyz * ky) / (T)Lk[2];
+              ky2[l] = ky * ky; kz2[l] = kz * kz;
+            }
+          }
           const T kx2 = freq(i0, (int)n0, Lk[0]);
           const size_t row = ((size_t)i0 * n1 + ib1) * m2 + k20;
           for (int l = 0; l < nv; ++l) {
@@ -426,7 +468,7 @@ static ffi::Error PmeMeshImpl(B<PD> R, B<PD> eps, B<PD> L0, B<DT> w, B<DT> K, B<
     const T bgw = two_bg * W * inv_v;
     cpupin::run_blocks(n, BLK, t, nth, lo, hi);
     (use_bspline ? gather_blocks<true, PT, T> : gather_blocks<false, PT, T>)(
-        pos, pot, sc, N, inv_v, wt, self, bgw, half_sign, sign, neg_sign, og, of, esum, n, BLK, lo, hi);
+        pos, pot, sc, N, inv_v, shear, wt, self, bgw, half_sign, sign, neg_sign, og, of, esum, n, BLK, lo, hi);
   };
   if (nt == 1) {
     mesh_all(0, 1);

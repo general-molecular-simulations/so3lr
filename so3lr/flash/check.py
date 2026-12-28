@@ -220,31 +220,36 @@ def _structure_atoms(path):
 
 
 class CpuBoxLimitError(ValueError):
-    """The box does not satisfy the CPU engine's orthorhombic / minimum-image limits."""
+    """The box does not satisfy the CPU engine's minimum-image limits."""
 
 
 def cpu_box_problem(box, cutoff, lr_cutoff):
     """Why the CPU engine cannot take this box (3x3 lattice vectors as rows, or 3 orthorhombic
-    side lengths; None: free space), or None: it takes orthorhombic boxes at least twice the
-    larger cutoff across (its rows keep one image of each partner, the minimum image)."""
+    side lengths; None: free space), or None: it takes boxes of any shape at least twice the
+    larger cutoff across, between every pair of opposite faces (its rows keep one image of each
+    partner, the minimum image)."""
     if box is None:
         return None
     arr = np.asarray(box, np.float64)
     if not np.all(np.isfinite(arr)):
         return "the box has non-finite entries"
-    if arr.shape == (3,):
-        L = arr
-    else:
+    if arr.shape != (3,) and not is_orthorhombic(arr):
         arr = arr.reshape(3, 3)
-        L = np.diag(arr)
-        if np.abs(arr - np.diag(L)).max() > 1e-9:
-            return "it takes orthorhombic boxes only"
-    if L.min() <= 0.0:
-        return f"the box ({', '.join(f'{v:g}' for v in L)} A) has non-positive side lengths"
+        if np.linalg.matrix_rank(arr) < 3:
+            return "the box's lattice vectors span less than three dimensions"
+        try:
+            L = np.array(widths(numbers_of(arr)))
+        except ValueError as exc:                    # a side that is not positive
+            return str(exc)
+        size = f"the box ({', '.join(f'{v:g}' for v in L)} A between its faces)"
+    else:
+        L = arr if arr.shape == (3,) else np.diag(arr.reshape(3, 3))
+        size = f"the box ({', '.join(f'{v:g}' for v in L)} A)"
+        if L.min() <= 0.0:
+            return f"{size} has non-positive side lengths"
     reach = max(float(cutoff), float(lr_cutoff))
     if L.min() < 2.0 * reach:
-        return (f"the box ({', '.join(f'{v:g}' for v in L)} A) is under twice the long-range "
-                f"cutoff ({reach:g} A) across (the minimum image)")
+        return f"{size} is under twice the long-range cutoff ({reach:g} A) across (the minimum image)"
     return None
 
 
@@ -258,8 +263,8 @@ def cpu_problem(settings, atoms, task="md"):
     ``md.SinglePoints``), so the settings, model and NPT checks are flash's
     (``settings_problem``, ``model_problem``); then its own limits: no enhanced sampling (PySAGES
     runs inside flash's jitted loop, and the CPU engine is called from Python a step at a time),
-    one node's CPUs, orthorhombic boxes at least twice the larger cutoff across (in NPT with
-    NPT_BOX_MARGIN to spare) or no box, and a C++ compiler for its kernels."""
+    one node's CPUs, boxes at least twice the larger cutoff across (in NPT with NPT_BOX_MARGIN to
+    spare; tilted ones as ``tilted_problem`` says) or no box, and a C++ compiler for its kernels."""
     if task not in CPU_TASKS:
         return (f"it runs so3lr md (nve, nvt, nvt-langevin, npt) and so3lr opt, not {_TASK_NAMES.get(task, task)} "
                 f"(from Python: So3lrEngine(numbers, engine='cpu'))")
@@ -293,11 +298,15 @@ def cpu_problem(settings, atoms, task="md"):
 def cpu_structure_problem(settings, atoms, rc):
     """Why the CPU engine cannot take this structure, or the restart's box (None if it can); rc:
     the model's cutoff. Free space as for flash (``vacuum_problem``), a box as ``cpu_box_problem``
-    takes it."""
+    takes it (one that is not orthorhombic for what flash runs in it: ``tilted_problem``)."""
     if in_vacuum(atoms):
         return vacuum_problem(settings) or (None if len(atoms) else "it has no atoms")
-    return _periodic_problem(atoms) or cpu_box_problem(_run_box(settings, atoms.cell[:]), rc,
-                                                       float(settings.get("lr_cutoff") or 12.0))
+    problem = _periodic_problem(atoms)
+    if problem:
+        return problem
+    cell = _run_box(settings, atoms.cell[:])
+    return ((None if is_orthorhombic(cell) else tilted_problem(settings, cell))
+            or cpu_box_problem(cell, rc, float(settings.get("lr_cutoff") or 12.0)))
 
 
 def settings_problem(settings, task="md"):
@@ -678,9 +687,9 @@ def structure_problem(settings, atoms, rc):
 
 
 def tilted_problem(settings, cell):
-    """Why flash cannot run these settings in a box (lattice vectors as rows) that is not
-    orthorhombic with its sides along x, y and z (None if it can): single points, relaxation and
-    MD, on one GPU."""
+    """Why flash and the CPU engine cannot run these settings in a box (lattice vectors as rows) that
+    is not orthorhombic with its sides along x, y and z (None if they can): single points,
+    relaxation and MD, on one GPU or the CPU."""
     needs = "needs an orthorhombic box, its sides along x, y and z"
     cmode = normalize_constraints(settings.get("constraints"))
     if cmode != "none":
