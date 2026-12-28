@@ -122,6 +122,11 @@ Use the same name on the command line (`--model`) and in settings files
 (`model:`), or pass a path to a fine-tuned model. To pin a release for papers
 and benchmarks, add its date: `so3lr-tauri-m-2606`.
 
+The Tauri models limit the size of their internal features to keep energies and
+forces from running away far outside the training data. In `so3lr-tauri-l` this
+also changes some bulk metals (such as Fe, W, Nb and Re). To run a model without
+it, set `ev_cap` to `null` in the `hyperparameters.json` of a copy of its directory.
+
 ## Documentation
 
 The full documentation is at [so3lr.github.io](https://so3lr.github.io/), including:

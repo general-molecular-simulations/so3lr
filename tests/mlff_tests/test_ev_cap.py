@@ -169,6 +169,38 @@ def test_the_cap_belongs_to_the_checkpoint(tmp_path):
     assert "ev_cap" not in load_model_config(resolve_model("so3lr").dir)["model"]
 
 
+def _far_apart(*parts):
+    """Molecules 40 A from each other, as one structure."""
+    atoms = parts[0].copy()
+    for i, part in enumerate(parts[1:], 1):
+        part = part.copy()
+        part.translate([40.0 * i, 0.0, 0.0])
+        atoms += part
+    return atoms
+
+
+@pytest.mark.parametrize("model", TAURI)
+def test_ordinary_structures_are_unchanged(model, tmp_path):
+    """The caps act far outside the training data alone: molecules and a crystal keep their energy
+    and forces, also XeF4 and LaMnO3, whose norms are among the largest of any ordinary structure in
+    M and S. Tauri-L's caps do act on some bulk metals (iron, tungsten): the limits that would spare
+    those let it run away."""
+    from ase import Atoms
+    from ase.build import molecule
+    from so3lr import So3lrCalculator
+    d = 1.94
+    xef4 = Atoms("XeF4", [[0, 0, 0], [d, 0, 0], [-d, 0, 0], [0, d, 0], [0, -d, 0]])
+    lamno3 = Atoms("LaMnO3", scaled_positions=[(0, 0, 0), (.5, .5, .5), (.5, .5, 0), (.5, 0, .5), (0, .5, .5)],
+                   cell=[3.88] * 3, pbc=True) * 2
+    lamno3.positions += np.random.default_rng(0).normal(0.0, 0.03, lamno3.positions.shape)
+    structures = [_far_apart(molecule("CH3CH2OH"), xef4, molecule("C6H6"), molecule("SO2")), lamno3]
+    capped, uncapped = (So3lrCalculator(model=m, precision="float64", lr_cutoff=10.0)
+                        for m in (model, _without_cap(model, tmp_path)))
+    for atoms in structures:
+        npt.assert_allclose(capped.get_potential_energy(atoms), uncapped.get_potential_energy(atoms), rtol=0, atol=1e-9)
+        npt.assert_allclose(capped.get_forces(atoms), uncapped.get_forces(atoms), rtol=0, atol=1e-9)
+
+
 @pytest.mark.parametrize("model", TAURI)
 @pytest.mark.parametrize("precision", ["float64", "float32"])
 def test_cross_backend_parity_actively_capped(model, precision):

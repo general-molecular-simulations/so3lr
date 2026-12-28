@@ -34,6 +34,13 @@ from so3lr.mlff.masking import mask
 #
 # before (pre) and after (post) the exchange block; 0.0 switches one cap off, and null or no
 # entry all of them. The last layer's ev is not used after its exchange block (post 0.0).
+#
+# In the bundled Tauri-S and M every r_on is at least 10% above the largest norm of ordinary
+# structures, for 2602 and 2606 alike: the held-out test sets, OMol25 electrolytes, biomolecules
+# and metal complexes, noble-gas compounds, MOFs, reactions and bulk crystals. There the cap is
+# exactly the identity. Tauri-L has no such room, and its limits also change iron, tungsten and
+# a few other bulk metals: limits that spare those let the forces in dense mixtures of elements
+# reach 1e3-1e5 eV/A again. Pre 2.0 of M and L's first layer is far above anything seen (0.14).
 def ev_cap_by_layer(
     ev_cap: Optional[Mapping[str, Any]],
     num_layers: int,

@@ -91,6 +91,13 @@ does not appear in the other, and nothing warns about it.
 `hirshfeld_ratios` and ZBL. Code touching observables must handle both — see
 the `legacy` branches in `so3lr/mlff/nn/observable/observable_sparse.py`.
 
+**A model's `ev_cap` belongs to its checkpoint.** The limits on the norms of the
+spherical features (`so3krates_layer_sparse.py`) sit just above the largest norms
+these weights give ordinary structures. Another model of the same shape can need
+limits several times larger, so never choose them by architecture. No `ev_cap` in
+`hyperparameters.json` means no cap. A new model gets one only after its norms have
+been measured.
+
 **`head_index` is not fully plumbed.** `ModelSpec.head_index` exists, but the
 `make_so3lr` / `make_potential_fn` / jax-md paths still assume head 5 (there is
 a hardcoded `jnp.eye(16)[5]` in `so3lr/jaxmd_utils.py`). A model family needing

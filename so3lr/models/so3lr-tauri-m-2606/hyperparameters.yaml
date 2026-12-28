@@ -312,13 +312,13 @@ model:
   energy_regression_dim: 128
   ev_cap:
     post:
-    - 0.6
-    - 1.55
+    - 1.4
+    - 1.65
     - 0.0
     pre:
     - 2.0
-    - 1.85
-    - 2.85
+    - 2.0
+    - 4.5
     width: 0.15
   input_convention: positions
   layer_normalization_1: true
