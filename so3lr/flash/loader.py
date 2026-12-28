@@ -6,9 +6,10 @@ from ase.units import alpha as FINE_STRUCTURE
 from so3lr.mlff.nn.observable.dispersion_ref_data import (
     NLH_AA, NLH_BB, dispersion_ref_for_config, get_dispersion_ref_tables)
 from so3lr.mlff.calculators.potential import cast_float_params
+from so3lr.mlff.nn.layer.so3krates_layer_sparse import ev_cap_by_layer
 from so3lr.mlff.utils.checkpoint_utils import load_params_from_workdir
 from so3lr.mlff.utils.training_utils import expand_observables_to_theory_levels
-from so3lr.model_config import load_model_config
+from so3lr.model_config import load_model_config, log_ev_cap
 from so3lr.model_registry import resolve_model
 
 
@@ -66,10 +67,12 @@ def load_params(model=None, *, precision="float32", lr_cutoff=12.0, dispersion_d
         ln2=bool(m.get("layer_normalization_2", False)),
         # RMSNorm without a scale (so3lr-tauri-s/m/l) or LayerNorm (the legacy so3lr)
         rms_norm=bool(m.get("use_rms_norm", False)),
+        ev_cap=ev_cap_by_layer(m.get("ev_cap"), int(m["num_layers"])),
         legacy=legacy,
         head_index=int(spec.head_index),
         dispersion_alphas=jnp.asarray(disp_alphas, dt),
         dispersion_c6=jnp.asarray(disp_c6, dt),
         dtype=dt,
     )
+    log_ev_cap(spec.dir, m)
     return params, statics

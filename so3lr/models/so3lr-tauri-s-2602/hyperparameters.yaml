@@ -307,6 +307,14 @@ model:
   energy_learn_atomic_type_scales: true
   energy_learn_atomic_type_shifts: true
   energy_regression_dim: 128
+  ev_cap:
+    post:
+    - 1.1
+    - 0.0
+    pre:
+    - 2.0
+    - 4.8
+    width: 0.15
   input_convention: positions
   layer_normalization_1: true
   layer_normalization_2: false

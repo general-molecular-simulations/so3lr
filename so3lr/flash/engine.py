@@ -76,7 +76,7 @@ from so3lr.flash import blocks
 from so3lr.flash.cell import box_matrix, box_numbers, standard_cell, widths
 from so3lr.flash.check import KERNELS, box_problem, grid_problem, is_rocm, layout as grid_layout, vacuum_box, vacuum_fits, vacuum_size
 from so3lr.mlff.nn.embed.embed_sparse import PAIR_FLOOR_WIDTH, nlh_reference_distance
-from so3lr.mlff.nn.layer.so3krates_layer_sparse import EV_CAP_WIDTH, ev_cap_thresholds, soft_cap_ev_scale
+from so3lr.mlff.nn.layer.so3krates_layer_sparse import soft_cap_ev_scale
 from so3lr.mlff.nn.observable.observable_sparse import c6_raw_potential, p3m_influence
 from so3lr.mlff.utils.kspace_utils import kspace_grid_shape, net_force_weights, remove_net_force_array
 
@@ -1799,14 +1799,7 @@ class FlashSO3LR:
         self._M_rep = jnp.asarray(m_rep, dt)
         self._M_ind = jnp.asarray(m_rep.T, dt)
         self._M_l0 = jnp.asarray(m_l0, dt)
-        self._ev_cap_pre, self._ev_cap_post = ev_cap_thresholds(
-            statics["num_layers"],
-            self.F,
-            layer_normalization_1=statics["ln1"],
-            layer_normalization_2=statics["ln2"],
-            use_rms_norm=statics["rms_norm"],
-        )
-        self._ev_cap_w = EV_CAP_WIDTH
+        self._ev_cap_pre, self._ev_cap_post, self._ev_cap_w = statics["ev_cap"]
         self._ex_folded = []
         for li in range(statics["num_layers"]):
             ex_p = params[f"layers_{li}"]["exchange_block"]["mlp_layer_2"]
@@ -2241,8 +2234,7 @@ class FlashSO3LR:
 
     def ev_cap_attrs(self, li):
         """Layer li's ev soft-cap, as the C++ and CUDA post kernels' attributes."""
-        return dict(ev_cap_pre=float(self._ev_cap_pre[li]), ev_cap_post=float(self._ev_cap_post[li]),
-                    ev_cap_w=float(self._ev_cap_w))
+        return dict(ev_cap_pre=self._ev_cap_pre[li], ev_cap_post=self._ev_cap_post[li], ev_cap_w=self._ev_cap_w)
 
     def _post(self, li, x1, ev1):
         with self._mlp_prec_ctx():

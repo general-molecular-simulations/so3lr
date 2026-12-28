@@ -1,6 +1,8 @@
 """The soft cap on the norms of the spherical features ev (so3krates_layer_sparse.py): the function
-itself, then the Flax, Flash-JAX and C++ implementations on atoms close enough to reach it."""
+itself, a model's ev_cap entry, ordinary structures it must not change, then the Flax, Flash-JAX and
+C++ implementations on atoms close enough to reach it."""
 import functools
+import json
 
 import jax
 import jax.numpy as jnp
@@ -11,10 +13,7 @@ from scipy.linalg import block_diag
 
 from so3lr.flash import cpp
 from so3lr.mlff.nn.layer.so3krates_layer_sparse import (
-    EV_CAP_THRESHOLDS,
-    EV_CAP_WIDTH,
-    SO3kratesLayerSparse,
-    ev_cap_thresholds,
+    ev_cap_by_layer,
     soft_cap_ev,
     soft_cap_ev_scale,
 )
@@ -22,6 +21,7 @@ from so3lr.mlff.nn.layer.so3krates_layer_sparse import (
 pytestmark = pytest.mark.usefixtures("x64")
 
 DEGREES = [1, 2, 3, 4]
+WIDTH = 0.15
 TAURI = ["so3lr-tauri-s-2606", "so3lr-tauri-m-2606", "so3lr-tauri-l-2606"]
 NO_CPP = cpp.problem()
 NEED_CPP = pytest.mark.skipif(NO_CPP is not None, reason=str(NO_CPP))
@@ -70,14 +70,14 @@ def test_soft_cap_exact_identity_below_threshold():
     ev = np.random.default_rng(0).normal(size=(16, 24)) * 0.2
     for dtype in (jnp.float32, jnp.float64):
         below = jnp.asarray(ev, dtype=dtype)
-        npt.assert_array_equal(soft_cap_ev(below, DEGREES, r_on=5.0), below)
-        npt.assert_array_equal(soft_cap_ev(below * 100.0, DEGREES, r_on=0.0), below * 100.0)
+        npt.assert_array_equal(soft_cap_ev(below, DEGREES, r_on=5.0, width=WIDTH), below)
+        npt.assert_array_equal(soft_cap_ev(below * 100.0, DEGREES, r_on=0.0, width=WIDTH), below * 100.0)
 
 
 def test_soft_cap_c1_bounded_monotonic_and_zero_grad():
     """f(r) grows strictly and stays below r_on + width, f' is 1 on both sides of r_on, and the
     gradient at ev = 0 is 0, not NaN."""
-    r_on, w = 1.5, EV_CAP_WIDTH
+    r_on, w = 1.5, WIDTH
 
     def f(r):
         return r * soft_cap_ev_scale(r * r, r_on, w)
@@ -99,16 +99,16 @@ def test_soft_cap_exact_so3_equivariance_and_grad():
     rng = np.random.default_rng(1)
     ev = rng.normal(size=(8, 24)) * np.repeat([0.2, 3.0], 4)[:, None]      # rows below and above r_on
     rot = block_diag(*(np.linalg.qr(rng.normal(size=(2 * d + 1, 2 * d + 1)))[0] for d in DEGREES))
-    npt.assert_allclose(soft_cap_ev(jnp.asarray(ev), DEGREES, 1.2) @ rot.T,
-                        soft_cap_ev(jnp.asarray(ev @ rot.T), DEGREES, 1.2), atol=1e-13, rtol=1e-13)
+    npt.assert_allclose(soft_cap_ev(jnp.asarray(ev), DEGREES, 1.2, WIDTH) @ rot.T,
+                        soft_cap_ev(jnp.asarray(ev @ rot.T), DEGREES, 1.2, WIDTH), atol=1e-13, rtol=1e-13)
 
     degree_of = np.repeat(np.arange(4), [2 * d + 1 for d in DEGREES])
     out = rng.normal(size=ev.shape)
 
     def loss(args):
         ev, u = args[:, :24], args[:, 24:]
-        gated = soft_cap_ev(ev, DEGREES, r_on=1.0) * (1.0 + u[:, degree_of])
-        return jnp.sum(soft_cap_ev(gated, DEGREES, r_on=0.8) * out)
+        gated = soft_cap_ev(ev, DEGREES, 1.0, WIDTH) * (1.0 + u[:, degree_of])
+        return jnp.sum(soft_cap_ev(gated, DEGREES, 0.8, WIDTH) * out)
 
     args = np.hstack([ev, np.tile([-0.3, -2.5, 0.8, -1.8], (8, 1))])        # two gates 1 + u below 0
     steps = 1e-6 * np.eye(args.size).reshape(-1, *args.shape)
@@ -116,19 +116,57 @@ def test_soft_cap_exact_so3_equivariance_and_grad():
     npt.assert_allclose(jax.grad(loss)(jnp.asarray(args)), fd.reshape(args.shape), atol=1e-8, rtol=1e-8)
 
 
-def test_ev_cap_thresholds_and_dict_repr():
-    """On for the Tauri architectures alone, and not in the hyperparameters a model is saved with."""
-    tauri = dict(layer_normalization_1=True, layer_normalization_2=False, use_rms_norm=True)
-    for (nl, nf), thresholds in EV_CAP_THRESHOLDS.items():
-        off = ((0.0,) * nl, (0.0,) * nl)
-        assert ev_cap_thresholds(nl, nf, **tauri) == thresholds
-        assert ev_cap_thresholds(nl, nf, **{**tauri, "layer_normalization_2": True}) == off
-        assert ev_cap_thresholds(nl, nf, **{**tauri, "use_rms_norm": False}) == off
-    assert ev_cap_thresholds(4, 192, **tauri) == ((0.0,) * 4, (0.0,) * 4)
+def test_ev_cap_entry():
+    """A model's ev_cap entry: None is no cap, and a malformed one is refused."""
+    assert ev_cap_by_layer(None, 2)[:2] == ((0.0, 0.0), (0.0, 0.0))
+    good = {"pre": [2, 4.8], "post": [1.1, 0.0], "width": 0.15}
+    assert ev_cap_by_layer(good, 2) == ((2.0, 4.8), (1.1, 0.0), 0.15)
+    for bad, layers in ((good, 3), ({**good, "pre": [2.0, -1.0]}, 2), ({**good, "width": 0.0}, 2),
+                        ({**good, "post": [float("nan"), 0.0]}, 2), ({"pre": [2.0, 4.8]}, 2),
+                        ({**good, "wdith": 0.2}, 2)):
+        with pytest.raises(ValueError, match="ev_cap needs"):
+            ev_cap_by_layer(bad, layers)
 
-    layer = SO3kratesLayerSparse(degrees=DEGREES, use_spherical_filter=True, num_heads=4,
-                                 ev_cap_pre=2.0, ev_cap_post=0.6)
-    assert not any(k.startswith("ev_cap") for k in layer.__dict_repr__()["so3krates_layer_sparse"])
+
+def _without_cap(model, path, remove=False):
+    """A copy of a bundled model, in path, with its ev_cap null (remove: without the entry)."""
+    from so3lr.model_registry import resolve_model
+    src = resolve_model(model).dir
+    for f in src.iterdir():
+        if f.name != "hyperparameters.json":
+            (path / f.name).symlink_to(f)
+    cfg = json.loads((src / "hyperparameters.json").read_text())
+    cfg["model"]["ev_cap"] = None
+    if remove:
+        del cfg["model"]["ev_cap"]
+    (path / "hyperparameters.json").write_text(json.dumps(cfg))
+    return str(path)
+
+
+def test_the_cap_belongs_to_the_checkpoint(tmp_path):
+    """No entry, or null, is no cap whatever the model's shape, in the standard and the CPU engine
+    alike; the bundled Tauri models have an entry and the legacy so3lr has none."""
+    from so3lr import So3lrEngine
+    from so3lr.model_config import load_model_config
+    from so3lr.model_registry import resolve_model
+    model, atoms = "so3lr-tauri-s-2606", _heavy_cluster()
+    pos, z = atoms.get_positions(), atoms.get_atomic_numbers()
+    (tmp_path / "null").mkdir()
+    (tmp_path / "missing").mkdir()
+    null = _without_cap(model, tmp_path / "null")
+    missing = _without_cap(model, tmp_path / "missing", remove=True)
+    energies = {}
+    for m in (model, null, missing):
+        energies[m] = _energy_forces(atoms, m, "float64", "jax")(pos)[0]
+        standard = float(So3lrEngine(z, model=m, precision="float64", lr_cutoff=12.0, engine="standard")(pos)[0])
+        assert standard == pytest.approx(energies[m], rel=1e-7)
+    assert energies[null] == energies[missing]
+    assert abs(energies[model] - energies[null]) > 1.0
+
+    for name in ("s", "m", "l"):
+        for generation in ("2602", "2606"):
+            assert load_model_config(resolve_model(f"so3lr-tauri-{name}-{generation}").dir)["model"]["ev_cap"]
+    assert "ev_cap" not in load_model_config(resolve_model("so3lr").dir)["model"]
 
 
 @pytest.mark.parametrize("model", TAURI)

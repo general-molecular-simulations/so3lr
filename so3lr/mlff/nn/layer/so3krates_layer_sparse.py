@@ -1,3 +1,5 @@
+import math
+
 import jax.numpy as jnp
 import flax.linen as nn
 import jax
@@ -5,7 +7,7 @@ import numpy as np
 
 from jax.ops import segment_sum
 from functools import partial
-from typing import Any, Callable, Dict, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple
 
 from so3lr.mlff.nn.sub_module import BaseSubModule
 from so3lr.mlff.sph_ops import make_l0_contraction_fn
@@ -23,38 +25,35 @@ from so3lr.mlff.masking import mask
 #   f(r) = r_on + (r - r_on) / (1 + (r - r_on) / width)    above; at most r_on + width
 #
 # f and f' are continuous, so forces stay exact, and scaling a degree by a function of its own
-# norm keeps the equivariance. The thresholds r_on sit 10-15% above the largest norms of the
-# held-out test sets, MOFs, reactions and rattled molecules over the six Tauri checkpoints
-# (s/m/l, 2602/2606): there the cap is exactly the identity. Both caps are needed, but
-# the last layer's ev is not used after its exchange block (post 0.0: off), and layer 0's loose
-# 2.0 is a safeguard. The legacy model normalizes x after the exchange block too and needs none.
-# The same formula is in flash/cpp/post.cc and flash/cuda/post.cu.
-EV_CAP_WIDTH = 0.15
-EV_CAP_THRESHOLDS: Dict[Tuple[int, int], Tuple[Tuple[float, ...], Tuple[float, ...]]] = {
-    # (num_layers, num_features): (pre_on_per_layer, post_on_per_layer)
-    (2, 128): ((2.00, 4.80), (1.10, 0.0)),              # so3lr-tauri-s
-    (3, 128): ((2.00, 1.85, 2.85), (0.60, 1.55, 0.0)),  # so3lr-tauri-m
-    (3, 256): ((2.00, 1.30, 3.55), (0.58, 0.95, 0.0)),  # so3lr-tauri-l
-}
-
-
-def ev_cap_thresholds(
+# norm keeps the equivariance. The same formula is in flash/cpp/post.cc and flash/cuda/post.cu.
+#
+# How large the norms get depends on the weights, not on the architecture, so the thresholds
+# r_on belong to a checkpoint: "ev_cap" in the model section of its hyperparameters.json,
+#
+#   "ev_cap": {"pre": [r_on of each layer], "post": [r_on of each layer], "width": 0.15}
+#
+# before (pre) and after (post) the exchange block; 0.0 switches one cap off, and null or no
+# entry all of them. The last layer's ev is not used after its exchange block (post 0.0).
+def ev_cap_by_layer(
+    ev_cap: Optional[Mapping[str, Any]],
     num_layers: int,
-    num_features: int,
-    *,
-    layer_normalization_1: bool,
-    layer_normalization_2: bool,
-    use_rms_norm: bool,
-) -> Tuple[Tuple[float, ...], Tuple[float, ...]]:
-    """``(pre_on, post_on)`` per layer: ``EV_CAP_THRESHOLDS`` for the Tauri architectures (RMSNorm
-    before the exchange block, no second norm), else zeros (no cap)."""
-    zeros = (0.0,) * num_layers
-    if layer_normalization_1 and use_rms_norm and not layer_normalization_2:
-        return EV_CAP_THRESHOLDS.get((num_layers, num_features), (zeros, zeros))
-    return zeros, zeros
+) -> Tuple[Tuple[float, ...], Tuple[float, ...], float]:
+    """``(pre, post, width)`` from a model's ``ev_cap`` entry; zeros (no cap) for None."""
+    if ev_cap is None:
+        return (0.0,) * num_layers, (0.0,) * num_layers, 1.0
+    if set(ev_cap) != {"pre", "post", "width"}:
+        raise ValueError(f"ev_cap needs the keys pre, post and width (received {sorted(ev_cap)})")
+    pre, post = (tuple(float(r) for r in ev_cap[k]) for k in ("pre", "post"))
+    width = float(ev_cap["width"])
+    if len(pre) != num_layers or len(post) != num_layers:
+        raise ValueError(f"ev_cap needs one pre and one post per layer ({num_layers}; received "
+                         f"{len(pre)} and {len(post)})")
+    if not (all(math.isfinite(r) and r >= 0.0 for r in pre + post) and math.isfinite(width) and width > 0.0):
+        raise ValueError(f"ev_cap needs finite pre and post >= 0 and a width > 0 (received {dict(ev_cap)})")
+    return pre, post, width
 
 
-def soft_cap_ev_scale(s2: jnp.ndarray, r_on: float, width: float = EV_CAP_WIDTH) -> jnp.ndarray:
+def soft_cap_ev_scale(s2: jnp.ndarray, r_on: float, width: float) -> jnp.ndarray:
     """The cap's factor on ev, ``f(r) / r``, from the squared norms ``s2 = r^2``.
 
     Exactly 1 where ``s2 <= r_on^2`` or ``r_on <= 0``. The inner ``where`` keeps ``sqrt`` away
@@ -75,11 +74,11 @@ def soft_cap_ev_scale(s2: jnp.ndarray, r_on: float, width: float = EV_CAP_WIDTH)
 def soft_cap_ev(
     ev: jnp.ndarray,
     degrees: Sequence[int],
-    r_on: Optional[float],
-    width: float = EV_CAP_WIDTH,
+    r_on: float,
+    width: float,
 ) -> jnp.ndarray:
-    """``ev``, shape ``(..., M)``, with each degree's norm capped (``r_on`` None or 0: unchanged)."""
-    if r_on is None or r_on <= 0.0:
+    """``ev``, shape ``(..., M)``, with each degree's norm capped (``r_on`` 0: unchanged)."""
+    if r_on <= 0.0:
         return ev
     # (M, number of degrees): 1 where the component belongs to the degree
     in_degree = np.repeat(np.eye(len(degrees)), [2 * d + 1 for d in degrees], axis=0)
@@ -134,11 +133,9 @@ class SO3kratesLayerSparse(BaseSubModule):
     avg_num_neighbors: float = None
     activation_fn: Callable = jax.nn.silu
     behave_like_identity_fn_at_init: bool = False
-    # soft_cap_ev's r_on before and after the exchange block. Not in __dict_repr__ on purpose:
-    # they follow from the architecture, so hyperparameters.json stays as it is.
-    ev_cap_pre: Optional[float] = None
-    ev_cap_post: Optional[float] = None
-    ev_cap_width: float = EV_CAP_WIDTH
+    ev_cap_pre: float = 0.0  # soft_cap_ev's r_on before the exchange block (0: no cap)
+    ev_cap_post: float = 0.0  # and after it
+    ev_cap_width: float = 1.0
     module_name: str = 'so3krates_layer_sparse'
 
     def setup(self):
@@ -277,7 +274,10 @@ class SO3kratesLayerSparse(BaseSubModule):
                                    'message_normalization': self.message_normalization,
                                    'avg_num_neighbors': self.avg_num_neighbors,
                                    'activation_fn': self.activation_fn,
-                                   'behave_like_identity_fn_at_init': self.behave_like_identity_fn_at_init
+                                   'behave_like_identity_fn_at_init': self.behave_like_identity_fn_at_init,
+                                   'ev_cap_pre': self.ev_cap_pre,
+                                   'ev_cap_post': self.ev_cap_post,
+                                   'ev_cap_width': self.ev_cap_width
                                    }
                 }
 

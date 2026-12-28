@@ -11,6 +11,7 @@ from typing import Any, Callable, Type, Dict, Sequence, Optional
 
 from glp.graph import Graph
 
+from ...model_config import load_model_config, log_ev_cap
 from ...pbc import lattice_rows
 from ..utils.checkpoint_utils import load_params_from_checkpoint, load_params_pkl
 from ..utils.training_utils import expand_observables_to_theory_levels
@@ -47,7 +48,6 @@ def full_float32(fn):
 
 def load_hyperparameters(workdir: str):
     """Load hyperparameters from workdir (see ``so3lr.model_config``)."""
-    from ...model_config import load_model_config
     return config_dict.ConfigDict(load_model_config(workdir))
 
 
@@ -168,6 +168,7 @@ def load_model_from_workdir(
         raise ValueError(
             f'{model=} is not a valid model.'
         )
+    log_ev_cap(workdir, cfg.model)
 
     # Expand a single-theory-level checkpoint to the multi-head energy readout.
     # Canonical implementation; the inference and training paths share it so they
