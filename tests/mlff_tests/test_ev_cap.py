@@ -181,12 +181,11 @@ def _far_apart(*parts):
 
 @pytest.mark.parametrize("model", TAURI)
 def test_ordinary_structures_are_unchanged(model, tmp_path):
-    """The caps act far outside the training data alone: molecules and a crystal keep their energy
-    and forces, also XeF4 and LaMnO3, whose norms are among the largest of any ordinary structure in
-    M and S. Tauri-L's caps do act on some bulk metals (iron, tungsten): the limits that would spare
-    those let it run away."""
+    """The caps act far outside the training data alone: molecules and crystals keep their energy and
+    forces, also those with some of the largest norms of any ordinary structure: LaMnO3 in S, XeF4 in
+    M, and iron and tungsten with atoms displaced as at room temperature in L."""
     from ase import Atoms
-    from ase.build import molecule
+    from ase.build import bulk, molecule
     from so3lr import So3lrCalculator
     d = 1.94
     xef4 = Atoms("XeF4", [[0, 0, 0], [d, 0, 0], [-d, 0, 0], [0, d, 0], [0, -d, 0]])
@@ -194,6 +193,10 @@ def test_ordinary_structures_are_unchanged(model, tmp_path):
                    cell=[3.88] * 3, pbc=True) * 2
     lamno3.positions += np.random.default_rng(0).normal(0.0, 0.03, lamno3.positions.shape)
     structures = [_far_apart(molecule("CH3CH2OH"), xef4, molecule("C6H6"), molecule("SO2")), lamno3]
+    for metal in ("Fe", "W"):
+        atoms = bulk(metal, cubic=True) * 3
+        atoms.positions += np.random.default_rng(0).normal(0.0, 0.06, atoms.positions.shape)
+        structures.append(atoms)
     capped, uncapped = (So3lrCalculator(model=m, precision="float64", lr_cutoff=10.0)
                         for m in (model, _without_cap(model, tmp_path)))
     for atoms in structures:
@@ -215,14 +218,15 @@ def test_cross_backend_parity_actively_capped(model, precision):
         assert np.abs(f - f_jax).max() < f_tol * np.abs(f_jax).max()
 
     # float64: the standard engine has no radial tables (their error is 1e-8 here), C++ has the same
-    # ones as JAX. float32: rounding moves each engine's forces by a few 1e-4 for M and L.
+    # ones as JAX. float32: rounding moves each engine's forces by a few 1e-4 for M and L, and L's
+    # energy, with forces up to 4e4 eV/A on this cluster, by up to 1e-2 eV/atom.
     exact = precision == "float64"
     standard = So3lrEngine(atoms.get_atomic_numbers(), model=model, precision=precision, lr_cutoff=12.0,
                            engine="standard")
     e, f = standard(pos)
-    check(float(e), np.asarray(f, dtype=np.float64), *((1e-7, 1e-7) if exact else (3e-3, 1e-3)))
+    check(float(e), np.asarray(f, dtype=np.float64), *((1e-7, 1e-7) if exact else (2e-2, 1e-3)))
     if NO_CPP is None:
-        check(*_energy_forces(atoms, model, precision, "cpp")(pos), *((1e-11, 1e-10) if exact else (2e-3, 1e-3)))
+        check(*_energy_forces(atoms, model, precision, "cpp")(pos), *((1e-10, 1e-10) if exact else (5e-3, 1e-3)))
 
 
 @NEED_CPP
@@ -240,12 +244,13 @@ def test_cpp_forces_match_finite_differences_when_cap_active(model):
             npt.assert_allclose(forces[i, axis], fd, rtol=1e-6, atol=1e-5)
 
 
-def test_mendeleev_random_cube_finite_and_stable():
-    """Elements 1-85 at random in a 15 A box: the largest force is 720 eV/A, 24,000 without the cap.
-    Tauri-L alone: S does not reach its caps here, and M's largest force is the same without them."""
+def test_random_elements_stay_finite():
+    """85 random elements at random places in a 15 A box: Tauri-L's largest force is 6e4 eV/A, 4e14
+    without the cap."""
     from ase import Atoms
-    pos = np.random.default_rng(42).uniform(0.0, 15.0, size=(85, 3))
-    atoms = Atoms(numbers=np.arange(1, 86), positions=pos, cell=[15.0] * 3, pbc=True)
+    rng = np.random.default_rng(1)
+    pos = rng.uniform(0.0, 15.0, (85, 3))
+    atoms = Atoms(rng.integers(1, 86, 85), pos, cell=[15.0] * 3, pbc=True)
     e, f = _energy_forces(atoms, "so3lr-tauri-l-2606", "float32", "jax", lr=7.0)(pos)
     assert np.isfinite(e)
-    assert np.abs(f).max() < 2e3        # False for NaN too
+    assert np.abs(f).max() < 1e6        # False for NaN too

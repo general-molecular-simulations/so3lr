@@ -3887,7 +3887,7 @@ def test_cuda_fused_heads_post256_and_fp32_proj(model):
 
     pf = jax.jit(_post_f)(x, ev, gx_in, gev_in)
     pr = jax.jit(_post_r)(x, ev, gx_in, gev_in)
-    # y_ev's limit is wider: these inputs reach the cap, which holds y_ev below 1 (230 without it),
+    # y_ev's limit is wider: these inputs reach the cap, which holds y_ev near 2 (230 without it),
     # but the rounding in W_ex stays the same (7e-5).
     for name, a, b, tol in zip(("post y_x", "post y_ev", "post gx", "post gev"), pf, pr, (5e-5, 2e-4, 5e-5, 5e-5)):
         _check(name, a, b, tol)
