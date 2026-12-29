@@ -244,6 +244,7 @@ def make_so3krates_sparse_from_config(
         use_rms_norm=model_config.get('use_rms_norm', False),
         qk_norm=model_config.get('qk_norm', False),
         use_residual_scalars=model_config.get('use_residual_scalars', False),
+        ev_cap=model_config.get('ev_cap', None),
         message_normalization=config.model.message_normalization,
         avg_num_neighbors=config.data.avg_num_neighbors if config.model.message_normalization == 'avg_num_neighbors' else None,
         qk_non_linearity=model_config.qk_non_linearity,

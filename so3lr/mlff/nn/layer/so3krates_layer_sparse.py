@@ -1,3 +1,5 @@
+import math
+
 import jax.numpy as jnp
 import flax.linen as nn
 import jax
@@ -5,11 +7,93 @@ import numpy as np
 
 from jax.ops import segment_sum
 from functools import partial
-from typing import Any, Callable, Dict, Sequence
+from typing import Any, Callable, Dict, Mapping, Optional, Sequence, Tuple
 
 from so3lr.mlff.nn.sub_module import BaseSubModule
 from so3lr.mlff.sph_ops import make_l0_contraction_fn
 from so3lr.mlff.masking import mask
+
+
+# --- soft-cap on the norms of the spherical features ev --------------------------
+# The Tauri models normalize x (RMSNorm, QK-norm) but not ev. Far outside the training data
+# (mixtures of heavy elements, rattled or compressed metals) ev then grows from layer to layer:
+# ||ev||^2 enters the exchange block, which scales ev, and the next layer's spherical filter.
+# Charges and forces reach 1e10 or NaN. So each degree's norm r = ||ev_l|| is capped before and
+# after the exchange block:
+#
+#   f(r) = r                                               r <= r_on
+#   f(r) = r_on + (r - r_on) / (1 + (r - r_on) / width)    above; at most r_on + width
+#
+# f and f' are continuous, so forces stay exact, and scaling a degree by a function of its own
+# norm keeps the equivariance. The same formula is in flash/cpp/post.cc and flash/cuda/post.cu.
+#
+# How large the norms get depends on the weights, not on the architecture, so the thresholds
+# r_on belong to a checkpoint: "ev_cap" in the model section of its hyperparameters.json,
+#
+#   "ev_cap": {"pre": [r_on of each layer], "post": [r_on of each layer], "width": 0.15}
+#
+# before (pre) and after (post) the exchange block; 0.0 switches one cap off, and null or no
+# entry all of them. The last layer's ev is not used after its exchange block (post 0.0).
+#
+# In the bundled Tauri models every r_on is at least 10% above the largest norm of ordinary
+# structures, for 2602 and 2606 alike: the held-out test sets, OMol25 electrolytes, biomolecules
+# and metal complexes, noble-gas compounds, MOFs, reactions and bulk crystals. There the cap is
+# exactly the identity. It bounds the forces far outside that, it does not make them right: in dense
+# random mixtures of elements Tauri-L still reaches 1e3-1e5 eV/A (1e7-1e16 without a cap). Limits
+# that hold it near 30 eV/A act on iron, tungsten and other bulk metals at equilibrium too, and so
+# do separate limits per degree: metals and runaways both have their largest norms in degree 4.
+# Pre 2.0 of M and L's first layer is far above anything seen (0.14).
+def ev_cap_by_layer(
+    ev_cap: Optional[Mapping[str, Any]],
+    num_layers: int,
+) -> Tuple[Tuple[float, ...], Tuple[float, ...], float]:
+    """``(pre, post, width)`` from a model's ``ev_cap`` entry; zeros (no cap) for None."""
+    if ev_cap is None:
+        return (0.0,) * num_layers, (0.0,) * num_layers, 1.0
+    if set(ev_cap) != {"pre", "post", "width"}:
+        raise ValueError(f"ev_cap needs the keys pre, post and width (received {sorted(ev_cap)})")
+    pre, post = (tuple(float(r) for r in ev_cap[k]) for k in ("pre", "post"))
+    width = float(ev_cap["width"])
+    if len(pre) != num_layers or len(post) != num_layers:
+        raise ValueError(f"ev_cap needs one pre and one post per layer ({num_layers}; received "
+                         f"{len(pre)} and {len(post)})")
+    if not (all(math.isfinite(r) and r >= 0.0 for r in pre + post) and math.isfinite(width) and width > 0.0):
+        raise ValueError(f"ev_cap needs finite pre and post >= 0 and a width > 0 (received {dict(ev_cap)})")
+    return pre, post, width
+
+
+def soft_cap_ev_scale(s2: jnp.ndarray, r_on: float, width: float) -> jnp.ndarray:
+    """The cap's factor on ev, ``f(r) / r``, from the squared norms ``s2 = r^2``.
+
+    Exactly 1 where ``s2 <= r_on^2`` or ``r_on <= 0``. The inner ``where`` keeps ``sqrt`` away
+    from 0, where its gradient is infinite.
+    """
+    if r_on <= 0.0:
+        return jnp.ones_like(s2)
+    r_on_a = jnp.asarray(r_on, dtype=s2.dtype)
+    r_on_sq = r_on_a * r_on_a
+    w_a = jnp.asarray(width, dtype=s2.dtype)
+    active = s2 > r_on_sq
+    r = jnp.sqrt(jnp.where(active, s2, r_on_sq))
+    dr = r - r_on_a
+    r_cap = r_on_a + dr / (1.0 + dr / w_a)
+    return jnp.where(active, r_cap / r, jnp.ones_like(s2))
+
+
+def soft_cap_ev(
+    ev: jnp.ndarray,
+    degrees: Sequence[int],
+    r_on: float,
+    width: float,
+) -> jnp.ndarray:
+    """``ev``, shape ``(..., M)``, with each degree's norm capped (``r_on`` 0: unchanged)."""
+    if r_on <= 0.0:
+        return ev
+    # (M, number of degrees): 1 where the component belongs to the degree
+    in_degree = np.repeat(np.eye(len(degrees)), [2 * d + 1 for d in degrees], axis=0)
+    s2 = (ev * ev) @ jnp.asarray(in_degree, dtype=ev.dtype)
+    scale = soft_cap_ev_scale(s2, r_on, width)
+    return ev * (scale @ jnp.asarray(in_degree.T, dtype=ev.dtype))
 
 
 def functional_rms_norm(x: jnp.ndarray, eps: float = 1e-6) -> jnp.ndarray:
@@ -58,6 +142,9 @@ class SO3kratesLayerSparse(BaseSubModule):
     avg_num_neighbors: float = None
     activation_fn: Callable = jax.nn.silu
     behave_like_identity_fn_at_init: bool = False
+    ev_cap_pre: float = 0.0  # soft_cap_ev's r_on before the exchange block (0: no cap)
+    ev_cap_post: float = 0.0  # and after it
+    ev_cap_width: float = 1.0
     module_name: str = 'so3krates_layer_sparse'
 
     def setup(self):
@@ -125,6 +212,7 @@ class SO3kratesLayerSparse(BaseSubModule):
 
         x = x + x_att  # (num_nodes, num_features)
         ev = ev + ev_att  # (num_nodes, num_orders)
+        ev = soft_cap_ev(ev, self.degrees, self.ev_cap_pre, self.ev_cap_width)
 
         if self.layer_normalization_1:
             if self.use_rms_norm:
@@ -156,6 +244,7 @@ class SO3kratesLayerSparse(BaseSubModule):
 
         x = x + x_ex  # (num_nodes, num_features)
         ev = ev + ev_ex  # (num_nodes, num_orders)
+        ev = soft_cap_ev(ev, self.degrees, self.ev_cap_post, self.ev_cap_width)
 
         if self.residual_mlp_2:
             y = self.activation_fn(x)  # (num_nodes, num_features)
@@ -194,7 +283,10 @@ class SO3kratesLayerSparse(BaseSubModule):
                                    'message_normalization': self.message_normalization,
                                    'avg_num_neighbors': self.avg_num_neighbors,
                                    'activation_fn': self.activation_fn,
-                                   'behave_like_identity_fn_at_init': self.behave_like_identity_fn_at_init
+                                   'behave_like_identity_fn_at_init': self.behave_like_identity_fn_at_init,
+                                   'ev_cap_pre': self.ev_cap_pre,
+                                   'ev_cap_post': self.ev_cap_post,
+                                   'ev_cap_width': self.ev_cap_width
                                    }
                 }
 

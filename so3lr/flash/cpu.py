@@ -732,6 +732,7 @@ class CpuSO3LR:
         W_pack = _PostProjState(*self._post_weights(li), *self._post_edges(li), *self._proj_panels(li + 1))
         norm = np.int64(bool(self.statics["qk_norm"]))
         n, mode = self.n, np.int64(2 if li == 0 else 1)
+        cap = self.m.ev_cap_attrs(li)
 
         def run(args, state, keep):
             W, com = state
@@ -743,7 +744,7 @@ class CpuSO3LR:
             outs = (sds((n, F), dt), sds((n, M), dt), sds((rows, F), dt), sds((rows, NE), dt), sds((rows, F), dt),
                     sds((rows, M), dt)) + (sds((n, F), dt),) * 5 + (sds((irows, 4 * ND), dt),)
             return self._call("postproj_fwd", outs, *(v.astype(dt) for v in (xa, xb, eva, evb)), tab0, v1, com.elem,
-                              W.tabx, W.lr, *W.Wf, com.cdeg, com.md, W.PWf, mode=mode, norm=norm)
+                              W.tabx, W.lr, *W.Wf, com.cdeg, com.md, W.PWf, mode=mode, norm=norm, **cap)
 
         def out(o):
             return (o[0], o[1], o[1]) + tuple(o[6:11])
@@ -761,7 +762,7 @@ class CpuSO3LR:
             g1, gev1 = self._call("projpost_bwd", (sds((n, T, NE) if li == 0 else (n, F), dt), sds((n, M), dt)),
                                   x1k, ev1k, sp, upe, *W.Wb, com.cdeg, com.md, v1, W.tabx, W.lr, q1, k1, q2, k2, inv,
                                   W.PWb, *(g.astype(dt) for g in (gq1, gk1, gv1, gq2, gk2, gx, geva, gevb)), mode=mode,
-                                  norm=norm)
+                                  norm=norm, **cap)
             return (g1, gev1) if li == 0 else (g1, g1, gev1, gev1)
         return _vjp_with_state(lambda args, st: out(run(args, st, False)), fwd, bwd), W_pack
 
@@ -775,6 +776,7 @@ class CpuSO3LR:
         W_pack = _PostHeadsState(*self._post_weights(li), Hf, W1t)
         n = self.n
         el, disp = bool(m.pme_el), bool(m.pme_disp)
+        cap = m.ev_cap_attrs(li)
 
         def run(args, state, keep):
             W, com = state
@@ -784,7 +786,7 @@ class CpuSO3LR:
                     sds((rows, M), dt), sds((2,), dt), sds((n,), dt), sds((n,), dt), sds((n,), dt),
                     sds((n if disp else 0,), dt), sds((rows, HP), dt))
             return self._call("postheads_fwd", outs, *(v.astype(dt) for v in (xa, xb, eva, evb)), com.elem,
-                              *W.Wf, com.cdeg, com.md, *W.Hf, **kwh)
+                              *W.Wf, com.cdeg, com.md, *W.Hf, **kwh, **cap)
 
         def out(o):
             e2, q, al, c6, w = o[6:11]
@@ -800,7 +802,7 @@ class CpuSO3LR:
             none = jnp.zeros((0,), dt)
             g1, gev1 = self._call("headspost_bwd", (sds((n, F), dt), sds((n, M), dt)),
                                   x1k, ev1k, sp, upe, *W.Wb, com.cdeg, com.md, com.elem, *W.Hf, W.W1t, pre,
-                                  *(g.astype(dt) for g in _heads_cotangents(ct, el, disp, none)), **kwh)
+                                  *(g.astype(dt) for g in _heads_cotangents(ct, el, disp, none)), **kwh, **cap)
             return g1, g1, gev1, gev1
         return _vjp_with_state(lambda args, st: out(run(args, st, False)), fwd, bwd), W_pack
 

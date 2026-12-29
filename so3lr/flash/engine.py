@@ -76,6 +76,7 @@ from so3lr.flash import blocks
 from so3lr.flash.cell import box_matrix, box_numbers, standard_cell, widths
 from so3lr.flash.check import KERNELS, box_problem, grid_problem, is_rocm, layout as grid_layout, vacuum_box, vacuum_fits, vacuum_size
 from so3lr.mlff.nn.embed.embed_sparse import PAIR_FLOOR_WIDTH, nlh_reference_distance
+from so3lr.mlff.nn.layer.so3krates_layer_sparse import soft_cap_ev_scale
 from so3lr.mlff.nn.observable.observable_sparse import c6_raw_potential, p3m_influence
 from so3lr.mlff.utils.kspace_utils import kspace_grid_shape, net_force_weights, remove_net_force_array
 
@@ -1796,7 +1797,9 @@ class FlashSO3LR:
             m_rep[deg_i, col_m] = 1.0
             m_l0[col_m, deg_i] = (2 * degrees[deg_i] + 1) ** -0.5
         self._M_rep = jnp.asarray(m_rep, dt)
+        self._M_ind = jnp.asarray(m_rep.T, dt)
         self._M_l0 = jnp.asarray(m_l0, dt)
+        self._ev_cap_pre, self._ev_cap_post, self._ev_cap_w = statics["ev_cap"]
         self._ex_folded = []
         for li in range(statics["num_layers"]):
             ex_p = params[f"layers_{li}"]["exchange_block"]["mlp_layer_2"]
@@ -2229,18 +2232,33 @@ class FlashSO3LR:
     def _norm(self, p, x):
         return blocks.functional_rms_norm(x) if self.statics["rms_norm"] else blocks.layer_norm(p, x)
 
+    def ev_cap_attrs(self, li):
+        """Layer li's ev soft-cap, as the C++ and CUDA post kernels' attributes."""
+        return dict(ev_cap_pre=self._ev_cap_pre[li], ev_cap_post=self._ev_cap_post[li], ev_cap_w=self._ev_cap_w)
+
     def _post(self, li, x1, ev1):
         with self._mlp_prec_ctx():
             p = self.params[f"layers_{li}"]
             x = self._norm(p.get("layer_normalization_1"), x1) if self.statics["ln1"] else x1
             x = x + blocks.mlp(p, ("res_mlp_1_layer_1", "res_mlp_1_layer_2"), jax.nn.silu(x))
             w_s, w_e, b_ex = self._ex_folded[li]
-            l0 = (ev1 * ev1) @ self._M_l0
+            r_pre, r_post, w = self._ev_cap_pre[li], self._ev_cap_post[li], self._ev_cap_w
+            capped = r_pre > 0.0 or r_post > 0.0
+            if capped:     # soft_cap_ev before and after the exchange, on the squared norms at hand
+                s2 = (ev1 * ev1) @ self._M_ind
+                scale = soft_cap_ev_scale(s2, r_pre, w)
+                s2 = s2 * (scale * scale)
+                l0 = s2 * self.cdeg
+            else:
+                l0 = (ev1 * ev1) @ self._M_l0
             updates = x @ w_s + l0 @ w_e
             if b_ex is not None:
                 updates = updates + b_ex
             x, eu = updates[:, :self.F], updates[:, self.F:]
-            ev = ev1 * (1.0 + eu @ self._M_rep)
+            g = 1.0 + eu
+            if capped:
+                g = g * soft_cap_ev_scale((g * g) * s2, r_post, w) * scale
+            ev = ev1 * (g @ self._M_rep)
             if self.statics["ln2"]:
                 x = self._norm(p.get("layer_normalization_2"), x)
             return x, ev

@@ -39,6 +39,13 @@ def is_legacy_model(model):
         return False
 
 
+def log_ev_cap(workdir, model):
+    """Say in the log that a model's ``ev_cap`` is on: where it acts, energies and forces change."""
+    if model.get('ev_cap', None) is not None:
+        logger.info("%s: soft cap on the norms of its spherical features, for structures far outside its "
+                    "training data (ev_cap in its hyperparameters.json).", pathlib.Path(workdir).name)
+
+
 @functools.lru_cache(maxsize=None)
 def _load(path, version):
     cfg = json.loads(path.read_text())

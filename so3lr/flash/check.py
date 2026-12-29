@@ -439,7 +439,7 @@ def model_problem(model_path):
         return (f"its kernels are written for degrees, heads and features {sorted(SHAPES)} "
                 f"({spec.dir.name} has {shape})")
     for key, value in model.items():
-        if key in ("degrees", "num_heads", "num_features"):
+        if key in ("degrees", "num_heads", "num_features", "ev_cap"):      # ev_cap: any values
             continue
         if key in arch:
             if value != arch[key]:

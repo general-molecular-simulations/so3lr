@@ -277,6 +277,7 @@ def test_cli_finetune_water_pbc_with_pme(workdir, test_config_water, tmp_path):
     pretrained = load_model_config(resolve_model(None).dir)['model']
     assert saved['cutoff_lr'] == pretrained['cutoff_lr']
     assert 'kspace_electrostatics' not in saved
+    assert saved['ev_cap'] == pretrained['ev_cap']      # trained with it, so it keeps it
 
 
 def _write_config(test_config, tmp_path, name, **sections):

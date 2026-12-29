@@ -407,6 +407,8 @@ def test_every_settings_key_classified():
     ("so3lr-tauri-m-2606", ("qk_norm", None), "does not set 'qk_norm'"),
     ("so3lr-tauri-m-2606", ("legacy_so3lr_bool", False), None),
     ("so3lr-tauri-m-2606", ("dispersion_ref", "ts"), None),
+    ("so3lr-tauri-m-2606", ("ev_cap", None), None),
+    ("so3lr", ("ev_cap", {"pre": [2.0] * 3, "post": [1.0] * 3, "width": 0.15}), None),
     ("so3lr-tauri-m-2606", ("dispersion_ref", "vv"), None),
     ("so3lr-tauri-m-2606", ("dispersion_ref", "bogus"), "dispersion_ref"),
     # declined (the first mismatch it names follows the file's key order)
@@ -3885,8 +3887,10 @@ def test_cuda_fused_heads_post256_and_fp32_proj(model):
 
     pf = jax.jit(_post_f)(x, ev, gx_in, gev_in)
     pr = jax.jit(_post_r)(x, ev, gx_in, gev_in)
-    for name, a, b in zip(("post y_x", "post y_ev", "post gx", "post gev"), pf, pr):
-        _check(name, a, b, 5e-5)
+    # y_ev's limit is wider: these inputs reach the cap, which holds y_ev near 2 (230 without it),
+    # but the rounding in W_ex stays the same (7e-5).
+    for name, a, b, tol in zip(("post y_x", "post y_ev", "post gx", "post gev"), pf, pr, (5e-5, 2e-4, 5e-5, 5e-5)):
+        _check(name, a, b, tol)
 
 
 @CUDA

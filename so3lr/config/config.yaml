@@ -60,6 +60,7 @@ model:
   use_rms_norm: false  # Use RMSNorm instead of LayerNorm for layer normalizations. RMSNorm has no learnable parameters.
   qk_norm: false  # Apply RMSNorm to query and key vectors before attention. Can stabilize training with large feature dimensions.
   use_residual_scalars: false  # Use per-layer learnable scalars (resid_lambda, x0_lambda) to interpolate between layer input and output.
+  ev_cap: null  # Soft cap on the norms of the Euclidean variables, for structures far outside the training data: null (no cap), or pre and post (one value per layer, before and after the exchange block; 0.0 = no cap there) and width (e.g. 0.15). Set pre and post after training, above the largest norms of ordinary structures; the bundled Tauri models have their own.
   layers_behave_like_identity_fn_at_init: true  # Initialize message passing layers to behave like the identity function (output equals input at init).
   output_is_zero_at_init: true  # Initialize the final energy readout MLP so that predicted atomic energies are zero at initialization.
   use_charge_embed: false  # Add an embedding of the total molecular charge to atomic features. Requires charge info in the input data.

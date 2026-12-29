@@ -80,6 +80,78 @@ __device__ __forceinline__ float dsilu_f(float x) {
   return s * (1.f + x * (1.f - s));
 }
 
+// Soft cap on the norm of each degree of ev (soft_cap_ev in so3krates_layer_sparse.py), before and
+// after the exchange block. Off when the threshold r_on is 0, and exact identity below it.
+struct EvCap { float pre, post, w; };
+
+// The cap f(r) at squared norm r^2 = s2: scale = f(r) / r, slope = f'(r), sq = f(r)^2.
+struct Capped { float scale, slope, sq; bool on; };
+
+__device__ __forceinline__ Capped ev_cap_f(float s2, float r_on, float w) {
+  Capped c;
+  c.on = r_on > 0.f && s2 > r_on * r_on;
+  if (c.on) {
+    const float r = sqrtf(s2);
+    const float dr = r - r_on;
+    const float inv_t = 1.f / (1.f + dr / w);
+    const float rc = fmaf(dr, inv_t, r_on);
+    c.scale = rc / r; c.slope = inv_t * inv_t; c.sq = rc * rc;
+  } else {
+    c.scale = 1.f; c.slope = 1.f; c.sq = s2;
+  }
+  return c;
+}
+
+// Forward, before the exchange block: l0 from the capped norm, and the scale kept in a1.
+template <typename SmT>
+__device__ __forceinline__ void ev_cap_l0(SmT& sm, int lr, int d, float s2, const EvCap& cap) {
+  const Capped c = ev_cap_f(s2, cap.pre, cap.w);
+  sm.l0[lr][d] = c.sq * sm.cdeg[d]; sm.a1[lr][d] = c.scale;
+}
+
+// Forward, after it: eu becomes the whole factor of y_ev = eu * ev (both caps and the gate 1 + eu).
+template <int ND, typename SmT>
+__device__ __forceinline__ void ev_cap_gate(SmT& sm, int lr0, int lr1, const EvCap& cap) {
+  auto factor = [&](int lr, int d, float ic) {
+    const float gv = 1.f + sm.eu[lr][d];
+    return sm.a1[lr][d] * gv * ev_cap_f(gv * gv * (sm.l0[lr][d] * ic), cap.post, cap.w).scale;
+  };
+#pragma unroll
+  for (int d = 0; d < ND; ++d) {
+    const float ic = 1.f / sm.cdeg[d];
+    sm.eu[lr0][d] = factor(lr0, d, ic);
+    sm.eu[lr1][d] = factor(lr1, d, ic);
+  }
+}
+
+// Backward, per degree, from s0 = |ev|^2, D = gev . ev and the raw eu: the cotangent of eu, and
+// a, b0, c1 of g_ev = a * gev + (c1 * g_l0 * cdeg + b0) * ev.
+__device__ __forceinline__ void ev_cap_bwd_f(
+    float s0, float D, float eu, const EvCap& cap, float& geu_out, float& a_ev, float& b0_ev, float& c1_ev) {
+  const Capped c1 = ev_cap_f(s0, cap.pre, cap.w);
+  const float gv = 1.f + eu;
+  const Capped c2 = ev_cap_f(gv * gv * c1.sq, cap.post, cap.w);
+  geu_out = c1.scale * c2.slope * D;
+  a_ev = c1.scale * gv * c2.scale;
+  c1_ev = 2.f * c1.scale * c1.slope;
+  b0_ev = ((c1.on || c2.on) && s0 > 0.f) ? (gv * D / s0) * (c1.slope * c2.slope - c1.scale * c2.scale) : 0.f;
+}
+
+// Backward where only l0 depends on ev (skip_wxs): g_ev = this * ev.
+__device__ __forceinline__ float ev_cap_gl0(float s0, float gl0, float cdeg, const EvCap& cap) {
+  const Capped c = ev_cap_f(s0, cap.pre, cap.w);
+  return 2.f * c.scale * c.slope * gl0 * cdeg;
+}
+
+template <int N>
+__device__ __forceinline__ void ldg_row(float (&out)[N], const float* p, bool ok) {
+#pragma unroll
+  for (int i = 0; i < N; i += 4) {
+    const float4 v = ok ? __ldg(reinterpret_cast<const float4*>(p + i)) : make_float4(0.f, 0.f, 0.f, 0.f);
+    out[i] = v.x; out[i + 1] = v.y; out[i + 2] = v.z; out[i + 3] = v.w;
+  }
+}
+
 __device__ __forceinline__ float sum4(float v) {
   v += __shfl_xor_sync(0xffffffff, v, 1);
   v += __shfl_xor_sync(0xffffffff, v, 2);
@@ -217,6 +289,7 @@ struct PostParams {
   const float *__restrict__ cdeg;
   float *__restrict__ y_x, *__restrict__ y_ev;
   int n, ln1, ln2, rms_norm;
+  EvCap cap;
 };
 
 constexpr int PF = 128;
@@ -242,7 +315,7 @@ union alignas(16) WarpBuf128 {
 struct PostFwdSmem {
   __half W1_T[PF][PSTR], W2_T[PF][PSTR], Wxs_T[PF][PSTR];
   WarpBuf128 wb[PNW_F];
-  float ev[PBT_F][PM], l0[PBT_F][PND], eu[PBT_F][PND];
+  float ev[PBT_F][PM], l0[PBT_F][PND], eu[PBT_F][PND], a1[PBT_F][PND];
   float b1[PF], b2[PF], bs[PF];
   float Wes[PND][PF], Wxe[PF][PND], Wee[PND][PND], be[PND];
   float ln1_s[PF], ln1_b[PF], ln2_s[PF], ln2_b[PF], cdeg[PND];
@@ -252,7 +325,7 @@ struct PostFwdSmem {
 struct PostBwdSmem {
   __half W1_T[PF][PSTR], W2_T[PF][PSTR], Wxs_T[PF][PSTR];
   WarpBuf128 wb[PNW_B];
-  float sm_z1[PBT_B][PF_STR], l0[PBT_B][PND], geu[PBT_B][PND], eu[PBT_B][PND], gl0[PBT_B][PND];
+  float sm_z1[PBT_B][PF_STR], l0[PBT_B][PND], geu[PBT_B][PND], eu[PBT_B][PND], gl0[PBT_B][PND], s0[PBT_B][PND];
   float b1[PF], b2[PF], bs[PF];
   float Wes[PND][PF], Wxe[PF][PND], Wee[PND][PND], be[PND];
   float ln1_s[PF], ln1_b[PF], ln2_s[PF], ln2_b[PF], cdeg[PND];
@@ -661,10 +734,12 @@ __global__ void __launch_bounds__(PNW_F * 32, 1) fused_post_fwd_f128(PostParams 
       a0 = sum4(a0); a1 = sum4(a1); a2 = sum4(a2); a3 = sum4(a3);
       b0 = sum4(b0); b1 = sum4(b1); b2 = sum4(b2); b3 = sum4(b3);
       if (tig == 0) {
-        sm.l0[lr0][0] = a0 * sm.cdeg[0]; sm.l0[lr1][0] = b0 * sm.cdeg[0];
-        sm.l0[lr0][1] = a1 * sm.cdeg[1]; sm.l0[lr1][1] = b1 * sm.cdeg[1];
-        sm.l0[lr0][2] = a2 * sm.cdeg[2]; sm.l0[lr1][2] = b2 * sm.cdeg[2];
-        sm.l0[lr0][3] = a3 * sm.cdeg[3]; sm.l0[lr1][3] = b3 * sm.cdeg[3];
+        const float sa[4] = {a0, a1, a2, a3}, sb[4] = {b0, b1, b2, b3};
+#pragma unroll
+        for (int d = 0; d < PND; ++d) {
+          ev_cap_l0(sm, lr0, d, sa[d], p.cap);
+          ev_cap_l0(sm, lr1, d, sb[d], p.cap);
+        }
       }
     }
     __syncwarp();
@@ -695,6 +770,7 @@ __global__ void __launch_bounds__(PNW_F * 32, 1) fused_post_fwd_f128(PostParams 
 
     // 3. Exchange eu -> y_ev (4-way parallel float2 across tig=0..3)
     compute_eu(c, sm, lr0, lr1, tig);
+    if (tig == 0) ev_cap_gate<PND>(sm, lr0, lr1, p.cap);
     __syncwarp();
     {
       const int m_base = tig * 6;
@@ -705,7 +781,7 @@ __global__ void __launch_bounds__(PNW_F * 32, 1) fused_post_fwd_f128(PostParams 
           const int m = m_base + k2;
           const float2 ev = *reinterpret_cast<const float2*>(&sm.ev[lr][m]);
           *reinterpret_cast<float2*>(dst + m) = make_float2(
-              ev.x * (1.f + sm.eu[lr][sm.mdeg[m]]), ev.y * (1.f + sm.eu[lr][sm.mdeg[m + 1]]));
+              ev.x * sm.eu[lr][sm.mdeg[m]], ev.y * sm.eu[lr][sm.mdeg[m + 1]]);
         }
       };
       if (v0) write_ev_fwd(r0, lr0);
@@ -774,10 +850,12 @@ __global__ void __launch_bounds__(PNW_B * 32, 1) fused_post_bwd_f128(PostParams 
       ga0 = sum4(ga0); ga1 = sum4(ga1); ga2 = sum4(ga2); ga3 = sum4(ga3);
       gb0 = sum4(gb0); gb1 = sum4(gb1); gb2 = sum4(gb2); gb3 = sum4(gb3);
       if (tig == 0) {
-        sm.l0[lr0][0] = la0 * sm.cdeg[0]; sm.l0[lr1][0] = lb0 * sm.cdeg[0];
-        sm.l0[lr0][1] = la1 * sm.cdeg[1]; sm.l0[lr1][1] = lb1 * sm.cdeg[1];
-        sm.l0[lr0][2] = la2 * sm.cdeg[2]; sm.l0[lr1][2] = lb2 * sm.cdeg[2];
-        sm.l0[lr0][3] = la3 * sm.cdeg[3]; sm.l0[lr1][3] = lb3 * sm.cdeg[3];
+        const float sa[4] = {la0, la1, la2, la3}, sb[4] = {lb0, lb1, lb2, lb3};
+#pragma unroll
+        for (int d = 0; d < PND; ++d) {
+          sm.s0[lr0][d] = sa[d]; sm.l0[lr0][d] = ev_cap_f(sa[d], p.cap.pre, p.cap.w).sq * sm.cdeg[d];
+          sm.s0[lr1][d] = sb[d]; sm.l0[lr1][d] = ev_cap_f(sb[d], p.cap.pre, p.cap.w).sq * sm.cdeg[d];
+        }
         sm.geu[lr0][0] = ga0; sm.geu[lr1][0] = gb0; sm.geu[lr0][1] = ga1; sm.geu[lr1][1] = gb1;
         sm.geu[lr0][2] = ga2; sm.geu[lr1][2] = gb2; sm.geu[lr0][3] = ga3; sm.geu[lr1][3] = gb3;
       }
@@ -875,7 +953,18 @@ __global__ void __launch_bounds__(PNW_B * 32, 1) fused_post_bwd_f128(PostParams 
       load_acc_coalesced(c, wb, p.gx_out, base_row, p.n, lane, g, tig);
     }
 
-    // Exchange bwd: gl0 -> y_ev
+    // Exchange bwd: ev-cap chain rule -> gl0 -> y_ev (sm.l0 is dead after LN2 recompute above)
+    if (tig == 0) {
+#pragma unroll
+      for (int d = 0; d < PND; ++d) {
+        float g0, a0, b0, c10, g1, a1, b1, c11;
+        ev_cap_bwd_f(sm.s0[lr0][d], sm.geu[lr0][d], sm.eu[lr0][d], p.cap, g0, a0, b0, c10);
+        ev_cap_bwd_f(sm.s0[lr1][d], sm.geu[lr1][d], sm.eu[lr1][d], p.cap, g1, a1, b1, c11);
+        sm.geu[lr0][d] = g0; sm.eu[lr0][d] = a0; sm.s0[lr0][d] = b0; sm.l0[lr0][d] = c10;
+        sm.geu[lr1][d] = g1; sm.eu[lr1][d] = a1; sm.s0[lr1][d] = b1; sm.l0[lr1][d] = c11;
+      }
+    }
+    __syncwarp();
 #pragma unroll
     for (int k = 0; k < PND; ++k) {
       float acc0 = 0.f, acc1 = 0.f;
@@ -889,7 +978,10 @@ __global__ void __launch_bounds__(PNW_B * 32, 1) fused_post_bwd_f128(PostParams 
         acc0 = fmaf(sm.geu[lr0][d], sm.Wee[k][d], acc0);
         acc1 = fmaf(sm.geu[lr1][d], sm.Wee[k][d], acc1);
       }
-      if (tig == 0) { sm.gl0[lr0][k] = acc0 * sm.cdeg[k]; sm.gl0[lr1][k] = acc1 * sm.cdeg[k]; }
+      if (tig == 0) {
+        sm.gl0[lr0][k] = fmaf(sm.l0[lr0][k], acc0 * sm.cdeg[k], sm.s0[lr0][k]);
+        sm.gl0[lr1][k] = fmaf(sm.l0[lr1][k], acc1 * sm.cdeg[k], sm.s0[lr1][k]);
+      }
     }
     __syncwarp();
     {
@@ -903,8 +995,8 @@ __global__ void __launch_bounds__(PNW_B * 32, 1) fused_post_bwd_f128(PostParams 
           const int d0 = sm.mdeg[m], d1 = sm.mdeg[m + 1];
           const float2 gv = __ldg(reinterpret_cast<const float2*>(p.gev_out + (size_t)r * PM + m));
           const float2 ev = __ldg(reinterpret_cast<const float2*>(p.ev1 + (size_t)r * PM + m));
-          const float o0 = fmaf(gv.x, 1.f + sm.eu[lr][d0], 2.f * ev.x * sm.gl0[lr][d0]);
-          const float o1 = fmaf(gv.y, 1.f + sm.eu[lr][d1], 2.f * ev.y * sm.gl0[lr][d1]);
+          const float o0 = fmaf(gv.x, sm.eu[lr][d0], ev.x * sm.gl0[lr][d0]);
+          const float o1 = fmaf(gv.y, sm.eu[lr][d1], ev.y * sm.gl0[lr][d1]);
           *reinterpret_cast<float2*>(dst + m) = make_float2(o0, o1);
         }
       };
@@ -1005,14 +1097,16 @@ template <bool USE_X3>
 static ffi::Error FusedPostFwdImpl(
     cudaStream_t stream, F32 x1, F32 ev1, F16Buf W_hi, F16Buf W_lo, F32 b1, F32 b2, F32 Wex, F32 bex,
     F32 ln1_s, F32 ln1_b, F32 ln2_s, F32 ln2_b, S32 mdeg, F32 cdeg,
-    RF32 y_x, RF32 y_ev, int64_t ln1, int64_t ln2, int64_t rms_norm) {
+    RF32 y_x, RF32 y_ev, int64_t ln1, int64_t ln2, int64_t rms_norm,
+    double ev_cap_pre, double ev_cap_post, double ev_cap_w) {
   PostParams p{x1.typed_data(), ev1.typed_data(), nullptr, nullptr,
                reinterpret_cast<const __half*>(W_hi.typed_data()),
                reinterpret_cast<const __half*>(W_lo.typed_data()),
                b1.typed_data(), b2.typed_data(), Wex.typed_data(), bex.typed_data(),
                ln1_s.typed_data(), ln1_b.typed_data(), ln2_s.typed_data(), ln2_b.typed_data(),
                mdeg.typed_data(), cdeg.typed_data(), y_x->typed_data(), y_ev->typed_data(),
-               (int)x1.dimensions()[0], (int)ln1, (int)ln2, (int)rms_norm};
+               (int)x1.dimensions()[0], (int)ln1, (int)ln2, (int)rms_norm,
+               {(float)ev_cap_pre, (float)ev_cap_post, (float)ev_cap_w}};
   if (p.n <= 0) return ffi::Error::Success();
   constexpr size_t smem = sizeof(PostFwdSmem);
   const int grid = min(num_sms(), (p.n + PBT_F - 1) / PBT_F);
@@ -1026,14 +1120,16 @@ static ffi::Error FusedPostBwdImpl(
     cudaStream_t stream, F32 x1, F32 ev1, F32 gx_out, F32 gev_out,
     F16Buf W_hi, F16Buf W_lo, F32 b1, F32 b2, F32 Wex, F32 bex,
     F32 ln1_s, F32 ln1_b, F32 ln2_s, F32 ln2_b, S32 mdeg, F32 cdeg,
-    RF32 y_x, RF32 y_ev, int64_t ln1, int64_t ln2, int64_t rms_norm) {
+    RF32 y_x, RF32 y_ev, int64_t ln1, int64_t ln2, int64_t rms_norm,
+    double ev_cap_pre, double ev_cap_post, double ev_cap_w) {
   PostParams p{x1.typed_data(), ev1.typed_data(), gx_out.typed_data(), gev_out.typed_data(),
                reinterpret_cast<const __half*>(W_hi.typed_data()),
                reinterpret_cast<const __half*>(W_lo.typed_data()),
                b1.typed_data(), b2.typed_data(), Wex.typed_data(), bex.typed_data(),
                ln1_s.typed_data(), ln1_b.typed_data(), ln2_s.typed_data(), ln2_b.typed_data(),
                mdeg.typed_data(), cdeg.typed_data(), y_x->typed_data(), y_ev->typed_data(),
-               (int)x1.dimensions()[0], (int)ln1, (int)ln2, (int)rms_norm};
+               (int)x1.dimensions()[0], (int)ln1, (int)ln2, (int)rms_norm,
+               {(float)ev_cap_pre, (float)ev_cap_post, (float)ev_cap_w}};
   if (p.n <= 0) return ffi::Error::Success();
   constexpr size_t smem = sizeof(PostBwdSmem);
   const int grid = min(num_sms(), (p.n + PBT_B - 1) / PBT_B);
@@ -1053,7 +1149,7 @@ struct PostBwdSavedSmem {
   __half W1_T[PF][PSTR], W2_T[PF][PSTR], Wxs_T[PF][PSTR];
   WarpBuf128 wb[PNW_B];
   float res[PNW_B][16][PSTR];
-  float geu[PBT_B][PND], gl0[PBT_B][PND];
+  float geu[PBT_B][PND], gl0[PBT_B][PND], ev_a[PBT_B][PND];
   float b1[PF], b2[PF], bs[PF];
   float Wes[PND][PF], Wxe[PF][PND], Wee[PND][PND], be[PND];
   float ln1_s[PF], ln1_b[PF], ln2_s[PF], ln2_b[PF], cdeg[PND];
@@ -1101,10 +1197,12 @@ __global__ void __launch_bounds__(PNW_F * 32, 1) fused_post_fwd_saved_f128(PostS
       a0 = sum4(a0); a1 = sum4(a1); a2 = sum4(a2); a3 = sum4(a3);
       b0 = sum4(b0); b1 = sum4(b1); b2 = sum4(b2); b3 = sum4(b3);
       if (tig == 0) {
-        sm.l0[lr0][0] = a0 * sm.cdeg[0]; sm.l0[lr1][0] = b0 * sm.cdeg[0];
-        sm.l0[lr0][1] = a1 * sm.cdeg[1]; sm.l0[lr1][1] = b1 * sm.cdeg[1];
-        sm.l0[lr0][2] = a2 * sm.cdeg[2]; sm.l0[lr1][2] = b2 * sm.cdeg[2];
-        sm.l0[lr0][3] = a3 * sm.cdeg[3]; sm.l0[lr1][3] = b3 * sm.cdeg[3];
+        const float sa[4] = {a0, a1, a2, a3}, sb[4] = {b0, b1, b2, b3};
+#pragma unroll
+        for (int d = 0; d < PND; ++d) {
+          ev_cap_l0(sm, lr0, d, sa[d], p.cap);
+          ev_cap_l0(sm, lr1, d, sb[d], p.cap);
+        }
       }
     }
     __syncwarp();
@@ -1137,8 +1235,15 @@ __global__ void __launch_bounds__(PNW_F * 32, 1) fused_post_fwd_saved_f128(PostS
       v.x += b.x + xn.x; v.y += b.y + xn.y; v.z += b.x + xn.z; v.w += b.y + xn.w;
     });
 
-    // 3. Exchange eu -> y_ev
+    // 3. Exchange eu -> save raw eu -> y_ev
     compute_eu(c, sm, lr0, lr1, tig);
+    if (tig == 0) {
+      if (v0) *reinterpret_cast<float4*>(sp.st_out + (size_t)r0 * 8 + 4) =
+          make_float4(sm.eu[lr0][0], sm.eu[lr0][1], sm.eu[lr0][2], sm.eu[lr0][3]);
+      if (v1) *reinterpret_cast<float4*>(sp.st_out + (size_t)r1 * 8 + 4) =
+          make_float4(sm.eu[lr1][0], sm.eu[lr1][1], sm.eu[lr1][2], sm.eu[lr1][3]);
+      ev_cap_gate<PND>(sm, lr0, lr1, p.cap);
+    }
     __syncwarp();
     {
       const int m_base = tig * 6;
@@ -1149,7 +1254,7 @@ __global__ void __launch_bounds__(PNW_F * 32, 1) fused_post_fwd_saved_f128(PostS
           const int m = m_base + k2;
           const float2 ev = *reinterpret_cast<const float2*>(&sm.ev[lr][m]);
           *reinterpret_cast<float2*>(dst + m) = make_float2(
-              ev.x * (1.f + sm.eu[lr][sm.mdeg[m]]), ev.y * (1.f + sm.eu[lr][sm.mdeg[m + 1]]));
+              ev.x * sm.eu[lr][sm.mdeg[m]], ev.y * sm.eu[lr][sm.mdeg[m + 1]]);
         }
       };
       if (v0) write_ev_fwd(r0, lr0);
@@ -1167,16 +1272,8 @@ __global__ void __launch_bounds__(PNW_F * 32, 1) fused_post_fwd_saved_f128(PostS
       apply_norm_fwd<false, false>(c, sm.ln2_s, sm.ln2_b, p.ln2, p.rms_norm, tig, ln2_ir0, ln2_ir1, ln2_m0, ln2_m1);
     }
     if (tig == 0) {
-      if (v0) {
-        *reinterpret_cast<float4*>(sp.st_out + (size_t)r0 * 8 + 0) = make_float4(ln1_ir0, ln1_m0, ln2_ir0, ln2_m0);
-        *reinterpret_cast<float4*>(sp.st_out + (size_t)r0 * 8 + 4) =
-            make_float4(sm.eu[lr0][0], sm.eu[lr0][1], sm.eu[lr0][2], sm.eu[lr0][3]);
-      }
-      if (v1) {
-        *reinterpret_cast<float4*>(sp.st_out + (size_t)r1 * 8 + 0) = make_float4(ln1_ir1, ln1_m1, ln2_ir1, ln2_m1);
-        *reinterpret_cast<float4*>(sp.st_out + (size_t)r1 * 8 + 4) =
-            make_float4(sm.eu[lr1][0], sm.eu[lr1][1], sm.eu[lr1][2], sm.eu[lr1][3]);
-      }
+      if (v0) *reinterpret_cast<float4*>(sp.st_out + (size_t)r0 * 8 + 0) = make_float4(ln1_ir0, ln1_m0, ln2_ir0, ln2_m0);
+      if (v1) *reinterpret_cast<float4*>(sp.st_out + (size_t)r1 * 8 + 0) = make_float4(ln1_ir1, ln1_m1, ln2_ir1, ln2_m1);
     }
     __syncwarp();
     store_acc_coalesced(c, wb, p.y_x, base_row, p.n, lane, g, tig);
@@ -1202,7 +1299,9 @@ __global__ void __launch_bounds__(PNW_B * 32, 1) fused_post_bwd_saved_f128(PostS
     const bool v0 = r0 < p.n, v1 = r1 < p.n;
 
     float2 ev0_r[3], ev1_r[3], gv0_r[3], gv1_r[3];
+    float b0_0[PND], b0_1[PND], c1_0[PND], c1_1[PND];
     {
+      float la0 = 0.f, la1 = 0.f, la2 = 0.f, la3 = 0.f, lb0 = 0.f, lb1 = 0.f, lb2 = 0.f, lb3 = 0.f;
       float ga0 = 0.f, ga1 = 0.f, ga2 = 0.f, ga3 = 0.f, gb0 = 0.f, gb1 = 0.f, gb2 = 0.f, gb3 = 0.f;
       const int m_base = tig * 6;
 #pragma unroll
@@ -1219,17 +1318,27 @@ __global__ void __launch_bounds__(PNW_B * 32, 1) fused_post_bwd_saved_f128(PostS
         for (int i = 0; i < 2; ++i) {
           const int d = sm.mdeg[m + i];
           const float e0 = e0s[i], e1 = e1s[i], g0 = g0s[i], g1 = g1s[i];
-          if (d == 0) { ga0 = fmaf(g0, e0, ga0); gb0 = fmaf(g1, e1, gb0); }
-          else if (d == 1) { ga1 = fmaf(g0, e0, ga1); gb1 = fmaf(g1, e1, gb1); }
-          else if (d == 2) { ga2 = fmaf(g0, e0, ga2); gb2 = fmaf(g1, e1, gb2); }
-          else { ga3 = fmaf(g0, e0, ga3); gb3 = fmaf(g1, e1, gb3); }
+          if (d == 0) { la0 = fmaf(e0, e0, la0); lb0 = fmaf(e1, e1, lb0); ga0 = fmaf(g0, e0, ga0); gb0 = fmaf(g1, e1, gb0); }
+          else if (d == 1) { la1 = fmaf(e0, e0, la1); lb1 = fmaf(e1, e1, lb1); ga1 = fmaf(g0, e0, ga1); gb1 = fmaf(g1, e1, gb1); }
+          else if (d == 2) { la2 = fmaf(e0, e0, la2); lb2 = fmaf(e1, e1, lb2); ga2 = fmaf(g0, e0, ga2); gb2 = fmaf(g1, e1, gb2); }
+          else { la3 = fmaf(e0, e0, la3); lb3 = fmaf(e1, e1, lb3); ga3 = fmaf(g0, e0, ga3); gb3 = fmaf(g1, e1, gb3); }
         }
       }
+      la0 = sum4(la0); la1 = sum4(la1); la2 = sum4(la2); la3 = sum4(la3);
+      lb0 = sum4(lb0); lb1 = sum4(lb1); lb2 = sum4(lb2); lb3 = sum4(lb3);
       ga0 = sum4(ga0); ga1 = sum4(ga1); ga2 = sum4(ga2); ga3 = sum4(ga3);
       gb0 = sum4(gb0); gb1 = sum4(gb1); gb2 = sum4(gb2); gb3 = sum4(gb3);
       if (tig == 0) {
-        sm.geu[lr0][0] = ga0; sm.geu[lr1][0] = gb0; sm.geu[lr0][1] = ga1; sm.geu[lr1][1] = gb1;
-        sm.geu[lr0][2] = ga2; sm.geu[lr1][2] = gb2; sm.geu[lr0][3] = ga3; sm.geu[lr1][3] = gb3;
+        float eu0[PND], eu1[PND];
+        ldg_row(eu0, sp.st_in + (size_t)r0 * 8 + 4, v0);
+        ldg_row(eu1, sp.st_in + (size_t)r1 * 8 + 4, v1);
+        const float sa[4] = {la0, la1, la2, la3}, sb[4] = {lb0, lb1, lb2, lb3};
+        const float da[4] = {ga0, ga1, ga2, ga3}, db[4] = {gb0, gb1, gb2, gb3};
+#pragma unroll
+        for (int d = 0; d < PND; ++d) {
+          ev_cap_bwd_f(sa[d], da[d], eu0[d], p.cap, sm.geu[lr0][d], sm.ev_a[lr0][d], b0_0[d], c1_0[d]);
+          ev_cap_bwd_f(sb[d], db[d], eu1[d], p.cap, sm.geu[lr1][d], sm.ev_a[lr1][d], b0_1[d], c1_1[d]);
+        }
       }
     }
     __syncwarp();
@@ -1301,35 +1410,34 @@ __global__ void __launch_bounds__(PNW_B * 32, 1) fused_post_bwd_saved_f128(PostS
         acc0 = fmaf(sm.geu[lr0][d], sm.Wee[k][d], acc0);
         acc1 = fmaf(sm.geu[lr1][d], sm.Wee[k][d], acc1);
       }
-      if (tig == 0) { sm.gl0[lr0][k] = acc0 * sm.cdeg[k]; sm.gl0[lr1][k] = acc1 * sm.cdeg[k]; }
+      if (tig == 0) {
+        sm.gl0[lr0][k] = fmaf(c1_0[k], acc0 * sm.cdeg[k], b0_0[k]);
+        sm.gl0[lr1][k] = fmaf(c1_1[k], acc1 * sm.cdeg[k], b0_1[k]);
+      }
     }
     __syncwarp();
     {
       const int m_base = tig * 6;
       if (v0) {
-        const float4 st0b = __ldg(reinterpret_cast<const float4*>(sp.st_in + (size_t)r0 * 8 + 4));
-        const float eu0[4] = {st0b.x, st0b.y, st0b.z, st0b.w};
         float* dst = p.y_ev + (size_t)r0 * PM;
 #pragma unroll
         for (int k = 0; k < 3; ++k) {
           const int m = m_base + k * 2;
           const int d0 = sm.mdeg[m], d1 = sm.mdeg[m + 1];
           *reinterpret_cast<float2*>(dst + m) = make_float2(
-              fmaf(gv0_r[k].x, 1.f + eu0[d0], 2.f * ev0_r[k].x * sm.gl0[lr0][d0]),
-              fmaf(gv0_r[k].y, 1.f + eu0[d1], 2.f * ev0_r[k].y * sm.gl0[lr0][d1]));
+              fmaf(gv0_r[k].x, sm.ev_a[lr0][d0], ev0_r[k].x * sm.gl0[lr0][d0]),
+              fmaf(gv0_r[k].y, sm.ev_a[lr0][d1], ev0_r[k].y * sm.gl0[lr0][d1]));
         }
       }
       if (v1) {
-        const float4 st1b = __ldg(reinterpret_cast<const float4*>(sp.st_in + (size_t)r1 * 8 + 4));
-        const float eu1[4] = {st1b.x, st1b.y, st1b.z, st1b.w};
         float* dst = p.y_ev + (size_t)r1 * PM;
 #pragma unroll
         for (int k = 0; k < 3; ++k) {
           const int m = m_base + k * 2;
           const int d0 = sm.mdeg[m], d1 = sm.mdeg[m + 1];
           *reinterpret_cast<float2*>(dst + m) = make_float2(
-              fmaf(gv1_r[k].x, 1.f + eu1[d0], 2.f * ev1_r[k].x * sm.gl0[lr1][d0]),
-              fmaf(gv1_r[k].y, 1.f + eu1[d1], 2.f * ev1_r[k].y * sm.gl0[lr1][d1]));
+              fmaf(gv1_r[k].x, sm.ev_a[lr1][d0], ev1_r[k].x * sm.gl0[lr1][d0]),
+              fmaf(gv1_r[k].y, sm.ev_a[lr1][d1], ev1_r[k].y * sm.gl0[lr1][d1]));
         }
       }
     }
@@ -1438,14 +1546,16 @@ static ffi::Error FusedPostFwdSavedImpl(
     cudaStream_t stream, F32 x1, F32 ev1, F16Buf W_hi, F16Buf W_lo, F32 b1, F32 b2, F32 Wex, F32 bex,
     F32 ln1_s, F32 ln1_b, F32 ln2_s, F32 ln2_b, S32 mdeg, F32 cdeg,
     RF32 y_x, RF32 y_ev, RF32 z1_out, RF32 x_pre2_out, RF32 st_out,
-    int64_t ln1, int64_t ln2, int64_t rms_norm) {
+    int64_t ln1, int64_t ln2, int64_t rms_norm,
+    double ev_cap_pre, double ev_cap_post, double ev_cap_w) {
   PostParams base{x1.typed_data(), ev1.typed_data(), nullptr, nullptr,
                   reinterpret_cast<const __half*>(W_hi.typed_data()),
                   reinterpret_cast<const __half*>(W_lo.typed_data()),
                   b1.typed_data(), b2.typed_data(), Wex.typed_data(), bex.typed_data(),
                   ln1_s.typed_data(), ln1_b.typed_data(), ln2_s.typed_data(), ln2_b.typed_data(),
                   mdeg.typed_data(), cdeg.typed_data(), y_x->typed_data(), y_ev->typed_data(),
-                  (int)x1.dimensions()[0], (int)ln1, (int)ln2, (int)rms_norm};
+                  (int)x1.dimensions()[0], (int)ln1, (int)ln2, (int)rms_norm,
+                  {(float)ev_cap_pre, (float)ev_cap_post, (float)ev_cap_w}};
   if (base.n <= 0) return ffi::Error::Success();
   PostSavedParams sp{base, z1_out->typed_data(), x_pre2_out->typed_data(), st_out->typed_data(),
                      nullptr, nullptr, nullptr, nullptr};
@@ -1461,14 +1571,16 @@ static ffi::Error FusedPostBwdSavedImpl(
     F32 z1_in, F32 x_pre2_in, F32 st_in,
     F16Buf W_hi, F16Buf W_lo, F32 b1, F32 b2, F32 Wex, F32 bex,
     F32 ln1_s, F32 ln1_b, F32 ln2_s, F32 ln2_b, S32 mdeg, F32 cdeg,
-    RF32 y_x, RF32 y_ev, int64_t ln1, int64_t ln2, int64_t rms_norm) {
+    RF32 y_x, RF32 y_ev, int64_t ln1, int64_t ln2, int64_t rms_norm,
+    double ev_cap_pre, double ev_cap_post, double ev_cap_w) {
   PostParams base{x1.typed_data(), ev1.typed_data(), gx_out.typed_data(), gev_out.typed_data(),
                   reinterpret_cast<const __half*>(W_hi.typed_data()),
                   reinterpret_cast<const __half*>(W_lo.typed_data()),
                   b1.typed_data(), b2.typed_data(), Wex.typed_data(), bex.typed_data(),
                   ln1_s.typed_data(), ln1_b.typed_data(), ln2_s.typed_data(), ln2_b.typed_data(),
                   mdeg.typed_data(), cdeg.typed_data(), y_x->typed_data(), y_ev->typed_data(),
-                  (int)x1.dimensions()[0], (int)ln1, (int)ln2, (int)rms_norm};
+                  (int)x1.dimensions()[0], (int)ln1, (int)ln2, (int)rms_norm,
+                  {(float)ev_cap_pre, (float)ev_cap_post, (float)ev_cap_w}};
   if (base.n <= 0) return ffi::Error::Success();
   PostSavedParams sp{base, nullptr, nullptr, nullptr,
                      z1_in.typed_data(), x_pre2_in.typed_data(), st_in.typed_data(), nullptr};
@@ -1485,14 +1597,16 @@ static ffi::Error FusedPostBwdSavedG16Impl(
     F16Buf W_hi, F16Buf W_lo, F32 b1, F32 b2, F32 Wex, F32 bex,
     F32 ln1_s, F32 ln1_b, F32 ln2_s, F32 ln2_b, S32 mdeg, F32 cdeg,
     RF32 y_x, ffi::ResultBuffer<ffi::F16> y_x16, RF32 y_ev,
-    int64_t ln1, int64_t ln2, int64_t rms_norm) {
+    int64_t ln1, int64_t ln2, int64_t rms_norm,
+    double ev_cap_pre, double ev_cap_post, double ev_cap_w) {
   PostParams base{x1.typed_data(), ev1.typed_data(), gx_out.typed_data(), gev_out.typed_data(),
                   reinterpret_cast<const __half*>(W_hi.typed_data()),
                   reinterpret_cast<const __half*>(W_lo.typed_data()),
                   b1.typed_data(), b2.typed_data(), Wex.typed_data(), bex.typed_data(),
                   ln1_s.typed_data(), ln1_b.typed_data(), ln2_s.typed_data(), ln2_b.typed_data(),
                   mdeg.typed_data(), cdeg.typed_data(), y_x->typed_data(), y_ev->typed_data(),
-                  (int)x1.dimensions()[0], (int)ln1, (int)ln2, (int)rms_norm};
+                  (int)x1.dimensions()[0], (int)ln1, (int)ln2, (int)rms_norm,
+                  {(float)ev_cap_pre, (float)ev_cap_post, (float)ev_cap_w}};
   if (base.n <= 0) return ffi::Error::Success();
   PostSavedParams sp{base, nullptr, nullptr, nullptr,
                      z1_in.typed_data(), x_pre2_in.typed_data(), st_in.typed_data(),
@@ -1597,13 +1711,14 @@ struct PostV2Params {
   float *__restrict__ eu_out, *__restrict__ l0_out, *__restrict__ ir_out;
   int n;
   float res_lam, x0_lam;
+  EvCap cap;
 };
 
 template <int PNW = 4>
 struct PostFwdV2SmemT {
   static constexpr int PBT = PNW * 16;
   WarpBuf128 wb[PNW];
-  float l0[PBT][PND], eu[PBT][PND];
+  float l0[PBT][PND], eu[PBT][PND], a1[PBT][PND];
   float b1[PF], b2[PF], bs[PF];
   float Wes[PND][PF], Wxe[PF][PND], Wee[PND][PND], be[PND], cdeg[PND];
   int mdeg[PM];
@@ -1687,15 +1802,24 @@ __global__ void __launch_bounds__(PNW * 32, SMEM_W ? 1 : (PNW == 2 ? 4 : 2)) fus
           else { a3 = fmaf(e0, e0, a3); b3 = fmaf(e1, e1, b3); }
         }
       }
-      a0 = sum4(a0) * sm.cdeg[0]; a1 = sum4(a1) * sm.cdeg[1]; a2 = sum4(a2) * sm.cdeg[2]; a3 = sum4(a3) * sm.cdeg[3];
-      b0 = sum4(b0) * sm.cdeg[0]; b1 = sum4(b1) * sm.cdeg[1]; b2 = sum4(b2) * sm.cdeg[2]; b3 = sum4(b3) * sm.cdeg[3];
+      a0 = sum4(a0); a1 = sum4(a1); a2 = sum4(a2); a3 = sum4(a3);
+      b0 = sum4(b0); b1 = sum4(b1); b2 = sum4(b2); b3 = sum4(b3);
       if (tig == 0) {
+        const float sa[4] = {a0, a1, a2, a3}, sb[4] = {b0, b1, b2, b3};
+        float o0[4], o1[4];
+#pragma unroll
+        for (int d = 0; d < PND; ++d) {
+          if constexpr (SKIP_WXS) {
+            o0[d] = ev_cap_f(sa[d], p.cap.pre, p.cap.w).sq * sm.cdeg[d];
+            o1[d] = ev_cap_f(sb[d], p.cap.pre, p.cap.w).sq * sm.cdeg[d];
+          } else {
+            ev_cap_l0(sm, lr0, d, sa[d], p.cap);
+            ev_cap_l0(sm, lr1, d, sb[d], p.cap);
+          }
+        }
         if constexpr (SKIP_WXS) {
-          if (v0) *reinterpret_cast<float4*>(p.l0_out + (size_t)r0 * PND) = make_float4(a0, a1, a2, a3);
-          if (v1) *reinterpret_cast<float4*>(p.l0_out + (size_t)r1 * PND) = make_float4(b0, b1, b2, b3);
-        } else {
-          sm.l0[lr0][0] = a0; sm.l0[lr0][1] = a1; sm.l0[lr0][2] = a2; sm.l0[lr0][3] = a3;
-          sm.l0[lr1][0] = b0; sm.l0[lr1][1] = b1; sm.l0[lr1][2] = b2; sm.l0[lr1][3] = b3;
+          if (v0) *reinterpret_cast<float4*>(p.l0_out + (size_t)r0 * PND) = make_float4(o0[0], o0[1], o0[2], o0[3]);
+          if (v1) *reinterpret_cast<float4*>(p.l0_out + (size_t)r1 * PND) = make_float4(o1[0], o1[1], o1[2], o1[3]);
         }
       }
     }
@@ -1752,6 +1876,7 @@ __global__ void __launch_bounds__(PNW * 32, SMEM_W ? 1 : (PNW == 2 ? 4 : 2)) fus
                     make_float4(sm.eu[lr0][0], sm.eu[lr0][1], sm.eu[lr0][2], sm.eu[lr0][3]);
         if (v1) *reinterpret_cast<float4*>(p.eu_out + (size_t)r1 * PND) =
                     make_float4(sm.eu[lr1][0], sm.eu[lr1][1], sm.eu[lr1][2], sm.eu[lr1][3]);
+        ev_cap_gate<PND>(sm, lr0, lr1, p.cap);
       }
       __syncwarp();
       {
@@ -1762,8 +1887,8 @@ __global__ void __launch_bounds__(PNW * 32, SMEM_W ? 1 : (PNW == 2 ? 4 : 2)) fus
           for (int k2 = 0; k2 < 6; k2 += 2) {
             const int m = m_base + k2;
             const float2 ev = __ldg(reinterpret_cast<const float2*>(p.ev1 + (size_t)r * PM + m));
-            const float o0 = ev.x * (1.f + sm.eu[lr][sm.mdeg[m]]);
-            const float o1 = ev.y * (1.f + sm.eu[lr][sm.mdeg[m + 1]]);
+            const float o0 = ev.x * sm.eu[lr][sm.mdeg[m]];
+            const float o1 = ev.y * sm.eu[lr][sm.mdeg[m + 1]];
             *reinterpret_cast<float2*>(dst + m) = make_float2(o0, o1);
           }
         };
@@ -1834,42 +1959,68 @@ __global__ void __launch_bounds__(PNW * 32, SMEM_W ? 1 : (PNW == 2 ? 4 : 2)) fus
 
     Acc16 c, xm_acc;
     if constexpr (SKIP_WXS) {
+      float2 ev0_r[3], ev1_r[3];
+      float la0 = 0.f, la1 = 0.f, la2 = 0.f, la3 = 0.f, lb0 = 0.f, lb1 = 0.f, lb2 = 0.f, lb3 = 0.f;
+      const int m_base = tig * 6;
+#pragma unroll
+      for (int k = 0; k < 3; ++k) {
+        const int m = m_base + k * 2;
+        const float2 e0_2 = ldg_f2(p.ev1 + (size_t)r0 * PM + m, v0);
+        const float2 e1_2 = ldg_f2(p.ev1 + (size_t)r1 * PM + m, v1);
+        ev0_r[k] = e0_2; ev1_r[k] = e1_2;
+        const float e0s[2] = {e0_2.x, e0_2.y}, e1s[2] = {e1_2.x, e1_2.y};
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+          const int d = sm.mdeg[m + i];
+          const float e0 = e0s[i], e1 = e1s[i];
+          if (d == 0) { la0 = fmaf(e0, e0, la0); lb0 = fmaf(e1, e1, lb0); }
+          else if (d == 1) { la1 = fmaf(e0, e0, la1); lb1 = fmaf(e1, e1, lb1); }
+          else if (d == 2) { la2 = fmaf(e0, e0, la2); lb2 = fmaf(e1, e1, lb2); }
+          else { la3 = fmaf(e0, e0, la3); lb3 = fmaf(e1, e1, lb3); }
+        }
+      }
+      la0 = sum4(la0); la1 = sum4(la1); la2 = sum4(la2); la3 = sum4(la3);
+      lb0 = sum4(lb0); lb1 = sum4(lb1); lb2 = sum4(lb2); lb3 = sum4(lb3);
       if (tig == 0) {
-        const float4 g0 = v0 ? __ldg(reinterpret_cast<const float4*>(p.gev_out + (size_t)r0 * PND)) : make_float4(0.f, 0.f, 0.f, 0.f);
-        const float4 g1 = v1 ? __ldg(reinterpret_cast<const float4*>(p.gev_out + (size_t)r1 * PND)) : make_float4(0.f, 0.f, 0.f, 0.f);
-        sm.gl0[lr0][0] = g0.x * sm.cdeg[0]; sm.gl0[lr0][1] = g0.y * sm.cdeg[1];
-        sm.gl0[lr0][2] = g0.z * sm.cdeg[2]; sm.gl0[lr0][3] = g0.w * sm.cdeg[3];
-        sm.gl0[lr1][0] = g1.x * sm.cdeg[0]; sm.gl0[lr1][1] = g1.y * sm.cdeg[1];
-        sm.gl0[lr1][2] = g1.z * sm.cdeg[2]; sm.gl0[lr1][3] = g1.w * sm.cdeg[3];
+        float g0v[PND], g1v[PND];
+        ldg_row(g0v, p.gev_out + (size_t)r0 * PND, v0);
+        ldg_row(g1v, p.gev_out + (size_t)r1 * PND, v1);
+        const float sa[4] = {la0, la1, la2, la3}, sb[4] = {lb0, lb1, lb2, lb3};
+#pragma unroll
+        for (int d = 0; d < PND; ++d) {
+          sm.gl0[lr0][d] = ev_cap_gl0(sa[d], g0v[d], sm.cdeg[d], p.cap);
+          sm.gl0[lr1][d] = ev_cap_gl0(sb[d], g1v[d], sm.cdeg[d], p.cap);
+        }
       }
       __syncwarp();
       {
-        const int m_base = tig * 6;
-        auto write_ev_l2 = [&](int r, int lr) {
-          float* dst = p.y_ev + (size_t)r * PM;
+        if (v0) {
+          float* dst = p.y_ev + (size_t)r0 * PM;
 #pragma unroll
-          for (int k2 = 0; k2 < 6; k2 += 2) {
-            const int m = m_base + k2;
-            const float2 ev = __ldg(reinterpret_cast<const float2*>(p.ev1 + (size_t)r * PM + m));
+          for (int k = 0; k < 3; ++k) {
+            const int m = m_base + k * 2;
             *reinterpret_cast<float2*>(dst + m) = make_float2(
-                2.f * ev.x * sm.gl0[lr][sm.mdeg[m]], 2.f * ev.y * sm.gl0[lr][sm.mdeg[m + 1]]);
+                ev0_r[k].x * sm.gl0[lr0][sm.mdeg[m]], ev0_r[k].y * sm.gl0[lr0][sm.mdeg[m + 1]]);
           }
-        };
-        if (v0) write_ev_l2(r0, lr0);
-        if (v1) write_ev_l2(r1, lr1);
+        }
+        if (v1) {
+          float* dst = p.y_ev + (size_t)r1 * PM;
+#pragma unroll
+          for (int k = 0; k < 3; ++k) {
+            const int m = m_base + k * 2;
+            *reinterpret_cast<float2*>(dst + m) = make_float2(
+                ev1_r[k].x * sm.gl0[lr1][sm.mdeg[m]], ev1_r[k].y * sm.gl0[lr1][sm.mdeg[m + 1]]);
+          }
+        }
       }
       load_acc_coalesced(c, wb, p.gx_out, base_row, p.n, lane, g, tig);
       xm_acc = c;
       store_acc_wb<true>(wb, g, tig, c);
     } else {
-      if (tig == 0) {
-        const float4 e0 = v0 ? __ldg(reinterpret_cast<const float4*>(p.eu_in + (size_t)r0 * PND)) : make_float4(0.f, 0.f, 0.f, 0.f);
-        const float4 e1 = v1 ? __ldg(reinterpret_cast<const float4*>(p.eu_in + (size_t)r1 * PND)) : make_float4(0.f, 0.f, 0.f, 0.f);
-        sm.eu[lr0][0] = e0.x; sm.eu[lr0][1] = e0.y; sm.eu[lr0][2] = e0.z; sm.eu[lr0][3] = e0.w;
-        sm.eu[lr1][0] = e1.x; sm.eu[lr1][1] = e1.y; sm.eu[lr1][2] = e1.z; sm.eu[lr1][3] = e1.w;
-      }
       float2 ev0_r[3], ev1_r[3], gv0_r[3], gv1_r[3];
+      float b0_0[PND], b0_1[PND], c1_0[PND], c1_1[PND];
       {
+        float la0 = 0.f, la1 = 0.f, la2 = 0.f, la3 = 0.f, lb0 = 0.f, lb1 = 0.f, lb2 = 0.f, lb3 = 0.f;
         float ga0 = 0.f, ga1 = 0.f, ga2 = 0.f, ga3 = 0.f, gb0 = 0.f, gb1 = 0.f, gb2 = 0.f, gb3 = 0.f;
         const int m_base = tig * 6;
 #pragma unroll
@@ -1886,17 +2037,27 @@ __global__ void __launch_bounds__(PNW * 32, SMEM_W ? 1 : (PNW == 2 ? 4 : 2)) fus
           for (int i = 0; i < 2; ++i) {
             const int d = sm.mdeg[m + i];
             const float e0 = e0s[i], e1 = e1s[i], g0 = g0s[i], g1 = g1s[i];
-            if (d == 0) { ga0 = fmaf(g0, e0, ga0); gb0 = fmaf(g1, e1, gb0); }
-            else if (d == 1) { ga1 = fmaf(g0, e0, ga1); gb1 = fmaf(g1, e1, gb1); }
-            else if (d == 2) { ga2 = fmaf(g0, e0, ga2); gb2 = fmaf(g1, e1, gb2); }
-            else { ga3 = fmaf(g0, e0, ga3); gb3 = fmaf(g1, e1, gb3); }
+            if (d == 0) { la0 = fmaf(e0, e0, la0); lb0 = fmaf(e1, e1, lb0); ga0 = fmaf(g0, e0, ga0); gb0 = fmaf(g1, e1, gb0); }
+            else if (d == 1) { la1 = fmaf(e0, e0, la1); lb1 = fmaf(e1, e1, lb1); ga1 = fmaf(g0, e0, ga1); gb1 = fmaf(g1, e1, gb1); }
+            else if (d == 2) { la2 = fmaf(e0, e0, la2); lb2 = fmaf(e1, e1, lb2); ga2 = fmaf(g0, e0, ga2); gb2 = fmaf(g1, e1, gb2); }
+            else { la3 = fmaf(e0, e0, la3); lb3 = fmaf(e1, e1, lb3); ga3 = fmaf(g0, e0, ga3); gb3 = fmaf(g1, e1, gb3); }
           }
         }
+        la0 = sum4(la0); la1 = sum4(la1); la2 = sum4(la2); la3 = sum4(la3);
+        lb0 = sum4(lb0); lb1 = sum4(lb1); lb2 = sum4(lb2); lb3 = sum4(lb3);
         ga0 = sum4(ga0); ga1 = sum4(ga1); ga2 = sum4(ga2); ga3 = sum4(ga3);
         gb0 = sum4(gb0); gb1 = sum4(gb1); gb2 = sum4(gb2); gb3 = sum4(gb3);
         if (tig == 0) {
-          sm.geu[lr0][0] = ga0; sm.geu[lr1][0] = gb0; sm.geu[lr0][1] = ga1; sm.geu[lr1][1] = gb1;
-          sm.geu[lr0][2] = ga2; sm.geu[lr1][2] = gb2; sm.geu[lr0][3] = ga3; sm.geu[lr1][3] = gb3;
+          float eu0[PND], eu1[PND];
+          ldg_row(eu0, p.eu_in + (size_t)r0 * PND, v0);
+          ldg_row(eu1, p.eu_in + (size_t)r1 * PND, v1);
+          const float sa[4] = {la0, la1, la2, la3}, sb[4] = {lb0, lb1, lb2, lb3};
+          const float da[4] = {ga0, ga1, ga2, ga3}, db[4] = {gb0, gb1, gb2, gb3};
+#pragma unroll
+          for (int d = 0; d < PND; ++d) {
+            ev_cap_bwd_f(sa[d], da[d], eu0[d], p.cap, sm.geu[lr0][d], sm.eu[lr0][d], b0_0[d], c1_0[d]);
+            ev_cap_bwd_f(sb[d], db[d], eu1[d], p.cap, sm.geu[lr1][d], sm.eu[lr1][d], b0_1[d], c1_1[d]);
+          }
         }
       }
 
@@ -1920,7 +2081,10 @@ __global__ void __launch_bounds__(PNW * 32, SMEM_W ? 1 : (PNW == 2 ? 4 : 2)) fus
           acc0 = fmaf(sm.geu[lr0][d], sm.Wee[k][d], acc0);
           acc1 = fmaf(sm.geu[lr1][d], sm.Wee[k][d], acc1);
         }
-        if (tig == 0) { sm.gl0[lr0][k] = acc0 * sm.cdeg[k]; sm.gl0[lr1][k] = acc1 * sm.cdeg[k]; }
+        if (tig == 0) {
+          sm.gl0[lr0][k] = fmaf(c1_0[k], acc0 * sm.cdeg[k], b0_0[k]);
+          sm.gl0[lr1][k] = fmaf(c1_1[k], acc1 * sm.cdeg[k], b0_1[k]);
+        }
       }
       __syncwarp();
       {
@@ -1932,8 +2096,8 @@ __global__ void __launch_bounds__(PNW * 32, SMEM_W ? 1 : (PNW == 2 ? 4 : 2)) fus
             const int m = m_base + k * 2;
             const int d0 = sm.mdeg[m], d1 = sm.mdeg[m + 1];
             *reinterpret_cast<float2*>(dst + m) = make_float2(
-                fmaf(gv0_r[k].x, 1.f + sm.eu[lr0][d0], 2.f * ev0_r[k].x * sm.gl0[lr0][d0]),
-                fmaf(gv0_r[k].y, 1.f + sm.eu[lr0][d1], 2.f * ev0_r[k].y * sm.gl0[lr0][d1]));
+                fmaf(gv0_r[k].x, sm.eu[lr0][d0], ev0_r[k].x * sm.gl0[lr0][d0]),
+                fmaf(gv0_r[k].y, sm.eu[lr0][d1], ev0_r[k].y * sm.gl0[lr0][d1]));
           }
         }
         if (v1) {
@@ -1943,8 +2107,8 @@ __global__ void __launch_bounds__(PNW * 32, SMEM_W ? 1 : (PNW == 2 ? 4 : 2)) fus
             const int m = m_base + k * 2;
             const int d0 = sm.mdeg[m], d1 = sm.mdeg[m + 1];
             *reinterpret_cast<float2*>(dst + m) = make_float2(
-                fmaf(gv1_r[k].x, 1.f + sm.eu[lr1][d0], 2.f * ev1_r[k].x * sm.gl0[lr1][d0]),
-                fmaf(gv1_r[k].y, 1.f + sm.eu[lr1][d1], 2.f * ev1_r[k].y * sm.gl0[lr1][d1]));
+                fmaf(gv1_r[k].x, sm.eu[lr1][d0], ev1_r[k].x * sm.gl0[lr1][d0]),
+                fmaf(gv1_r[k].y, sm.eu[lr1][d1], ev1_r[k].y * sm.gl0[lr1][d1]));
           }
         }
       }
@@ -2317,7 +2481,8 @@ static ffi::Error FusedPostFwdV2Impl(
     cudaStream_t stream, F32 x1, F32 ev1, F16Buf W_hi, F16Buf W_lo, F32 b1, F32 b2, F32 Wex, F32 bex,
     S32 mdeg, F32 cdeg, S32 elem, F32 x0_tab,
     RF32 y_x, RF32 y_ev, RF32 z1_out, RF32 eu_out, RF32 l0_out, RF32 ir_out,
-    int64_t skip_wxs, int64_t fuse_xin, double res_lam, double x0_lam) {
+    int64_t skip_wxs, int64_t fuse_xin, double res_lam, double x0_lam,
+    double ev_cap_pre, double ev_cap_post, double ev_cap_w) {
   PostV2Params p{x1.typed_data(), ev1.typed_data(), nullptr, nullptr,
                  nullptr, nullptr, nullptr,
                  W_hi.typed_data(), W_lo.typed_data(),
@@ -2326,7 +2491,8 @@ static ffi::Error FusedPostFwdV2Impl(
                  y_x->typed_data(), y_ev->typed_data(), nullptr,
                  z1_out->typed_data(), eu_out->typed_data(),
                  l0_out->typed_data(), ir_out->typed_data(),
-                 (int)x1.dimensions()[0], (float)res_lam, (float)x0_lam};
+                 (int)x1.dimensions()[0], (float)res_lam, (float)x0_lam,
+                 {(float)ev_cap_pre, (float)ev_cap_post, (float)ev_cap_w}};
   if (p.n <= 0) return ffi::Error::Success();
   const int nsm = num_sms();
   const size_t smem_w = align128(sizeof(PostFwdV2SmemT<6>)) + (size_t)(skip_wxs ? 4 : 5) * PF * PF * sizeof(__half);
@@ -2356,14 +2522,16 @@ static ffi::Error FusedPostFwdV2Impl(
 static ffi::Error FusedPostBwdV2Impl(
     cudaStream_t stream, F32 x1, F32 ev1, F32 gx_out, F32 gev_out, F32 z1_in, F32 eu_in, F32 ir_in,
     F16Buf W_hi, F16Buf W_lo, F32 Wex, S32 mdeg, F32 cdeg,
-    RF32 y_x, RF32 y_ev, int64_t skip_wxs, double res_scale) {
+    RF32 y_x, RF32 y_ev, int64_t skip_wxs, double res_scale,
+    double ev_cap_pre, double ev_cap_post, double ev_cap_w) {
   PostV2Params p{x1.typed_data(), ev1.typed_data(), gx_out.typed_data(), gev_out.typed_data(),
                  z1_in.typed_data(), eu_in.typed_data(), ir_in.typed_data(),
                  W_hi.typed_data(), W_lo.typed_data(),
                  nullptr, nullptr, Wex.typed_data(), nullptr,
                  mdeg.typed_data(), cdeg.typed_data(), nullptr, nullptr,
                  y_x->typed_data(), y_ev->typed_data(), nullptr, nullptr, nullptr, nullptr, nullptr,
-                 (int)x1.dimensions()[0], (float)res_scale, 0.f};
+                 (int)x1.dimensions()[0], (float)res_scale, 0.f,
+                 {(float)ev_cap_pre, (float)ev_cap_post, (float)ev_cap_w}};
   if (p.n <= 0) return ffi::Error::Success();
   const int nsm = num_sms();
   const size_t smem_w = align128(sizeof(PostBwdV2SmemT<6>)) + (size_t)(skip_wxs ? 4 : 5) * PF * PF * sizeof(__half);
@@ -2390,7 +2558,8 @@ static ffi::Error FusedPostBwdV2Impl(
 static ffi::Error FusedPostBwdV2G16Impl(
     cudaStream_t stream, F32 x1, F32 ev1, F32 gx_out, F32 gev_out, F32 z1_in, F32 eu_in, F32 ir_in,
     F16Buf W_hi, F16Buf W_lo, F32 Wex, S32 mdeg, F32 cdeg,
-    RF32 y_x, ffi::ResultBuffer<ffi::F16> y_x16, RF32 y_ev, int64_t skip_wxs, double res_scale) {
+    RF32 y_x, ffi::ResultBuffer<ffi::F16> y_x16, RF32 y_ev, int64_t skip_wxs, double res_scale,
+    double ev_cap_pre, double ev_cap_post, double ev_cap_w) {
   PostV2Params p{x1.typed_data(), ev1.typed_data(), gx_out.typed_data(), gev_out.typed_data(),
                  z1_in.typed_data(), eu_in.typed_data(), ir_in.typed_data(),
                  W_hi.typed_data(), W_lo.typed_data(),
@@ -2398,7 +2567,8 @@ static ffi::Error FusedPostBwdV2G16Impl(
                  mdeg.typed_data(), cdeg.typed_data(), nullptr, nullptr,
                  y_x->typed_data(), y_ev->typed_data(), reinterpret_cast<__half*>(y_x16->typed_data()),
                  nullptr, nullptr, nullptr, nullptr,
-                 (int)x1.dimensions()[0], (float)res_scale, 0.f};
+                 (int)x1.dimensions()[0], (float)res_scale, 0.f,
+                 {(float)ev_cap_pre, (float)ev_cap_post, (float)ev_cap_w}};
   if (p.n <= 0) return ffi::Error::Success();
   const int nsm = num_sms();
   const size_t smem_w = align128(sizeof(PostBwdV2SmemT<6>)) + (size_t)(skip_wxs ? 4 : 5) * PF * PF * sizeof(__half);
@@ -2778,7 +2948,7 @@ struct Post256S2FwdSmem {
   __half W_hi[PF2][PSTR2];
   WarpBuf256 wb[PWP2];
   float red[PWP2][2][16][PND2];
-  float l0[PBT2][PND2], eu[PBT2][PND2];
+  float l0[PBT2][PND2], eu[PBT2][PND2], a1[PBT2][PND2];
   float b2[PF2], ln1_s[PF2], ln1_b[PF2];
   float Wxe[PF2][PND2], Wee[PND2][PND2], be[PND2], cdeg[PND2];
   int mdeg[PM2];
@@ -2792,7 +2962,7 @@ __global__ void __launch_bounds__(PNW2 * 32, 1) post256_fwd_s2(
     const float* __restrict__ ln1_s, const float* __restrict__ ln1_b,
     const int* __restrict__ mdeg, const float* __restrict__ cdeg,
     float* __restrict__ x_mlp_out, float* __restrict__ y_ev, float* __restrict__ l0_eu,
-    int n, int ln1, int rms_norm) {
+    int n, int ln1, int rms_norm, EvCap cap) {
   extern __shared__ uint8_t raw[];
   auto& sm = *reinterpret_cast<Post256S2FwdSmem*>(raw);
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, tig = lane & 3;
@@ -2849,8 +3019,10 @@ __global__ void __launch_bounds__(PNW2 * 32, 1) post256_fwd_s2(
     if (wh == 0 && tig == 0) {
 #pragma unroll
       for (int d = 0; d < PND2; ++d) {
-        sm.l0[lr0][d] = (sm.red[wp][0][g][d] + sm.red[wp][1][g][d]) * sm.cdeg[d];
-        sm.l0[lr1][d] = (sm.red[wp][0][g + 8][d] + sm.red[wp][1][g + 8][d]) * sm.cdeg[d];
+        const float s0_0 = sm.red[wp][0][g][d] + sm.red[wp][1][g][d];
+        const float s0_1 = sm.red[wp][0][g + 8][d] + sm.red[wp][1][g + 8][d];
+        ev_cap_l0(sm, lr0, d, s0_0, cap);
+        ev_cap_l0(sm, lr1, d, s0_1, cap);
       }
     }
 
@@ -2905,6 +3077,7 @@ __global__ void __launch_bounds__(PNW2 * 32, 1) post256_fwd_s2(
         *reinterpret_cast<float4*>(l0_eu + (size_t)r1 * 16 + 8)  = make_float4(sm.eu[lr1][0], sm.eu[lr1][1], sm.eu[lr1][2], sm.eu[lr1][3]);
         *reinterpret_cast<float4*>(l0_eu + (size_t)r1 * 16 + 12) = make_float4(sm.eu[lr1][4], sm.eu[lr1][5], sm.eu[lr1][6], sm.eu[lr1][7]);
       }
+      ev_cap_gate<PND2>(sm, lr0, lr1, cap);
     }
     bar_wp(wp);
     {
@@ -2916,7 +3089,7 @@ __global__ void __launch_bounds__(PNW2 * 32, 1) post256_fwd_s2(
           const int m = m_base + k2;
           const float2 ev = __ldg(reinterpret_cast<const float2*>(ev1 + (size_t)r * PM2 + m));
           *reinterpret_cast<float2*>(dst + m) = make_float2(
-              ev.x * (1.f + sm.eu[lr][sm.mdeg[m]]), ev.y * (1.f + sm.eu[lr][sm.mdeg[m + 1]]));
+              ev.x * sm.eu[lr][sm.mdeg[m]], ev.y * sm.eu[lr][sm.mdeg[m + 1]]);
         }
       };
       if (v0) write_ev(r0, lr0);
@@ -2989,8 +3162,8 @@ __global__ void __launch_bounds__(PNW2 * 32, 1) post256_fwd_s3(
 struct Post256S3BwdSmem {
   __half W_hi[PF2][PSTR2];
   WarpBuf256 wb[PWP2_B3];
-  float red[PWP2_B3][2][16][PND2];
-  float geu[PBT2_B3][PND2], gl0[PBT2_B3][PND2];
+  float red[PWP2_B3][2][16][PND2], red2[PWP2_B3][2][16][PND2];
+  float geu[PBT2_B3][PND2], gl0[PBT2_B3][PND2], ev_a[PBT2_B3][PND2];
   float Wes[PND2][PF2], Wxe[PF2][PND2], Wee[PND2][PND2], cdeg[PND2];
   int mdeg[PM2];
 };
@@ -3000,7 +3173,7 @@ __global__ void __launch_bounds__(PNW2_B3 * 32, 1) post256_bwd_s3(
     const float* __restrict__ ev1, const float* __restrict__ gx_out, const float* __restrict__ gev_out,
     const float* __restrict__ l0_eu, const __half* __restrict__ Wxs_hi, const __half* __restrict__ WxsT_lo,
     const float* __restrict__ Wex, const int* __restrict__ mdeg, const float* __restrict__ cdeg,
-    float* __restrict__ g_x_mlp_out, float* __restrict__ y_ev, int n) {
+    float* __restrict__ g_x_mlp_out, float* __restrict__ y_ev, int n, EvCap cap) {
   extern __shared__ uint8_t raw[];
   auto& sm = *reinterpret_cast<Post256S3BwdSmem*>(raw);
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, tig = lane & 3;
@@ -3026,11 +3199,11 @@ __global__ void __launch_bounds__(PNW2_B3 * 32, 1) post256_bwd_s3(
     const int lr0 = wp * 16 + g, lr1 = lr0 + 8;
     const bool v0 = r0 < n, v1 = r1 < n;
 
-    // 1. geu across (wh, tig)
+    // 1. s0 & D across (wh, tig)
     {
-      float ga[PND2], gb[PND2];
+      float la[PND2], lb[PND2], ga[PND2], gb[PND2];
 #pragma unroll
-      for (int d = 0; d < PND2; ++d) ga[d] = gb[d] = 0.f;
+      for (int d = 0; d < PND2; ++d) la[d] = lb[d] = ga[d] = gb[d] = 0.f;
       const int m_base = (wh * 4 + tig) * 6;
 #pragma unroll
       for (int k2 = 0; k2 < 6; k2 += 2) {
@@ -3040,13 +3213,19 @@ __global__ void __launch_bounds__(PNW2_B3 * 32, 1) post256_bwd_s3(
         const float2 g0 = ldg_f2(gev_out + (size_t)r0 * PM2 + m, v0);
         const float2 g1 = ldg_f2(gev_out + (size_t)r1 * PM2 + m, v1);
         const int d0 = sm.mdeg[m], d1 = sm.mdeg[m + 1];
+        la[d0] = fmaf(e0.x, e0.x, la[d0]); lb[d0] = fmaf(e1.x, e1.x, lb[d0]);
+        la[d1] = fmaf(e0.y, e0.y, la[d1]); lb[d1] = fmaf(e1.y, e1.y, lb[d1]);
         ga[d0] = fmaf(g0.x, e0.x, ga[d0]); gb[d0] = fmaf(g1.x, e1.x, gb[d0]);
         ga[d1] = fmaf(g0.y, e0.y, ga[d1]); gb[d1] = fmaf(g1.y, e1.y, gb[d1]);
       }
 #pragma unroll
       for (int d = 0; d < PND2; ++d) {
+        la[d] = sum4(la[d]); lb[d] = sum4(lb[d]);
         ga[d] = sum4(ga[d]); gb[d] = sum4(gb[d]);
-        if (tig == 0) { sm.red[wp][wh][g][d] = ga[d]; sm.red[wp][wh][g + 8][d] = gb[d]; }
+        if (tig == 0) {
+          sm.red2[wp][wh][g][d] = la[d]; sm.red2[wp][wh][g + 8][d] = lb[d];
+          sm.red[wp][wh][g][d] = ga[d];  sm.red[wp][wh][g + 8][d] = gb[d];
+        }
       }
     }
 
@@ -3054,13 +3233,21 @@ __global__ void __launch_bounds__(PNW2_B3 * 32, 1) post256_bwd_s3(
     load_acc256_half_coalesced(c, wb, gx_out, base_row, col_off, n, lane, g, tig);
     gp_acc = c;
     store_acc_wb256(wb, wp, g, tig, col_off, c);
-    bar_wp(wp);  // syncs both wb and sm.red(geu)
+    bar_wp(wp);  // syncs wb, sm.red(D), and sm.red2(s0)
 
+    float b0_0[PND2], b0_1[PND2], c1_0[PND2], c1_1[PND2];
     if (wh == 0 && tig == 0) {
+      float eu0[PND2], eu1[PND2];
+      ldg_row(eu0, l0_eu + (size_t)r0 * 16 + 8, v0);
+      ldg_row(eu1, l0_eu + (size_t)r1 * 16 + 8, v1);
 #pragma unroll
       for (int d = 0; d < PND2; ++d) {
-        sm.geu[lr0][d] = sm.red[wp][0][g][d] + sm.red[wp][1][g][d];
-        sm.geu[lr1][d] = sm.red[wp][0][g + 8][d] + sm.red[wp][1][g + 8][d];
+        const float s0_0 = sm.red2[wp][0][g][d] + sm.red2[wp][1][g][d];
+        const float s0_1 = sm.red2[wp][0][g + 8][d] + sm.red2[wp][1][g + 8][d];
+        const float d_0 = sm.red[wp][0][g][d] + sm.red[wp][1][g][d];
+        const float d_1 = sm.red[wp][0][g + 8][d] + sm.red[wp][1][g + 8][d];
+        ev_cap_bwd_f(s0_0, d_0, eu0[d], cap, sm.geu[lr0][d], sm.ev_a[lr0][d], b0_0[d], c1_0[d]);
+        ev_cap_bwd_f(s0_1, d_1, eu1[d], cap, sm.geu[lr1][d], sm.ev_a[lr1][d], b0_1[d], c1_1[d]);
       }
     }
     bar_wp(wp);
@@ -3087,19 +3274,14 @@ __global__ void __launch_bounds__(PNW2_B3 * 32, 1) post256_bwd_s3(
           acc0 = fmaf(sm.geu[lr0][d], sm.Wee[k][d], acc0);
           acc1 = fmaf(sm.geu[lr1][d], sm.Wee[k][d], acc1);
         }
-        sm.gl0[lr0][k] = acc0 * sm.cdeg[k]; sm.gl0[lr1][k] = acc1 * sm.cdeg[k];
+        sm.gl0[lr0][k] = fmaf(c1_0[k], acc0 * sm.cdeg[k], b0_0[k]);
+        sm.gl0[lr1][k] = fmaf(c1_1[k], acc1 * sm.cdeg[k], b0_1[k]);
       }
     }
     bar_wp(wp);
     {
-      const float4 eu0a = v0 ? __ldg(reinterpret_cast<const float4*>(l0_eu + (size_t)r0 * 16 + 8))  : make_float4(0.f, 0.f, 0.f, 0.f);
-      const float4 eu0b = v0 ? __ldg(reinterpret_cast<const float4*>(l0_eu + (size_t)r0 * 16 + 12)) : make_float4(0.f, 0.f, 0.f, 0.f);
-      const float4 eu1a = v1 ? __ldg(reinterpret_cast<const float4*>(l0_eu + (size_t)r1 * 16 + 8))  : make_float4(0.f, 0.f, 0.f, 0.f);
-      const float4 eu1b = v1 ? __ldg(reinterpret_cast<const float4*>(l0_eu + (size_t)r1 * 16 + 12)) : make_float4(0.f, 0.f, 0.f, 0.f);
-      const float eu0[PND2] = {eu0a.x, eu0a.y, eu0a.z, eu0a.w, eu0b.x, eu0b.y, eu0b.z, eu0b.w};
-      const float eu1[PND2] = {eu1a.x, eu1a.y, eu1a.z, eu1a.w, eu1b.x, eu1b.y, eu1b.z, eu1b.w};
       const int m_base = (wh * 4 + tig) * 6;
-      auto write_ev = [&](int r, int lr, const float eu_r[PND2]) {
+      auto write_ev = [&](int r, int lr) {
         float* dst = y_ev + (size_t)r * PM2;
 #pragma unroll
         for (int k2 = 0; k2 < 6; k2 += 2) {
@@ -3108,12 +3290,12 @@ __global__ void __launch_bounds__(PNW2_B3 * 32, 1) post256_bwd_s3(
           const float2 gv = __ldg(reinterpret_cast<const float2*>(gev_out + (size_t)r * PM2 + m));
           const float2 ev = __ldg(reinterpret_cast<const float2*>(ev1 + (size_t)r * PM2 + m));
           *reinterpret_cast<float2*>(dst + m) = make_float2(
-              fmaf(gv.x, 1.f + eu_r[d0], 2.f * ev.x * sm.gl0[lr][d0]),
-              fmaf(gv.y, 1.f + eu_r[d1], 2.f * ev.y * sm.gl0[lr][d1]));
+              fmaf(gv.x, sm.ev_a[lr][d0], ev.x * sm.gl0[lr][d0]),
+              fmaf(gv.y, sm.ev_a[lr][d1], ev.y * sm.gl0[lr][d1]));
         }
       };
-      if (v0) write_ev(r0, lr0, eu0);
-      if (v1) write_ev(r1, lr1, eu1);
+      if (v0) write_ev(r0, lr0);
+      if (v1) write_ev(r1, lr1);
     }
 
     // 3. g_x_mlp = gx_out + gx_out @ Wxs^T + geu @ Wxe^T
@@ -3266,7 +3448,8 @@ static ffi::Error FusedPostFwd256Impl(
     cudaStream_t stream, F32 x1, F32 ev1, F16Buf W_hi, F16Buf W_lo, F32 b1, F32 b2, F32 Wex, F32 bex,
     F32 ln1_s, F32 ln1_b, F32 ln2_s, F32 ln2_b, S32 mdeg, F32 cdeg,
     RF32 y_x, RF32 y_ev, RF32 z1_out, RF32 x_mlp_out, RF32 l0_eu_out, RF32 ln1_st_out,
-    int64_t ln1, int64_t ln2, int64_t rms_norm) {
+    int64_t ln1, int64_t ln2, int64_t rms_norm,
+    double ev_cap_pre, double ev_cap_post, double ev_cap_w) {
   (void)ln2_s; (void)ln2_b; (void)ln2;
   const int n = (int)x1.dimensions()[0];
   if (n <= 0) return ffi::Error::Success();
@@ -3285,7 +3468,7 @@ static ffi::Error FusedPostFwd256Impl(
         whi + 1 * MAT_SZ, wlo + 1 * MAT_SZ, b2.typed_data(), Wex.typed_data(), bex.typed_data(),
         ln1_s.typed_data(), ln1_b.typed_data(), mdeg.typed_data(), cdeg.typed_data(),
         x_mlp_out->typed_data(), y_ev->typed_data(), l0_eu_out->typed_data(),
-        n, (int)ln1, (int)rms_norm);
+        n, (int)ln1, (int)rms_norm, EvCap{(float)ev_cap_pre, (float)ev_cap_post, (float)ev_cap_w});
   } else {
     post256_fwd_s1<false><<<grid, PNW2 * 32, sizeof(Post256S1Smem), stream>>>(
         x1.typed_data(), whi + 0 * MAT_SZ, wlo + 0 * MAT_SZ, b1.typed_data(),
@@ -3296,7 +3479,7 @@ static ffi::Error FusedPostFwd256Impl(
         whi + 1 * MAT_SZ, wlo + 1 * MAT_SZ, b2.typed_data(), Wex.typed_data(), bex.typed_data(),
         ln1_s.typed_data(), ln1_b.typed_data(), mdeg.typed_data(), cdeg.typed_data(),
         x_mlp_out->typed_data(), y_ev->typed_data(), l0_eu_out->typed_data(),
-        n, (int)ln1, (int)rms_norm);
+        n, (int)ln1, (int)rms_norm, EvCap{(float)ev_cap_pre, (float)ev_cap_post, (float)ev_cap_w});
   }
   post256_fwd_s3<<<grid, PNW2 * 32, sizeof(Post256S3FwdSmem), stream>>>(
       x_mlp_out->typed_data(), l0_eu_out->typed_data(),
@@ -3310,7 +3493,8 @@ static ffi::Error FusedPostBwd256Impl(
     F16Buf W_hi, F16Buf W_lo, F32 b1, F32 b2, F32 Wex, F32 bex,
     F32 ln1_s, F32 ln1_b, F32 ln2_s, F32 ln2_b, S32 mdeg, F32 cdeg,
     RF32 y_x, RF32 y_ev, RF32 tmp_gxmlp, RF32 tmp_gz1,
-    int64_t ln1, int64_t ln2, int64_t rms_norm) {
+    int64_t ln1, int64_t ln2, int64_t rms_norm,
+    double ev_cap_pre, double ev_cap_post, double ev_cap_w) {
   (void)b1; (void)b2; (void)bex; (void)ln2_s; (void)ln2_b; (void)ln2;
   const int n = (int)x1.dimensions()[0];
   if (n <= 0) return ffi::Error::Success();
@@ -3322,7 +3506,7 @@ static ffi::Error FusedPostBwd256Impl(
   post256_bwd_s3<<<grid_b3, PNW2_B3 * 32, sizeof(Post256S3BwdSmem), stream>>>(
       ev1.typed_data(), gx_out.typed_data(), gev_out.typed_data(), l0_eu.typed_data(),
       whi + 2 * MAT_SZ, wlo + 5 * MAT_SZ, Wex.typed_data(), mdeg.typed_data(), cdeg.typed_data(),
-      tmp_gxmlp->typed_data(), y_ev->typed_data(), n);
+      tmp_gxmlp->typed_data(), y_ev->typed_data(), n, EvCap{(float)ev_cap_pre, (float)ev_cap_post, (float)ev_cap_w});
   post256_bwd_s2<<<grid, PNW2 * 32, sizeof(Post256S2BwdSmem), stream>>>(
       tmp_gxmlp->typed_data(), z1.typed_data(),
       whi + 1 * MAT_SZ, wlo + 4 * MAT_SZ, tmp_gz1->typed_data(), n);
@@ -3463,7 +3647,7 @@ struct PostFwdV2_256SmemT {
   static constexpr int PBT = PWP * 16;
   WarpBuf256 wb[PWP];
   float red[PWP][2][16][PND2];
-  float l0[PBT][PND2], eu[PBT][PND2];
+  float l0[PBT][PND2], eu[PBT][PND2], a1[PBT][PND2];
   float b1[PF2], b2[PF2], bs[PF2];
   float Wes[PND2][PF2], Wxe[PF2][PND2], Wee[PND2][PND2], be[PND2], cdeg[PND2];
   int mdeg[PM2];
@@ -3473,7 +3657,7 @@ template <int PWP = 2>
 struct PostBwdV2_256SmemT {
   static constexpr int PBT = PWP * 16;
   WarpBuf256 wb[PWP];
-  float red[PWP][2][16][PND2];
+  float red[PWP][2][16][PND2], red2[PWP][2][16][PND2];
   float geu[PBT][PND2], eu[PBT][PND2], gl0[PBT][PND2];
   float Wes[PND2][PF2], Wxe[PF2][PND2], Wee[PND2][PND2], cdeg[PND2];
   int mdeg[PM2];
@@ -3548,9 +3732,15 @@ __global__ void __launch_bounds__(PWP * 64, PWP == 1 ? 4 : 2) fused_post_fwd_v2_
         float o0[PND2], o1[PND2];
 #pragma unroll
         for (int d = 0; d < PND2; ++d) {
-          o0[d] = (sm.red[wp][0][g][d] + sm.red[wp][1][g][d]) * sm.cdeg[d];
-          o1[d] = (sm.red[wp][0][g + 8][d] + sm.red[wp][1][g + 8][d]) * sm.cdeg[d];
-          if constexpr (!SKIP_WXS) { sm.l0[lr0][d] = o0[d]; sm.l0[lr1][d] = o1[d]; }
+          const float s0_0 = sm.red[wp][0][g][d] + sm.red[wp][1][g][d];
+          const float s0_1 = sm.red[wp][0][g + 8][d] + sm.red[wp][1][g + 8][d];
+          if constexpr (SKIP_WXS) {
+            o0[d] = ev_cap_f(s0_0, p.cap.pre, p.cap.w).sq * sm.cdeg[d];
+            o1[d] = ev_cap_f(s0_1, p.cap.pre, p.cap.w).sq * sm.cdeg[d];
+          } else {
+            ev_cap_l0(sm, lr0, d, s0_0, p.cap);
+            ev_cap_l0(sm, lr1, d, s0_1, p.cap);
+          }
         }
         if constexpr (SKIP_WXS) {
           if (v0) {
@@ -3651,6 +3841,7 @@ __global__ void __launch_bounds__(PWP * 64, PWP == 1 ? 4 : 2) fused_post_fwd_v2_
           *reinterpret_cast<float4*>(p.eu_out + (size_t)r1 * PND2 + 4) =
               make_float4(sm.eu[lr1][4], sm.eu[lr1][5], sm.eu[lr1][6], sm.eu[lr1][7]);
         }
+        ev_cap_gate<PND2>(sm, lr0, lr1, p.cap);
       }
       bar_wp(wp);
       {
@@ -3662,7 +3853,7 @@ __global__ void __launch_bounds__(PWP * 64, PWP == 1 ? 4 : 2) fused_post_fwd_v2_
             const int m = m_base + k2;
             const float2 ev = __ldg(reinterpret_cast<const float2*>(p.ev1 + (size_t)r * PM2 + m));
             *reinterpret_cast<float2*>(dst + m) = make_float2(
-                ev.x * (1.f + sm.eu[lr][sm.mdeg[m]]), ev.y * (1.f + sm.eu[lr][sm.mdeg[m + 1]]));
+                ev.x * sm.eu[lr][sm.mdeg[m]], ev.y * sm.eu[lr][sm.mdeg[m + 1]]);
           }
         };
         if (v0) write_ev(r0, lr0);
@@ -3725,54 +3916,72 @@ __global__ void __launch_bounds__(PWP * 64, PWP == 1 ? 4 : 2) fused_post_bwd_v2_
 
     Acc16 c, xm_acc;
     if constexpr (SKIP_WXS) {
-      if (wh == 0 && tig == 0) {
-        const float4 g0a = v0 ? __ldg(reinterpret_cast<const float4*>(p.gev_out + (size_t)r0 * PND2 + 0)) : make_float4(0.f, 0.f, 0.f, 0.f);
-        const float4 g0b = v0 ? __ldg(reinterpret_cast<const float4*>(p.gev_out + (size_t)r0 * PND2 + 4)) : make_float4(0.f, 0.f, 0.f, 0.f);
-        const float4 g1a = v1 ? __ldg(reinterpret_cast<const float4*>(p.gev_out + (size_t)r1 * PND2 + 0)) : make_float4(0.f, 0.f, 0.f, 0.f);
-        const float4 g1b = v1 ? __ldg(reinterpret_cast<const float4*>(p.gev_out + (size_t)r1 * PND2 + 4)) : make_float4(0.f, 0.f, 0.f, 0.f);
-        const float g0v[PND2] = {g0a.x, g0a.y, g0a.z, g0a.w, g0b.x, g0b.y, g0b.z, g0b.w};
-        const float g1v[PND2] = {g1a.x, g1a.y, g1a.z, g1a.w, g1b.x, g1b.y, g1b.z, g1b.w};
+      float2 ev0_r[3], ev1_r[3];
+      {
+        float la[PND2], lb[PND2];
+#pragma unroll
+        for (int d = 0; d < PND2; ++d) la[d] = lb[d] = 0.f;
+        const int m_base = (wh * 4 + tig) * 6;
+#pragma unroll
+        for (int k = 0; k < 3; ++k) {
+          const int m = m_base + k * 2;
+          const float2 e0 = ldg_f2(p.ev1 + (size_t)r0 * PM2 + m, v0);
+          const float2 e1 = ldg_f2(p.ev1 + (size_t)r1 * PM2 + m, v1);
+          ev0_r[k] = e0; ev1_r[k] = e1;
+          const int d0 = sm.mdeg[m], d1 = sm.mdeg[m + 1];
+          la[d0] = fmaf(e0.x, e0.x, la[d0]); lb[d0] = fmaf(e1.x, e1.x, lb[d0]);
+          la[d1] = fmaf(e0.y, e0.y, la[d1]); lb[d1] = fmaf(e1.y, e1.y, lb[d1]);
+        }
 #pragma unroll
         for (int d = 0; d < PND2; ++d) {
-          sm.gl0[lr0][d] = g0v[d] * sm.cdeg[d];
-          sm.gl0[lr1][d] = g1v[d] * sm.cdeg[d];
+          la[d] = sum4(la[d]); lb[d] = sum4(lb[d]);
+          if (tig == 0) { sm.red[wp][wh][g][d] = la[d]; sm.red[wp][wh][g + 8][d] = lb[d]; }
         }
       }
       load_acc256_half_coalesced(c, wb, p.gx_out, base_row, col_off, p.n, lane, g, tig);
       xm_acc = c;
       store_acc_wb256(wb, wp, g, tig, col_off, c);
-      bar_wp(wp);  // syncs both sm.gl0 and wb!
+      bar_wp(wp);  // syncs both sm.red(s0) and wb!
+      if (wh == 0 && tig == 0) {
+        float g0v[PND2], g1v[PND2];
+        ldg_row(g0v, p.gev_out + (size_t)r0 * PND2, v0);
+        ldg_row(g1v, p.gev_out + (size_t)r1 * PND2, v1);
+#pragma unroll
+        for (int d = 0; d < PND2; ++d) {
+          const float s0_0 = sm.red[wp][0][g][d] + sm.red[wp][1][g][d];
+          const float s0_1 = sm.red[wp][0][g + 8][d] + sm.red[wp][1][g + 8][d];
+          sm.gl0[lr0][d] = ev_cap_gl0(s0_0, g0v[d], sm.cdeg[d], p.cap);
+          sm.gl0[lr1][d] = ev_cap_gl0(s0_1, g1v[d], sm.cdeg[d], p.cap);
+        }
+      }
+      bar_wp(wp);
       {
         const int m_base = (wh * 4 + tig) * 6;
-        auto write_ev_l2 = [&](int r, int lr) {
-          float* dst = p.y_ev + (size_t)r * PM2;
+        if (v0) {
+          float* dst = p.y_ev + (size_t)r0 * PM2;
 #pragma unroll
-          for (int k2 = 0; k2 < 6; k2 += 2) {
-            const int m = m_base + k2;
-            const float2 ev = __ldg(reinterpret_cast<const float2*>(p.ev1 + (size_t)r * PM2 + m));
+          for (int k = 0; k < 3; ++k) {
+            const int m = m_base + k * 2;
             *reinterpret_cast<float2*>(dst + m) = make_float2(
-                2.f * ev.x * sm.gl0[lr][sm.mdeg[m]], 2.f * ev.y * sm.gl0[lr][sm.mdeg[m + 1]]);
+                ev0_r[k].x * sm.gl0[lr0][sm.mdeg[m]], ev0_r[k].y * sm.gl0[lr0][sm.mdeg[m + 1]]);
           }
-        };
-        if (v0) write_ev_l2(r0, lr0);
-        if (v1) write_ev_l2(r1, lr1);
+        }
+        if (v1) {
+          float* dst = p.y_ev + (size_t)r1 * PM2;
+#pragma unroll
+          for (int k = 0; k < 3; ++k) {
+            const int m = m_base + k * 2;
+            *reinterpret_cast<float2*>(dst + m) = make_float2(
+                ev1_r[k].x * sm.gl0[lr1][sm.mdeg[m]], ev1_r[k].y * sm.gl0[lr1][sm.mdeg[m + 1]]);
+          }
+        }
       }
     } else {
-      if (wh == 0 && tig == 0) {
-        const float4 e0a = v0 ? __ldg(reinterpret_cast<const float4*>(p.eu_in + (size_t)r0 * PND2 + 0)) : make_float4(0.f, 0.f, 0.f, 0.f);
-        const float4 e0b = v0 ? __ldg(reinterpret_cast<const float4*>(p.eu_in + (size_t)r0 * PND2 + 4)) : make_float4(0.f, 0.f, 0.f, 0.f);
-        const float4 e1a = v1 ? __ldg(reinterpret_cast<const float4*>(p.eu_in + (size_t)r1 * PND2 + 0)) : make_float4(0.f, 0.f, 0.f, 0.f);
-        const float4 e1b = v1 ? __ldg(reinterpret_cast<const float4*>(p.eu_in + (size_t)r1 * PND2 + 4)) : make_float4(0.f, 0.f, 0.f, 0.f);
-        sm.eu[lr0][0] = e0a.x; sm.eu[lr0][1] = e0a.y; sm.eu[lr0][2] = e0a.z; sm.eu[lr0][3] = e0a.w;
-        sm.eu[lr0][4] = e0b.x; sm.eu[lr0][5] = e0b.y; sm.eu[lr0][6] = e0b.z; sm.eu[lr0][7] = e0b.w;
-        sm.eu[lr1][0] = e1a.x; sm.eu[lr1][1] = e1a.y; sm.eu[lr1][2] = e1a.z; sm.eu[lr1][3] = e1a.w;
-        sm.eu[lr1][4] = e1b.x; sm.eu[lr1][5] = e1b.y; sm.eu[lr1][6] = e1b.z; sm.eu[lr1][7] = e1b.w;
-      }
       float2 ev0_r[3], ev1_r[3], gv0_r[3], gv1_r[3];
       {
-        float ga[PND2], gb[PND2];
+        float la[PND2], lb[PND2], ga[PND2], gb[PND2];
 #pragma unroll
-        for (int d = 0; d < PND2; ++d) ga[d] = gb[d] = 0.f;
+        for (int d = 0; d < PND2; ++d) la[d] = lb[d] = ga[d] = gb[d] = 0.f;
         const int m_base = (wh * 4 + tig) * 6;
 #pragma unroll
         for (int k = 0; k < 3; ++k) {
@@ -3783,13 +3992,19 @@ __global__ void __launch_bounds__(PWP * 64, PWP == 1 ? 4 : 2) fused_post_bwd_v2_
           const float2 g1 = ldg_f2(p.gev_out + (size_t)r1 * PM2 + m, v1);
           ev0_r[k] = e0; ev1_r[k] = e1; gv0_r[k] = g0; gv1_r[k] = g1;
           const int d0 = sm.mdeg[m], d1 = sm.mdeg[m + 1];
+          la[d0] = fmaf(e0.x, e0.x, la[d0]); lb[d0] = fmaf(e1.x, e1.x, lb[d0]);
+          la[d1] = fmaf(e0.y, e0.y, la[d1]); lb[d1] = fmaf(e1.y, e1.y, lb[d1]);
           ga[d0] = fmaf(g0.x, e0.x, ga[d0]); gb[d0] = fmaf(g1.x, e1.x, gb[d0]);
           ga[d1] = fmaf(g0.y, e0.y, ga[d1]); gb[d1] = fmaf(g1.y, e1.y, gb[d1]);
         }
 #pragma unroll
         for (int d = 0; d < PND2; ++d) {
+          la[d] = sum4(la[d]); lb[d] = sum4(lb[d]);
           ga[d] = sum4(ga[d]); gb[d] = sum4(gb[d]);
-          if (tig == 0) { sm.red[wp][wh][g][d] = ga[d]; sm.red[wp][wh][g + 8][d] = gb[d]; }
+          if (tig == 0) {
+            sm.red2[wp][wh][g][d] = la[d]; sm.red2[wp][wh][g + 8][d] = lb[d];
+            sm.red[wp][wh][g][d] = ga[d];  sm.red[wp][wh][g + 8][d] = gb[d];
+          }
         }
       }
 
@@ -3800,13 +4015,21 @@ __global__ void __launch_bounds__(PWP * 64, PWP == 1 ? 4 : 2) fused_post_bwd_v2_
       }
       xm_acc = c;
       store_acc_wb256(wb, wp, g, tig, col_off, c);
-      bar_wp(wp);  // syncs sm.eu, sm.red(geu), and wb!
+      bar_wp(wp);  // syncs sm.red(D), sm.red2(s0), and wb!
 
+      float b0_0[PND2], b0_1[PND2], c1_0[PND2], c1_1[PND2];
       if (wh == 0 && tig == 0) {
+        float eu0[PND2], eu1[PND2];
+        ldg_row(eu0, p.eu_in + (size_t)r0 * PND2, v0);
+        ldg_row(eu1, p.eu_in + (size_t)r1 * PND2, v1);
 #pragma unroll
         for (int d = 0; d < PND2; ++d) {
-          sm.geu[lr0][d] = sm.red[wp][0][g][d] + sm.red[wp][1][g][d];
-          sm.geu[lr1][d] = sm.red[wp][0][g + 8][d] + sm.red[wp][1][g + 8][d];
+          const float s0_0 = sm.red2[wp][0][g][d] + sm.red2[wp][1][g][d];
+          const float s0_1 = sm.red2[wp][0][g + 8][d] + sm.red2[wp][1][g + 8][d];
+          const float d_0 = sm.red[wp][0][g][d] + sm.red[wp][1][g][d];
+          const float d_1 = sm.red[wp][0][g + 8][d] + sm.red[wp][1][g + 8][d];
+          ev_cap_bwd_f(s0_0, d_0, eu0[d], p.cap, sm.geu[lr0][d], sm.eu[lr0][d], b0_0[d], c1_0[d]);
+          ev_cap_bwd_f(s0_1, d_1, eu1[d], p.cap, sm.geu[lr1][d], sm.eu[lr1][d], b0_1[d], c1_1[d]);
         }
       }
       bar_wp(wp);
@@ -3832,7 +4055,8 @@ __global__ void __launch_bounds__(PWP * 64, PWP == 1 ? 4 : 2) fused_post_bwd_v2_
             acc0 = fmaf(sm.geu[lr0][d], sm.Wee[k][d], acc0);
             acc1 = fmaf(sm.geu[lr1][d], sm.Wee[k][d], acc1);
           }
-          sm.gl0[lr0][k] = acc0 * sm.cdeg[k]; sm.gl0[lr1][k] = acc1 * sm.cdeg[k];
+          sm.gl0[lr0][k] = fmaf(c1_0[k], acc0 * sm.cdeg[k], b0_0[k]);
+          sm.gl0[lr1][k] = fmaf(c1_1[k], acc1 * sm.cdeg[k], b0_1[k]);
         }
       }
       bar_wp(wp);
@@ -3845,8 +4069,8 @@ __global__ void __launch_bounds__(PWP * 64, PWP == 1 ? 4 : 2) fused_post_bwd_v2_
             const int m = m_base + k * 2;
             const int d0 = sm.mdeg[m], d1 = sm.mdeg[m + 1];
             *reinterpret_cast<float2*>(dst + m) = make_float2(
-                fmaf(gv0_r[k].x, 1.f + sm.eu[lr0][d0], 2.f * ev0_r[k].x * sm.gl0[lr0][d0]),
-                fmaf(gv0_r[k].y, 1.f + sm.eu[lr0][d1], 2.f * ev0_r[k].y * sm.gl0[lr0][d1]));
+                fmaf(gv0_r[k].x, sm.eu[lr0][d0], ev0_r[k].x * sm.gl0[lr0][d0]),
+                fmaf(gv0_r[k].y, sm.eu[lr0][d1], ev0_r[k].y * sm.gl0[lr0][d1]));
           }
         }
         if (v1) {
@@ -3856,8 +4080,8 @@ __global__ void __launch_bounds__(PWP * 64, PWP == 1 ? 4 : 2) fused_post_bwd_v2_
             const int m = m_base + k * 2;
             const int d0 = sm.mdeg[m], d1 = sm.mdeg[m + 1];
             *reinterpret_cast<float2*>(dst + m) = make_float2(
-                fmaf(gv1_r[k].x, 1.f + sm.eu[lr1][d0], 2.f * ev1_r[k].x * sm.gl0[lr1][d0]),
-                fmaf(gv1_r[k].y, 1.f + sm.eu[lr1][d1], 2.f * ev1_r[k].y * sm.gl0[lr1][d1]));
+                fmaf(gv1_r[k].x, sm.eu[lr1][d0], ev1_r[k].x * sm.gl0[lr1][d0]),
+                fmaf(gv1_r[k].y, sm.eu[lr1][d1], ev1_r[k].y * sm.gl0[lr1][d1]));
           }
         }
       }
@@ -4056,9 +4280,15 @@ __global__ void __launch_bounds__(256, 1) fused_post_fwd_v2_f256_panel(PostV2Par
         float o0[PND2], o1[PND2];
 #pragma unroll
         for (int d = 0; d < PND2; ++d) {
-          o0[d] = (sm.red[wp][0][g][d] + sm.red[wp][1][g][d]) * sm.cdeg[d];
-          o1[d] = (sm.red[wp][0][g + 8][d] + sm.red[wp][1][g + 8][d]) * sm.cdeg[d];
-          if constexpr (!SKIP_WXS) { sm.l0[lr0][d] = o0[d]; sm.l0[lr1][d] = o1[d]; }
+          const float s0_0 = sm.red[wp][0][g][d] + sm.red[wp][1][g][d];
+          const float s0_1 = sm.red[wp][0][g + 8][d] + sm.red[wp][1][g + 8][d];
+          if constexpr (SKIP_WXS) {
+            o0[d] = ev_cap_f(s0_0, p.cap.pre, p.cap.w).sq * sm.cdeg[d];
+            o1[d] = ev_cap_f(s0_1, p.cap.pre, p.cap.w).sq * sm.cdeg[d];
+          } else {
+            ev_cap_l0(sm, lr0, d, s0_0, p.cap);
+            ev_cap_l0(sm, lr1, d, s0_1, p.cap);
+          }
         }
         if constexpr (SKIP_WXS) {
           if (v0) {
@@ -4164,6 +4394,7 @@ __global__ void __launch_bounds__(256, 1) fused_post_fwd_v2_f256_panel(PostV2Par
           *reinterpret_cast<float4*>(p.eu_out + (size_t)r1 * PND2 + 4) =
               make_float4(sm.eu[lr1][4], sm.eu[lr1][5], sm.eu[lr1][6], sm.eu[lr1][7]);
         }
+        ev_cap_gate<PND2>(sm, lr0, lr1, p.cap);
       }
       bar_wp(wp);
       {
@@ -4175,7 +4406,7 @@ __global__ void __launch_bounds__(256, 1) fused_post_fwd_v2_f256_panel(PostV2Par
             const int m = m_base + k2;
             const float2 ev = __ldg(reinterpret_cast<const float2*>(p.ev1 + (size_t)r * PM2 + m));
             *reinterpret_cast<float2*>(dst + m) = make_float2(
-                ev.x * (1.f + sm.eu[lr][sm.mdeg[m]]), ev.y * (1.f + sm.eu[lr][sm.mdeg[m + 1]]));
+                ev.x * sm.eu[lr][sm.mdeg[m]], ev.y * sm.eu[lr][sm.mdeg[m + 1]]);
           }
         };
         if (v0) write_ev(r0, lr0);
@@ -4240,54 +4471,72 @@ __global__ void __launch_bounds__(256, 1) fused_post_bwd_v2_f256_panel(PostV2Par
 
     Acc16 c;
     if constexpr (SKIP_WXS) {
-      if (wh == 0 && tig == 0) {
-        const float4 g0a = v0 ? __ldg(reinterpret_cast<const float4*>(p.gev_out + (size_t)r0 * PND2 + 0)) : make_float4(0.f, 0.f, 0.f, 0.f);
-        const float4 g0b = v0 ? __ldg(reinterpret_cast<const float4*>(p.gev_out + (size_t)r0 * PND2 + 4)) : make_float4(0.f, 0.f, 0.f, 0.f);
-        const float4 g1a = v1 ? __ldg(reinterpret_cast<const float4*>(p.gev_out + (size_t)r1 * PND2 + 0)) : make_float4(0.f, 0.f, 0.f, 0.f);
-        const float4 g1b = v1 ? __ldg(reinterpret_cast<const float4*>(p.gev_out + (size_t)r1 * PND2 + 4)) : make_float4(0.f, 0.f, 0.f, 0.f);
-        const float g0v[PND2] = {g0a.x, g0a.y, g0a.z, g0a.w, g0b.x, g0b.y, g0b.z, g0b.w};
-        const float g1v[PND2] = {g1a.x, g1a.y, g1a.z, g1a.w, g1b.x, g1b.y, g1b.z, g1b.w};
+      float2 ev0_r[3], ev1_r[3];
+      {
+        float la[PND2], lb[PND2];
+#pragma unroll
+        for (int d = 0; d < PND2; ++d) la[d] = lb[d] = 0.f;
+        const int m_base = (wh * 4 + tig) * 6;
+#pragma unroll
+        for (int k = 0; k < 3; ++k) {
+          const int m = m_base + k * 2;
+          const float2 e0 = ldg_f2(p.ev1 + (size_t)r0 * PM2 + m, v0);
+          const float2 e1 = ldg_f2(p.ev1 + (size_t)r1 * PM2 + m, v1);
+          ev0_r[k] = e0; ev1_r[k] = e1;
+          const int d0 = sm.mdeg[m], d1 = sm.mdeg[m + 1];
+          la[d0] = fmaf(e0.x, e0.x, la[d0]); lb[d0] = fmaf(e1.x, e1.x, lb[d0]);
+          la[d1] = fmaf(e0.y, e0.y, la[d1]); lb[d1] = fmaf(e1.y, e1.y, lb[d1]);
+        }
 #pragma unroll
         for (int d = 0; d < PND2; ++d) {
-          sm.gl0[lr0][d] = g0v[d] * sm.cdeg[d];
-          sm.gl0[lr1][d] = g1v[d] * sm.cdeg[d];
+          la[d] = sum4(la[d]); lb[d] = sum4(lb[d]);
+          if (tig == 0) { sm.red[wp][wh][g][d] = la[d]; sm.red[wp][wh][g + 8][d] = lb[d]; }
         }
       }
       load_acc256_half_coalesced(c, wb, p.gx_out, base_row, col_off, p.n, lane, g, tig);
       save_res128_smem(res_w, c, g, tig);
       store_acc_wb256(wb, wp, g, tig, col_off, c);
       bar_wp(wp);
+      if (wh == 0 && tig == 0) {
+        float g0v[PND2], g1v[PND2];
+        ldg_row(g0v, p.gev_out + (size_t)r0 * PND2, v0);
+        ldg_row(g1v, p.gev_out + (size_t)r1 * PND2, v1);
+#pragma unroll
+        for (int d = 0; d < PND2; ++d) {
+          const float s0_0 = sm.red[wp][0][g][d] + sm.red[wp][1][g][d];
+          const float s0_1 = sm.red[wp][0][g + 8][d] + sm.red[wp][1][g + 8][d];
+          sm.gl0[lr0][d] = ev_cap_gl0(s0_0, g0v[d], sm.cdeg[d], p.cap);
+          sm.gl0[lr1][d] = ev_cap_gl0(s0_1, g1v[d], sm.cdeg[d], p.cap);
+        }
+      }
+      bar_wp(wp);
       {
         const int m_base = (wh * 4 + tig) * 6;
-        auto write_ev_l2 = [&](int r, int lr) {
-          float* dst = p.y_ev + (size_t)r * PM2;
+        if (v0) {
+          float* dst = p.y_ev + (size_t)r0 * PM2;
 #pragma unroll
-          for (int k2 = 0; k2 < 6; k2 += 2) {
-            const int m = m_base + k2;
-            const float2 ev = __ldg(reinterpret_cast<const float2*>(p.ev1 + (size_t)r * PM2 + m));
+          for (int k = 0; k < 3; ++k) {
+            const int m = m_base + k * 2;
             *reinterpret_cast<float2*>(dst + m) = make_float2(
-                2.f * ev.x * sm.gl0[lr][sm.mdeg[m]], 2.f * ev.y * sm.gl0[lr][sm.mdeg[m + 1]]);
+                ev0_r[k].x * sm.gl0[lr0][sm.mdeg[m]], ev0_r[k].y * sm.gl0[lr0][sm.mdeg[m + 1]]);
           }
-        };
-        if (v0) write_ev_l2(r0, lr0);
-        if (v1) write_ev_l2(r1, lr1);
+        }
+        if (v1) {
+          float* dst = p.y_ev + (size_t)r1 * PM2;
+#pragma unroll
+          for (int k = 0; k < 3; ++k) {
+            const int m = m_base + k * 2;
+            *reinterpret_cast<float2*>(dst + m) = make_float2(
+                ev1_r[k].x * sm.gl0[lr1][sm.mdeg[m]], ev1_r[k].y * sm.gl0[lr1][sm.mdeg[m + 1]]);
+          }
+        }
       }
     } else {
-      if (wh == 0 && tig == 0) {
-        const float4 e0a = v0 ? __ldg(reinterpret_cast<const float4*>(p.eu_in + (size_t)r0 * PND2 + 0)) : make_float4(0.f, 0.f, 0.f, 0.f);
-        const float4 e0b = v0 ? __ldg(reinterpret_cast<const float4*>(p.eu_in + (size_t)r0 * PND2 + 4)) : make_float4(0.f, 0.f, 0.f, 0.f);
-        const float4 e1a = v1 ? __ldg(reinterpret_cast<const float4*>(p.eu_in + (size_t)r1 * PND2 + 0)) : make_float4(0.f, 0.f, 0.f, 0.f);
-        const float4 e1b = v1 ? __ldg(reinterpret_cast<const float4*>(p.eu_in + (size_t)r1 * PND2 + 4)) : make_float4(0.f, 0.f, 0.f, 0.f);
-        sm.eu[lr0][0] = e0a.x; sm.eu[lr0][1] = e0a.y; sm.eu[lr0][2] = e0a.z; sm.eu[lr0][3] = e0a.w;
-        sm.eu[lr0][4] = e0b.x; sm.eu[lr0][5] = e0b.y; sm.eu[lr0][6] = e0b.z; sm.eu[lr0][7] = e0b.w;
-        sm.eu[lr1][0] = e1a.x; sm.eu[lr1][1] = e1a.y; sm.eu[lr1][2] = e1a.z; sm.eu[lr1][3] = e1a.w;
-        sm.eu[lr1][4] = e1b.x; sm.eu[lr1][5] = e1b.y; sm.eu[lr1][6] = e1b.z; sm.eu[lr1][7] = e1b.w;
-      }
       float2 ev0_r[3], ev1_r[3], gv0_r[3], gv1_r[3];
       {
-        float ga[PND2], gb[PND2];
+        float la[PND2], lb[PND2], ga[PND2], gb[PND2];
 #pragma unroll
-        for (int d = 0; d < PND2; ++d) ga[d] = gb[d] = 0.f;
+        for (int d = 0; d < PND2; ++d) la[d] = lb[d] = ga[d] = gb[d] = 0.f;
         const int m_base = (wh * 4 + tig) * 6;
 #pragma unroll
         for (int k = 0; k < 3; ++k) {
@@ -4298,13 +4547,19 @@ __global__ void __launch_bounds__(256, 1) fused_post_bwd_v2_f256_panel(PostV2Par
           const float2 g1 = ldg_f2(p.gev_out + (size_t)r1 * PM2 + m, v1);
           ev0_r[k] = e0; ev1_r[k] = e1; gv0_r[k] = g0; gv1_r[k] = g1;
           const int d0 = sm.mdeg[m], d1 = sm.mdeg[m + 1];
+          la[d0] = fmaf(e0.x, e0.x, la[d0]); lb[d0] = fmaf(e1.x, e1.x, lb[d0]);
+          la[d1] = fmaf(e0.y, e0.y, la[d1]); lb[d1] = fmaf(e1.y, e1.y, lb[d1]);
           ga[d0] = fmaf(g0.x, e0.x, ga[d0]); gb[d0] = fmaf(g1.x, e1.x, gb[d0]);
           ga[d1] = fmaf(g0.y, e0.y, ga[d1]); gb[d1] = fmaf(g1.y, e1.y, gb[d1]);
         }
 #pragma unroll
         for (int d = 0; d < PND2; ++d) {
+          la[d] = sum4(la[d]); lb[d] = sum4(lb[d]);
           ga[d] = sum4(ga[d]); gb[d] = sum4(gb[d]);
-          if (tig == 0) { sm.red[wp][wh][g][d] = ga[d]; sm.red[wp][wh][g + 8][d] = gb[d]; }
+          if (tig == 0) {
+            sm.red2[wp][wh][g][d] = la[d]; sm.red2[wp][wh][g + 8][d] = lb[d];
+            sm.red[wp][wh][g][d] = ga[d];  sm.red[wp][wh][g + 8][d] = gb[d];
+          }
         }
       }
 
@@ -4317,11 +4572,19 @@ __global__ void __launch_bounds__(256, 1) fused_post_bwd_v2_f256_panel(PostV2Par
       store_acc_wb256(wb, wp, g, tig, col_off, c);
       bar_wp(wp);
 
+      float b0_0[PND2], b0_1[PND2], c1_0[PND2], c1_1[PND2];
       if (wh == 0 && tig == 0) {
+        float eu0[PND2], eu1[PND2];
+        ldg_row(eu0, p.eu_in + (size_t)r0 * PND2, v0);
+        ldg_row(eu1, p.eu_in + (size_t)r1 * PND2, v1);
 #pragma unroll
         for (int d = 0; d < PND2; ++d) {
-          sm.geu[lr0][d] = sm.red[wp][0][g][d] + sm.red[wp][1][g][d];
-          sm.geu[lr1][d] = sm.red[wp][0][g + 8][d] + sm.red[wp][1][g + 8][d];
+          const float s0_0 = sm.red2[wp][0][g][d] + sm.red2[wp][1][g][d];
+          const float s0_1 = sm.red2[wp][0][g + 8][d] + sm.red2[wp][1][g + 8][d];
+          const float d_0 = sm.red[wp][0][g][d] + sm.red[wp][1][g][d];
+          const float d_1 = sm.red[wp][0][g + 8][d] + sm.red[wp][1][g + 8][d];
+          ev_cap_bwd_f(s0_0, d_0, eu0[d], p.cap, sm.geu[lr0][d], sm.eu[lr0][d], b0_0[d], c1_0[d]);
+          ev_cap_bwd_f(s0_1, d_1, eu1[d], p.cap, sm.geu[lr1][d], sm.eu[lr1][d], b0_1[d], c1_1[d]);
         }
       }
       bar_wp(wp);
@@ -4347,7 +4610,8 @@ __global__ void __launch_bounds__(256, 1) fused_post_bwd_v2_f256_panel(PostV2Par
             acc0 = fmaf(sm.geu[lr0][d], sm.Wee[k][d], acc0);
             acc1 = fmaf(sm.geu[lr1][d], sm.Wee[k][d], acc1);
           }
-          sm.gl0[lr0][k] = acc0 * sm.cdeg[k]; sm.gl0[lr1][k] = acc1 * sm.cdeg[k];
+          sm.gl0[lr0][k] = fmaf(c1_0[k], acc0 * sm.cdeg[k], b0_0[k]);
+          sm.gl0[lr1][k] = fmaf(c1_1[k], acc1 * sm.cdeg[k], b0_1[k]);
         }
       }
       bar_wp(wp);
@@ -4360,8 +4624,8 @@ __global__ void __launch_bounds__(256, 1) fused_post_bwd_v2_f256_panel(PostV2Par
             const int m = m_base + k * 2;
             const int d0 = sm.mdeg[m], d1 = sm.mdeg[m + 1];
             *reinterpret_cast<float2*>(dst + m) = make_float2(
-                fmaf(gv0_r[k].x, 1.f + sm.eu[lr0][d0], 2.f * ev0_r[k].x * sm.gl0[lr0][d0]),
-                fmaf(gv0_r[k].y, 1.f + sm.eu[lr0][d1], 2.f * ev0_r[k].y * sm.gl0[lr0][d1]));
+                fmaf(gv0_r[k].x, sm.eu[lr0][d0], ev0_r[k].x * sm.gl0[lr0][d0]),
+                fmaf(gv0_r[k].y, sm.eu[lr0][d1], ev0_r[k].y * sm.gl0[lr0][d1]));
           }
         }
         if (v1) {
@@ -4371,8 +4635,8 @@ __global__ void __launch_bounds__(256, 1) fused_post_bwd_v2_f256_panel(PostV2Par
             const int m = m_base + k * 2;
             const int d0 = sm.mdeg[m], d1 = sm.mdeg[m + 1];
             *reinterpret_cast<float2*>(dst + m) = make_float2(
-                fmaf(gv1_r[k].x, 1.f + sm.eu[lr1][d0], 2.f * ev1_r[k].x * sm.gl0[lr1][d0]),
-                fmaf(gv1_r[k].y, 1.f + sm.eu[lr1][d1], 2.f * ev1_r[k].y * sm.gl0[lr1][d1]));
+                fmaf(gv1_r[k].x, sm.eu[lr1][d0], ev1_r[k].x * sm.gl0[lr1][d0]),
+                fmaf(gv1_r[k].y, sm.eu[lr1][d1], ev1_r[k].y * sm.gl0[lr1][d1]));
           }
         }
       }
@@ -4719,7 +4983,8 @@ static ffi::Error FusedPostFwdV2_256Impl(
     cudaStream_t stream, F32 x1, F32 ev1, F16Buf W_hi, F16Buf W_lo, F32 b1, F32 b2, F32 Wex, F32 bex,
     S32 mdeg, F32 cdeg, S32 elem, F32 x0_tab,
     RF32 y_x, RF32 y_ev, RF32 z1_out, RF32 eu_out, RF32 l0_out, RF32 ir_out,
-    int64_t skip_wxs, int64_t fuse_xin, double res_lam, double x0_lam) {
+    int64_t skip_wxs, int64_t fuse_xin, double res_lam, double x0_lam,
+    double ev_cap_pre, double ev_cap_post, double ev_cap_w) {
   PostV2Params p{x1.typed_data(), ev1.typed_data(), nullptr, nullptr,
                  nullptr, nullptr, nullptr,
                  W_hi.typed_data(), W_lo.typed_data(),
@@ -4728,7 +4993,8 @@ static ffi::Error FusedPostFwdV2_256Impl(
                  y_x->typed_data(), y_ev->typed_data(), nullptr,
                  z1_out->typed_data(), eu_out->typed_data(),
                  l0_out->typed_data(), ir_out->typed_data(),
-                 (int)x1.dimensions()[0], (float)res_lam, (float)x0_lam};
+                 (int)x1.dimensions()[0], (float)res_lam, (float)x0_lam,
+                 {(float)ev_cap_pre, (float)ev_cap_post, (float)ev_cap_w}};
   if (p.n <= 0) return ffi::Error::Success();
   const int nsm = num_sms();
   constexpr size_t smem_p = sizeof(PostFwdV2_256PanelSmem);
@@ -4758,14 +5024,16 @@ static ffi::Error FusedPostFwdV2_256Impl(
 static ffi::Error FusedPostBwdV2_256Impl(
     cudaStream_t stream, F32 x1, F32 ev1, F32 gx_out, F32 gev_out, F32 z1_in, F32 eu_in, F32 ir_in,
     F16Buf W_hi, F16Buf W_lo, F32 Wex, S32 mdeg, F32 cdeg,
-    RF32 y_x, RF32 y_ev, int64_t skip_wxs, double res_scale) {
+    RF32 y_x, RF32 y_ev, int64_t skip_wxs, double res_scale,
+    double ev_cap_pre, double ev_cap_post, double ev_cap_w) {
   PostV2Params p{x1.typed_data(), ev1.typed_data(), gx_out.typed_data(), gev_out.typed_data(),
                  z1_in.typed_data(), eu_in.typed_data(), ir_in.typed_data(),
                  W_hi.typed_data(), W_lo.typed_data(),
                  nullptr, nullptr, Wex.typed_data(), nullptr,
                  mdeg.typed_data(), cdeg.typed_data(), nullptr, nullptr,
                  y_x->typed_data(), y_ev->typed_data(), nullptr, nullptr, nullptr, nullptr, nullptr,
-                 (int)x1.dimensions()[0], (float)res_scale, 0.f};
+                 (int)x1.dimensions()[0], (float)res_scale, 0.f,
+                 {(float)ev_cap_pre, (float)ev_cap_post, (float)ev_cap_w}};
   if (p.n <= 0) return ffi::Error::Success();
   const int nsm = num_sms();
   constexpr size_t smem_p = sizeof(PostBwdV2_256PanelSmem);
@@ -4792,7 +5060,8 @@ static ffi::Error FusedPostBwdV2_256Impl(
 static ffi::Error FusedPostBwdV2_256G16Impl(
     cudaStream_t stream, F32 x1, F32 ev1, F32 gx_out, F32 gev_out, F32 z1_in, F32 eu_in, F32 ir_in,
     F16Buf W_hi, F16Buf W_lo, F32 Wex, S32 mdeg, F32 cdeg,
-    RF32 y_x, ffi::ResultBuffer<ffi::F16> y_x16, RF32 y_ev, int64_t skip_wxs, double res_scale) {
+    RF32 y_x, ffi::ResultBuffer<ffi::F16> y_x16, RF32 y_ev, int64_t skip_wxs, double res_scale,
+    double ev_cap_pre, double ev_cap_post, double ev_cap_w) {
   PostV2Params p{x1.typed_data(), ev1.typed_data(), gx_out.typed_data(), gev_out.typed_data(),
                  z1_in.typed_data(), eu_in.typed_data(), ir_in.typed_data(),
                  W_hi.typed_data(), W_lo.typed_data(),
@@ -4800,7 +5069,8 @@ static ffi::Error FusedPostBwdV2_256G16Impl(
                  mdeg.typed_data(), cdeg.typed_data(), nullptr, nullptr,
                  y_x->typed_data(), y_ev->typed_data(), reinterpret_cast<__half*>(y_x16->typed_data()),
                  nullptr, nullptr, nullptr, nullptr,
-                 (int)x1.dimensions()[0], (float)res_scale, 0.f};
+                 (int)x1.dimensions()[0], (float)res_scale, 0.f,
+                 {(float)ev_cap_pre, (float)ev_cap_post, (float)ev_cap_w}};
   if (p.n <= 0) return ffi::Error::Success();
   const int nsm = num_sms();
   constexpr size_t smem_p = sizeof(PostBwdV2_256PanelSmem);
@@ -6503,36 +6773,43 @@ extern "C" int InitPostSmem(int dev) {
 
 using F16Arg = ffi::Buffer<ffi::F16>;
 
+#define EV_CAP_ATTRS .Attr<double>("ev_cap_pre").Attr<double>("ev_cap_post").Attr<double>("ev_cap_w")
+
 #define POST_FWD_BIND()                                                                                   \
   ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>()                                               \
       .Arg<F32>().Arg<F32>().Arg<F16Arg>().Arg<F16Arg>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>()      \
       .Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<S32>().Arg<F32>().Ret<F32>().Ret<F32>()            \
-      .Attr<int64_t>("ln1").Attr<int64_t>("ln2").Attr<int64_t>("rms_norm")
+      .Attr<int64_t>("ln1").Attr<int64_t>("ln2").Attr<int64_t>("rms_norm")                                \
+      EV_CAP_ATTRS
 
 #define POST_BWD_BIND()                                                                                   \
   ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>()                                               \
       .Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F16Arg>().Arg<F16Arg>().Arg<F32>().Arg<F32>()      \
       .Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<S32>().Arg<F32>()            \
-      .Ret<F32>().Ret<F32>().Attr<int64_t>("ln1").Attr<int64_t>("ln2").Attr<int64_t>("rms_norm")
+      .Ret<F32>().Ret<F32>().Attr<int64_t>("ln1").Attr<int64_t>("ln2").Attr<int64_t>("rms_norm")          \
+      EV_CAP_ATTRS
 
 #define POST_FWD_V2_BIND()                                                                                \
   ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>()                                               \
       .Arg<F32>().Arg<F32>().Arg<F16Arg>().Arg<F16Arg>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>()      \
       .Arg<S32>().Arg<F32>().Arg<S32>().Arg<F32>()                                                        \
       .Ret<F32>().Ret<F32>().Ret<F32>().Ret<F32>().Ret<F32>().Ret<F32>()                                  \
-      .Attr<int64_t>("skip_wxs").Attr<int64_t>("fuse_xin").Attr<double>("res_lam").Attr<double>("x0_lam")
+      .Attr<int64_t>("skip_wxs").Attr<int64_t>("fuse_xin").Attr<double>("res_lam").Attr<double>("x0_lam") \
+      EV_CAP_ATTRS
 
 #define POST_BWD_V2_BIND()                                                                                \
   ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>()                                               \
       .Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>()                       \
       .Arg<F16Arg>().Arg<F16Arg>().Arg<F32>().Arg<S32>().Arg<F32>()                                       \
-      .Ret<F32>().Ret<F32>().Attr<int64_t>("skip_wxs").Attr<double>("res_scale")
+      .Ret<F32>().Ret<F32>().Attr<int64_t>("skip_wxs").Attr<double>("res_scale")                          \
+      EV_CAP_ATTRS
 
 #define POST_BWD_V2_G16_BIND()                                                                            \
   ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>()                                               \
       .Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>()                       \
       .Arg<F16Arg>().Arg<F16Arg>().Arg<F32>().Arg<S32>().Arg<F32>()                                       \
-      .Ret<F32>().Ret<F16Arg>().Ret<F32>().Attr<int64_t>("skip_wxs").Attr<double>("res_scale")
+      .Ret<F32>().Ret<F16Arg>().Ret<F32>().Attr<int64_t>("skip_wxs").Attr<double>("res_scale")            \
+      EV_CAP_ATTRS
 
 #define HEADS_FWD_BIND()                                                                                  \
   ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>()                                               \
@@ -6563,21 +6840,24 @@ SO3LR_FFI_HANDLER(FusedPostFwdSavedFP16X3, post_proj::FusedPostFwdSavedImpl<true
         .Arg<F32>().Arg<F32>().Arg<F16Arg>().Arg<F16Arg>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>()
         .Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<S32>().Arg<F32>()
         .Ret<F32>().Ret<F32>().Ret<F32>().Ret<F32>().Ret<F32>()
-        .Attr<int64_t>("ln1").Attr<int64_t>("ln2").Attr<int64_t>("rms_norm"));
+        .Attr<int64_t>("ln1").Attr<int64_t>("ln2").Attr<int64_t>("rms_norm")
+        EV_CAP_ATTRS);
 SO3LR_FFI_HANDLER(FusedPostBwdSavedFP16X3, post_proj::FusedPostBwdSavedImpl<true>,
     ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>()
         .Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>()
         .Arg<F16Arg>().Arg<F16Arg>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>()
         .Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<S32>().Arg<F32>()
         .Ret<F32>().Ret<F32>()
-        .Attr<int64_t>("ln1").Attr<int64_t>("ln2").Attr<int64_t>("rms_norm"));
+        .Attr<int64_t>("ln1").Attr<int64_t>("ln2").Attr<int64_t>("rms_norm")
+        EV_CAP_ATTRS);
 SO3LR_FFI_HANDLER(FusedPostBwdSavedFP16X3_G16, post_proj::FusedPostBwdSavedG16Impl<true>,
     ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>()
         .Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>()
         .Arg<F16Arg>().Arg<F16Arg>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>()
         .Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<S32>().Arg<F32>()
         .Ret<F32>().Ret<F16Arg>().Ret<F32>()
-        .Attr<int64_t>("ln1").Attr<int64_t>("ln2").Attr<int64_t>("rms_norm"));
+        .Attr<int64_t>("ln1").Attr<int64_t>("ln2").Attr<int64_t>("rms_norm")
+        EV_CAP_ATTRS);
 
 SO3LR_FFI_HANDLER(FusedPostFwdV2FP16X3, post_proj::FusedPostFwdV2Impl, POST_FWD_V2_BIND());
 SO3LR_FFI_HANDLER(FusedPostBwdV2FP16X3, post_proj::FusedPostBwdV2Impl, POST_BWD_V2_BIND());
@@ -6606,14 +6886,16 @@ SO3LR_FFI_HANDLER(FusedPostFwd256, post_proj::FusedPostFwd256Impl,
         .Arg<F32>().Arg<F32>().Arg<F16Arg>().Arg<F16Arg>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>()
         .Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<S32>().Arg<F32>()
         .Ret<F32>().Ret<F32>().Ret<F32>().Ret<F32>().Ret<F32>().Ret<F32>()
-        .Attr<int64_t>("ln1").Attr<int64_t>("ln2").Attr<int64_t>("rms_norm"));
+        .Attr<int64_t>("ln1").Attr<int64_t>("ln2").Attr<int64_t>("rms_norm")
+        EV_CAP_ATTRS);
 SO3LR_FFI_HANDLER(FusedPostBwd256, post_proj::FusedPostBwd256Impl,
     ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>()
         .Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>()
         .Arg<F16Arg>().Arg<F16Arg>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>()
         .Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<S32>().Arg<F32>()
         .Ret<F32>().Ret<F32>().Ret<F32>().Ret<F32>()
-        .Attr<int64_t>("ln1").Attr<int64_t>("ln2").Attr<int64_t>("rms_norm"));
+        .Attr<int64_t>("ln1").Attr<int64_t>("ln2").Attr<int64_t>("rms_norm")
+        EV_CAP_ATTRS);
 SO3LR_FFI_HANDLER(FusedHeadsFwd256, post_proj::FusedHeadsFwd256Impl,
     ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>()
         .Arg<F32>().Arg<S32>().Arg<F16Arg>().Arg<F16Arg>().Arg<F32>().Arg<F32>().Arg<F32>().Arg<F32>()
