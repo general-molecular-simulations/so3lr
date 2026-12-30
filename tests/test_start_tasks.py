@@ -298,6 +298,6 @@ def test_training_progress_lines_print_when_a_script_set_up_no_logging(capsys, m
     monkeypatch.setattr(logger, 'propagate', False)
     console.say('Epoch 1 of 2')
     assert capsys.readouterr().out == 'Epoch 1 of 2\n'
-    monkeypatch.setattr(console, 'PROGRESS_INTERVAL', 0)
+    monkeypatch.setattr(console, 'FIRST_PROGRESS', 0)
     console.say_progress('structures read')(5)      # not among the script's own output
     assert capsys.readouterr() == ('', 'Progress 5 structures read\n')

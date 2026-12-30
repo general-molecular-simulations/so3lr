@@ -203,7 +203,7 @@ def get_reporter():
 
 
 def reading_progress(total):
-    """A data loader's progress callback: for the live display, or a line once a minute."""
+    """A data loader's progress callback: for the live display, or say_progress's lines."""
     reporter = get_reporter()
     if not reporter.enabled:
         from so3lr.mlff.utils.console import say_progress
@@ -220,7 +220,7 @@ def reading_progress(total):
 
 
 def progress_counter(total, unit):
-    """count(n), for every n units finished: on the live display's bar, or a line once a minute."""
+    """count(n), for every n units finished: on the live display's bar, or in say_progress's lines."""
     reporter = get_reporter()
     if reporter.enabled:
         def progress(done):
