@@ -267,7 +267,7 @@ def test_cli_import_does_not_load_jax(args):
     code = ("import sys; from click.testing import CliRunner; "
             "from so3lr.cli.so3lr_cli import cli; "
             f"assert CliRunner().invoke(cli, {args!r}).exit_code == 0; "
-            "heavy = sorted(m for m in ('jax', 'flax', 'jax_md', 'glp') if m in sys.modules); "
+            "heavy = sorted(m for m in ('jax', 'flax', 'jax_md') if m in sys.modules); "
             "print(heavy); sys.exit(1 if heavy else 0)")
     result = subprocess.run([sys.executable, '-c', code], capture_output=True, text=True)
     assert result.returncode == 0, f"importing the CLI loaded {result.stdout.strip()}"

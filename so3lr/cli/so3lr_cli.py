@@ -38,7 +38,7 @@ MODEL_HELP = (f"Model to use: a bundled name ({', '.join(available_models())}) "
               f"or a path to a custom MLFF model directory. [default: {DEFAULT_MODEL}]")
 
 # NOTE: heavy imports (jax, and the so3lr_eval/finetune/train/md/tune_ewald
-# submodules, which pull in jax/flax/jax-md/glp/orbax) are deferred so that
+# submodules, which pull in jax/flax/jax-md/orbax) are deferred so that
 # `so3lr --help` / `so3lr <cmd> --help` stay fast and do not trigger JAX
 # initialization. The thin wrappers below import the real implementation lazily
 # on first call, keeping every call site unchanged.

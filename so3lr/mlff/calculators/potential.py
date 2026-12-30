@@ -9,8 +9,7 @@ import pathlib
 from flax import struct
 from typing import Any, Callable, Type, Dict, Sequence, Optional
 
-from glp.graph import Graph
-
+from ...graph import Graph
 from ...pbc import lattice_rows
 from ..utils.checkpoint_utils import load_params_from_checkpoint, load_params_pkl
 from ..utils.training_utils import expand_observables_to_theory_levels

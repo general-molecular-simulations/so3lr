@@ -15,6 +15,7 @@ import pytest
 from ase import Atoms
 from ase.geometry import cellpar_to_cell
 
+from so3lr.mlff.calculators import ase_calculator
 from so3lr.mlff.calculators.exact_neighbors import cell_heights, needs_exact
 
 # float64 calculators need x64 (they raise without it)
@@ -101,18 +102,21 @@ def test_exact_matches_glp_where_auto_keeps_glp(kspace):
     npt.assert_allclose(s_x, s_g, rtol=0, atol=1e-9)
 
 
-def test_auto_matches_exact_in_a_box_with_unequal_cell_counts():
-    """3 x 3 x 4 cells of glp's list, whose pairs glp loses: energies were wrong without a warning."""
+def test_auto_matches_exact_in_a_box_with_unequal_cell_counts(monkeypatch):
+    """With a cell list, of 3 x 3 x 4 cells, allocated and updated."""
+    monkeypatch.setattr(ase_calculator, 'ALL_PAIRS_ATOMS', 0)   # comparing all pairs is cheaper here
     atoms = Atoms('OH2', positions=[[0.0, 0.0, 0.0], [0.757, 0.586, 0.0], [-0.757, 0.586, 0.0]],
                   cell=[4.6, 4.6, 4.6], pbc=True).repeat((3, 3, 4))
     atoms.rattle(0.05, seed=0)
     assert not needs_exact(atoms.get_cell(), 4.5, 4.5)
-    (e_a, f_a, s_a), (e_x, f_x, s_x) = (
-        _efs(atoms, _calc(backend, False, lr_cutoff=4.5, calculate_stress=True))
-        for backend in ('auto', 'exact'))
-    npt.assert_allclose(e_a, e_x, rtol=1e-10)
-    npt.assert_allclose(f_a, f_x, rtol=0, atol=1e-8)
-    npt.assert_allclose(s_a, s_x, rtol=0, atol=1e-9)
+    auto, exact = (_calc(backend, False, lr_cutoff=4.5, calculate_stress=True) for backend in ('auto', 'exact'))
+    for _ in range(2):
+        (e_a, f_a, s_a), (e_x, f_x, s_x) = _efs(atoms, auto), _efs(atoms, exact)
+        assert auto.neighbors.cell_list is not None
+        npt.assert_allclose(e_a, e_x, rtol=1e-10)
+        npt.assert_allclose(f_a, f_x, rtol=0, atol=1e-8)
+        npt.assert_allclose(s_a, s_x, rtol=0, atol=1e-9)
+        atoms.rattle(0.05, seed=1)
 
 
 def test_exact_forces_and_stress_match_finite_differences():

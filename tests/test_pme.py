@@ -688,6 +688,29 @@ class TestCLIMDPotential:
             f"paths did not build one grid each, of one shape")
 
 
+@pytest.mark.parametrize('kind', ['coulomb', 'c6'])
+def test_ewald_potentials_keep_the_models_dtype(kind, x64):
+    """A float32 model's, under x64 as in every mixed run; and the k = 0 term adds nothing."""
+    from jaxpme.kspace import generate_kvectors, get_reciprocal
+    from jaxpme.potentials import potential
+    from so3lr.mlff.nn.observable.observable_sparse import c6_raw_potential, ewald_solver
+
+    solver = ewald_solver(potential(custom_potential=c6_raw_potential() if kind == 'c6' else None))
+    rng = np.random.default_rng(0)
+    charges, positions = rng.random(6), rng.random((6, 3)) * 9.0     # not neutral
+    results = []
+    for dtype in (jnp.float32, jnp.float64):
+        cell = jnp.eye(3, dtype=dtype) * 9.0
+        kvectors = generate_kvectors(get_reciprocal(cell), (9, 9, 9), dtype=dtype, for_ewald=True)
+        for vectors in (kvectors, kvectors[1:]):     # with the zero vector and without
+            results.append(solver.kspace(jnp.asarray(2.0, dtype), jnp.asarray(charges, dtype), vectors,
+                                         jnp.asarray(positions, dtype), jnp.linalg.det(cell), cell,
+                                         jnp.array([True] * 3)))
+            assert results[-1].dtype == dtype
+    for result in results[:-1]:
+        npt.assert_allclose(result, results[-1], rtol=1e-4)
+
+
 class TestKspaceMethodPropagation:
     """`kspace_electrostatics` must configure the solver, not just the grid.
 
@@ -767,8 +790,8 @@ KSPACE_PATH_AGREEMENT_EV = 1e-8
 # away from the other two, so 1e-4 catches it with margin on both sides.
 KSPACE_METHOD_AGREEMENT_EV = 1e-4
 
-# 12.4 A cubic box, so the long-range cutoff must stay under L/2 = 6.2 A or glp
-# warns that the cutoff does not fit and the energies are meaningless.
+# 12.4 A cubic box: the long-range cutoff stays under L/2 = 6.2 A, where one image
+# per pair is enough.
 KSPACE_LR_CUTOFF = 6.0
 KSPACE_SMEARING = 2.0
 

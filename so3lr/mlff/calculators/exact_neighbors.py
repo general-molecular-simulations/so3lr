@@ -1,6 +1,6 @@
 """Exact periodic neighbour lists for the ASE calculator (any cell size or shape).
 
-glp's neighbour list, like jax-md's, keeps one image per atom pair (minimum-image
+The neighbour list in glp_neighbors, like jax-md's, keeps one image per atom pair (minimum-image
 convention). That is only correct when every perpendicular cell height exceeds
 twice the cutoff; SO3LR's 12 Ang long-range cutoff therefore silently drops pairs
 in any cell narrower than 24 Ang. For a 6.5 Ang CoMOF-74 cell the result is off
@@ -11,7 +11,7 @@ or ASE as a fallback) returns each pair (i, j, S) with integer lattice shift S
 such that r_ij = R_j - R_i + S @ cell lies within the cutoff. A small cell simply
 yields many shifts per pair, including an atom and its own image (i == j, S != 0).
 Arrays are padded to a fixed capacity so jit does not retrace every step; padded
-entries point at index N, the convention glp uses, so the model masks them alike.
+entries point at index N, the convention glp_neighbors uses, so the model masks them alike.
 """
 from __future__ import annotations
 
@@ -84,7 +84,7 @@ def build(atoms, cutoff: float, lr_cutoff: Optional[float],
 
 def is_orthorhombic(cell) -> bool:
     """Off-diagonals at file/round-off level (e.g. 1e-7 A from a CIF) are not a skewed cell;
-    anything larger is, and glp's cell list bins it wrongly."""
+    anything larger is, and the cell list bins it wrongly."""
     cell = np.asarray(cell, float)
     return np.allclose(cell, np.diag(np.diag(cell)), atol=1e-6)
 
@@ -92,9 +92,9 @@ def is_orthorhombic(cell) -> bool:
 def needs_exact(cell, cutoff: float, lr_cutoff: Optional[float], skin: float = 0.0) -> bool:
     """True when a periodic cell takes the exact list whatever its number of atoms.
 
-    glp keeps one image per pair, so it is right only for an orthorhombic cell whose
-    heights all exceed 2 * rc. There ase_calculator.neighbor_list decides whether glp uses
-    its cell list or compares all pairs.
+    glp_neighbors keeps one image per pair, so it is right only for an orthorhombic cell whose
+    heights all exceed 2 * rc. There ase_calculator.neighbor_list decides whether it uses
+    a cell list or compares all pairs.
     """
     if not is_orthorhombic(cell):
         return True

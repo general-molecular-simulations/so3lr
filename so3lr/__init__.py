@@ -1,7 +1,7 @@
 __version__ = "0.2.1"
 
 # Lazy public API (PEP 562): importing `so3lr` (or `from so3lr import __version__`)
-# must stay cheap and NOT pull in jax/flax/jax-md/glp — otherwise `so3lr --help`
+# must stay cheap and NOT pull in jax/flax/jax-md — otherwise `so3lr --help`
 # pays full JAX initialization. The heavy submodules are imported only when one
 # of these names is actually accessed.
 __all__ = ["So3lrCalculator", "FlashCalculator", "Graph", "to_jax_md", "So3lrPotential", "So3lr", "So3lrEngine"]

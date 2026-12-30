@@ -23,9 +23,8 @@ the task needs those optional stacks. `DEVELOPERS.md` documents the
 supported commands.
 `uv sync --locked` pulls Git dependencies at immutable commits, so first-time
 setup still needs network access and is not fast. A plain pip install remains
-supported, but GLP's own metadata names its `comms` dependency by branch; only
-the uv lock and override pin that transitive dependency exactly. Do not assume
-a working environment before concluding that a failure is a code bug.
+supported. Do not assume a working environment before concluding that a failure
+is a code bug.
 
 ## Tests
 

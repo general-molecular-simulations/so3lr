@@ -2,6 +2,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import logging
+import math
 
 from collections import namedtuple
 from functools import partial
@@ -11,6 +12,8 @@ from ase.calculators.calculator import Calculator
 
 from so3lr.graph import Graph as So3lrGraph
 from so3lr.mlff.calculators import exact_neighbors
+from so3lr.mlff.calculators.glp_neighbors import (
+    System, cell_capacity, cells_per_side, displacements, quadratic_neighbor_list, strain_system)
 from so3lr.mlff.geometric.cutoff import add_cell_offsets_sparse
 from so3lr.mlff.calculators.potential import PotentialSparse
 from so3lr.md_settings_validation import (
@@ -20,12 +23,6 @@ from so3lr.mlff.utils.kspace_utils import setup_kspace_grid
 from so3lr.mlff.utils.param_utils import MAX_NUM_THEORY_LEVELS
 from so3lr.pbc import cell_heights, is_fully_periodic, lattice_rows
 from so3lr.structure_info import info_changes, recorded_charge_and_unpaired, spin_key_note
-
-import glp.neighborlist
-from glp.calculators.utils import get_strain, strain_system
-from glp import System
-from glp.graph import system_to_graph
-from glp.neighborlist import cast, cell_dimensions, inv33, quadratic_neighbor_list
 
 SpatialPartitioning = namedtuple(
     "SpatialPartitioning",
@@ -217,12 +214,12 @@ class AseCalculatorSparse(Calculator):
         ASE calculator given a StackNet and parameters.
 
         neighbor_backend:
-            'glp'   glp's minimum-image neighbour list, for cells whose heights are all
+            'glp'   minimum-image neighbour list (glp_neighbors), for cells whose heights are all
                     at least 2 * (lr_cutoff + skin); in others it raises.
             'exact' explicit periodic images (matscipy/ASE ``neighbor_list('ijS')``),
                     exact for any cell size and shape, rebuilt every call.
             'auto'  (default) 'exact' whenever the minimum image would be wrong
-                    (non-orthorhombic cell, or any height <= 2 * cutoff) or where glp would have
+                    (non-orthorhombic cell, or any height <= 2 * cutoff) or where it would have
                     to compare all pairs of a large system (ALL_PAIRS_ATOMS), else 'glp'.
                     Finite systems always use 'glp'.
 
@@ -277,7 +274,7 @@ class AseCalculatorSparse(Calculator):
             def calculate_fn(system: System, neighbors):
                 out, grads = jax.value_and_grad(
                     strained_energy, argnums=(0, 1), allow_int=True, has_aux=has_aux
-                )(system, get_strain(), neighbors)
+                )(system, jnp.zeros((3, 3), jnp.float32), neighbors)
                 volume = jnp.abs(jnp.dot(jnp.cross(system.cell[0], system.cell[1]), system.cell[2]))
                 return pack(out, forces=-grads[0].R, stress=matrix_to_voigt(grads[1] / volume))
 
@@ -367,7 +364,7 @@ class AseCalculatorSparse(Calculator):
         self.calculate_stress = calculate_stress
         self.neighbors = None
         self.spatial_partitioning = None
-        self._glp_cell = None   # the cell of glp's list; None in free space
+        self._glp_cell = None   # the cell of the 'glp' list; None in free space
         self._glp_natoms = None
         self.capacity_multiplier = capacity_multiplier
         self.buffer_size_multiplier = buffer_size_multiplier
@@ -464,10 +461,9 @@ class AseCalculatorSparse(Calculator):
         if note and self._spin_key_note != note:
             logger.info(note)
             self._spin_key_note = note
-        # NumPy leaves with the dtypes of glp's atoms_to_system: made with eager jnp calls, they
-        # took several times as long as the model.
-        # No cell for a pbc=False molecule that carries a bounding box: glp would
-        # minimum-image its edges.
+        # NumPy leaves: made with eager jnp calls, they took several times as long as the model.
+        # No cell for a pbc=False molecule that carries a bounding box: its edges would be
+        # taken to the nearest image.
         cell = np.array(atoms.get_cell(), dtype=self.dtype).T if pbc_periodic else None
         system = System(
             R=atoms.get_positions().astype(self.dtype), Z=atoms.get_atomic_numbers().astype(np.int16), cell=cell,
@@ -547,17 +543,17 @@ class AseCalculatorSparse(Calculator):
         return self._k_args
 
     def _glp_neighbors(self, system, allow_exact_fallback=False):
-        """glp's minimum-image neighbour list, (re)allocated when it is incomplete, the
-        atom count changes, or the structure goes between free space and a box (glp's
-        update keeps the periodicity of the allocation: a list allocated without a cell
-        takes no periodic images). glp's update looks at the atoms' movement alone, so a new
-        cell around unmoved atoms has to force it."""
+        """The minimum-image neighbour list, (re)allocated when it is incomplete, the atom
+        count changes, or the structure goes between free space and a box (an update keeps
+        the periodicity of the allocation: a list allocated without a cell takes no periodic
+        images). An update looks at the atoms' movement alone, so a new cell around unmoved
+        atoms has to force it."""
         R, cell, n_atoms = system.R, system.cell, len(system.R)
-        # glp itself looks at the diagonal of the cell, which in a skewed one exceeds the heights.
+        # The list itself looks at the diagonal of the cell, which in a skewed one exceeds the heights.
         # The margin is for rounding: a box of exactly two cutoffs is wide enough.
         needed = 2 * (max(self.cutoff, self.lr_cutoff) + self.skin)
         if cell is not None and cell_heights(cell.T).min() < needed - 1e-4:
-            raise RuntimeError(f"The cell is too narrow for glp's neighbour list, which needs heights of at least "
+            raise RuntimeError(f"The cell is too narrow for the 'glp' neighbour list, which needs heights of at least "
                                f"{needed:g} A. Use neighbor_backend='exact'.")
         if (
             self.spatial_partitioning is not None
@@ -568,7 +564,6 @@ class AseCalculatorSparse(Calculator):
             cell_changed = cell is not None and not np.array_equal(cell, self._glp_cell)
             neighbors = self.spatial_partitioning.update_fn(
                 R, self.neighbors, new_cell=cell, force_update=cell_changed)
-            # On update glp folds an over-full or too-small cell list into overflow.
             if not neighbors.overflow:
                 self.neighbors, self._glp_cell = neighbors, cell
                 return neighbors
@@ -591,12 +586,9 @@ class AseCalculatorSparse(Calculator):
             buffer_size_multiplier=self.buffer_size_multiplier,
             lr_cutoff=self.lr_cutoff,
         )
-        # On allocation it does not, so check the cell list here as well.
-        cell_list = neighbors.cell_list
-        if neighbors.overflow or (cell_list is not None and cell_list.reallocate):
-            raise RuntimeError(
-                'glp could not allocate a complete neighbour list (cell too small for the cutoffs, or a '
-                "cell over-full at allocation). Use neighbor_backend='exact'.")
+        if neighbors.overflow:
+            raise RuntimeError("The 'glp' neighbour list is incomplete: the cell's diagonal is shorter than two "
+                               "cutoffs, or buffer_size_multiplier is below 1. Use neighbor_backend='exact'.")
         # Kept only when complete: the next call would reuse it as it is if no atom moves.
         self.neighbors, self.spatial_partitioning = neighbors, spatial_partitioning
         self._glp_cell, self._glp_natoms = cell, n_atoms
@@ -615,7 +607,7 @@ class AseCalculatorSparse(Calculator):
 
     def _report_large_box(self, n_atoms):
         if not self._large_box_reported:
-            logger.info("%d atoms in a box glp's cell list does not fit: using the exact neighbour list, "
+            logger.info("%d atoms in a box the cell list does not fit: using the exact neighbour list, "
                         "which is rebuilt on the CPU every call (about a second for 10,000 atoms).", n_atoms)
             self._large_box_reported = True
 
@@ -652,20 +644,23 @@ class AseCalculatorSparse(Calculator):
 
 
 def _system_to_graph(system, neighbors):
-    """glp's minimum-image graph, or explicit images for ExactNeighbors.
+    """The graph with edges to the nearest image, or explicit images for ExactNeighbors.
 
     With explicit images r_ij = R_j - R_i + S @ cell_rows, so an atom may meet
-    several images of one partner, or its own image. glp's System carries the
+    several images of one partner, or its own image. System carries the
     lattice as columns; under strain_system both R and the cell deform together,
     so the integer shifts stay valid and every calculate_fn variant (stress,
     hessian, observables) works unchanged on either neighbour type.
     """
-    if not isinstance(neighbors, exact_neighbors.ExactNeighbors):
-        return system_to_graph(system, neighbors)
-    R, rows = system.R, lattice_rows(system.cell)
+    R = system.R
     ci, cj, ci_lr, cj_lr = neighbors.centers, neighbors.others, neighbors.idx_i_lr, neighbors.idx_j_lr
-    edges = add_cell_offsets_sparse(R[cj] - R[ci], rows, neighbors.shifts.astype(R.dtype))
-    edges_lr = add_cell_offsets_sparse(R[cj_lr] - R[ci_lr], rows, neighbors.shifts_lr.astype(R.dtype))
+    if isinstance(neighbors, exact_neighbors.ExactNeighbors):
+        rows = lattice_rows(system.cell)
+        edges = add_cell_offsets_sparse(R[cj] - R[ci], rows, neighbors.shifts.astype(R.dtype))
+        edges_lr = add_cell_offsets_sparse(R[cj_lr] - R[ci_lr], rows, neighbors.shifts_lr.astype(R.dtype))
+    else:
+        edges = displacements(system.cell, R[ci], R[cj])
+        edges_lr = displacements(system.cell, R[ci_lr], R[cj_lr])
     return So3lrGraph(
         positions=R, edges=edges, nodes=system.Z, centers=ci, others=cj,
         mask=ci != R.shape[0], total_charge=system.total_charge,
@@ -676,58 +671,35 @@ def _system_to_graph(system, neighbors):
 
 
 class _NeedsExact(Exception):
-    """glp's cell list overflowed into a configuration beyond int32 above ALL_PAIRS_ATOMS."""
+    """The cell list overflowed into a configuration beyond int32 above ALL_PAIRS_ATOMS."""
 
 
-# Above this many atoms 'auto' takes the exact list rather than let glp compare all pairs: that needs
+# Above this many atoms 'auto' takes the exact list rather than compare all pairs: that needs
 # about 90 bytes per pair of atoms, 9 GB here, as much as so3lr-tauri-m itself, and grows as N^2.
 ALL_PAIRS_ATOMS = 10_000
-# glp indexes the pairs with int32.
+# The pairs are indexed with int32.
 MAX_ALL_PAIRS_ATOMS = 46_340
 
 
-def _cell_numbers(cells_per_side):
-    """Multipliers that number glp's cells z-fastest, the order in which it reads them back. Its own
-    are x-fastest, which loses pairs unless x and z hold equally many cells."""
-    _, n_y, n_z = cells_per_side
-    return jnp.array([n_y * n_z, n_z, 1], dtype=jnp.int32)
-
-
-def _cell_capacity(positions, cell, cell_size, buffer_size_multiplier):
-    """Room in each of glp's cells: for the atoms of the fullest, binned as glp does, and a margin.
-    glp's own estimate counts them in other cells: rounding can leave it one fewer along an axis,
-    which splits a cluster in the middle of the box and gives too little room, or elsewhere more
-    than twice too much. It also miscounts atoms from other images."""
-    cells_per_side = jnp.rint(jnp.diag(cell) / jnp.diag(cell_size)).astype(jnp.int32)
-    cells = jnp.floor(jnp.dot(positions, inv33(cell_size).T)).astype(jnp.int32) % cells_per_side
-    atoms_in_cell = np.unique(np.asarray(cells @ _cell_numbers(cells_per_side)), return_counts=True)[1]
-    return jnp.int32(int(atoms_in_cell.max() * buffer_size_multiplier))
-
-
-# To go once the pinned glp numbers its cells and counts their atoms this way.
-glp.neighborlist.compute_hash_constants = _cell_numbers
-glp.neighborlist.estimate_cell_capacity = _cell_capacity
-
-
 def cell_list_is_complete(cell, cutoff, lr_cutoff, skin=0.):
-    """Whether glp's cell list finds every pair once: in a skewed cell it loses pairs, with fewer
+    """Whether the cell list finds every pair once: in a skewed cell it loses pairs, with fewer
     than three cells along an axis it counts them twice."""
-    cells_per_side = np.diag(cell) / (max(cutoff, lr_cutoff) + skin)
-    # A little over 3: glp counts in float32, which can put two cells in a side of three cutoffs.
-    return exact_neighbors.is_orthorhombic(cell) and bool(cells_per_side.min() > 3 + 1e-5)
+    cutoffs_per_side = np.diag(cell) / (max(cutoff, lr_cutoff) + skin)
+    # A little over 3: cells_per_side counts in float32, which can put two cells in a side of three cutoffs.
+    return exact_neighbors.is_orthorhombic(cell) and bool(cutoffs_per_side.min() > 3 + 1e-5)
 
 
 def cell_list_is_better(positions, cell, cutoff, lr_cutoff, skin, buffer_size_multiplier):
-    """Whether glp should use its cell list rather than compare all pairs, which cost the same time per
+    """Whether to use the cell list rather than compare all pairs, which cost the same time per
     pair. The cell list checks 27 cells of ``capacity`` places for every atom, against N, and every
     place in the box costs about a sixteenth of an atom more, in memory: at even density it is cheaper
     from about 45 cells. Above ALL_PAIRS_ATOMS it is used wherever it works."""
     if not cell_list_is_complete(cell, cutoff, lr_cutoff, skin):
         return False
-    _, cell_size, cells_per_side, _ = cell_dimensions(cell, cast(max(cutoff, lr_cutoff)) + cast(skin))
-    capacity = int(_cell_capacity(positions, cell, cell_size, buffer_size_multiplier))
-    n_atoms, places = len(positions), capacity * np.prod(np.asarray(cells_per_side, float))
-    # Beyond int32 glp's table of neighbours stays empty: every neighbour would silently be atom 0.
+    n_cells = cells_per_side(cell, jnp.float32(max(cutoff, lr_cutoff)) + jnp.float32(skin))
+    capacity = cell_capacity(positions, cell, n_cells, buffer_size_multiplier)
+    n_atoms, places = len(positions), capacity * math.prod(n_cells)
+    # Beyond int32 the table of neighbours stays empty: every neighbour would silently be atom 0.
     if 27 * capacity * max(n_atoms + 1, places) >= 2 ** 31:
         return False
     return n_atoms > ALL_PAIRS_ATOMS or bool(27 * capacity * (n_atoms + places / 16) < n_atoms ** 2)
@@ -760,7 +732,7 @@ def neighbor_list(
         positions, cell, cutoff, lr_cutoff, skin, buffer_size_multiplier)
     if not use_cell_list and len(positions) > MAX_ALL_PAIRS_ATOMS:
         raise ValueError(
-            f"glp's neighbour list would compare all pairs of {len(positions)} atoms, more than the "
+            f"The 'glp' neighbour list would compare all pairs of {len(positions)} atoms, more than the "
             f"{MAX_ALL_PAIRS_ATOMS} it can index. For a periodic system use neighbor_backend='exact'.")
     allocate, update = quadratic_neighbor_list(
         cell,
@@ -771,22 +743,12 @@ def neighbor_list(
         lr_cutoff=lr_cutoff,
         buffer_size_multiplier=buffer_size_multiplier
     )
-    # glp's overflow flag leaves out the long-range pairs: it drops those without room. Two slots more
-    # than it allocates, so that the last but one is taken only when the list is full.
-    n_atoms = len(positions)
-    neighbors = allocate(positions)
-    neighbors = neighbors._replace(**{
-        k: jnp.pad(getattr(neighbors, k), (0, 2), constant_values=n_atoms) for k in ('idx_i_lr', 'idx_j_lr')})
-
-    def update_fn(*args, **kwargs):
-        new = update(*args, **kwargs)
-        return new._replace(overflow=new.overflow | (new.idx_i_lr[-2] != n_atoms))
-
-    return neighbors, SpatialPartitioning(allocate_fn=allocate,
-                                          update_fn=jax.jit(update_fn),
-                                          cutoff=cutoff,
-                                          skin=skin,
-                                          capacity_multiplier=capacity_multiplier,
-                                          buffer_size_multiplier=buffer_size_multiplier,
-                                          lr_cutoff=lr_cutoff
-                                          )
+    return allocate(positions), SpatialPartitioning(
+        allocate_fn=allocate,
+        update_fn=jax.jit(update),
+        cutoff=cutoff,
+        skin=skin,
+        capacity_multiplier=capacity_multiplier,
+        buffer_size_multiplier=buffer_size_multiplier,
+        lr_cutoff=lr_cutoff,
+    )

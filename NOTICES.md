@@ -31,6 +31,16 @@ Copyright 2024 The Google Research Authors. It is licensed under the Apache
 License 2.0, reproduced in
 [`licenses/LICENSE.ROBUST-LOSS-APACHE-2.0`](licenses/LICENSE.ROBUST-LOSS-APACHE-2.0).
 
+## Minimum-image neighbour list
+
+`so3lr/mlff/calculators/glp_neighbors.py` is adapted from
+[glp](https://github.com/sirmarcel/glp), Copyright (c) 2023 Marcel Langer,
+licensed under the MIT License, reproduced in
+[`licenses/LICENSE.GLP-MIT`](licenses/LICENSE.GLP-MIT). glp's cell list is in
+turn adapted from [JAX MD](https://github.com/jax-md/jax-md), Copyright 2019
+Google LLC, licensed under the Apache License 2.0, whose text is in
+[`licenses/LICENSE.ROBUST-LOSS-APACHE-2.0`](licenses/LICENSE.ROBUST-LOSS-APACHE-2.0).
+
 ## Data
 
 These licenses do not relicense the datasets the models were trained on or the

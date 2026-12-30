@@ -234,7 +234,7 @@ def save_to_file(
     total = len(predicted_graphs)
     if total == 0:
         raise ValueError("Cannot save an empty prediction collection.")
-    progress = progress_counter(total, 'structures written', 'Saving predictions')
+    count_written = progress_counter(total, 'structures written')
 
     # Label keys that the dataloader fills with NaN when the source extxyz
     # info{} did not actually carry that ground-truth value. The real model
@@ -253,14 +253,13 @@ def save_to_file(
 
     with _staged_output(Path(save_to), overwrite=overwrite) as temporary:
         for index, predicted_graph in enumerate(predicted_graphs):
-            progress.update()
+            count_written()
             # graphs from the neighbour-list model, Atoms from the flash engine
             atoms = predicted_graph if isinstance(predicted_graph, Atoms) else jraph_to_ase_atoms(predicted_graph)
             for _k in _label_keys_to_check:
                 if _k in atoms.info and _is_all_nan(atoms.info[_k]):
                     del atoms.info[_k]
             write(temporary, images=atoms, format='extxyz', append=index > 0)
-    progress.close()
 
     logger.info(f'Successfully saved predictions for {total} structures')
 
@@ -719,9 +718,8 @@ def evaluate_so3lr_on(
     logger.info('-' * 50)
 
     try:
-        # Create a progress bar that shows structures processed instead of batches
         reporter.phase('Evaluating')
-        progress_bar = progress_counter(num_data, 'structures', 'Processing structures')
+        count_evaluated = progress_counter(num_data, 'structures')
 
         for graph_batch, kspace_constants in batched_graphs:
             # Transform the batched graph to inputs dict
@@ -741,7 +739,7 @@ def evaluate_so3lr_on(
 
             batch_size = int(inputs['num_of_non_padded_graphs'])
             total_num_structures += batch_size
-            progress_bar.update(batch_size)
+            count_evaluated(batch_size)
 
             # Accumulate atom embeddings per structure into all_x
             if save_x_bool and 'x' in output_prediction:
@@ -771,9 +769,6 @@ def evaluate_so3lr_on(
 
             i += 1
         
-        # Close the progress bar
-        progress_bar.close()
-
         # Grouping reordered the stream; restore dataset order for the
         # per-structure outputs (metrics are order-independent sums).
         if order is not None:

@@ -40,8 +40,7 @@ data. Bundled model files can be checked with
 Never edit `uv.lock` by hand: change `pyproject.toml`, run
 `uv lock --upgrade-package PACKAGE` (or `uv lock --upgrade`), and commit the
 lockfile diff with the change that needed it. Git dependencies must be pinned to
-40-character commits; `[tool.uv].override-dependencies` pins GLP's transitive
-`comms` dependency, which GLP itself names by branch.
+40-character commits.
 
 ## Adding Features or Fixes
 1. Create a new branch for your feature or bugfix.
