@@ -141,6 +141,10 @@ required-version = ">=0.11.26"
 override-dependencies = [
     "comms @ git+https://github.com/sirmarcel/comms.git@496034fd9bbb58d3b82dbe1affd11b33a7537c42",
 ]
+# jax-md requires pymatgen only for ``jax_md.a2c``, which so3lr does not use.
+# pymatgen brings in orjson, which has no release without known
+# vulnerabilities (CVE-2026-120506, -111182, -111186, -111189).
+exclude-dependencies = ["pymatgen"]
 
 [build-system]
 requires = ["poetry-core==2.2.1"]
