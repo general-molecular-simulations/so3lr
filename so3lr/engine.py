@@ -153,6 +153,8 @@ class So3lrEngine:
         """(energy in eV, forces in eV/A as an [N, 3] float64 array) at positions (A, [N, 3]) in
         box (lattice vectors as rows, A, [3, 3]; None or all zeros: free space)."""
         positions = np.asarray(positions, np.float64).reshape(len(self.numbers), 3)
+        if not np.isfinite(positions).all():        # the neighbour lists leave such atoms out without a word
+            raise ValueError("So3lrEngine: the positions have non-finite entries")
         if box is not None:
             box = np.asarray(box, np.float64).reshape(3, 3)
             if not box.any():

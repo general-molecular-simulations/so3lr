@@ -141,6 +141,14 @@ def test_degenerate_and_nonfinite_cells_report_zero_heights(cell):
     assert needs_exact(cell, cutoff=4.5, lr_cutoff=12.0) is True
 
 
+@pytest.mark.parametrize('long_range, longest', [(4.0, 5.0), (12.0, 12.0), (None, 5.0)])
+def test_box_check_uses_the_longest_cutoff(long_range, longest):
+    """so3lr md takes a box at least twice this wide. It was the long-range cutoff also where the
+    model's own is longer, so short-range pairs went missing in a box between the two."""
+    from so3lr.jaxmd_utils import nbrs_cutoff
+    assert nbrs_cutoff(SimpleNamespace(cutoff=5.0, long_range_cutoff=long_range)) == longest
+
+
 def test_pbc_lattice_rows_box_to_diag_skewed_heights_and_exact_boundary():
     """lattice_rows, box_to_diag, skewed-cell heights (< side length), and height == 2*cutoff."""
     assert lattice_rows(None) is None

@@ -25,9 +25,9 @@ OVERFLOW_EXTRA_LR = 8
 
 
 def nbrs_cutoff(potential):
-    """The longest cutoff the neighbour lists use: the long-range one, or the
-    short-range one for a model without long-range parts."""
-    return potential.long_range_cutoff if potential.long_range_cutoff is not None else potential.cutoff
+    """The longest cutoff the neighbour lists use: the long-range one, unless the
+    model's own is longer or it has no long-range parts."""
+    return max(potential.cutoff, potential.long_range_cutoff or 0.0)
 
 
 @jax.custom_jvp

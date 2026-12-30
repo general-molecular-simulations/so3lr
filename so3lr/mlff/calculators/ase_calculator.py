@@ -219,9 +219,13 @@ class AseCalculatorSparse(Calculator):
             'exact' explicit periodic images (matscipy/ASE ``neighbor_list('ijS')``),
                     exact for any cell size and shape, rebuilt every call.
             'auto'  (default) 'exact' whenever the minimum image would be wrong
-                    (non-orthorhombic cell, or any height <= 2 * cutoff) or where it would have
-                    to compare all pairs of a large system (ALL_PAIRS_ATOMS), else 'glp'.
+                    (non-orthorhombic cell, or any height <= 2 * (lr_cutoff + skin)) or where it
+                    would have to compare all pairs of a large system (ALL_PAIRS_ATOMS), else 'glp'.
                     Finite systems always use 'glp'.
+
+        skin: how far beyond the cutoffs the 'glp' list reaches, in A. It is kept until an atom has
+        moved by half of that or the cell changes; the model leaves out the pairs beyond its cutoffs.
+        The 'exact' list has no skin.
 
         precision: the run's, as in so3lr's MD: float32 or float64 throughout, or mixed, a float32
         model whose positions, displacements, energy sum and results are float64
@@ -453,6 +457,17 @@ class AseCalculatorSparse(Calculator):
             atoms.get_atomic_numbers(), self.supported_atomic_numbers,
             context=f'{type(self).__name__}.calculate',
         )
+
+        # No distance to such an atom is within a cutoff: it would be left out of the energy without a
+        # word, and the 'glp' list kept for the next structure would lack its pairs. In a cell that is
+        # not finite the search for the 'exact' list never ends.
+        not_finite = np.flatnonzero(~np.isfinite(atoms.get_positions()).all(axis=1))
+        if len(not_finite):
+            raise ValueError(f'{type(self).__name__}.calculate: {len(not_finite)} of {len(atoms)} atoms have '
+                             f'positions that are not finite, the first is atom {not_finite[0]}.')
+        if pbc_periodic and not np.isfinite(atoms.get_cell()[:]).all():
+            raise ValueError(f'{type(self).__name__}.calculate: the cell is not finite '
+                             f'({atoms.get_cell()[:].tolist()}).')
 
         charge, unpaired = recorded_charge_and_unpaired(atoms)
         total_charge = 0.0 if charge is None else float(charge)
