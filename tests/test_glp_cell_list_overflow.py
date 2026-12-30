@@ -1,11 +1,9 @@
-"""The ASE calculator must not compute on an incomplete glp neighbour list.
+"""The ASE calculator must not compute on an incomplete minimum-image neighbour list (glp_neighbors).
 
 The default (glp) backend uses a cell list whose per-cell capacity is fixed at allocation. If atoms
-later crowd into one cell beyond that capacity (relaxations, MD near ions), glp must flag it and the
-calculator must reallocate; otherwise pairs are silently dropped. No model is needed: the
-calculator's glp neighbour list is compared with ASE's after squeezing waters together.
-
-glp's own cell list also loses pairs in a box with different numbers of cells along x and z.
+later crowd into one cell beyond that capacity (relaxations, MD near ions), the list must flag it and
+the calculator must reallocate; otherwise pairs are silently dropped. No model is needed: the
+calculator's neighbour list is compared with ASE's after squeezing waters together.
 """
 import jax
 import numpy as np
@@ -14,10 +12,10 @@ from ase import Atoms
 from ase.calculators.calculator import Calculator
 from ase.geometry import cellpar_to_cell
 from ase.neighborlist import neighbor_list as ase_neighbor_list
-from glp import atoms_to_system
 
 from so3lr.mlff.calculators import ase_calculator
 from so3lr.mlff.calculators.ase_calculator import AseCalculatorSparse, cell_list_is_complete
+from so3lr.mlff.calculators.glp_neighbors import System
 
 CUTOFF, LR_CUTOFF = 2.0, 2.5     # short cutoffs give a 4x4x4 cell list on the 10 A box
 
@@ -38,7 +36,7 @@ def _water_box():
 
 @pytest.fixture(autouse=True)
 def _on_cpu():
-    """glp builds the list eagerly from hundreds of small ops. On a GPU each one compiles
+    """The list is allocated eagerly from hundreds of small ops. On a GPU each one compiles
     separately, which can take hours, so run this neighbour-list logic on the CPU."""
     with jax.default_device(jax.devices('cpu')[0]):
         yield
@@ -46,7 +44,7 @@ def _on_cpu():
 
 @pytest.fixture
 def always_cell_list(monkeypatch):
-    """glp's cell list wherever it is complete, also where comparing all pairs is cheaper: boxes
+    """The cell list wherever it is complete, also where comparing all pairs is cheaper: boxes
     small enough for a test mostly are."""
     monkeypatch.setattr(ase_calculator, 'ALL_PAIRS_ATOMS', 0)
 
@@ -59,6 +57,12 @@ def squeeze(atoms, n_waters, fraction=0.75):
     for o in near:
         b.positions[o:o + 3] -= fraction * b.get_distance(O[0], o, mic=True, vector=True)
     return b
+
+
+def atoms_to_system(atoms):
+    """What the neighbour list reads of the System that calculate builds."""
+    cell = np.array(atoms.cell, np.float32).T if atoms.pbc.all() else None
+    return System(atoms.positions.astype(np.float32), atoms.numbers, cell, *[None] * 5)
 
 
 def glp_calculator():
@@ -89,7 +93,7 @@ def exact_pairs(atoms, cutoff):
 @pytest.mark.parametrize('side, new_side', [(10.0, 10.8), (10.8, 10.0), (7.0, 6.4), (6.4, 7.0)])
 def test_new_cell_around_unmoved_atoms_updates_the_list(always_cell_list, side, new_side):
     """With a cell list (over 7.5 A) and without: the pairs across the boundary change although no
-    atom moves, and glp's update looks at the atoms' movement alone."""
+    atom moves, and an update looks at the atoms' movement alone."""
     atoms = Atoms('H120', positions=np.random.default_rng(0).random((120, 3)) * min(side, new_side),
                   cell=[side] * 3, pbc=True)
     calc = glp_calculator()
@@ -120,7 +124,7 @@ def test_overfilled_cell_is_reallocated(always_cell_list):
     squeezed = squeeze(box, 6)                     # one cell now exceeds its allocated capacity
     system = atoms_to_system(squeezed)
     update = calc.spatial_partitioning.update_fn(system.R, calc.neighbors, new_cell=system.cell)
-    assert update.cell_list.reallocate, 'glp did not flag the over-full cell list'
+    assert update.cell_list.reallocate, 'the over-full cell list was not flagged'
     sr, lr = glp_pairs(calc, squeezed)
     assert calc.spatial_partitioning is not allocated, 'the over-full cell list was not reallocated'
     assert sr == exact_pairs(squeezed, CUTOFF)
@@ -129,8 +133,8 @@ def test_overfilled_cell_is_reallocated(always_cell_list):
 
 @pytest.mark.parametrize('sides', [(10.0, 10.0, 10.0), (7.0, 7.0, 10.0), None])
 def test_more_long_range_pairs_than_allocated(always_cell_list, sides):
-    """Two clusters come within the long-range cutoff but not the short one: glp drops the new
-    pairs without setting its overflow flag."""
+    """Two clusters come within the long-range cutoff but not the short one: only the long-range
+    list has no room for the new pairs."""
     cluster = np.random.default_rng(0).random((10, 3)) * 0.3
     positions = np.concatenate([cluster + 1.0, cluster + [1.0, 1.0, 6.0]])
     atoms = Atoms('H20', positions=positions, cell=sides, pbc=sides is not None)
@@ -157,8 +161,8 @@ def test_atoms_in_other_images_and_boxes_of_more_cells_than_atoms(always_cell_li
     assert lr == exact_pairs(atoms, LR_CUTOFF)
 
 
-# A cluster in the middle of 3 x 3 x 3 or 3 x 3 x 4 cells of 3 A: rounding gave glp's estimate of the
-# atoms in a cell two cells along x, whose border cut the cluster in half.
+# A cluster in the middle of 3 x 3 x 3 or 3 x 3 x 4 cells of 3 A: the room it needs has to be counted in
+# these cells, since the border between two along x, as rounding can make them, cuts it in half.
 @pytest.mark.parametrize('sides', [(9.875, 9.875, 9.875), (9.875, 10.625, 13.375)])
 @pytest.mark.parametrize('cell_list', [True, False])
 def test_cluster_in_a_large_box(monkeypatch, sides, cell_list):
@@ -188,7 +192,7 @@ def test_cell_list_only_where_it_checks_fewer_pairs():
 
 
 def test_cell_list_beyond_int32(always_cell_list):
-    """A dense cluster in a larger box: each of the 3 x 5 x 5 cells has room for all of it, and glp's
+    """A dense cluster in a larger box: each of the 3 x 5 x 5 cells has room for all of it, and the
     table of neighbours, 75 x 27 x 1,125^2 places, cannot be indexed. Every neighbour became atom 0."""
     sides = np.array([9.2, 12.6, 12.6])
     rng = np.random.default_rng(0)
@@ -201,9 +205,9 @@ def test_cell_list_beyond_int32(always_cell_list):
 
 @pytest.mark.parametrize('c', [8.3, 12.6])
 def test_skewed_cells(always_cell_list, c):
-    """neighbor_backend='glp' in hexagonal cells: glp's cell list would lose pairs across the 120
+    """neighbor_backend='glp' in hexagonal cells: the cell list would lose pairs across the 120
     degrees (also when an orthorhombic box with a cell list shears into a skewed one), and in one
-    narrower than two cutoffs glp only notices when the diagonal is too."""
+    narrower than two cutoffs the list only notices when the diagonal is too."""
     rng = np.random.default_rng(0)
     ortho = Atoms('H400', cell=[10.0, 10.0, c], pbc=True)
     ortho.set_scaled_positions(rng.random((400, 3)))
@@ -226,14 +230,13 @@ def test_skewed_cells(always_cell_list, c):
 @pytest.mark.parametrize('sides, complete', [
     ((10.0, 10.0, 10.0), True),      # 4 x 4 x 4 cells
     ((10.0, 12.6, 10.0), True),      # 4 x 5 x 4
-    ((7.6, 7.6, 10.0), True),        # 3 x 3 x 4: glp's own numbering of the cells loses pairs
+    ((7.6, 7.6, 10.0), True),        # 3 x 3 x 4: numbering the cells x-fastest would lose pairs
     ((12.6, 10.0, 7.6), True),       # 5 x 4 x 3
-    ((7.0, 10.0, 7.0), False),       # 2 x 4 x 2: glp would use its cell list all the same
-    ((10.0, 10.0, 7.5 + 1e-7), False),   # three cutoffs: whether glp counts 3 or 2 is up to rounding
+    ((7.0, 10.0, 7.0), False),       # 2 x 4 x 2: every pair would be found twice
+    ((10.0, 10.0, 7.5 + 1e-7), False),   # three cutoffs: whether these are 3 cells or 2 is up to rounding
 ])
 def test_every_pair_is_listed_whatever_the_box_shape(always_cell_list, sides, complete):
-    """On allocation and after an update; glp's own cell list misses pairs, or with two cells
-    along an axis lists them twice."""
+    """On allocation and after an update; with two cells along an axis a cell list has pairs twice."""
     rng = np.random.default_rng(0)
     atoms = Atoms('H120', positions=rng.random((120, 3)) * sides, cell=np.diag(sides), pbc=True)
     assert cell_list_is_complete(np.diag(sides), CUTOFF, LR_CUTOFF) is complete
@@ -248,7 +251,7 @@ def test_every_pair_is_listed_whatever_the_box_shape(always_cell_list, sides, co
 
 def test_large_boxes_do_not_compare_all_pairs(monkeypatch, caplog):
     """'auto' takes the exact list above ALL_PAIRS_ATOMS, unless the cell list is complete:
-    then glp uses that, also where all pairs would be fewer."""
+    then it is used, also where all pairs would be fewer."""
     calc = glp_calculator()
     calc.neighbor_backend, calc._large_box_reported = 'auto', False
     rng = np.random.default_rng(0)

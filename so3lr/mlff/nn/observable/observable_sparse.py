@@ -1903,6 +1903,15 @@ def p3m_influence(mesh_shape, interpolation_nodes, dtype):
             * axis(nz, np.fft.rfftfreq)[None, None, :])
 
 
+def ewald_solver(potential):
+    """``jaxpme.solvers.ewald`` in the model's dtype. jaxpme adds the k = 0 term, zero for the
+    potentials here, for a k^2 that is float64 under x64, and with it a float32 model's energies."""
+    def lr(smearing, k2):
+        return potential.lr(smearing, k2 if k2.ndim else k2.astype(smearing.dtype))
+
+    return jaxpme.solvers.ewald(potential._replace(lr=lr))
+
+
 def p3m_solver(potential, interpolation_nodes=4):
     """``jaxpme.solvers.p3m`` with the influence function held constant under strain.
 
@@ -1942,7 +1951,7 @@ class ElectrostaticEnergyKspace(BaseSubModule):
     def setup(self):
 
         if self.kspace_method == 'ewald':
-            self.solver =  jaxpme.solvers.ewald(jaxpme.potentials.potential())
+            self.solver = ewald_solver(jaxpme.potentials.potential())
         elif self.kspace_method == 'pme':
             self.solver =  jaxpme.solvers.pme(jaxpme.potentials.potential(), interpolation_nodes=self.interpolation_nodes)
         elif self.kspace_method == 'p3m':
@@ -2036,12 +2045,12 @@ class DispersionEnergyKspace(BaseSubModule):
     module_name: str = "dispersion_energy_kspace"
 
     def setup(self):
-        from jaxpme.solvers import ewald, pme
+        from jaxpme.solvers import pme
         from jaxpme.potentials import potential as get_potential
 
         custom_pot = c6_raw_potential()
         if self.do_ewald:
-            self.solver = ewald(get_potential(custom_potential=custom_pot))
+            self.solver = ewald_solver(get_potential(custom_potential=custom_pot))
         else:
             self.solver = pme(
                 get_potential(custom_potential=custom_pot),

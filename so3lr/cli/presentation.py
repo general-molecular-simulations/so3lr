@@ -203,10 +203,11 @@ def get_reporter():
 
 
 def reading_progress(total):
-    """A data loader's progress callback for the live display, or None (it then uses tqdm)."""
+    """A data loader's progress callback: for the live display, or say_progress's lines."""
     reporter = get_reporter()
     if not reporter.enabled:
-        return None
+        from so3lr.mlff.utils.console import say_progress
+        return say_progress('structures read', total)
     last = [float('-inf')]
 
     def report(read):
@@ -218,27 +219,22 @@ def reading_progress(total):
     return report
 
 
-class _TaskCounter:
-    """tqdm's update/close for work counted on the live display's progress bar."""
-
-    def __init__(self, reporter, total, unit):
-        self.reporter, self.total, self.unit, self.n = reporter, total, unit, 0
-
-    def update(self, count=1):
-        self.n += count
-        self.reporter.task_progress(self.n, self.total, self.unit)
-
-    def close(self):
-        pass
-
-
-def progress_counter(total, unit, description):
-    """Count finished work: on the live display's bar when one is open, else with tqdm."""
+def progress_counter(total, unit):
+    """count(n), for every n units finished: on the live display's bar, or in say_progress's lines."""
     reporter = get_reporter()
     if reporter.enabled:
-        return _TaskCounter(reporter, total, unit)
-    from tqdm import tqdm
-    return tqdm(total=total, desc=description, unit=unit.removesuffix('s'), smoothing=0.1, mininterval=0.5)
+        def progress(done):
+            reporter.task_progress(done, total, unit)
+    else:
+        from so3lr.mlff.utils.console import say_progress
+        progress = say_progress(unit, total)
+    done = 0
+
+    def count(n=1):
+        nonlocal done
+        done += n
+        progress(done)
+    return count
 
 
 def exception_message(exc):

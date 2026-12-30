@@ -7,8 +7,8 @@ import os
 from pathlib import Path
 
 from ..utils.param_utils import MAX_NUM_THEORY_LEVELS
+from ..utils.console import say_progress
 from ..utils.jraph_utils import with_uniform_periodic_fields
-from tqdm import tqdm
 from typing import Callable, Optional
 
 import logging
@@ -65,7 +65,8 @@ class NpzDataLoaderSparse:
             pick_idx: np.ndarray = None,
             progress: Optional[Callable[[int], None]] = None,
     ):
-        """progress, if given, is called with the number of structures read and replaces tqdm."""
+        """progress is called with the number of structures read; by default say_progress."""
+        progress = progress or say_progress('structures read')
         if pick_idx is None:
             def keep(idx: int):
                 return True
@@ -104,8 +105,7 @@ class NpzDataLoaderSparse:
         for file_path in file_list:
             np_data = np.load(file_path)
             keys = list(np_data.keys())
-            data_iterator = zip(*(np_data[k] for k in keys))
-            for tup in (data_iterator if progress else tqdm(data_iterator)):
+            for tup in zip(*(np_data[k] for k in keys)):
                 if keep(i):
                     entry = {k: v for (k, v) in zip(keys, tup)}
                     result = entry_to_jraph(
@@ -123,8 +123,7 @@ class NpzDataLoaderSparse:
                     max_num_of_pairs = max_num_of_pairs if num_pairs <= max_num_of_pairs else num_pairs
                     loaded_data.append(result)
                 i += 1
-                if progress:
-                    progress(i)
+                progress(i)
 
         if pick_idx is not None:
             if max(pick_idx) >= i:

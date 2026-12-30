@@ -341,7 +341,7 @@ def test_ase_calculator_metadata_cache_invalidation_spin_and_free_energy(caplog)
     assert e_mult_zero == pytest.approx(e_singlet, rel=1e-12, abs=1e-12)
     assert 'read as 2S+1' not in caplog.text
 
-    # charge=None defaults to neutral without crashing glp.atoms_to_system.
+    # charge=None defaults to neutral without crashing.
     o2.info = {'charge': None, 'spin': 1}
     assert o2.get_potential_energy() == pytest.approx(e_singlet, rel=1e-12, abs=1e-12)
 

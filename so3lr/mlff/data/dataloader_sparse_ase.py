@@ -5,7 +5,6 @@ from ase.neighborlist import neighbor_list
 from ase import Atoms
 from dataclasses import dataclass
 from typing import Callable, Optional
-from tqdm import tqdm
 import numpy as np
 import jraph
 import os
@@ -14,6 +13,7 @@ from pathlib import Path
 from so3lr.structure_info import charge_and_multiplicity
 
 from ..utils.param_utils import MAX_NUM_THEORY_LEVELS
+from ..utils.console import say_progress
 from ..utils.jraph_utils import with_uniform_periodic_fields
 
 import logging
@@ -89,7 +89,8 @@ class AseDataLoaderSparse:
             pick_idx: np.ndarray = None,
             progress: Optional[Callable[[int], None]] = None,
     ):
-        """progress, if given, is called with the number of structures read and replaces tqdm."""
+        """progress is called with the number of structures read; by default say_progress."""
+        progress = progress or say_progress('structures read')
         if pick_idx is None:
             def keep(idx: int):
                 return True
@@ -122,8 +123,7 @@ class AseDataLoaderSparse:
                 logger.info(
                     f"Calculate long-range neighbors within cutoff_lr={cutoff_lr} Ang."
                 )
-            structures = iread(file_path)
-            for a in (structures if progress else tqdm(structures, mininterval=60, maxinterval=600)):
+            for a in iread(file_path):
                 if keep(i):
                     result = ASE_to_jraph(
                         a,
@@ -145,8 +145,7 @@ class AseDataLoaderSparse:
                 else:
                     pass
                 i += 1
-                if progress:
-                    progress(i)
+                progress(i)
 
         if pick_idx is not None:
             if max(pick_idx) >= i:

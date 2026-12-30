@@ -56,7 +56,7 @@ def minimum_image_problem(cell, cutoff):
 def lattice_rows(cell):
     """Lattice vectors as rows (ASE, HDF5, jaxpme) from a column-convention cell.
 
-    glp's ``System.cell`` is ``atoms.cell.T`` and a jax-md box maps fractional
+    The ASE calculator's ``System.cell`` is ``atoms.cell.T`` and a jax-md box maps fractional
     to Cartesian as ``box @ s``, so both hold the lattice vectors as columns.
     Scalars and diagonal vectors have no ambiguity and are returned unchanged;
     batched ``(n, 3, 3)`` cells are transposed per cell.

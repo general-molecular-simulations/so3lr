@@ -40,11 +40,11 @@ dependencies = [
     # GPU install is moved to 0.10.1, so install with [cuda12] for the CUDA
     # plugin to follow (a 0.10.2 plugin left behind makes jax fall back to CPU).
     "flax>=0.12.1,<0.12.9",
-    "glp @ git+https://github.com/fbruenig/glp.git@2294f4f59e940be64c45bf5e4d1bea5cb90809f8",
     "h5py>=3.11,<4",
     "jax<0.11,!=0.10.2",
     "jax-md @ git+https://github.com/kabylda/jax-md.git@d27c351ab0187cf9eadd7cf26f2b1cdaf5b059b6",
-    "jax-pme @ git+https://github.com/fbruenig/jax-pme.git@de9a3a9dfeb1f5b635a54a8f277c1ec3ecd2bf6d",
+    # exact: its README announces breaking changes without notice
+    "jax-pme==0.1.0",
     "jaxlib<0.11,!=0.10.2",
     "jraph==0.0.6.dev0",
     "ml-collections>=1.1,<2",
@@ -53,7 +53,6 @@ dependencies = [
     "orbax-checkpoint<0.13",
     "pyyaml>=6,<7",
     "rich>=14,<16",
-    "tqdm>=4.67,<5",
 ]
 
 [project.optional-dependencies]
@@ -65,11 +64,8 @@ pysages = [
     "pysages @ git+https://github.com/em819/PySAGES.git@c95297417953021c6a461507b36c47d4dea7660a",
 ]
 tfds = [
+    # tensorflow-datasets imports it without declaring it
     "importlib-resources>=6,<8",
-    # TensorBoard 2.20 imports pkg_resources, removed in patched setuptools.
-    # TensorFlow 2.21 no longer installs TensorBoard, so keep it explicit.
-    "setuptools>=84.1",
-    "tensorboard>=2.21,<2.22",
     "tensorflow>=2.21,<2.22; sys_platform == 'darwin' and platform_machine == 'arm64'",
     "tensorflow-cpu>=2.21,<2.22; (sys_platform == 'linux' and platform_machine == 'x86_64') or (sys_platform == 'win32' and platform_machine == 'AMD64')",
     "tensorflow-datasets>=4.9,<5",
@@ -134,13 +130,6 @@ include = [
 
 [tool.uv]
 required-version = ">=0.11.26"
-# GLP currently declares ``comms`` from its ``main`` branch.  Keep the
-# reproducible uv environment on the audited commit without emitting a second,
-# conflicting direct-URL requirement in wheel metadata (standard pip treats
-# the branch and commit URLs as two incompatible candidates).
-override-dependencies = [
-    "comms @ git+https://github.com/sirmarcel/comms.git@496034fd9bbb58d3b82dbe1affd11b33a7537c42",
-]
 # jax-md requires pymatgen only for ``jax_md.a2c``, which so3lr does not use.
 # pymatgen brings in orjson, which has no release without known
 # vulnerabilities (CVE-2026-120506, -111182, -111186, -111189).

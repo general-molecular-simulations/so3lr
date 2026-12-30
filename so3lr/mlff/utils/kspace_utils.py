@@ -77,7 +77,7 @@ def kspace_grid_shape(kspace_method, kspace_spacing, box):
     """Mesh shape the method would build for this cell, as a hashable tuple (or None).
 
     The k-grid arrays themselves are pure shape carriers -- jaxpme returns
-    ``jnp.ones(shape)`` and every consumer reads only ``.shape``, regenerating the
+    ``ones(shape)`` and every consumer reads only ``.shape``, regenerating the
     k-vectors from each graph's own cell -- so the shape is exactly what a
     JIT-compiled step depends on, and cells that share it can share a batch.
     """
@@ -127,11 +127,11 @@ def setup_kspace_grid(
 
     if kspace_electrostatics == 'ewald':
         if k_grid is None or k_grid.shape != jaxpme.kspace.get_kgrid_ewald_shape(cell, lr_wavelength=k_spacing):
-            k_grid = jaxpme.kspace.get_kgrid_ewald(cell, lr_wavelength=k_spacing)
+            k_grid = jnp.asarray(jaxpme.kspace.get_kgrid_ewald(cell, lr_wavelength=k_spacing))
             logger.info(f'Doing Ewald with k-grid shape: {k_grid.shape}')
     elif kspace_electrostatics == 'pme' or kspace_electrostatics == 'p3m':
         if k_grid is None or k_grid.shape != jaxpme.kspace.get_kgrid_mesh_shape(cell, mesh_spacing=k_spacing):
-            k_grid = jaxpme.kspace.get_kgrid_mesh(cell, mesh_spacing=k_spacing)
+            k_grid = jnp.asarray(jaxpme.kspace.get_kgrid_mesh(cell, mesh_spacing=k_spacing))
             logger.info(f'Doing {kspace_electrostatics.upper()} with k-grid shape: {k_grid.shape}')
     else:
         k_grid = None

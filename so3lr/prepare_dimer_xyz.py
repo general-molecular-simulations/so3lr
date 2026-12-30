@@ -15,7 +15,8 @@ from pathlib import Path
 import numpy as np
 from ase.io import write
 import logging
-from tqdm import tqdm
+from rich.console import Console
+from rich.progress import track
 
 from so3lr.model_registry import DEFAULT_MODEL
 from so3lr.mlff.nn.observable.dispersion_ref_data import (
@@ -187,7 +188,8 @@ def process_dimer_file(input_file, output_file=None, model=None):
     
     # Process each molecule in the file
     try:
-        for mol_idx, atoms in tqdm(enumerate(iread(input_file)), total=molecule_count):
+        for mol_idx, atoms in track(enumerate(iread(input_file)), 'Preparing dimers', total=molecule_count,
+                                    console=Console(stderr=True)):
             # Check if structure contains only supported elements
             is_supported, unsupported_elements = check_supported_elements(
                 atoms, supported
