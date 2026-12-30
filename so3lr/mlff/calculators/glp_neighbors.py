@@ -131,8 +131,9 @@ def _compress(pairs, mask, size, n):
 
 def quadratic_neighbor_list(cell, cutoff, skin, lr_cutoff, capacity_multiplier=1.25, use_cell_list=False,
                             buffer_size_multiplier=1.25):
-    """(allocate, update) of the pairs within cutoff and within lr_cutoff, from a cell list or from
-    all pairs. A cell list needs an orthorhombic cell with at least three cells along every side."""
+    """(allocate, update) of the pairs within cutoff + skin and within lr_cutoff + skin, from a cell
+    list or from all pairs. A cell list needs an orthorhombic cell with at least three cells along
+    every side."""
     assert capacity_multiplier >= 1.0
     skin = jnp.float32(skin)
     lr_cutoff = jnp.float32(lr_cutoff)
@@ -140,18 +141,20 @@ def quadratic_neighbor_list(cell, cutoff, skin, lr_cutoff, capacity_multiplier=1
     if lr_cutoff > 0:
         cutoff = jnp.minimum(cutoff, lr_cutoff)
     list_cutoff = jnp.maximum(cutoff, lr_cutoff) + skin
+    # A list is kept until an atom has moved by half the skin: two atoms can have come closer by all of it.
     allowed_movement = (skin * 0.5) ** 2
+    sq_cutoff, sq_lr_cutoff = (cutoff + skin) ** 2, (lr_cutoff + skin) ** 2
 
     def too_small(new_cell):
         return new_cell is not None and 2 * list_cutoff > jnp.min(jnp.diag(new_cell))
 
     def find(positions, new_cell, cell_list):
-        """The candidate pairs and which of them lie within either cutoff."""
+        """The candidate pairs and which of them belong in either list."""
         n = len(positions)
         centers, others = _candidates(None if cell_list is None else cell_list.id, n)
         sq_distances = _squared_distances(new_cell, positions[centers], positions[others])
         real = (centers != others) & (others < n)
-        return (centers, others), real & (sq_distances <= cutoff ** 2), real & (sq_distances <= lr_cutoff ** 2)
+        return (centers, others), real & (sq_distances <= sq_cutoff), real & (sq_distances <= sq_lr_cutoff)
 
     def collect(positions, new_cell, cell_list, pairs, mask, mask_lr, size, size_lr):
         n = len(positions)

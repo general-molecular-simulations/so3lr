@@ -219,9 +219,13 @@ class AseCalculatorSparse(Calculator):
             'exact' explicit periodic images (matscipy/ASE ``neighbor_list('ijS')``),
                     exact for any cell size and shape, rebuilt every call.
             'auto'  (default) 'exact' whenever the minimum image would be wrong
-                    (non-orthorhombic cell, or any height <= 2 * cutoff) or where it would have
-                    to compare all pairs of a large system (ALL_PAIRS_ATOMS), else 'glp'.
+                    (non-orthorhombic cell, or any height <= 2 * (lr_cutoff + skin)) or where it
+                    would have to compare all pairs of a large system (ALL_PAIRS_ATOMS), else 'glp'.
                     Finite systems always use 'glp'.
+
+        skin: how far beyond the cutoffs the 'glp' list reaches, in A. It is kept until an atom has
+        moved by half of that or the cell changes; the model leaves out the pairs beyond its cutoffs.
+        The 'exact' list has no skin.
 
         precision: the run's, as in so3lr's MD: float32 or float64 throughout, or mixed, a float32
         model whose positions, displacements, energy sum and results are float64

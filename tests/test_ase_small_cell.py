@@ -102,6 +102,26 @@ def test_exact_matches_glp_where_auto_keeps_glp(kspace):
     npt.assert_allclose(s_x, s_g, rtol=0, atol=1e-9)
 
 
+def test_glp_list_kept_within_its_skin_matches_exact(kspace):
+    """Molecules that came closer since the list was made are in it, and the model leaves out the
+    pairs the skin adds."""
+    skin = 0.8
+    atoms = _supercell(_small_triclinic_water(angles=(90.0, 90.0, 90.0)))
+    calc = _calc('glp', kspace, calculate_stress=True, skin=skin)
+    _efs(atoms, calc)
+    listed = calc.neighbors
+
+    steps = np.random.default_rng(0).normal(size=(len(atoms) // 3, 3))
+    steps *= 0.49 * skin / np.linalg.norm(steps, axis=1, keepdims=True)
+    atoms.positions += np.repeat(steps, 3, axis=0)      # whole molecules
+    e_g, f_g, s_g = _efs(atoms, calc)
+    npt.assert_array_equal(calc.neighbors.reference_positions, listed.reference_positions)
+    e_x, f_x, s_x = _efs(atoms, _exact_calc(kspace))
+    npt.assert_allclose(e_g, e_x, rtol=1e-10)
+    npt.assert_allclose(f_g, f_x, rtol=0, atol=1e-8)
+    npt.assert_allclose(s_g, s_x, rtol=0, atol=1e-9)
+
+
 def test_auto_matches_exact_in_a_box_with_unequal_cell_counts(monkeypatch):
     """With a cell list, of 3 x 3 x 4 cells, allocated and updated."""
     monkeypatch.setattr(ase_calculator, 'ALL_PAIRS_ATOMS', 0)   # comparing all pairs is cheaper here
