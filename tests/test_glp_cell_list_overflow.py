@@ -147,6 +147,21 @@ def test_more_long_range_pairs_than_allocated(always_cell_list, sides):
     assert lr == exact_pairs(atoms, LR_CUTOFF)
 
 
+@pytest.mark.parametrize('sides', [(10.0, 10.0, 10.0), (5.5, 5.5, 10.0), None])
+def test_long_range_cutoff_below_the_local_one(always_cell_list, sides):
+    """Each list ends at its own cutoff; the short-range one used to end at the shorter of the two."""
+    rng = np.random.default_rng(0)
+    atoms = Atoms('H120', positions=rng.random((120, 3)) * (sides or 7.0), cell=sides, pbc=sides is not None)
+    calc = glp_calculator()
+    calc.lr_cutoff = 1.5
+    for _ in range(2):
+        sr, lr = glp_pairs(calc, atoms)
+        assert (calc.neighbors.cell_list is not None) is (sides == (10.0, 10.0, 10.0))
+        assert sr == exact_pairs(atoms, CUTOFF)
+        assert lr == exact_pairs(atoms, 1.5)
+        atoms.positions += rng.normal(0, 0.1, atoms.positions.shape)
+
+
 @pytest.mark.parametrize('sides', [(10.0, 10.0, 10.0), (7.0, 7.0, 10.0), None])
 def test_list_is_complete_for_as_long_as_it_is_kept(always_cell_list, sides):
     """Until an atom has moved by half the skin. It used to end at the cutoffs, so the pairs that

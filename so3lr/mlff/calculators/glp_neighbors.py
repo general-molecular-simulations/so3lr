@@ -138,8 +138,6 @@ def quadratic_neighbor_list(cell, cutoff, skin, lr_cutoff, capacity_multiplier=1
     skin = jnp.float32(skin)
     lr_cutoff = jnp.float32(lr_cutoff)
     cutoff = jnp.float32(cutoff)
-    if lr_cutoff > 0:
-        cutoff = jnp.minimum(cutoff, lr_cutoff)
     list_cutoff = jnp.maximum(cutoff, lr_cutoff) + skin
     # A list is kept until an atom has moved by half the skin: two atoms can have come closer by all of it.
     allowed_movement = (skin * 0.5) ** 2

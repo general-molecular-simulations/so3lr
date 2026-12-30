@@ -203,6 +203,15 @@ def test_overflowing_lists_are_allocated_again():
     assert engine._nbrs.idx.shape[1] > capacity
 
 
+def test_positions_that_are_not_finite_are_refused():
+    """The neighbour lists left such atoms out, and the energy of the others looked like a result."""
+    atoms = _small_molecule()
+    positions = atoms.positions.copy()
+    positions[3, 0] = np.nan
+    with pytest.raises(ValueError, match="positions have non-finite entries"):
+        _engine(atoms)(positions)
+
+
 def test_a_zero_box_is_free_space_and_a_flat_one_is_refused():
     atoms = _small_molecule()
     engine = _engine(atoms)

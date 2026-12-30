@@ -458,6 +458,17 @@ class AseCalculatorSparse(Calculator):
             context=f'{type(self).__name__}.calculate',
         )
 
+        # No distance to such an atom is within a cutoff: it would be left out of the energy without a
+        # word, and the 'glp' list kept for the next structure would lack its pairs. In a cell that is
+        # not finite the search for the 'exact' list never ends.
+        not_finite = np.flatnonzero(~np.isfinite(atoms.get_positions()).all(axis=1))
+        if len(not_finite):
+            raise ValueError(f'{type(self).__name__}.calculate: {len(not_finite)} of {len(atoms)} atoms have '
+                             f'positions that are not finite, the first is atom {not_finite[0]}.')
+        if pbc_periodic and not np.isfinite(atoms.get_cell()[:]).all():
+            raise ValueError(f'{type(self).__name__}.calculate: the cell is not finite '
+                             f'({atoms.get_cell()[:].tolist()}).')
+
         charge, unpaired = recorded_charge_and_unpaired(atoms)
         total_charge = 0.0 if charge is None else float(charge)
         num_unpaired = 0.0 if unpaired is None else float(unpaired)

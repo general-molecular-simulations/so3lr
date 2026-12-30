@@ -438,6 +438,30 @@ def test_ase_calculator_reused_across_structures_matches_a_fresh_one():
         npt.assert_allclose(f, f_fresh, rtol=0, atol=1e-9)
 
 
+@pytest.mark.parametrize('n_bad', [1, 3])
+def test_positions_that_are_not_finite_raise(n_bad):
+    """Such atoms were left out of the energy without a word, and the next structure of the same
+    size got their incomplete neighbour list. The search for the exact list in such a cell never ended."""
+    from ase.build import molecule
+    from so3lr import So3lrCalculator
+    water = molecule('H2O')
+    bad = water.copy()
+    bad.positions[:n_bad] = np.nan
+    box = water.copy()
+    box.set_cell([30.0, 30.0, np.nan])
+    box.pbc = True
+    # 'glp' refuses such a cell without the check too, instead of hanging
+    calc = So3lrCalculator(model='so3lr-tauri-s-2606', dtype=np.float64, neighbor_backend='glp')
+    bad.calc = box.calc = water.calc = calc
+    with pytest.raises(ValueError, match=f'{n_bad} of 3 atoms have positions that are not finite'):
+        bad.get_potential_energy()
+    with pytest.raises(ValueError, match='the cell is not finite'):
+        box.get_potential_energy()
+    energy = water.get_potential_energy()
+    water.calc = _get_calc('so3lr-tauri-s-2606')
+    npt.assert_allclose(energy, water.get_potential_energy(), rtol=1e-10)
+
+
 def test_changed_kspace_settings_are_used():
     """In an unchanged cell, for which the grid and the smearing are kept."""
     from so3lr import So3lrCalculator
