@@ -1264,7 +1264,7 @@ def test_plain_progress_lines_do_not_wait_for_a_checkpoint(tmp_path, monkeypatch
     assert len(lines) == 2
 
 
-def test_work_without_a_live_display_is_logged_once_a_minute(monkeypatch, caplog):
+def test_work_without_a_live_display_is_logged_after_ten_seconds_then_once_a_minute(monkeypatch, caplog):
     """Evaluation and the data loaders, in a batch log or called from a script."""
     from so3lr.mlff.utils import console
     clock = [0.0]
@@ -1272,16 +1272,20 @@ def test_work_without_a_live_display_is_logged_once_a_minute(monkeypatch, caplog
     count, read = ui.progress_counter(1000, 'structures'), ui.reading_progress(1000)
     read_of_unknown = console.say_progress('structures read')
     with caplog.at_level(logging.INFO, logger='SO3LR'):
-        for done in (100, 200, 300, 400):  # 40 s apart
-            count(100)
+        before = 0
+        for clock[0], done in ((0, 100), (9, 200), (10, 300), (69, 400), (70, 800), (129, 900)):
+            count(done - before)
             read(done)
             read_of_unknown(done)
-            clock[0] += 40
-    # 200 structures in the 80 s after the first call, 700 left
+            before = done
+    # The time left at the rate since the first call: 20 structures a second, later 10
     assert [record.getMessage() for record in caplog.records] == [
-        'Progress 30.0% · 300/1,000 structures · ETA 04:40',
-        'Progress 30.0% · 300/1,000 structures read · ETA 04:40',
-        'Progress 300 structures read']
+        'Progress 30.0% · 300/1,000 structures · ETA 00:35',
+        'Progress 30.0% · 300/1,000 structures read · ETA 00:35',
+        'Progress 300 structures read',
+        'Progress 80.0% · 800/1,000 structures · ETA 00:20',
+        'Progress 80.0% · 800/1,000 structures read · ETA 00:20',
+        'Progress 800 structures read']
 
 
 def test_resume_hint_counts_remaining_cycles_and_avoids_tilde(tmp_path, monkeypatch, capsys):

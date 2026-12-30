@@ -65,7 +65,7 @@ class NpzDataLoaderSparse:
             pick_idx: np.ndarray = None,
             progress: Optional[Callable[[int], None]] = None,
     ):
-        """progress is called with the number of structures read; by default it says so once a minute."""
+        """progress is called with the number of structures read; by default say_progress."""
         progress = progress or say_progress('structures read')
         if pick_idx is None:
             def keep(idx: int):

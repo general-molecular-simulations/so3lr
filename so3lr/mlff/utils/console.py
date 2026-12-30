@@ -6,7 +6,8 @@ import time
 from so3lr.cli.formatting import duration_label
 
 _LOGGER = logging.getLogger('SO3LR')
-PROGRESS_INTERVAL = 60  # seconds between the lines of say_progress
+FIRST_PROGRESS = 10     # seconds of work before the first line of say_progress,
+PROGRESS_INTERVAL = 60  # and between the later ones
 
 
 def say(message, level=logging.INFO, file=None):
@@ -20,19 +21,19 @@ def say(message, level=logging.INFO, file=None):
 
 
 def say_progress(unit, total=None):
-    """progress(done), to be called as work gets done: says how much, at most once a minute
-    (a script's on stderr)."""
-    first = last = None
+    """progress(done), to be called as work gets done: says how much, first after ten seconds and
+    then at most once a minute (a script's on stderr)."""
+    first = due = None
 
     def progress(done):
-        nonlocal first, last
+        nonlocal first, due
         now = time.monotonic()
         if first is None:
             # The time left is judged from here on: the first unit often includes compilation.
-            first, last = (now, done), now
-        if now - last < PROGRESS_INTERVAL:
+            first, due = (now, done), now + FIRST_PROGRESS
+        if now < due:
             return
-        last = now
+        due = now + PROGRESS_INTERVAL
         if total is None:
             say(f'Progress {done:,} {unit}', file=sys.stderr)
             return
